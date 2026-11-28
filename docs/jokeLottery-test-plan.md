@@ -2,6 +2,7 @@
 
 适用版本：PR #10 / `feat/joke-lottery`  
 插件：`scripts/wayzer/user/jokeLottery.kts`  
+制作者：**Luzy**  
 测试目标：确认抽奖经济、头奖抽奖券、头奖池、奖券、debuff、题库轮次和 MenuV3 页面在真实客户端下行为正确。
 
 > 只在本机测试服测试，不要在生产服执行。测试产生的配置、数据库和日志不要提交到仓库。
