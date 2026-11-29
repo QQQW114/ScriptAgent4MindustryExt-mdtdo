@@ -5,6 +5,7 @@
 
 ## Unreleased
 
+- **通用抽奖系统**：新增 `/lottery`（`/抽奖`，`/skill` 主菜单与杂交并列，资历 2 级开放），内置三档 19 个模块化单位改造、11 款招牌单位（含 T5 180 秒限时）、混沌枪膛与 MenuV3 工业风横幅大厅及大世界演出，极简单表 `MdtLotteryPity` 持久化 80 抽保底。
 - **密码重置与改密设备吊销**：管理员 `/setpassword` 重置密码时在同一事务内吊销名下所有设备的自动登录绑定并安全退出在线会话（不踢人）；玩家自助 `/changepassword` 保留本机绑定并吊销其他设备的自动登录。
 - **文档与工程规范重构**：精简重组 `docs/` 为四层现行文档（`architecture.md` / `workflow.md` / `dev-and-debug.md` / `deployment.md` / `backlog.md`），建立 Issue 驱动大改动、`.scratch/` 临时草稿箱与 `CHANGELOG.md` 分层体系，移除历史流水账与会话黑话文档。
 - **入库开发调试工具链**：新增统一脚本 `tools/mdt-dev.ps1`（静态体检含 KDoc/`listenTo`/`@file:Depends`/文档防退化 Linter、无头冷启动、Socket 控制、热重载验收、Web/Email 隔离冒烟），并在本地主工作区新增双仓同步脚本 `tools/sync-repo.ps1`。

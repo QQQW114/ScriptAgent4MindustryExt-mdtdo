@@ -2,6 +2,7 @@
 
 package coreMindustry
 
+import arc.util.Scaling
 import cf.wayzer.scriptAgent.thisContextScript
 import cf.wayzer.scriptAgent.util.DSLBuilder
 import coreLibrary.lib.CommandInfo
@@ -234,6 +235,44 @@ open class MenuV3(
     }
 
     @MenuBuilderDsl
+    fun image(
+        region: String,
+        width: Float,
+        height: Float,
+        placeholder: String? = null,
+        scaling: Scaling = Scaling.fit,
+    ) {
+        ensureSpace()
+        val node = UiBuilder.image(region)
+            .width(width * uiScale)
+            .height(height * uiScale)
+            .scaling(scaling)
+            .pad(pad)
+        if (placeholder != null) node.placeholder(placeholder)
+        addCell(node)
+    }
+
+    @MenuBuilderDsl
+    fun rawNode(node: NodeBuilder<*>, autoSize: Boolean = false) {
+        ensureSpace()
+        addCell(node, autoSize = autoSize)
+    }
+
+    @MenuBuilderDsl
+    fun accentBar(colorHex: String = "#ffd37f", height: Float = 3f) {
+        newRow()
+        addCell(
+            UiBuilder.image("whiteui")
+                .width(effRootWidth)
+                .height(height * uiScale)
+                .scaling(Scaling.stretch)
+                .color(colorHex)
+                .pad(pad)
+        )
+        newRow()
+    }
+
+    @MenuBuilderDsl
     fun check(id: String, text: String, checked: Boolean = false) {
         ensureSpace()
         addCell(UiBuilder.check(text).id(id).checked(checked).pad(pad))
@@ -293,6 +332,23 @@ open class MenuV3(
         // 避免文字被滚动条压住。
         node.add(buildTable(content, contentWidth()))
         addCell(node)
+        newRow()
+    }
+
+    @MenuBuilderDsl
+    fun panel(id: String = "", background: String = "black6", margin: Float = 8f, body: () -> Unit) {
+        newRow()
+        val content = capture(body)
+        val innerWidth = (effRootWidth - margin * 2f * uiScale - pad * 2f).coerceAtLeast(120f)
+        val box = UiBuilder.table()
+            .background(background)
+            .margin(margin * uiScale)
+            .width(effRootWidth)
+            .align("center")
+            .pad(pad)
+        if (id.isNotEmpty()) box.id(id)
+        box.add(buildTable(content, innerWidth))
+        addCell(box)
         newRow()
     }
 
