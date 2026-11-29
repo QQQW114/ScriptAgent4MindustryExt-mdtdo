@@ -336,7 +336,7 @@ open class MenuV3(
     }
 
     @MenuBuilderDsl
-    fun panel(id: String = "", background: String = "black6", margin: Float = 8f, body: () -> Unit) {
+    fun panel(id: String = "", background: String = "pane-solid", margin: Float = 8f, body: () -> Unit) {
         newRow()
         val content = capture(body)
         val innerWidth = (effRootWidth - margin * 2f * uiScale - pad * 2f).coerceAtLeast(120f)

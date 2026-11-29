@@ -37,8 +37,8 @@ import kotlin.random.Random
 
 private val skillsCore = contextScript<wayzer.user.ext.Skills>()
 
-private val maxActiveScriptUnits by config.key(20, "抽奖特殊单位（脚本跟踪型）全场同时存在上限")
-private val maxPlayerScriptUnits by config.key(6, "抽奖特殊单位（脚本跟踪型）单玩家同时存在上限")
+private val maxActiveScriptUnits by config.key(20, "抽奖特化单位全场同时存在上限")
+private val maxPlayerScriptUnits by config.key(6, "抽奖特化单位单玩家同时存在上限")
 
 enum class ModuleTier(val code: String, val label: String, val colorTag: String) {
     COMMON("common", "普通", "[white]"),
@@ -148,6 +148,10 @@ private data class TrackedScriptUnit(
     val expireAtMillis: Long,
     var lastCountdownAnnounced: Int,
     var nextLabelRefreshAt: Long = 0L,
+    var lastLabelX: Float = Float.NaN,
+    var lastLabelY: Float = Float.NaN,
+    var lastLabelText: String = "",
+    var lastLabelSentAt: Long = 0L,
     var nextAuraAt: Long = 0L,
     var nextNavalTrailAt: Long = 0L,
     var navalTrailToggle: Boolean = false,
@@ -170,6 +174,7 @@ private data class ChaosGunState(
     val playerUuid: String,
     val expireAtMillis: Long,
     var lastAuraAt: Long = 0L,
+    var nextShotAt: Long = 0L,
     var auraToggle: Boolean = false,
 )
 
@@ -245,7 +250,7 @@ private val moduleDefs: List<ModuleDef> = listOf(
             name = "轻装强化",
             tier = ModuleTier.COMMON,
             roleDesc = "全单位通用",
-            desc = "同步动态生命倍率 1.45/1.65/1.80x，护甲 +8/+10/+12",
+            desc = "生命倍率 1.45/1.65/1.80x，护甲 +8/+10/+12",
             needsScript = false,
         ),
         family = "armor",
@@ -257,7 +262,7 @@ private val moduleDefs: List<ModuleDef> = listOf(
             name = "迅捷引擎",
             tier = ModuleTier.COMMON,
             roleDesc = "全单位通用",
-            desc = "同步移速倍率 1.35/1.45/1.55x，阻力倍率 0.90x",
+            desc = "移速倍率 1.35/1.45/1.55x，阻力优化",
             needsScript = false,
         ),
         eligible = { _, _ -> true },
@@ -268,7 +273,7 @@ private val moduleDefs: List<ModuleDef> = listOf(
             name = "火力微调",
             tier = ModuleTier.COMMON,
             roleDesc = "武装单位通用",
-            desc = "同步伤害倍率 1.25/1.35/1.45x，装填倍率 1.25/1.35/1.40x",
+            desc = "伤害倍率 1.25/1.35/1.45x，射速倍率 1.25/1.35/1.40x",
             needsScript = false,
         ),
         family = "firepower",
@@ -280,7 +285,7 @@ private val moduleDefs: List<ModuleDef> = listOf(
             name = "护盾镀层",
             tier = ModuleTier.COMMON,
             roleDesc = "全单位通用",
-            desc = "出生附带 1.0/1.25/1.5 倍基础血量护盾",
+            desc = "出生附带 12%/15%/18% 血量上限护盾",
             needsScript = false,
         ),
         eligible = { _, _ -> true },
@@ -302,7 +307,7 @@ private val moduleDefs: List<ModuleDef> = listOf(
             name = "工程加速",
             tier = ModuleTier.COMMON,
             roleDesc = "仅建造单位",
-            desc = "同步建造速度 4.5/5.5/6.0x，移速 1.45x",
+            desc = "建造速度 4.5/5.5/6.0x，移速 1.45x",
             needsScript = false,
         ),
         family = "engineer",
@@ -315,7 +320,7 @@ private val moduleDefs: List<ModuleDef> = listOf(
             name = "重装铁壁",
             tier = ModuleTier.EPIC,
             roleDesc = "全单位通用",
-            desc = "同步生命倍率 2.0/2.6/2.9x，高护甲覆写，初始 1.5x 血量护盾",
+            desc = "生命倍率 2.0/2.6/2.9x，高护甲强化，初始附带 20% 血量上限护盾",
             needsScript = false,
         ),
         family = "armor",
@@ -327,7 +332,7 @@ private val moduleDefs: List<ModuleDef> = listOf(
             name = "泰坦火力",
             tier = ModuleTier.EPIC,
             roleDesc = "武装单位通用",
-            desc = "同步伤害倍率 1.55/1.85/2.10x，装填倍率 1.45/1.65/1.85x",
+            desc = "伤害倍率 1.55/1.85/2.10x，射速倍率 1.45/1.65/1.85x",
             needsScript = false,
         ),
         family = "firepower",
@@ -339,7 +344,7 @@ private val moduleDefs: List<ModuleDef> = listOf(
             name = "高能再生盾",
             tier = ModuleTier.EPIC,
             roleDesc = "全单位通用",
-            desc = "初始 1.6/2.0/2.4x 护盾，每 5s 再生 25/35/40% 血量护盾（上限 3x）",
+            desc = "初始 15%/20%/25% 血量护盾，每 5s 回复 4%/5%/6%（上限 25%/32%/40%）",
             needsScript = true,
         ),
         eligible = { _, _ -> true },
@@ -363,7 +368,7 @@ private val moduleDefs: List<ModuleDef> = listOf(
             name = "全队庇护",
             tier = ModuleTier.EPIC,
             roleDesc = "支援/护盾/旗舰单位",
-            desc = "每 4s 为 180/220/240px 内友方单位补充护盾并释放护盾波",
+            desc = "每 5s 按友军血量上限补充 4%/5%/6% 护盾（单单位上限 18%/22%/26%）",
             needsScript = true,
         ),
         eligible = { spec, _ ->
@@ -419,7 +424,7 @@ private val moduleDefs: List<ModuleDef> = listOf(
             name = "创伤导弹舱",
             tier = ModuleTier.LEGENDARY,
             roleDesc = "海军/空军/重型突击单位",
-            desc = "交战时每 4.2s 发射 2 枚随机创伤导弹，锁定宿主瞄准方向追踪",
+            desc = "交战时每 4.2s 发射 2 枚随机创伤导弹，跟随本单位瞄准方向制导",
             needsScript = true,
         ),
         eligible = { spec, type ->
@@ -458,7 +463,7 @@ private val moduleDefs: List<ModuleDef> = listOf(
             name = "战神统帅场",
             tier = ModuleTier.LEGENDARY,
             roleDesc = "旗舰/重型支援单位",
-            desc = "每 4s 为 240px 内友军赋予护盾与 3s 超频，同时震荡减速附近敌军",
+            desc = "每 5s 按友军血量上限补 6%/8% 护盾（上限 24%/30%）并赋 2.5s 超频，震荡减速近敌",
             needsScript = true,
         ),
         eligible = { spec, _ ->
@@ -991,7 +996,7 @@ private fun applyStatModules(unit: MindustryUnit, build: PlannedBuild) {
                 reloadMult *= tierScale(tier, 1.25f, 1.35f, 1.40f)
             }
             "shield_plate" -> {
-                initialShield += baseHealth * tierScale(tier, 1.0f, 1.25f, 1.50f)
+                initialShield += baseHealth * tierScale(tier, 0.12f, 0.15f, 0.18f)
             }
             "naval_flight" -> {
                 if (tier == 4) speedMult *= 1.25f
@@ -1007,11 +1012,11 @@ private fun applyStatModules(unit: MindustryUnit, build: PlannedBuild) {
                 if (build.b29ExtraThick) {
                     healthMult *= 3.8f
                     armorOverride = max(armorOverride, max(baseArmor + 10f, 26f))
-                    initialShield += baseHealth * 2.2f
+                    initialShield += baseHealth * 0.45f
                 } else {
                     healthMult *= tierScale(tier, 2.0f, 2.6f, 2.9f)
                     armorOverride = max(armorOverride, max(baseArmor + 6f, tierScale(tier, 16f, 22f, 26f)))
-                    initialShield += baseHealth * 1.5f
+                    initialShield += baseHealth * 0.20f
                 }
             }
             "titan_firepower" -> {
@@ -1019,7 +1024,7 @@ private fun applyStatModules(unit: MindustryUnit, build: PlannedBuild) {
                 reloadMult *= tierScale(tier, 1.45f, 1.65f, 1.85f)
             }
             "regen_shield" -> {
-                initialShield += baseHealth * tierScale(tier, 1.6f, 2.0f, 2.4f)
+                initialShield += baseHealth * tierScale(tier, 0.15f, 0.20f, 0.25f)
             }
             "apex_industry" -> {
                 if (unit.type.buildSpeed > 0f) {
@@ -1048,7 +1053,7 @@ private fun applyStatModules(unit: MindustryUnit, build: PlannedBuild) {
     }
 
     if (initialShield > 0f) {
-        val shieldCap = if (build.b29ExtraThick) baseHealth * 3.5f else baseHealth * 3.0f
+        val shieldCap = if (build.b29ExtraThick) baseHealth * 0.55f else baseHealth * 0.45f
         unit.shield = (unit.shield + initialShield).coerceAtMost(shieldCap)
     }
 }
@@ -1246,11 +1251,12 @@ private fun tickScriptUnit(state: TrackedScriptUnit, now: Long): Boolean {
         }
     }
 
-    // 4. 高能再生盾
+    // 4. 高能再生盾（按单位基础血量上限的克制比例回复与封顶）
     if ("regen_shield" in mods && now >= state.nextRegenShieldAt) {
         state.nextRegenShieldAt = now + 5_000L
-        val rate = tierScale(tier, 0.25f, 0.35f, 0.40f)
-        val cap = unit.type.health * 3.0f
+        val rate = tierScale(tier, 0.04f, 0.05f, 0.06f)
+        val capRatio = tierScale(tier, 0.25f, 0.32f, 0.40f)
+        val cap = unit.type.health * capRatio
         if (unit.shield < cap) {
             unit.shield = (unit.shield + unit.type.health * rate).coerceAtMost(cap)
             Call.effect(Fx.absorb, unit.x, unit.y, 0f, colorShieldCyan)
@@ -1266,14 +1272,15 @@ private fun tickScriptUnit(state: TrackedScriptUnit, now: Long): Boolean {
         triggerHolyHeal(unit, radius, ratio, ratio)
     }
 
-    // 6. 全队庇护
+    // 6. 全队庇护（严格按各友军自身血量上限比例补充与封顶）
     if ("team_aegis" in mods && now >= state.nextTeamAegisAt) {
-        state.nextTeamAegisAt = now + 4_000L
+        state.nextTeamAegisAt = now + 5_000L
         val radius = tierScale(tier, 180f, 220f, 240f)
-        val ratio = tierScale(tier, 0.18f, 0.25f, 0.32f)
+        val ratio = tierScale(tier, 0.04f, 0.05f, 0.06f)
+        val capRatio = tierScale(tier, 0.18f, 0.22f, 0.26f)
         Units.nearby(unit.team, unit.x, unit.y, radius) { ally ->
             if (ally.isValid && !ally.dead) {
-                val cap = ally.type.health * 1.6f
+                val cap = ally.type.health * capRatio
                 if (ally.shield < cap) {
                     ally.shield = (ally.shield + ally.type.health * ratio).coerceAtMost(cap)
                 }
@@ -1405,18 +1412,19 @@ private fun tickScriptUnit(state: TrackedScriptUnit, now: Long): Boolean {
         }
     }
 
-    // 12. 战神统帅场
+    // 12. 战神统帅场（按友军血量上限比例补盾与封顶）
     if ("warlord_aura" in mods && now >= state.nextWarlordAuraAt) {
-        state.nextWarlordAuraAt = now + 4_000L
-        val shieldRate = if (tier >= 5) 0.36f else 0.28f
+        state.nextWarlordAuraAt = now + 5_000L
+        val shieldRate = if (tier >= 5) 0.08f else 0.06f
+        val capRatio = if (tier >= 5) 0.30f else 0.24f
         val shockDmg = if (tier >= 5) 140f else 90f
         Units.nearby(unit.team, unit.x, unit.y, 240f) { ally ->
             if (ally.isValid && !ally.dead) {
-                val cap = ally.type.health * 1.8f
+                val cap = ally.type.health * capRatio
                 if (ally.shield < cap) {
                     ally.shield = (ally.shield + ally.type.health * shieldRate).coerceAtMost(cap)
                 }
-                ally.apply(StatusEffects.overdrive, 60f * 3f)
+                ally.apply(StatusEffects.overdrive, 60f * 2.5f)
             }
         }
         Units.nearbyEnemies(unit.team, unit.x, unit.y, 240f) { enemy ->
@@ -1436,17 +1444,26 @@ private fun tickScriptUnit(state: TrackedScriptUnit, now: Long): Boolean {
         triggerHolyHeal(unit, 240f, 0.16f, 0.18f)
     }
 
-    // 14. 定期轻光环与头顶 WorldLabel 刷新（约 1.2s 一次）
+    // 14. 定期轻光环与高频顺滑头顶名称追踪（移动即 80ms 紧跟，静止 700ms 心跳保活）
     if (now >= state.nextAuraAt) {
         state.nextAuraAt = now + 1_200L
         if (!nukeRingEmitted) {
             Call.effect(Fx.absorb, unit.x, unit.y, 0f, tierColor(tier))
         }
     }
-    if (now >= state.nextLabelRefreshAt) {
-        state.nextLabelRefreshAt = now + 1_200L
-        val tag = buildOverheadTag(state, now)
-        Call.label(tag, state.labelId, 2.2f, unit.x, unit.y + unit.type.hitSize * 0.65f + 10f)
+    val lx = unit.x
+    val ly = unit.y + unit.type.hitSize * 0.65f + 10f
+    val tag = buildOverheadTag(state, now)
+    val moved = state.lastLabelX.isNaN() || Mathf.dst(state.lastLabelX, state.lastLabelY, lx, ly) >= 1.5f
+    val textChanged = tag != state.lastLabelText
+    val heartbeatDue = now - state.lastLabelSentAt >= 700L
+    if (moved || textChanged || heartbeatDue || now >= state.nextLabelRefreshAt) {
+        state.lastLabelX = lx
+        state.lastLabelY = ly
+        state.lastLabelText = tag
+        state.lastLabelSentAt = now
+        state.nextLabelRefreshAt = now + 700L
+        Call.label(tag, state.labelId, 1.4f, lx, ly)
     }
 
     return true
@@ -1472,7 +1489,8 @@ private fun tickChaosGunPlayers(now: Long) {
             Call.effect(Fx.absorb, unit.x, unit.y, 0f, if (state.auraToggle) colorChaosPurple else colorT5Gold)
         }
 
-        if (unit.isShooting && pool.isNotEmpty()) {
+        if (unit.isShooting && pool.isNotEmpty() && now >= state.nextShotAt) {
+            state.nextShotAt = now + 200L
             val chosen = pool.random()
             val aimAngle = if (Mathf.dst(unit.x, unit.y, unit.aimX, unit.aimY) > 2f) {
                 unit.angleTo(unit.aimX, unit.aimY)
@@ -1602,10 +1620,10 @@ fun rollAndSpawnTierUnit(player: Player, ownerUid: String, tier: Int): UnitSpawn
                 isSignature = initialPlan.isSignature,
                 moduleNames = initialPlan.modules.map { it.name },
                 timedSeconds = initialPlan.timedSeconds,
-                detailText = "脚本特殊单位已达上限（全场 $globalCount/$globalLimit，个人 $playerCount/$playerLimit），已触发上限回退",
+                detailText = "本局或个人特化单位已达上限（全场 $globalCount/$globalLimit，个人 $playerCount/$playerLimit）",
             )
         }
-        // T3/T4 在上限满时降级为纯属性强化非海军形态（不占用脚本名额）
+        // T3/T4 在上限满时降级为常规属性强化非海军形态（不占用特化名额）
         planRandomBuild(safeTier, statOnly = true)
             ?: return UnitSpawnOutcome(
                 spawned = false,
@@ -1617,7 +1635,7 @@ fun rollAndSpawnTierUnit(player: Player, ownerUid: String, tier: Int): UnitSpawn
                 isSignature = false,
                 moduleNames = emptyList(),
                 timedSeconds = 0,
-                detailText = "脚本特殊单位已达上限且无法构造纯属性回退形态",
+                detailText = "当前特化单位已达上限",
             )
     } else {
         initialPlan
@@ -1672,15 +1690,23 @@ fun rollAndSpawnTierUnit(player: Player, ownerUid: String, tier: Int): UnitSpawn
             nextNukeReadyAt = now,
             nextNukeAuraAt = now,
         )
+        val initLabelX = spawnedUnit.x
+        val initLabelY = spawnedUnit.y + spawnedUnit.type.hitSize * 0.65f + 10f
+        val initTag = buildOverheadTag(tracked, now)
+        tracked.lastLabelX = initLabelX
+        tracked.lastLabelY = initLabelY
+        tracked.lastLabelText = initTag
+        tracked.lastLabelSentAt = now
+        tracked.nextLabelRefreshAt = now + 700L
         activeScriptUnits[spawnedUnit.id] = tracked
-        Call.label(buildOverheadTag(tracked, now), labelId, 2.2f, spawnedUnit.x, spawnedUnit.y + spawnedUnit.type.hitSize * 0.65f + 10f)
+        Call.label(initTag, labelId, 1.4f, initLabelX, initLabelY)
     }
 
     val modNames = finalPlan.modules.map { it.name }
     val detail = buildString {
         append("模块：${modNames.joinToString(" · ")}")
         if (finalPlan.timedSeconds > 0) append(" | 限时 ${finalPlan.timedSeconds}s")
-        if (finalPlan.capFallback) append(" | 脚本位已满，已自动转为纯属性强化形态")
+        if (finalPlan.capFallback) append(" | 当前特化单位已达上限，已转为常规强化形态")
     }
 
     return UnitSpawnOutcome(
@@ -1699,19 +1725,22 @@ fun rollAndSpawnTierUnit(player: Player, ownerUid: String, tier: Int): UnitSpawn
 
 fun applyInstantOverclockShield(player: Player): InstantEffectOutcome {
     val unit = player.unit()?.takeIf { it.isValid && !it.dead }
-        ?: return InstantEffectOutcome(false, "超频护盾爆发", "当前没有存活的附身单位")
+        ?: return InstantEffectOutcome(false, "瞬态超频护盾", "当前没有存活的附身单位")
     unit.apply(StatusEffects.overdrive, 60f * 25f)
     unit.apply(StatusEffects.fast, 60f * 25f)
-    val bonusShield = unit.type.health * 1.5f
-    unit.shield += bonusShield
+    val bonusShield = unit.type.health * 0.25f
+    val maxShield = unit.type.health * 0.40f
+    val before = unit.shield
+    unit.shield = (before + bonusShield).coerceAtMost(max(before, maxShield))
+    val gained = (unit.shield - before).toInt().coerceAtLeast(0)
     Call.effect(Fx.shieldWave, unit.x, unit.y, 0f, colorShieldCyan)
     Call.effect(Fx.overdriveWave, unit.x, unit.y, 90f, colorT5Gold)
     Call.soundAt(Sounds.shieldWave, unit.x, unit.y, 1f, 0.85f)
-    Call.label("[cyan]⚡ 超频护盾 +${bonusShield.toInt()}", 2.6f, unit.x, unit.y + unit.type.hitSize * 0.65f + 12f)
+    Call.label("[cyan]⚡ 超频护盾 +$gained", 2.6f, unit.x, unit.y + unit.type.hitSize * 0.65f + 12f)
     return InstantEffectOutcome(
         applied = true,
-        displayName = "超频护盾爆发",
-        detailText = "当前单位获得 25 秒超频+极速，并附加 ${bonusShield.toInt()} 点护盾",
+        displayName = "瞬态超频护盾",
+        detailText = "当前单位获得 25 秒超频与极速，并附加 $gained 点护盾（上限 40% 血量）",
     )
 }
 
@@ -1750,7 +1779,7 @@ fun applyInstantFieldHeal(player: Player): InstantEffectOutcome {
 
 fun applyChaosGun(player: Player, durationSeconds: Int = 12): InstantEffectOutcome {
     val unit = player.unit()?.takeIf { it.isValid && !it.dead }
-        ?: return InstantEffectOutcome(false, "混沌枪械", "当前没有存活的附身单位")
+        ?: return InstantEffectOutcome(false, "混沌枪膛", "当前没有存活的附身单位")
     val addSec = durationSeconds.coerceAtLeast(1)
     val now = System.currentTimeMillis()
     val uuid = player.uuid()
@@ -1763,15 +1792,15 @@ fun applyChaosGun(player: Player, durationSeconds: Int = 12): InstantEffectOutco
     Call.effect(Fx.pointShockwave, unit.x, unit.y, 56f, colorChaosPurple)
     Call.effect(Fx.overdriveWave, unit.x, unit.y, 72f, colorT5Gold)
     Call.label(
-        "[purple]✦ 混沌枪械激活 (${remainSec}s)",
+        "[purple]✦ 混沌枪膛激活 (${remainSec}s)",
         2.6f,
         unit.x,
         unit.y + unit.type.hitSize * 0.65f + 14f,
     )
     return InstantEffectOutcome(
         applied = true,
-        displayName = "混沌枪械",
-        detailText = "持续时间${if (stacked) "叠加至" else "生效"} ${remainSec} 秒，开火时每 0.2s 倾泻随机原版弹幕",
+        displayName = "混沌枪膛",
+        detailText = "持续时间${if (stacked) "叠加至" else "生效"} ${remainSec} 秒，开火时持续倾泻随机强力弹幕",
     )
 }
 
@@ -1780,8 +1809,8 @@ fun runtimeStatusLine(): String {
     val limit = activeScriptUnitLimit()
     val perPlayer = playerScriptUnitLimit()
     val chaos = activeChaosGunCount()
-    return "[cyan]脚本单位 [white]$active/$limit [gray](单人上限 $perPlayer) [white]| " +
-        "[purple]混沌枪械 [white]$chaos [white]| " +
+    return "[cyan]特化单位 [white]$active/$limit [gray](单人上限 $perPlayer) [white]| " +
+        "[purple]混沌枪膛 [white]$chaos [white]| " +
         "[gold]模块 ${moduleDefs.size} / 预设 ${signaturePresetDefs.size}[]"
 }
 
@@ -1794,7 +1823,7 @@ onEnable {
     runtimeTickJob = launch(Dispatchers.game) {
         while (isActive) {
             runCatching { tickRuntime() }
-            delay(200L)
+            delay(80L)
         }
     }
 }

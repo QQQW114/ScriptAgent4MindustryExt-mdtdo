@@ -511,7 +511,7 @@ private fun resolveUnitRewardOnGameThread(
     val reasonNote = when {
         !online -> "玩家离线，已自动折算"
         outcome != null && outcome.detailText.isNotBlank() -> outcome.detailText
-        else -> "达到本局或个人脚本单位上限"
+        else -> "本局或个人特化单位已达上限"
     }
     return ResolvedDraw(
         roll = roll,
@@ -717,7 +717,7 @@ private fun playRevealFx(cx: Float, cy: Float, lx: Float, ly: Float, draw: Resol
         else if (draw.roll.isTenGuarantee) append(" [purple](十连)")
         append("[]")
     }
-    Call.label(tag, 4.2f, lx, ly)
+    Call.label(tag, 5.5f, lx, ly)
 }
 
 private fun broadcastGoldPrize(playerName: String, draw: ResolvedDraw) {
@@ -859,12 +859,12 @@ private suspend fun performDraw(player: Player, count: Int) {
                 val (lx, ly) = staggeredLabelPos(cx, cy, roll.index, planned.size)
                 playRevealFx(cx, cy, lx, ly, res)
                 if (planned.size > 1) {
-                    val stepDelay = if (res.quality == LotteryQuality.LEGENDARY) 260L + 350L else 260L
+                    val stepDelay = if (res.quality == LotteryQuality.LEGENDARY) 2_500L + 600L else 2_500L
                     if (roll.index < planned.lastIndex || res.quality == LotteryQuality.LEGENDARY) {
                         delay(stepDelay)
                     }
                 } else {
-                    delay(if (res.quality == LotteryQuality.LEGENDARY) 700L else 420L)
+                    delay(if (res.quality == LotteryQuality.LEGENDARY) 900L else 500L)
                 }
             }
         }
@@ -942,9 +942,9 @@ private suspend fun openLotteryLobby(player: Player) {
             accentBar("#ffd37f", 3f)
         }
 
-        panel("lotteryStats", background = "black6", margin = 8f) {
+        panel("lotteryStats", background = "pane-solid", margin = 8f) {
             val summaryText = """
-                |[gold]余额：[white]$balance MDC  [gray]|  [lightgray]脚本单位 [white]$globalUnits/$globalLimit [gray](我 $myUnits/$myLimit)
+                |[gold]余额：[white]$balance MDC  [gray]|  [lightgray]特化单位 [white]$globalUnits/$globalLimit [gray](我 $myUnits/$myLimit)
                 |[gold]保底：${buildPityProgressBar(pity, limit)}  [purple]十连必出紫+
                 |[gold]★ T5(180s)/1000MDC  [purple]◆ T4三模块  [cyan]● T3双模块
             """.trimMargin()
@@ -1016,7 +1016,7 @@ private fun formatGuideRulesText(): String {
         |[white]• [gold]传说硬保底[white]：连续未出金计入保底，第 [gold]$limit[white] 抽必出传说并重置；提前出金亦重置。
         |[white]• [purple]十连保底[white]：每次十连至少包含 1 个史诗及以上奖励。
         |[white]• [cyan]模块分级隔离[white]：T3 携 2 模块（至多 1 史诗，不含传说）；T4 携 3 模块（至多 1 传说）；T5 携 3 模块（限时 180s 退场）。
-        |[white]• [orange]上限/无单位折算[white]：达脚本单位上限自动补偿 MDC（T3 +$FALLBACK_MDC_T3 / T4 +$FALLBACK_MDC_T4 / T5 +$FALLBACK_MDC_T5）；无存活单位抽到即时增益自动补偿（护盾/修复 +$FALLBACK_MDC_SHIELD / 混沌枪膛 +$FALLBACK_MDC_CHAOS）。
+        |[white]• [orange]上限/无单位折算[white]：特化单位已达上限时自动折算 MDC（T3 +$FALLBACK_MDC_T3 / T4 +$FALLBACK_MDC_T4 / T5 +$FALLBACK_MDC_T5）；无存活单位抽到即时增益自动补偿（护盾/修复 +$FALLBACK_MDC_SHIELD / 混沌枪膛 +$FALLBACK_MDC_CHAOS）。
     """.trimMargin()
 }
 
@@ -1035,7 +1035,7 @@ private fun formatGuideModulesText(): String {
             if (idx > 0 && isNotEmpty()) append("\n\n")
             append(header)
             list.forEach { m ->
-                val engineTag = if (m.needsScript) "[cyan][脚本]" else "[gray][原生]"
+                val engineTag = if (m.needsScript) "[cyan][主动]" else "[gray][强化]"
                 append("\n$color• ${m.name}[] $engineTag [lightgray]${m.roleDesc}")
                 append("\n[gray]  ${m.desc}")
             }
@@ -1158,7 +1158,7 @@ private suspend fun openResultMenu(player: Player, summary: DrawBatchSummary) {
 
         title = "抽奖结果"
 
-        panel("lotteryResultHeader", background = "black6", margin = 8f) {
+        panel("lotteryResultHeader", background = "pane-solid", margin = 8f) {
             val mdcGainPart = if (summary.totalMdcGained > 0) "[green]获赠 +${summary.totalMdcGained} MDC" else "[gray]获赠 +0 MDC"
             val headerText = """
                 |${resultHeadline(best)}
