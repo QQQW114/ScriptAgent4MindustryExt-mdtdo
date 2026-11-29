@@ -243,7 +243,11 @@ private fun loadPlayerProfileViewFromStorage(uid: String, name: String, authed: 
     val reputation = MdtStorage.getReputation(uid)
     val recognition = MdtStorage.getRecognition(uid)
     val recentReputation = MdtStorage.getRecentReceivedReputation(uid, recentReputationSinceDate())
-    val points = MdtStorage.getTrustPointCounts(uid)
+    val points = if (authed == false || !uid.startsWith("account:")) {
+        MdtStorage.TrustPointCounts()
+    } else {
+        MdtStorage.getTrustPointCounts(uid)
+    }
     val effectiveDisliked = calculateEffectiveDisliked(reputation, recognition, recentReputation)
     return PlayerProfileView(
         name = name,

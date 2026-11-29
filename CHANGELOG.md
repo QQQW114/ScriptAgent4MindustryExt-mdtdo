@@ -5,6 +5,7 @@
 
 ## Unreleased
 
+- **MDC 经济账户化重构**：MDC 的读写、获取、展示、转账/红包、商店、面对面读博与排行榜统一收口为仅已登录账号（`account:<id>`）可用，彻底阻断冒用他人 UUID 继承、转出或借注册/登录窃取 MDC；移除 `ConnectAsyncEvent` 写库与主线程同步查库，仅对原先已绑定同一账号的旧设备在认证成功后并回历史残留，并修复 `/trustpoint` 自动定位账号与防误改。
 - **标准 Minecraft 风格目标选择器升级**：基于 `SelectorSyntax` 升级 `wayzer/cmds/unitSelector.lib.kt`，支持玩家与单位双模型（含无单位观察者）、`@e/@a/@p/@r/@s`、否定条件 `!`、`distance/r/rm`、`limit/c`、`sort=nearest|furthest|random|arbitrary`、`player/ob/guest`、精准中文报错与单目标护栏（惩罚/封禁/账户命令禁群选），并全面接入 `/kill`、`/tp`、`/effect`、`/team` 与 `/spawn`（兼容旧 `@t[...]`/`@u[...]`）。
 - **通用抽奖系统**：新增 `/lottery`（`/抽奖`，`/skill` 主菜单并列入口，已登录且资历 ≥ 2 级开放）与 `/lotteryadmin`，内置能力/武器双槽模块化架构（32 主力单位、23 能力 + 22 武器共 45 模块、14 款招牌预设含 T5 180 秒限时）、混沌枪膛与 MenuV3 工业横幅四页签大厅及大世界演出，`MdtLotteryPity` 持久化 80 抽保底，详见 `docs/lottery-system.md`。
 - **通用命令词法底座与换图启动参数/标签体系**：新增 Minecraft 风格 `@target[k=v,...]` 词法解析底座（`coreMindustry/lib/selectorSyntax.kt`）与中立地图标签注册表（`coreMindustry/lib/mapTags.kt`），支持 `/vote map`、`/vote nextmap`（无参 51% / 带参 80%）与 `/host` 附加 `@map[dp=...,unlimited=true,pure=false]`（别名 `@opt[...]`），新增 `@Unlimited` 标签脚本与 `/loadmapscript @标签` 支持，并修复换图规则加载与标签移除时序。

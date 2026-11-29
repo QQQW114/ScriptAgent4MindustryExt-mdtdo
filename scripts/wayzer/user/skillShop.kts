@@ -231,6 +231,10 @@ private class ShopSkillPrecheck(private val def: SkillShopDefinition) : CommandH
 }
 
 private suspend fun buySkill(player: Player, def: SkillShopDefinition) {
+    if (!PlayerData[player].authed) {
+        player.sendMessage("[yellow]未登录游客无法购买技能，请先使用 [gold]/login[] 登录或 [gold]/register[] 注册。")
+        return
+    }
     if (hasSkill(player, def)) {
         player.sendMessage("[yellow]你已经拥有该技能，无需重复购买")
         return
@@ -661,6 +665,14 @@ private suspend fun tryStartFaceDoctorBet(caster: Player, target: Player, wager:
         caster.sendMessage("[yellow]你不能和自己面对面读博。")
         return
     }
+    if (!PlayerData[caster].authed) {
+        caster.sendMessage("[yellow]未登录游客无法发起面对面读博，请先使用 [gold]/login[] 登录或 [gold]/register[] 注册。")
+        return
+    }
+    if (!PlayerData[target].authed) {
+        caster.sendMessage("[yellow]目标玩家尚未登录账号，无法对其发起面对面读博。")
+        return
+    }
     val fee = faceDoctorFee(wager)
     val casterCost = wager + fee
     val casterUid = PlayerData[caster].id
@@ -692,6 +704,13 @@ private suspend fun tryStartFaceDoctorBet(caster: Player, target: Player, wager:
     if (Vars.state.rules.pvp != (kind == FaceDoctorBetKind.PvpTeam)) {
         caster.sendMessage("[yellow]面对面读博取消：地图模式已变化，请重新发起。")
         target.sendMessage("[yellow]面对面读博取消：地图模式已变化。")
+        return
+    }
+    if (!PlayerData[caster].authed || !PlayerData[target].authed ||
+        PlayerData[caster].id != casterUid || PlayerData[target].id != targetUid
+    ) {
+        caster.sendMessage("[yellow]面对面读博取消：双方账号登录状态已变化。")
+        target.sendMessage("[yellow]面对面读博取消：双方账号登录状态已变化。")
         return
     }
 
@@ -737,7 +756,7 @@ private suspend fun tryStartFaceDoctorBet(caster: Player, target: Player, wager:
 
 private suspend fun openFaceDoctorTargetMenu(caster: Player, wager: Int, kind: FaceDoctorBetKind, team: Team?) {
     val targets = Groups.player.toList()
-        .filter { it !== caster && PlayerData[it].id != PlayerData[caster].id }
+        .filter { it !== caster && PlayerData[it].authed && PlayerData[it].id != PlayerData[caster].id }
         .sortedBy { it.plainName() }
     if (targets.isEmpty()) {
         caster.sendMessage("[yellow]当前没有可进行面对面读博的在线目标。")

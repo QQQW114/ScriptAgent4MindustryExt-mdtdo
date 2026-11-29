@@ -173,6 +173,10 @@ private fun playTrailEffect(player: Player, form: RandomForm) {
 
 private fun tryGiveDailyReward(player: Player, form: RandomForm) {
     val data = PlayerData[player]
+    if (!data.authed || !data.id.startsWith("account:")) {
+        player.sendMessage("[gray]未登录游客变换形态不发放 MDC 奖励；[gold]/login[gray] 或 [gold]/register[gray] 后可领取每日奖励。")
+        return
+    }
     val rewardIds = (data.ids + data.id).distinct()
     val today = LocalDate.now().toString()
     if (rewardIds.any { MdtStorage.getRandomFormRewardDate(it) == today }) {
