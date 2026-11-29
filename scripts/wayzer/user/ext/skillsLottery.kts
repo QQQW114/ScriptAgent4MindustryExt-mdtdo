@@ -65,7 +65,7 @@ private val BANNER_TEXTURE_NAME = "lottery_banner"
 private val BANNER_MAX_BYTES = 64 * 1024
 private val MENU_TIMEOUT_SECONDS = 180L
 private val LOBBY_WIDTH = 540f
-private val GUIDE_WIDTH = 580f
+private val GUIDE_WIDTH = 620f
 private val RESULT_WIDTH = 560f
 
 private val FALLBACK_MDC_T3 = 40
@@ -136,12 +136,12 @@ private enum class RewardKind(val quality: LotteryQuality, val displayLabel: Str
     COMMON_MDC_20(LotteryQuality.COMMON, "+20 MDC（含冷笑话）"),
     COMMON_SHIELD(LotteryQuality.COMMON, "瞬态超频护盾(25s)"),
     COMMON_HEAL(LotteryQuality.COMMON, "战地群体修复"),
-    RARE_UNIT_T3(LotteryQuality.RARE, "2 模块特色 T3 单位"),
+    RARE_UNIT_T3(LotteryQuality.RARE, "3 模块特色 T3 单位"),
     RARE_CHAOS_GUN(LotteryQuality.RARE, "混沌枪膛(12s)"),
     RARE_MDC_50(LotteryQuality.RARE, "+50 MDC"),
     EPIC_UNIT_T4(LotteryQuality.EPIC, "3 模块招牌/随机 T4 单位"),
     EPIC_MDC_150(LotteryQuality.EPIC, "+150 MDC"),
-    LEGENDARY_UNIT_T5(LotteryQuality.LEGENDARY, "3 模块限时 180s T5 单位"),
+    LEGENDARY_UNIT_T5(LotteryQuality.LEGENDARY, "5 模块限时 180s T5 单位"),
     LEGENDARY_MDC_1000(LotteryQuality.LEGENDARY, "+1000 MDC"),
 }
 
@@ -370,7 +370,7 @@ private fun reloadJokesResource(): String {
             .filter { it.isNotEmpty() && !it.startsWith("#") }
         if (lines.isEmpty()) {
             activeJokes = BUILTIN_JOKES
-            jokesSourceLabel = "外部文件为空，回退内置 ${BUILTIN_JOKES.size} 条"
+            jokesSourceLabel = "外部文件为空，改用内置 ${BUILTIN_JOKES.size} 条"
         } else {
             activeJokes = lines
             jokesSourceLabel = "外部 ${lines.size} 条 (${file.name})"
@@ -378,7 +378,7 @@ private fun reloadJokesResource(): String {
         jokesSourceLabel
     }.onFailure {
         activeJokes = BUILTIN_JOKES
-        jokesSourceLabel = "外部读取失败，回退内置 ${BUILTIN_JOKES.size} 条"
+        jokesSourceLabel = "外部读取失败，改用内置 ${BUILTIN_JOKES.size} 条"
         logger.warning("[Lottery] 读取外部笑话文件失败: ${it.message}")
     }.getOrElse { jokesSourceLabel }
 }
@@ -481,18 +481,31 @@ private fun resolveUnitRewardOnGameThread(
     if (outcome != null && outcome.spawned) {
         val timedSuffix = if (outcome.timedSeconds > 0) "（限时${outcome.timedSeconds}秒）" else ""
         val fullTitle = "${outcome.displayName}$timedSuffix"
-        val floatTitle = outcome.displayName.take(22)
+        val floatTitle = if (outcome.isSignature) {
+            outcome.displayName.take(22)
+        } else {
+            "T${outcome.tier} 特化·${outcome.unitCnName}"
+        }
+        val abilList = outcome.abilityNames
+        val wpnList = outcome.weaponNames
+        val broadcastModules = (abilList + wpnList).ifEmpty { outcome.moduleNames }
         val broadcastName = when {
             outcome.isSignature -> fullTitle
-            outcome.moduleNames.isNotEmpty() ->
-                "搭载了【${outcome.moduleNames.joinToString("·")}】的 ${outcome.unitCnName}$timedSuffix"
+            broadcastModules.isNotEmpty() ->
+                "搭载了【${broadcastModules.joinToString(" · ")}】的 ${outcome.unitCnName}$timedSuffix"
             else -> fullTitle
         }
         val detail = outcome.detailText.ifBlank {
-            if (outcome.moduleNames.isNotEmpty()) {
-                "模块：${outcome.moduleNames.joinToString(" · ")}"
-            } else {
-                "${outcome.unitCnName} 已空投至战场"
+            buildString {
+                if (abilList.isNotEmpty()) append("能力：${abilList.joinToString(" · ")}")
+                if (wpnList.isNotEmpty()) {
+                    if (isNotEmpty()) append(" | ")
+                    append("武器：${wpnList.joinToString(" · ")}")
+                }
+                if (isEmpty() && outcome.moduleNames.isNotEmpty()) {
+                    append("模块：${outcome.moduleNames.joinToString(" · ")}")
+                }
+                if (isEmpty()) append("${outcome.unitCnName} 已空投至战场")
             }
         }
         return ResolvedDraw(
@@ -522,7 +535,7 @@ private fun resolveUnitRewardOnGameThread(
         joke = null,
         mdcGained = fallbackMdc,
         isFallback = true,
-        broadcastPrizeName = "传说 T${tier} 单位上限折算 ${fallbackMdc} MDC",
+        broadcastPrizeName = "${roll.reward.quality.label} T${tier} 单位上限折算 ${fallbackMdc} MDC",
     )
 }
 
@@ -651,7 +664,7 @@ private fun executeSingleRollOnGameThread(
 }
 
 // ---------------------------------------------------------------------------
-// 方案 A：世界空间高情绪开奖演出
+// 世界空间高情绪开奖演出
 // ---------------------------------------------------------------------------
 
 private fun playerAnchor(player: Player): Pair<Float, Float> {
@@ -810,7 +823,7 @@ private suspend fun performDraw(player: Player, count: Int) {
             return
         }
 
-        // 完整方案 A 演出：蓄能脉冲 -> 逐抽环绕揭晓 + 即时落地
+        // 完整开奖演出：蓄能脉冲 -> 逐抽环绕揭晓 + 即时落地
         if (isPlayerOnline(player)) {
             val (ax, ay) = playerAnchor(player)
             Call.effect(Fx.coreLaunchConstruct, ax, ay, 48f, bestPlannedQuality.fxColor)
@@ -946,7 +959,7 @@ private suspend fun openLotteryLobby(player: Player) {
             val summaryText = """
                 |[gold]余额：[white]$balance MDC  [gray]|  [lightgray]特化单位 [white]$globalUnits/$globalLimit [gray](我 $myUnits/$myLimit)
                 |[gold]保底：${buildPityProgressBar(pity, limit)}  [purple]十连必出紫+
-                |[gold]★ T5(180s)/1000MDC  [purple]◆ T4三模块  [cyan]● T3双模块
+                |[gold]★ T5五模(180s)/1000MDC [purple]◆ T4三模 [cyan]● T3三模
             """.trimMargin()
             label(summaryText, align = "center", wrap = true)
         }
@@ -993,6 +1006,8 @@ private fun formatGuideRulesText(): String {
     val sCost = effectiveSingleCost()
     val tCost = effectiveTenCost()
     val limit = effectivePityLimit()
+    val globalLimit = unitEngine.activeScriptUnitLimit()
+    val perPlayerLimit = unitEngine.playerScriptUnitLimit()
     return """
         |[gold]=== 基础规则与门槛 ===
         |[white]• 消耗：[cyan]单抽 $sCost MDC[white] / [gold]十连 $tCost MDC[white]（十连 9 折）
@@ -1002,31 +1017,31 @@ private fun formatGuideRulesText(): String {
         |
         |[gold]=== 公示概率（严格独立随机）===
         |[gold]★ 传说（3%）：
-        |[lightgray]  • 3 模块限时 180s T5 单位（占金池 80% / 2.4%）
+        |[lightgray]  • 5 模块限时 180s T5 单位（占金池 80% / 2.4%）
         |[lightgray]  • +1000 MDC 巨额大奖（占金池 20% / 0.6%）
         |[purple]◆ 史诗（10%）：
         |[lightgray]  • 3 模块招牌/随机 T4 单位（8.5%）  • +150 MDC（1.5%）
         |[cyan]● 稀有（32%）：
-        |[lightgray]  • 2 模块特色 T3 单位（21%）  • 混沌枪膛 12s（7%）  • +50 MDC（4%）
+        |[lightgray]  • 3 模块特色 T3 单位（21%）  • 混沌枪膛 12s（7%）  • +50 MDC（4%）
         |[white]○ 普通（55%）：
         |[lightgray]  • +10 MDC 含冷笑话（22%）  • +20 MDC 含冷笑话（13%）
         |[lightgray]  • 瞬态超频护盾 25s（11%）  • 战地群体修复（9%）
         |
-        |[gold]=== 保底与模块分层 ===
+        |[gold]=== 保底与双槽装配 ===
         |[white]• [gold]传说硬保底[white]：连续未出金计入保底，第 [gold]$limit[white] 抽必出传说并重置；提前出金亦重置。
         |[white]• [purple]十连保底[white]：每次十连至少包含 1 个史诗及以上奖励。
-        |[white]• [cyan]模块分级隔离[white]：T3 携 2 模块（至多 1 史诗，不含传说）；T4 携 3 模块（至多 1 传说）；T5 携 3 模块（限时 180s 退场）。
-        |[white]• [orange]上限/无单位折算[white]：特化单位已达上限时自动折算 MDC（T3 +$FALLBACK_MDC_T3 / T4 +$FALLBACK_MDC_T4 / T5 +$FALLBACK_MDC_T5）；无存活单位抽到即时增益自动补偿（护盾/修复 +$FALLBACK_MDC_SHIELD / 混沌枪膛 +$FALLBACK_MDC_CHAOS）。
+        |[white]• [cyan]能力/武器双槽[white]：共 32 台主力单位、23 能力 + 22 武器模块及 14 台招牌预设（35% 招牌 / 65% 随机双槽）。
+        |[white]• [cyan]阶位配比[white]：T3 携 [white]1 能力 + 2 武器[white]（至多 1 史诗，0 传说）；T4 携 [white]2 能力 + 1 武器[white]（至多 1 传说）；T5 携 [white]3 能力 + 2 武器[white]（保底 1~2 传说，限时 180s 退场）。
+        |[white]• [orange]容量与折算[white]：全场特化上限 [white]$globalLimit[white]（单人上限 [white]$perPlayerLimit[white]）；T3/T4 满员时转为常规强化形态，T5 与无法投放场景自动折算 MDC（T3 +$FALLBACK_MDC_T3 / T4 +$FALLBACK_MDC_T4 / T5 +$FALLBACK_MDC_T5）；无存活单位抽到即时增益自动补偿（护盾/修复 +$FALLBACK_MDC_SHIELD / 混沌枪膛 +$FALLBACK_MDC_CHAOS）。
     """.trimMargin()
 }
 
-private fun formatGuideModulesText(): String {
-    val modules = runCatching { unitEngine.allModuleInfos() }.getOrDefault(emptyList())
-    if (modules.isEmpty()) return "[gray]暂无已注册模块信息。"
+private fun formatModuleListByKind(modules: List<SkillsLotteryUnits.ModuleInfo>, kindTitle: String): String {
+    if (modules.isEmpty()) return "[gray]暂无已注册${kindTitle}模块信息。"
     val grouped = listOf(
-        Triple(SkillsLotteryUnits.ModuleTier.LEGENDARY, "[gold]=== 传说模块（T4≤1 · T5 1~2）===", "[gold]"),
-        Triple(SkillsLotteryUnits.ModuleTier.EPIC, "[purple]=== 史诗模块（T3 至多1个 / T4·T5 可组合）===", "[purple]"),
-        Triple(SkillsLotteryUnits.ModuleTier.COMMON, "[white]=== 普通模块（全阶通用）===", "[white]"),
+        Triple(SkillsLotteryUnits.ModuleTier.LEGENDARY, "[gold]=== 传说$kindTitle（T4≤1 · T5 1~2）===", "[gold]"),
+        Triple(SkillsLotteryUnits.ModuleTier.EPIC, "[purple]=== 史诗$kindTitle（T3 至多1个 / T4·T5 可组合）===", "[purple]"),
+        Triple(SkillsLotteryUnits.ModuleTier.COMMON, "[white]=== 普通$kindTitle（全阶通用）===", "[white]"),
     )
     return buildString {
         grouped.forEachIndexed { idx, (tier, header, color) ->
@@ -1043,13 +1058,23 @@ private fun formatGuideModulesText(): String {
     }
 }
 
+private fun formatGuideAbilityModulesText(): String {
+    val modules = runCatching { unitEngine.abilityModuleInfos() }.getOrDefault(emptyList())
+    return formatModuleListByKind(modules, "能力模块")
+}
+
+private fun formatGuideWeaponModulesText(): String {
+    val modules = runCatching { unitEngine.weaponModuleInfos() }.getOrDefault(emptyList())
+    return formatModuleListByKind(modules, "武器模块")
+}
+
 private fun formatGuideSignaturesText(): String {
     val presets = runCatching { unitEngine.allSignaturePresets() }.getOrDefault(emptyList())
     if (presets.isEmpty()) return "[gray]暂无招牌单位预设。"
     val sorted = presets.sortedByDescending { it.tier }
     return buildString {
-        append("[gold]=== 招牌特化单位一览 ===")
-        append("\n[gray]抽取对应阶位单位时有概率直接召唤以下定型招牌机，模块组合与战场角色高度协同。")
+        append("[gold]=== 招牌特化单位一览（共 ${presets.size} 台）===")
+        append("\n[gray]抽取对应阶位单位时有 35% 概率直接召唤以下定型招牌机，能力与武器高度协同。")
         sorted.forEach { p ->
             val tierColor = when (p.tier) {
                 5 -> "[gold]"
@@ -1057,8 +1082,10 @@ private fun formatGuideSignaturesText(): String {
                 else -> "[cyan]"
             }
             val timed = if (p.timedSeconds > 0) " [yellow]限时${p.timedSeconds}s" else ""
+            val abilText = if (p.abilityNames.isNotEmpty()) p.abilityNames.joinToString(" · ") else "无"
+            val wpnText = if (p.weaponNames.isNotEmpty()) p.weaponNames.joinToString(" · ") else "无"
             append("\n\n$tierColor★ [T${p.tier}] ${p.name}[] [white](${p.unitCnName})$timed")
-            append("\n[lightgray]  搭载模块：[white]${p.moduleNames.joinToString(" · ")}")
+            append("\n[cyan]  搭载能力：[white]$abilText  [orange]|  搭载武器：[white]$wpnText")
             append("\n[gray]  ${p.summary}")
         }
     }
@@ -1069,37 +1096,43 @@ private suspend fun openLotteryGuide(player: Player) {
         fillScreen = false
         wrapInPane = false
         rootWidth = GUIDE_WIDTH
-        optionHeight = 48f
+        optionHeight = 46f
         cellPad = 4f
 
         var tab by stateKey(0, keyPrefix = "lotteryGuideTab")
         title = "概率与模块图鉴"
 
-        column(3) {
-            option(if (tab == 0) "[gold]▶ 概率与规则[]" else "[lightgray]概率与规则") {
+        column(4) {
+            option(if (tab == 0) "[gold]▶ 概率规则[]" else "[lightgray]概率规则") {
                 tab = 0
                 refresh()
             }
-            option(if (tab == 1) "[purple]▶ 模块图鉴[]" else "[lightgray]模块图鉴") {
+            option(if (tab == 1) "[cyan]▶ 能力模块[]" else "[lightgray]能力模块") {
                 tab = 1
                 refresh()
             }
-            option(if (tab == 2) "[cyan]▶ 招牌单位[]" else "[lightgray]招牌单位") {
+            option(if (tab == 2) "[orange]▶ 武器模块[]" else "[lightgray]武器模块") {
                 tab = 2
+                refresh()
+            }
+            option(if (tab == 3) "[purple]▶ 招牌单位[]" else "[lightgray]招牌单位") {
+                tab = 3
                 refresh()
             }
         }
 
         val barHex = when (tab) {
-            1 -> "#c084fc"
-            2 -> "#5ce1e6"
+            1 -> "#5ce1e6"
+            2 -> "#ff9f5a"
+            3 -> "#c084fc"
             else -> "#ffd37f"
         }
         accentBar(barHex, 3f)
 
         val bodyText = when (tab) {
-            1 -> formatGuideModulesText()
-            2 -> formatGuideSignaturesText()
+            1 -> formatGuideAbilityModulesText()
+            2 -> formatGuideWeaponModulesText()
+            3 -> formatGuideSignaturesText()
             else -> formatGuideRulesText()
         }
         pane("lotteryGuidePane", 350f) {
