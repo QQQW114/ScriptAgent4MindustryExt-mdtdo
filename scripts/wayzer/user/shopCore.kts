@@ -48,7 +48,11 @@ fun checkShopRequirements(
     requiredLevelCode: String = "0",
     requiredRecognitions: Int = 0,
 ): String? {
-    val uid = shopUid(player)
+    val data = PlayerData[player]
+    if (!data.authed || !data.id.startsWith("account:")) {
+        return "未登录游客无法在商店消费 MDC，请先使用 /login 登录或 /register 注册"
+    }
+    val uid = data.id
     val currentPoints = with(trustPoint) { getTrustPoints(uid) }
     if (currentPoints < price) return "MDC不足：需要 ${price}，当前 ${currentPoints}"
 
@@ -70,7 +74,12 @@ fun completeShopPurchase(
     itemName: String,
     price: Int,
 ): Boolean {
-    val uid = shopUid(player)
+    val data = PlayerData[player]
+    if (!data.authed || !data.id.startsWith("account:")) {
+        player.sendMessage("[yellow]未登录游客无法在商店消费 MDC，请先使用 [gold]/login[] 登录或 [gold]/register[] 注册。")
+        return false
+    }
+    val uid = data.id
     if (!with(trustPoint) { spendTrustPoints(uid, price.coerceAtLeast(0), "Shop:$shopCode:$itemId") }) {
         player.sendMessage("[red]MDC不足，购买失败")
         return false

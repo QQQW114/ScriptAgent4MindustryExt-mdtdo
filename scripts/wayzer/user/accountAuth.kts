@@ -18,7 +18,6 @@ import coreLibrary.lib.event.RequestPermissionEvent
 import wayzer.lib.MdtStorage
 import wayzer.lib.PlayerData
 import wayzer.lib.ServerFeatureSettings
-import wayzer.lib.TrustPointChangedEvent
 
 private val passwordTool = contextScript<AccountPassword>()
 private val emailBind = contextScript<wayzer.user.EmailBind>()
@@ -347,7 +346,6 @@ private fun finishLogin(
     player: Player,
     account: MdtStorage.AccountRecord,
     action: String,
-    migrateGuestMdcFromUid: String? = null,
 ): Boolean {
     if (!ensureAccountCanLoginHere(player, account)) return false
     if (!with(ipGuard) { allowAccountLogin(player, account) }) return false
@@ -356,6 +354,10 @@ private fun finishLogin(
     val oldLevel = with(trustLevel) { getTrustLevelCode(data.id, player) }
     val oldSeniorityLevel = with(seniorityLevel) { getSeniorityLevelCode(data.id, player) }
     val defaultLevel = defaultBoundTrustLevelCode()
+    // 必须在 recordAccountLogin 写入绑定前读取旧绑定状态：
+    // 只有原本就已绑定到此账号的设备 UUID 才允许并回历史残留 MDC，
+    // 绝不允许新绑定/未绑定 UUID 在 /login 或 /register 时把历史游客 MDC 并入当前账号。
+    val previouslyBoundSameAccount = MdtStorage.getAccountForGameUuid(player.uuid())?.id == account.id
     val subjectUid = MdtStorage.recordAccountLogin(
         player.uuid(),
         account.id,
@@ -371,13 +373,11 @@ private fun finishLogin(
     with(seniorityLevel) { invalidateSeniorityLevelCache(subjectUid) }
     data.addId(subjectUid, asPrimary = true)
     with(ipGuard) { onAccountAuthed(player) }
-    val migratedMdc = migrateGuestMdcFromUid
-        ?.takeIf { it != subjectUid }
-        ?.let { guestUid ->
-            runCatching { MdtStorage.migrateTrustPoints(guestUid, subjectUid) }
-                .onFailure { e -> logger.warning("注册后迁移游客MDC失败: guest=$guestUid account=$subjectUid error=${e.message}") }
-                .getOrNull()
-        }
+    val migratedMdc = if (previouslyBoundSameAccount) {
+        runCatching { with(trustPoint) { migrateBoundUuidMdcToAccount(player.uuid(), subjectUid) } }
+            .onFailure { e -> logger.warning("登录时并回旧设备残留MDC失败: uuid=${player.uuid()} account=$subjectUid error=${e.message}") }
+            .getOrNull()
+    } else null
     val effectiveUid = PlayerData[player].id
     val newLevel = with(trustLevel) { getTrustLevelCode(effectiveUid, player) }
     val newSeniorityLevel = with(seniorityLevel) { getSeniorityLevelCode(effectiveUid, player) }
@@ -390,17 +390,11 @@ private fun finishLogin(
     with(trustPromotion) { checkTrustLevel(subjectUid) }
     player.sendMessage("[green]${action}成功，请退出重进改变登录态，已登录 QQ 账号：[white]${account.qq}[]")
     if (migratedMdc?.changed == true) {
-        val changedUids = mutableSetOf(subjectUid)
-        migrateGuestMdcFromUid?.let { changedUids += it }
-        launch { TrustPointChangedEvent(changedUids).emitAsync() }
         player.sendMessage(
-            "[green]已保留注册前游客MDC：当前 +[white]${migratedMdc.migratedCurrent}[green]，累计 +[white]${migratedMdc.migratedTotal}[green]。" +
+            "[green]已将旧设备残留 MDC 并入账号：当前 +[white]${migratedMdc.migratedCurrent}[green]，累计 +[white]${migratedMdc.migratedTotal}[green]。" +
                     " 当前账号余额：[gold]${migratedMdc.targetCurrent} MDC"
         )
     }
-    // 已绑定 UUID 的游客余额在登录时也并回账号：覆盖“进服后才 /login”的情况（连接阶段可能还没绑定/已过）。
-    runCatching { with(trustPoint) { sweepBoundUuidMdc(player.uuid()) } }
-        .onFailure { logger.warning("登录时并回游客MDC失败: uuid=${player.uuid()} account=$subjectUid error=${it.message}") }
     with(emailBind) { onAccountLogin(account.id, subjectUid) }
     clearLoginFailure(player)
     return true
@@ -499,7 +493,6 @@ suspend fun registerFlow(player: Player) {
         player.sendMessage("[yellow]你已经登录账号，无需注册")
         return
     }
-    val guestUid = PlayerData[player].id
     MdtStorage.getAccountForGameUuid(player.uuid())?.let {
         player.sendMessage("[yellow]此客户端已注册/绑定过 QQ 账号：[white]${it.qq}[]，请使用 /login 登录")
         return
@@ -522,7 +515,7 @@ suspend fun registerFlow(player: Player) {
         player.sendMessage("[red]注册失败：$bindError，请联系管理员清理 account:${account.id}")
         return
     }
-    if (finishLogin(player, account, "注册", migrateGuestMdcFromUid = guestUid)) {
+    if (finishLogin(player, account, "注册")) {
         showRegisterWelcome(player)
     }
 }
@@ -799,7 +792,25 @@ listen<EventType.PlayerJoin> {
     sessionJoinAtMillis[key] = now
     sessionLastSeenAtMillis[key] = now
     pruneSessionOnlineCache(now)
-    if (!PlayerData[player].authed) {
+    val data = PlayerData[player]
+    if (data.authed) {
+        // 自动登录已通过 UUID+USID 校验并成功入服：在 IO 协程一次性并回该旧设备 UUID 历史上残留的 MDC。
+        val uuid = player.uuid()
+        val subjectUid = data.id
+        launch(Dispatchers.IO) {
+            val migrated = with(trustPoint) { migrateBoundUuidMdcToAccount(uuid, subjectUid) }
+            if (migrated?.changed == true) {
+                launch(Dispatchers.game) {
+                    if (Groups.player.contains(player) && PlayerData[player].id == subjectUid) {
+                        player.sendMessage(
+                            "[green]已将旧设备残留 MDC 自动并入账号：当前 +[white]${migrated.migratedCurrent}[green]，累计 +[white]${migrated.migratedTotal}[green]。" +
+                                    " 当前账号余额：[gold]${migrated.targetCurrent} MDC"
+                        )
+                    }
+                }
+            }
+        }
+    } else {
         val registerText = if (registrationOnlineRequirementEnabled())
             "注册需本次启动累计在线满 ${registrationOnlineRequirementHours()} 小时后输入 /register。"
         else

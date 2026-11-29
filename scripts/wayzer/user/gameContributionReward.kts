@@ -152,7 +152,16 @@ private fun settleContributionRewards(winner: Team, reason: String) {
 
     val tagDoubled = state.rules.tags.getBool(doubleMdcRewardTag)
     val serverMultiplier = settlementMultiplier()
-    val summaries = buildRewardSummaries(winner)
+    val (summaries, guestSummaries) = buildRewardSummaries(winner).partition { it.uid.startsWith("account:") }
+    if (guestSummaries.isNotEmpty()) {
+        launch(Dispatchers.game) {
+            guestSummaries.forEach { summary ->
+                onlinePlayerByUid(summary.uid)?.sendMessage(
+                    "[gray]本局贡献 MDC 结算仅发放给已登录账号；请使用 [gold]/login[gray] 或 [gold]/register[gray] 后获取贡献 MDC。"
+                )
+            }
+        }
+    }
     contributionData.clear()
 
     if (summaries.isEmpty()) return

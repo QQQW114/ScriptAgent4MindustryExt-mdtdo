@@ -3,7 +3,6 @@
 
 package wayzer.user
 
-import wayzer.lib.ConnectAsyncEvent
 import wayzer.lib.DatabaseFeature
 import wayzer.lib.MdcGrantedEvent
 import wayzer.lib.MdtStorage
@@ -18,6 +17,8 @@ private val CREDIT_FULL_NAME = "MDT DO Credit"
 private val RED_PACKET_EXPIRE_MILLIS = 10 * 60_000L
 private val MAX_RED_PACKET_SHARES = 50
 private val MAX_RED_PACKET_TOTAL = 500
+private val GUEST_MDC_REQUIRED_MSG =
+    "[yellow]未登录游客无法使用 MDC 经济，请先使用 [gold]/login[] 登录或 [gold]/register[] 注册。"
 private val notifyMdcChange by config.key(true, "MDC变化时是否给在线玩家发送简短提示")
 
 private fun credit(amount: Int): String = "$amount $CREDIT_SHORT_NAME"
@@ -32,41 +33,41 @@ private fun mdcTransferDisabledMessage(): String =
     "[yellow]MDC转账与红包功能已被管理员关闭，请联系管理员。"
 
 /**
- * 已绑定账号的游戏 UUID（游客态）不能使用 MDC。
- * 账号主体 account:<id> 与未绑定账号的游客 UUID 不受影响。
+ * 仅已认证账号主体（account:<id>）可持有、获取、展示与流转 MDC。
+ * 未登录游客的游戏 UUID 不可读/写/消费/收款，阻断冒用他人 UUID 继承或转走 MDC。
  */
-private fun isBoundGameUuid(uid: String): Boolean {
-    if (uid.isBlank() || uid.startsWith("account:")) return false
-    return runCatching { MdtStorage.getAccountForGameUuid(uid) != null }.getOrDefault(false)
+fun isMdcAccountUid(uid: String): Boolean =
+    uid.startsWith("account:") && uid.substringAfter("account:").toIntOrNull() != null
+
+fun isMdcAuthed(player: Player): Boolean {
+    val data = PlayerData[player]
+    return data.authed && isMdcAccountUid(data.id)
 }
 
-private fun notifyBoundUuidBlocked(uid: String) {
-    launch(Dispatchers.game) {
-        onlinePlayerByUid(uid)?.sendMessage("[yellow]此设备已绑定账号，请使用 [gold]/login[] 登录后使用 MDC。")
-    }
-}
+fun getTrustPoints(uid: String): Int =
+    if (isMdcAccountUid(uid)) MdtStorage.getTrustPoints(uid) else 0
 
-fun getTrustPoints(uid: String): Int = MdtStorage.getTrustPoints(uid)
-
-fun getTotalTrustPoints(uid: String): Int = MdtStorage.getTotalTrustPoints(uid)
+fun getTotalTrustPoints(uid: String): Int =
+    if (isMdcAccountUid(uid)) MdtStorage.getTotalTrustPoints(uid) else 0
 
 fun getCachedTrustPoints(uid: String): Int =
-    currentPointCache.getOrPut(uid) { MdtStorage.getTrustPoints(uid) }
+    if (isMdcAccountUid(uid)) currentPointCache.getOrPut(uid) { MdtStorage.getTrustPoints(uid) } else 0
 
 /**
- * UUID 已绑定账号时，把该 UUID 名下的当前/累计 MDC 并回账号。
- * null 表示该 UUID 未绑定账号；数据库失败时记录日志并返回 null。
+ * 仅当调用方已确认 gameUuid 原先就绑定在 targetAccountUid 下（如自动登录匹配 UUID+USID，
+ * 或手动登录前该 UUID 已绑定到同一账号）时调用：将该 UUID 历史上残留的当前/累计 MDC
+ * 一次性并回账号并清理缓存。
+ * 禁止对未绑定或刚新绑定的 UUID 调用，防止他人冒用历史游客 UUID 登录/注册自己账号后窃取残留 MDC。
  */
-fun sweepBoundUuidMdc(gameUuid: String): MdtStorage.TrustPointMigrationResult? {
-    if (gameUuid.isBlank() || gameUuid == "[LOCAL]" || gameUuid.startsWith("account:")) return null
-    val account = runCatching { MdtStorage.getAccountForGameUuid(gameUuid) }.getOrNull() ?: return null
-    val targetUid = MdtStorage.accountSubjectUid(account.id)
-    val result = runCatching { MdtStorage.migrateTrustPoints(gameUuid, targetUid) }
-        .onFailure { logger.warning("[MDC封存] 并回账号失败 uuid=$gameUuid account=$targetUid: ${it.message}") }
+fun migrateBoundUuidMdcToAccount(gameUuid: String, targetAccountUid: String): MdtStorage.TrustPointMigrationResult? {
+    if (gameUuid.isBlank() || gameUuid == "[LOCAL]" || !isMdcAccountUid(targetAccountUid)) return null
+    if (gameUuid == targetAccountUid) return null
+    val result = runCatching { MdtStorage.migrateTrustPoints(gameUuid, targetAccountUid) }
+        .onFailure { logger.warning("[MDC] 并回历史残留失败 uuid=$gameUuid account=$targetAccountUid: ${it.message}") }
         .getOrNull() ?: return null
     currentPointCache.remove(gameUuid)
-    currentPointCache.remove(targetUid)
-    if (result.changed) emitTrustPointChanged(setOf(gameUuid, targetUid))
+    currentPointCache.remove(targetAccountUid)
+    if (result.changed) emitTrustPointChanged(setOf(gameUuid, targetAccountUid))
     return result
 }
 
@@ -128,11 +129,7 @@ private fun setCachedTrustPoints(uid: String, value: Int) {
 }
 
 fun addTrustPoints(uid: String, amount: Int, desc: String = ""): Int {
-    if (amount == 0) return getTrustPoints(uid)
-    if (amount < 0 && isBoundGameUuid(uid)) {
-        notifyBoundUuidBlocked(uid)
-        return getTrustPoints(uid)
-    }
+    if (amount == 0 || !isMdcAccountUid(uid)) return getTrustPoints(uid)
     val oldPoints = getCachedTrustPoints(uid)
     val newPoints = MdtStorage.addTrustPoints(uid, amount)
     setCachedTrustPoints(uid, newPoints)
@@ -143,7 +140,7 @@ fun addTrustPoints(uid: String, amount: Int, desc: String = ""): Int {
 }
 
 fun addTrustPointsBatch(rewards: Map<String, Int>, desc: String = ""): Map<String, Int> {
-    val fixed = rewards.filterValues { it > 0 }
+    val fixed = rewards.filter { (uid, amount) -> isMdcAccountUid(uid) && amount > 0 }
     if (fixed.isEmpty()) return emptyMap()
     val newPoints = MdtStorage.addTrustPointsBatch(fixed)
     newPoints.forEach { (uid, newValue) ->
@@ -156,11 +153,7 @@ fun addTrustPointsBatch(rewards: Map<String, Int>, desc: String = ""): Map<Strin
 }
 
 fun addCurrentTrustPoints(uid: String, amount: Int, desc: String = ""): Int {
-    if (amount == 0) return getTrustPoints(uid)
-    if (amount < 0 && isBoundGameUuid(uid)) {
-        notifyBoundUuidBlocked(uid)
-        return getTrustPoints(uid)
-    }
+    if (amount == 0 || !isMdcAccountUid(uid)) return getTrustPoints(uid)
     val oldPoints = getCachedTrustPoints(uid)
     val newPoints = MdtStorage.addCurrentTrustPoints(uid, amount)
     setCachedTrustPoints(uid, newPoints)
@@ -171,10 +164,7 @@ fun addCurrentTrustPoints(uid: String, amount: Int, desc: String = ""): Int {
 
 fun spendTrustPoints(uid: String, amount: Int, desc: String = ""): Boolean {
     if (amount <= 0) return true
-    if (isBoundGameUuid(uid)) {
-        notifyBoundUuidBlocked(uid)
-        return false
-    }
+    if (!isMdcAccountUid(uid)) return false
     val oldPoints = getCachedTrustPoints(uid)
     val success = MdtStorage.spendTrustPoints(uid, amount)
     if (success) {
@@ -188,10 +178,7 @@ fun spendTrustPoints(uid: String, amount: Int, desc: String = ""): Boolean {
 
 fun transferTrustPoints(fromUid: String, toUid: String, amount: Int, desc: String = ""): Boolean {
     if (!mdcTransferEnabled()) return false
-    if (isBoundGameUuid(fromUid)) {
-        notifyBoundUuidBlocked(fromUid)
-        return false
-    }
+    if (!isMdcAccountUid(fromUid) || !isMdcAccountUid(toUid)) return false
     if (amount <= 0 || fromUid == toUid) return false
     val oldFrom = getCachedTrustPoints(fromUid)
     val oldTo = getCachedTrustPoints(toUid)
@@ -210,10 +197,7 @@ fun transferTrustPoints(fromUid: String, toUid: String, amount: Int, desc: Strin
 }
 
 fun setTrustPoints(uid: String, value: Int): Int {
-    if (isBoundGameUuid(uid)) {
-        notifyBoundUuidBlocked(uid)
-        return getTrustPoints(uid)
-    }
+    if (!isMdcAccountUid(uid)) return 0
     val oldPoints = getCachedTrustPoints(uid)
     val newValue = MdtStorage.setTrustPoints(uid, value)
     setCachedTrustPoints(uid, newValue)
@@ -225,16 +209,56 @@ fun setTrustPoints(uid: String, value: Int): Int {
 }
 
 fun setTotalTrustPoints(uid: String, value: Int): Int {
+    if (!isMdcAccountUid(uid)) return 0
     val newValue = MdtStorage.setTotalTrustPoints(uid, value)
     emitTrustPointChanged(uid)
     return newValue
 }
 
-private fun resolvePointTarget(text: String): Pair<String, String> {
-    val data = PlayerData.findByShortId(text)
-    val uid = data?.id ?: text
-    val name = data?.player?.name ?: data?.name ?: text
-    return uid to name
+private data class AdminPointTarget(
+    val uid: String,
+    val name: String,
+    val rawInputUid: String,
+    val mappedFromGameUuid: Boolean = false,
+)
+
+private val qqDigitsRegex = Regex("\\d{5,12}")
+
+private fun resolveAdminPointTarget(text: String): AdminPointTarget {
+    val fixed = text.trim()
+    val data = PlayerData.findByShortId(fixed)
+    if (data != null) {
+        val name = displayName(data)
+        if (isMdcAccountUid(data.id)) {
+            return AdminPointTarget(data.id, name, data.id)
+        }
+        val boundAccount = MdtStorage.getAccountForGameUuid(data.uuid)
+        if (boundAccount != null) {
+            return AdminPointTarget(
+                uid = MdtStorage.accountSubjectUid(boundAccount.id),
+                name = name,
+                rawInputUid = data.uuid,
+                mappedFromGameUuid = true,
+            )
+        }
+        return AdminPointTarget(data.id, name, data.uuid)
+    }
+    if (isMdcAccountUid(fixed)) {
+        return AdminPointTarget(fixed, MdtStorage.getSubjectName(fixed) ?: fixed, fixed)
+    }
+    MdtStorage.getAccountForGameUuid(fixed)?.let { account ->
+        val accountUid = MdtStorage.accountSubjectUid(account.id)
+        val name = MdtStorage.getSubjectName(accountUid) ?: MdtStorage.getSubjectName(fixed) ?: fixed
+        return AdminPointTarget(accountUid, name, fixed, mappedFromGameUuid = true)
+    }
+    if (qqDigitsRegex.matches(fixed)) {
+        MdtStorage.findAccountByQq(fixed)?.let { account ->
+            val accountUid = MdtStorage.accountSubjectUid(account.id)
+            val name = MdtStorage.getSubjectName(accountUid) ?: "QQ:${account.qq}"
+            return AdminPointTarget(accountUid, name, fixed)
+        }
+    }
+    return AdminPointTarget(fixed, MdtStorage.getSubjectName(fixed) ?: fixed, fixed)
 }
 
 private fun resolveKnownPlayerData(text: String): PlayerData? = PlayerData.findByShortId(text.trim())
@@ -246,7 +270,7 @@ private fun positiveIntOrNull(text: String): Int? = text.toIntOrNull()?.takeIf {
 private fun expireRedPacketsAndNotify() {
     val expired = MdtStorage.expireRedPackets()
     expired.forEach { packet ->
-        if (packet.remainingAmount > 0) {
+        if (packet.remainingAmount > 0 && isMdcAccountUid(packet.senderUid)) {
             val newPoints = getTrustPoints(packet.senderUid)
             setCachedTrustPoints(packet.senderUid, newPoints)
             notifyMdcChanged(packet.senderUid, packet.remainingAmount, "RedPacket:return", newPoints)
@@ -295,11 +319,11 @@ command("points", "查看自己的MDC余额") {
     aliases = listOf("积分", "mdc", "credit")
     attr(ClientOnly)
     body {
-        val data = PlayerData[player!!]
-        if (!data.authed && isBoundGameUuid(data.id)) {
-            returnReply("[yellow]此设备已绑定账号，请使用 [gold]/login[] 登录后查看/使用 MDC。".with())
+        val p = player!!
+        if (!isMdcAuthed(p)) {
+            returnReply(GUEST_MDC_REQUIRED_MSG.with())
         }
-        val uid = data.id
+        val uid = PlayerData[p].id
         val transactionText = if (mdcTransferEnabled()) {
             "[gray]转账：/pay <玩家3位ID> <数量> [留言]\n[gray]红包：/redpacket <总MDC> <份数> [留言]；/grab <红包ID>"
         } else {
@@ -325,11 +349,14 @@ command("pay", "向其他玩家转账MDC") {
         if (arg.size < 2) replyUsage()
         val sender = player!!
         val senderData = PlayerData[sender]
-        if (!senderData.authed && isBoundGameUuid(senderData.id)) {
-            returnReply("[yellow]此设备已绑定账号，请使用 [gold]/login[] 登录后再转账。".with())
+        if (!isMdcAuthed(sender)) {
+            returnReply("[yellow]未登录游客无法转账 MDC，请先使用 [gold]/login[] 登录或 [gold]/register[] 注册。".with())
         }
         val targetData = resolveKnownPlayerData(arg[0])
             ?: returnReply("[red]未找到目标玩家，请使用在线/最近玩家的3位ID或UUID".with())
+        if (!targetData.authed || !isMdcAccountUid(targetData.id)) {
+            returnReply("[yellow]目标玩家尚未登录账号，无法向未登录游客转账；请对方先使用 [gold]/login[] 或 [gold]/register[]。".with())
+        }
         val amount = positiveIntOrNull(arg[1]) ?: returnReply("[red]数量必须是正整数".with())
         if (senderData.id == targetData.id) returnReply("[red]不能给自己转账".with())
         if (getTrustPoints(senderData.id) < amount) {
@@ -356,8 +383,8 @@ command("redpacket", "发MDC红包") {
         if (arg.size < 2) replyUsage()
         val sender = player!!
         val senderData = PlayerData[sender]
-        if (!senderData.authed && isBoundGameUuid(senderData.id)) {
-            returnReply("[yellow]此设备已绑定账号，请使用 [gold]/login[] 登录后再发红包。".with())
+        if (!isMdcAuthed(sender)) {
+            returnReply("[yellow]未登录游客无法发红包，请先使用 [gold]/login[] 登录或 [gold]/register[] 注册。".with())
         }
         val senderUid = senderData.id
         val total = positiveIntOrNull(arg[0]) ?: returnReply("[red]总MDC必须是正整数".with())
@@ -406,7 +433,7 @@ command("grab", "抢MDC红包") {
         val id = arg[0].removePrefix("#").toIntOrNull() ?: returnReply("[red]红包ID必须是数字".with())
         val p = player!!
         val data = PlayerData[p]
-        if (!data.authed) {
+        if (!isMdcAuthed(p)) {
             returnReply("[yellow]游客不能抢红包，请先使用 [gold]/login[] 登录或 [gold]/register[] 注册。".with())
         }
         val result = MdtStorage.claimRedPacket(id, data.id, p.plainName())
@@ -451,7 +478,7 @@ command("redpackets", "查看MDC红包列表") {
 }
 
 command("trustpoint", "管理指令：查看/修改玩家MDC") {
-    usage = "<玩家id/3位id> [set|add|spend|totalSet|totalAdd] [数量]"
+    usage = "<玩家3位id/UUID/QQ/account:id> [set|add|spend|totalSet|totalAdd] [数量]"
     permission = "wayzer.admin.trustPoint"
     aliases = listOf("tpoint", "改积分", "改mdc")
     body {
@@ -459,15 +486,33 @@ command("trustpoint", "管理指令：查看/修改玩家MDC") {
             returnReply("[red]权限不足：需要MDC管理权限".with())
         }
         if (arg.isEmpty()) replyUsage()
-        val (targetUid, targetName) = resolvePointTarget(arg[0])
+        val target = resolveAdminPointTarget(arg[0])
+        val targetUid = target.uid
+        val targetName = target.name
+        val mappedNote = if (target.mappedFromGameUuid) " [gray](已由游戏UUID自动定位到账号)" else ""
         if (arg.size == 1) {
+            if (!isMdcAccountUid(targetUid)) {
+                val legacy = MdtStorage.getTrustPointCounts(target.rawInputUid)
+                returnReply(
+                    """
+                        |[cyan]玩家：[white]$targetName
+                        |[cyan]UID：[white]$targetUid [yellow](未绑定账号)
+                        |[yellow]游客不可持有/使用 MDC；历史库残留：当前 ${legacy.current} / 累计 ${legacy.total}
+                    """.trimMargin().with()
+                )
+            }
             returnReply(
                 """
                     |[cyan]玩家：[white]$targetName
-                    |[cyan]UID：[white]$targetUid
+                    |[cyan]UID：[white]$targetUid$mappedNote
                     |[cyan]当前MDC：[white]${getTrustPoints(targetUid)}
                     |[cyan]累计MDC：[white]${getTotalTrustPoints(targetUid)}
                 """.trimMargin().with()
+            )
+        }
+        if (!isMdcAccountUid(targetUid)) {
+            returnReply(
+                "[red]目标未绑定账号（主体 $targetUid 非 account:<id>），游客无法持有或修改 MDC。请使用已绑定账号的 3位ID、QQ号 或 account:<id>。".with()
             )
         }
         if (arg.size < 3) replyUsage()
@@ -485,7 +530,7 @@ command("trustpoint", "管理指令：查看/修改玩家MDC") {
         }
         reply(
             """
-                |[green]已修改 [white]$targetName[green] 的MDC
+                |[green]已修改 [white]$targetName[green] 的MDC [gray]($targetUid)$mappedNote
                 |[cyan]当前MDC：[yellow]$oldCurrent[green] -> [yellow]${getTrustPoints(targetUid)}
                 |[cyan]累计MDC：[yellow]$oldTotal[green] -> [yellow]${getTotalTrustPoints(targetUid)}
             """.trimMargin().with()
@@ -503,13 +548,4 @@ registerVarForType<Player>().apply {
 listen<EventType.PlayerLeave> {
     currentPointCache.remove(it.player.uuid())
     currentPointCache.remove(PlayerData[it.player].id)
-}
-
-/**
- * 连接时（进服前）把已绑定 UUID 名下的 MDC 并回账号。
- * 即使用户 A 顶着用户 B 的 UUID 以游客身份进服，B 的余额也会在 A 能操作之前回到 B 的账号。
- */
-listenTo<ConnectAsyncEvent> {
-    runCatching { sweepBoundUuidMdc(packet.uuid) }
-        .onFailure { logger.warning("[MDC封存] 连接时并回失败 uuid=${packet.uuid}: ${it.message}") }
 }

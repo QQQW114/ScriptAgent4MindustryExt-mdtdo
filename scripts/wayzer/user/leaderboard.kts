@@ -49,8 +49,16 @@ private fun ensureLeaderboardEnabled(player: Player): Boolean {
 private suspend fun <T> db(block: () -> T): T = withContext(Dispatchers.IO) { block() }
 
 private val rankCategories = listOf(
-    RankCategory("points_current", "MDC排行", "当前持有 MDC 数量排行。") { MdtStorage.topCurrentTrustPoints(RANK_LIMIT) },
-    RankCategory("points_total", "累计MDC排行", "历史累计获得 MDC 数量排行。") { MdtStorage.topTotalTrustPoints(RANK_LIMIT) },
+    RankCategory("points_current", "MDC排行", "当前持有 MDC 数量排行。") {
+        MdtStorage.topCurrentTrustPoints(RANK_LIMIT * 5)
+            .filter { it.uid.startsWith("account:") }
+            .take(RANK_LIMIT)
+    },
+    RankCategory("points_total", "累计MDC排行", "历史累计获得 MDC 数量排行。") {
+        MdtStorage.topTotalTrustPoints(RANK_LIMIT * 5)
+            .filter { it.uid.startsWith("account:") }
+            .take(RANK_LIMIT)
+    },
     RankCategory("forum_posts", "发帖数排行", "历史累计发帖数排行。") { MdtStorage.topForumPosts(RANK_LIMIT) },
     RankCategory("received_likes", "被赞排行", "玩家收到的赞总数排行。") { MdtStorage.topReceivedLikes(RANK_LIMIT) },
     RankCategory("received_dislikes", "被踩排行", "玩家收到的踩总数排行。") { MdtStorage.topReceivedDislikes(RANK_LIMIT) },

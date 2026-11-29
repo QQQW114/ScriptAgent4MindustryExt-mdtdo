@@ -27,7 +27,7 @@ private val ggRewardedUids = mutableSetOf<String>()
 private fun playerUid(player: Player): String = PlayerData[player].id
 
 private fun addRewardPoints(uid: String, amount: Int) {
-    if (amount <= 0) return
+    if (amount <= 0 || !uid.startsWith("account:")) return
     synchronized(pendingRewardLock) {
         pendingRewards[uid] = (pendingRewards[uid] ?: 0) + amount
     }
@@ -66,15 +66,19 @@ listen<EventType.GameOverEvent> {
 
     ggRewardOpen = true
     Groups.player.forEach { player ->
-        val uid = playerUid(player)
-        ggEligibleUids.add(uid)
+        val data = PlayerData[player]
+        if (data.authed && data.id.startsWith("account:")) {
+            ggEligibleUids.add(data.id)
+        }
     }
 }
 
 listen<EventType.PlayerChatEvent> {
     if (!ggRewardOpen || !it.message.equals("gg", ignoreCase = true)) return@listen
 
-    val uid = playerUid(it.player)
+    val data = PlayerData[it.player]
+    if (!data.authed || !data.id.startsWith("account:")) return@listen
+    val uid = data.id
     if (uid !in ggEligibleUids || !ggRewardedUids.add(uid)) return@listen
 
     addRewardPoints(uid, GG_POINTS)
