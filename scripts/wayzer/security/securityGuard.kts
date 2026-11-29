@@ -6,6 +6,7 @@
 @file:Depends("wayzer/user/accountGuestControl", "今日游客观战控制")
 @file:Depends("wayzer/user/trustLevel", "信任等级权限")
 @file:Depends("wayzer/reGrief/trafficMonitor", "上行流量估算")
+@file:Depends("wayzer/cmds/unitSelector", "统一单玩家查找与选择器护栏")
 
 package wayzer.security
 
@@ -14,8 +15,10 @@ import coreMindustry.IMenuOpenGuard
 import coreMindustry.MenuBuilder
 import coreMindustry.PagedMenuBuilder
 import coreMindustry.UtilNextChat.OnChat
+import coreMindustry.lib.SelectorSyntaxException
 import mindustry.gen.Groups
 import mindustry.gen.Player
+import wayzer.cmds.resolveSingleOnlinePlayer
 import wayzer.lib.ConnectAsyncEvent
 import wayzer.lib.MdtStorage
 import wayzer.lib.PlayerData
@@ -1294,22 +1297,8 @@ command("security", "管理指令：MDT安全风控") {
     }
 }
 
-private fun resolveOnlineBanIpTarget(text: String): Player? {
-    val fixed = text.trim()
-    if (fixed.isBlank()) return null
-    if (fixed.startsWith("#")) {
-        fixed.substring(1).toIntOrNull()?.let { id -> Groups.player.getByID(id)?.let { return it } }
-    }
-    PlayerData.findByShortId(fixed)?.player?.let { return it }
-    val plain = fixed.replace(" ", "")
-    return Groups.player.find {
-        it.uuid() == fixed ||
-                PlayerData[it].id == fixed ||
-                PlayerData[it].shortId.equals(fixed, ignoreCase = true) ||
-                it.name.replace(" ", "") == plain ||
-                it.plainName().replace(" ", "") == plain
-    }
-}
+private fun resolveOnlineBanIpTarget(text: String): Player? =
+    resolveSingleOnlinePlayer(text, fuzzy = false, allowSelector = false)
 
 command("banip", "管理指令：根据在线玩家封禁其IP") {
     usage = "<玩家3位ID/#游戏ID/名字> [时间|分钟] [原因]"
@@ -1317,8 +1306,11 @@ command("banip", "管理指令：根据在线玩家封禁其IP") {
     requirePermission("wayzer.admin.banIp")
     body {
         if (arg.isEmpty()) replyUsage()
-        val target = resolveOnlineBanIpTarget(arg[0])
-            ?: returnReply("[red]未找到在线玩家，离线玩家可从 /recentplayers 最近玩家面板封禁IP。".with())
+        val target = try {
+            resolveOnlineBanIpTarget(arg[0])
+        } catch (e: SelectorSyntaxException) {
+            returnReply("[red]${e.message}".with())
+        } ?: returnReply("[red]未找到在线玩家，离线玩家可从 /recentplayers 最近玩家面板封禁IP。".with())
         var minutes = arg.getOrNull(1)?.toLongOrNull()?.takeIf { it > 0 }
         player?.let { operator ->
             if (!with(trustLevel) { canModerateTrustTarget(operator, target) }) {

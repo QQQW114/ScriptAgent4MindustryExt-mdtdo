@@ -1,12 +1,15 @@
 @file:Depends("wayzer/mdtDatabase", "MDT数据库持久化")
 @file:Depends("coreMindustry/utilNextChat", "聊天包拦截")
 @file:Depends("wayzer/user/trustLevel", "统一即时限制目标边界")
+@file:Depends("wayzer/cmds/unitSelector", "统一单玩家查找与选择器护栏")
 
 package wayzer.ext
 
 import cf.wayzer.scriptAgent.Event
 import coreMindustry.UtilNextChat.OnChat
+import coreMindustry.lib.SelectorSyntaxException
 import mindustry.gen.Groups
+import wayzer.cmds.resolveSingleOnlinePlayer
 import wayzer.lib.MdtStorage
 import wayzer.lib.PlayerData
 import wayzer.lib.PlayerMuteChangedEvent
@@ -760,14 +763,8 @@ listenTo<PunishmentLiftedEvent> {
 // 禁言实现
 // =====================================================================================
 
-private fun resolveOnlineTarget(text: String): Player? {
-    if (text.startsWith("#")) {
-        text.substring(1).toIntOrNull()?.let { id -> Groups.player.getByID(id)?.let { return it } }
-    }
-    PlayerData.findByShortId(text)?.player?.let { return it }
-    val plain = text.replace(" ", "")
-    return Groups.player.find { it.name.replace(" ", "") == plain || it.plainName().replace(" ", "") == plain }
-}
+private fun resolveOnlineTarget(text: String): Player? =
+    resolveSingleOnlinePlayer(text, fuzzy = false, allowSelector = false)
 
 private fun affectedKeys(data: PlayerData): Set<String> =
     (data.ids + data.id + data.uuid).filter { it.isNotBlank() }.toSet()
@@ -1063,7 +1060,11 @@ command("playermute", "管理指令：禁言玩家") {
     permission = "wayzer.admin.playerMute"
     body {
         if (arg.isEmpty()) replyUsage()
-        val target = resolveOnlineTarget(arg[0]) ?: returnReply("[red]未找到在线玩家".with())
+        val target = try {
+            resolveOnlineTarget(arg[0])
+        } catch (e: SelectorSyntaxException) {
+            returnReply("[red]${e.message}".with())
+        } ?: returnReply("[red]未找到在线玩家".with())
         if (player != null && !canManagePlayerMute(player!!, target)) {
             returnReply("[red]权限不足：3+只能处理0/1/2级玩家，3++可处理低于3++的玩家，4级保留全局管理。".with())
         }
@@ -1079,7 +1080,11 @@ command("playerunmute", "管理指令：解除玩家禁言") {
     permission = "wayzer.admin.playerMute"
     body {
         if (arg.isEmpty()) replyUsage()
-        val target = resolveOnlineTarget(arg[0]) ?: returnReply("[red]未找到在线玩家".with())
+        val target = try {
+            resolveOnlineTarget(arg[0])
+        } catch (e: SelectorSyntaxException) {
+            returnReply("[red]${e.message}".with())
+        } ?: returnReply("[red]未找到在线玩家".with())
         if (player != null && !canManagePlayerMute(player!!, target)) {
             returnReply("[red]权限不足：3+只能处理0/1/2级玩家，3++可处理低于3++的玩家，4级保留全局管理。".with())
         }

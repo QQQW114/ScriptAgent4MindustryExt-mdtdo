@@ -5,6 +5,8 @@ package wayzer.cmds
 
 import arc.math.geom.Geometry
 import cf.wayzer.placehold.PlaceHoldApi.with
+import coreMindustry.lib.SelectorSyntax
+import coreMindustry.lib.SelectorSyntaxException
 import mindustry.Vars
 import mindustry.entities.Units
 import mindustry.gen.Player
@@ -29,15 +31,17 @@ private data class TeleportPoint(
     val label: String,
 )
 
-private fun safePlayerUnit(player: Player): Unit? =
-    runCatching { player.unit() }.getOrNull()?.takeIf { it.isValid && !it.dead }
-
 private fun resolveTeleportPoint(input: String, executor: Player?): TeleportPoint? {
     input.split(',', '，').takeIf { it.size == 2 }?.let { parts ->
         parseTeleportCoordinate(parts[0], parts[1], executor)?.let { return it }
     }
     val selection = resolveUnitSelection(input, executor) ?: return null
-    val unit = selection.units.firstOrNull { it.isValid && !it.dead } ?: return null
+    val unit = selection.units.firstOrNull { it.isValid && !it.dead } ?: run {
+        if (SelectorSyntax.isSelectorToken(input)) {
+            throw SelectorSyntaxException("目标选择器 ${selection.label} 当前没有可传送到的有效单位")
+        }
+        return null
+    }
     val suffix = if (selection.units.size > 1) "中的第一个单位" else ""
     return TeleportPoint(unit.x, unit.y, "${selection.label}$suffix")
 }
@@ -102,12 +106,18 @@ private fun teleportSelfToPoint(player: Player, point: TeleportPoint): Boolean {
 }
 
 command("tp", "传送到鼠标坐标/地图坐标/玩家/选择器") {
-    usage = "空=传送自己到鼠标；<x> <y>=传送自己到地图格坐标，~表示自己当前单位所在轴；<玩家UUID/短ID/名字>=传送自己到玩家；<来源选择器/玩家> <目标玩家/选择器|x y>；选择器支持@e[team=2,unit=mono]"
+    usage = "空=传送自己到鼠标；<x> <y>=地图格坐标(~表示当前轴)；<玩家|选择器> [目标玩家/选择器|x y]；支持 @e/@a/@p/@r/@s"
     attr(ClientOnly)
     requirePermission("wayzer.ext.tp")
     body {
         val player = player!!
-        when (arg.size) {
+        val rawInput = arg.joinToString(" ").trim()
+        val tokens = try {
+            if (rawInput.isEmpty()) emptyList() else SelectorSyntax.tokenize(rawInput)
+        } catch (e: SelectorSyntaxException) {
+            returnReply("[red]${e.message}".with())
+        }
+        when (tokens.size) {
             0 -> {
                 if (!teleportSelfToPoint(player, TeleportPoint(player.mouseX, player.mouseY, "鼠标位置"))) {
                     returnReply("[red]你当前没有可传送的有效单位。".with())
@@ -116,7 +126,7 @@ command("tp", "传送到鼠标坐标/地图坐标/玩家/选择器") {
             }
 
             1 -> {
-                val token = arg[0].trim()
+                val token = tokens[0].trim()
                 token.split(',', '，').takeIf { it.size == 2 }?.let { parts ->
                     parseTeleportCoordinate(parts[0], parts[1], player)?.let { point ->
                         if (!teleportSelfToPoint(player, point)) {
@@ -126,9 +136,12 @@ command("tp", "传送到鼠标坐标/地图坐标/玩家/选择器") {
                         return@body
                     }
                 }
-                if (token.startsWith("@")) {
-                    val selection = resolveUnitSelection(token, player)
-                        ?: returnReply("[red]找不到选择器目标：[white]$token[red]。\n[gray]选择器：${unitSelectorHelpText()}".with())
+                if (SelectorSyntax.isSelectorToken(token)) {
+                    val selection = try {
+                        resolveUnitSelection(token, player)
+                    } catch (e: SelectorSyntaxException) {
+                        returnReply("[red]${e.message}".with())
+                    } ?: returnReply("[red]找不到选择器目标：[white]$token[red]。\n[gray]选择器：${unitSelectorHelpText()}".with())
                     val point = TeleportPoint(player.mouseX, player.mouseY, "鼠标位置")
                     val count = teleportUnits(selection.units, point)
                     if (count == 0) returnReply("[yellow]目标 [white]${selection.label}[yellow] 没有可传送的有效单位。".with())
@@ -146,7 +159,7 @@ command("tp", "传送到鼠标坐标/地图坐标/玩家/选择器") {
             }
 
             2 -> {
-                parseTeleportCoordinate(arg[0], arg[1], player)?.let { point ->
+                parseTeleportCoordinate(tokens[0], tokens[1], player)?.let { point ->
                     if (!teleportSelfToPoint(player, point)) {
                         returnReply("[red]你当前没有可传送的有效单位。".with())
                     }
@@ -154,23 +167,35 @@ command("tp", "传送到鼠标坐标/地图坐标/玩家/选择器") {
                     return@body
                 }
 
-                val sourceText = arg[0].trim()
-                val destText = arg[1].trim()
-                val source = resolveUnitSelection(sourceText, player)
-                    ?: returnReply("[red]找不到传送对象：[white]$sourceText[red]。可用玩家UUID/短ID/#游戏ID/名字或选择器。\n[gray]选择器：${unitSelectorHelpText()}".with())
-                val point = resolveTeleportPoint(destText, player)
-                    ?: returnReply("[red]找不到传送目标位置：[white]$destText[red]。请使用在线玩家或选择器。".with())
+                val sourceText = tokens[0].trim()
+                val destText = tokens[1].trim()
+                val source = try {
+                    resolveUnitSelection(sourceText, player)
+                } catch (e: SelectorSyntaxException) {
+                    returnReply("[red]${e.message}".with())
+                } ?: returnReply("[red]找不到传送对象：[white]$sourceText[red]。可用玩家UUID/三位ID/#游戏ID/名字或选择器。\n[gray]选择器：${unitSelectorHelpText()}".with())
+                val point = try {
+                    resolveTeleportPoint(destText, player)
+                } catch (e: SelectorSyntaxException) {
+                    returnReply("[red]${e.message}".with())
+                } ?: returnReply("[red]找不到传送目标位置：[white]$destText[red]。请使用在线玩家、坐标或选择器。".with())
                 val count = teleportUnits(source.units, point)
                 if (count == 0) returnReply("[yellow]传送对象 [white]${source.label}[yellow] 没有可传送的有效单位。".with())
                 reply("[green]已将 [white]${source.label}[green] 的 [gold]${count}[green] 个单位传送到 [white]${point.label}[green]。".with())
             }
 
             else -> {
-                val point = parseTeleportCoordinate(arg[arg.size - 2], arg[arg.size - 1], player)
-                    ?: returnReply("[red]无法解析坐标：[white]${arg.takeLast(2).joinToString(" ")}[red]。坐标应为地图格坐标 x y，~ 表示自己当前单位所在轴。".with())
-                val sourceText = arg.dropLast(2).joinToString(" ").trim()
-                val source = resolveUnitSelection(sourceText, player)
-                    ?: returnReply("[red]找不到传送对象：[white]$sourceText[red]。可用玩家UUID/短ID/#游戏ID/名字或选择器。\n[gray]选择器：${unitSelectorHelpText()}".with())
+                val point = parseTeleportCoordinate(tokens[tokens.size - 2], tokens[tokens.size - 1], player)
+                    ?: returnReply("[red]无法解析坐标或参数：[white]${tokens.takeLast(2).joinToString(" ")}[red]。坐标应为地图格坐标 x y，~ 表示自己当前单位所在轴（含空格的玩家名请加引号）。".with())
+                if (tokens.size > 3 && SelectorSyntax.isSelectorToken(tokens[0])) {
+                    returnReply("[red]源选择器后存在多余参数，格式：/tp <选择器> <x> <y>".with())
+                }
+                val sourceText = if (tokens.size == 3) tokens[0].trim() else tokens.dropLast(2).joinToString(" ").trim()
+                val source = try {
+                    resolveUnitSelection(sourceText, player)
+                } catch (e: SelectorSyntaxException) {
+                    returnReply("[red]${e.message}".with())
+                } ?: returnReply("[red]找不到传送对象：[white]$sourceText[red]。可用玩家UUID/三位ID/#游戏ID/名字或选择器。\n[gray]选择器：${unitSelectorHelpText()}".with())
                 val count = teleportUnits(source.units, point)
                 if (count == 0) returnReply("[yellow]传送对象 [white]${source.label}[yellow] 没有可传送的有效单位。".with())
                 reply("[green]已将 [white]${source.label}[green] 的 [gold]${count}[green] 个单位传送到 [white]${point.label}[green]。".with())
