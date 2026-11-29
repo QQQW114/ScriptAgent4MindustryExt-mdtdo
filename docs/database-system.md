@@ -170,6 +170,15 @@ SA 3.4 不应继续把数据库 Provider 放在 `DBApi.kts` 内的旧 `ServiceRe
   - `level_locked`：是否锁定资历自动调整。
   - `play_millis`：累计在线时长；指令以小时为单位显示/设置。
 
+### 抽奖保底
+
+由 `wayzer/user/ext/skillsLottery.kts` 通过 `DBApi.registerTable` 注册极简单表，全部读写在 `Dispatchers.IO` 执行：
+
+- `MdtLotteryPity`
+  - `uid`（主键，`varchar(64)`）：账号主体 ID。
+  - `pity`（`int`）：当前传说保底累计抽数，命中传说或触发 80 抽保底时归零。
+  - `updatedAt`（`long`）：最近更新时间戳（毫秒）。
+
 ### 赞/踩
 
 - `MdtReputationStats`
