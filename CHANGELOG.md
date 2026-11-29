@@ -5,6 +5,7 @@
 
 ## Unreleased
 
+- **通用抽奖系统**：新增 `/lottery`（`/抽奖`，`/skill` 主菜单并列入口，已登录且资历 ≥ 2 级开放）与 `/lotteryadmin`，内置能力/武器双槽模块化架构（32 主力单位、23 能力 + 22 武器共 45 模块、14 款招牌预设含 T5 180 秒限时）、混沌枪膛与 MenuV3 工业横幅四页签大厅及大世界演出，`MdtLotteryPity` 持久化 80 抽保底，详见 `docs/lottery-system.md`。
 - **通用命令词法底座与换图启动参数/标签体系**：新增 Minecraft 风格 `@target[k=v,...]` 词法解析底座（`coreMindustry/lib/selectorSyntax.kt`）与中立地图标签注册表（`coreMindustry/lib/mapTags.kt`），支持 `/vote map`、`/vote nextmap`（无参 51% / 带参 80%）与 `/host` 附加 `@map[dp=...,unlimited=true,pure=false]`（别名 `@opt[...]`），新增 `@Unlimited` 标签脚本与 `/loadmapscript @标签` 支持，并修复换图规则加载与标签移除时序。
 - **密码重置与改密设备吊销**：管理员 `/setpassword` 重置密码时在同一事务内吊销名下所有设备的自动登录绑定并安全退出在线会话（不踢人）；玩家自助 `/changepassword` 保留本机绑定并吊销其他设备的自动登录。
 - **文档与工程规范重构**：精简重组 `docs/` 为四层现行文档（`architecture.md` / `workflow.md` / `dev-and-debug.md` / `deployment.md` / `backlog.md`），建立 Issue 驱动大改动、`.scratch/` 临时草稿箱与 `CHANGELOG.md` 分层体系，移除历史流水账与会话黑话文档。
