@@ -257,6 +257,9 @@ command("banX", "管理指令: 禁封") {
     requirePermission("wayzer.admin.ban")
     body {
         if (arg.size < 3) replyUsage()
+        if (SelectorSyntax.isSelectorToken(arg[0])) {
+            returnReply("[red]封禁指令禁止使用群体/目标选择器（${arg[0]}），请指定单个玩家（三位ID/UUID）。".with())
+        }
         val target = PlayerData.findByShortId(arg[0])
             ?: returnReply("[red]未找到目标, 请输入目标UUID/3位ID.".with())
         val time = arg[1].toIntOrNull()?.takeIf { it > 0 } ?: replyUsage()

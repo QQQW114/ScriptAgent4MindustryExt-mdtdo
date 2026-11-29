@@ -4,6 +4,8 @@ package wayzer.cmds
 
 import arc.util.pooling.Pools
 import arc.struct.Seq
+import coreMindustry.lib.SelectorSyntax
+import coreMindustry.lib.SelectorSyntaxException
 import mindustry.content.StatusEffects
 import mindustry.ctype.ContentType
 import mindustry.entities.units.StatusEntry
@@ -98,20 +100,31 @@ command("effect", "管理指令：给单位添加或清除状态效果") {
     permission = "wayzer.admin.effect"
     aliases = listOf("效果", "buff")
     body {
-        if (arg.isEmpty()) returnReply(effectUsage().with())
-        val firstArg = arg[0].trim()
-        val selectorTarget = if (firstArg.startsWith("@")) {
-            resolveUnitSelection(firstArg, player)
-                ?: returnReply("[red]找不到选择器：[white]$firstArg[red]。\n[gray]选择器：${unitSelectorHelpText()}".with())
-        } else if (arg.size >= 2) {
+        val rawInput = arg.joinToString(" ").trim()
+        if (rawInput.isBlank()) returnReply(effectUsage().with())
+        val tokens = try {
+            SelectorSyntax.tokenize(rawInput)
+        } catch (e: SelectorSyntaxException) {
+            returnReply("[red]${e.message}".with())
+        }
+        if (tokens.isEmpty()) returnReply(effectUsage().with())
+
+        val firstArg = tokens[0].trim()
+        val selectorTarget = if (SelectorSyntax.isSelectorToken(firstArg)) {
+            try {
+                resolveUnitSelection(firstArg, player, maxLimit = effectMaxTargets)
+            } catch (e: SelectorSyntaxException) {
+                returnReply("[red]${e.message}".with())
+            } ?: returnReply("[red]找不到选择器：[white]$firstArg[red]。\n[gray]选择器：${unitSelectorHelpText()}".with())
+        } else if (tokens.size >= 2) {
             // 为避免与效果名冲突，非@目标只按精确玩家UUID/三位ID/#游戏ID/名字识别，不做名字模糊匹配。
-            resolveUnitSelection(firstArg, player, allowFuzzyPlayer = false)
+            resolveUnitSelection(firstArg, player, allowFuzzyPlayer = false, maxLimit = effectMaxTargets)
         } else null
         val hasExplicitTarget = selectorTarget != null
-        val selection = selectorTarget ?: resolveUnitSelection("@s", player)
+        val selection = selectorTarget ?: resolveUnitSelection("@s", player, maxLimit = effectMaxTargets)
             ?: returnReply("[red]无法获取默认目标。".with())
         val effectIndex = if (hasExplicitTarget) 1 else 0
-        val effectText = arg.getOrNull(effectIndex)?.trim().orEmpty()
+        val effectText = tokens.getOrNull(effectIndex)?.trim().orEmpty()
         if (effectText.isBlank()) returnReply(effectUsage().with())
 
         val units = selection.units.filter { it.isValid && !it.dead }
@@ -121,7 +134,7 @@ command("effect", "管理指令：给单位添加或清除状态效果") {
         }
 
         if (effectText.equals("clear", ignoreCase = true) || effectText == "清除" || effectText == "清理") {
-            val clearEffectText = arg.getOrNull(effectIndex + 1)?.trim().orEmpty()
+            val clearEffectText = tokens.getOrNull(effectIndex + 1)?.trim().orEmpty()
             val effect = if (clearEffectText.isBlank()) null else findStatusEffect(clearEffectText) ?: run {
                 val suggestions = suggestStatusEffects(clearEffectText)
                 val suffix = if (suggestions.isBlank()) "" else "\n[gray]相近效果：$suggestions"
@@ -154,13 +167,15 @@ command("effect", "管理指令：给单位添加或清除状态效果") {
             returnReply("[red]该状态效果不能直接添加：[white]${effect.name}".with())
         }
 
-        val stacksText = arg.getOrNull(effectIndex + 1)
-        val stacks = stacksText?.toIntOrNull() ?: 1
+        val stacksText = tokens.getOrNull(effectIndex + 1)
+        val stacks = if (stacksText == null) 1 else stacksText.toIntOrNull()
+            ?: returnReply("[red]叠加数必须为正整数：[white]$stacksText".with())
         if (stacks <= 0) returnReply("[red]叠加数必须为正整数。".with())
         if (stacks > effectMaxStacks) returnReply("[red]叠加数过大：[white]$stacks[red]，当前上限为 [white]$effectMaxStacks[red]。".with())
 
-        val durationText = arg.getOrNull(effectIndex + 2)
-        val durationSeconds = durationText?.toFloatOrNull() ?: effectDefaultDurationSeconds.toFloat()
+        val durationText = tokens.getOrNull(effectIndex + 2)
+        val durationSeconds = if (durationText == null) effectDefaultDurationSeconds.toFloat() else durationText.toFloatOrNull()?.takeIf { it.isFinite() }
+            ?: returnReply("[red]持续秒数必须为正数：[white]$durationText".with())
         if (durationSeconds <= 0f) returnReply("[red]持续秒数必须为正数。".with())
         if (durationSeconds > effectMaxDurationSeconds) {
             returnReply("[red]持续时间过长：[white]${durationSeconds}[red] 秒，当前上限为 [white]$effectMaxDurationSeconds[red] 秒。".with())

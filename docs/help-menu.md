@@ -121,14 +121,14 @@ mdtserver/config/scripts/coreMindustry/menu.kts
 - `/setFloor <地板ID>`：管理员设置脚下地板，例如 `/setFloor sand`。
 - `/fill <block|floor> <x1> <y1> <x2> <y2> <目标方块/地形> [-cover|-keep]`：管理员批量填充建筑层或地板层；坐标可用 `~` 表示自己当前单位所在格；`/fill block ... air` 可清理建筑层；多格建筑会按 Mindustry 锚点映射分格铺设，`-keep` 会保留已有建筑。
 - `/suffixmark hide|clear|set <标记>`：仅4级/admin可隐藏/恢复/自定义名字后缀；3++会显示相同管理图标，但不能使用该指令。
-- `/kill <玩家UUID/三位UID/#游戏ID/名字|选择器>`：管理员击杀指定玩家当前单位或选择器匹配单位；主推 Minecraft 风格选择器：`@e` 全部单位、`@e[unit=mono]` 所有 mono、`@e[team=2]` 2队所有单位、`@e[team=2,unit=mono]` 2队所有 mono、`@a` 所有玩家附身单位、`@s` 自己；兼容旧写法 `@t[2]`、`@u[mono]`、`@t[2,mono]`。
-- `/tp`：管理员传送指令。无参数传送自己到鼠标；`/tp <x> <y>`、`/tp <x,y>` 或 `/tp ~ ~` 传送自己当前单位到地图格坐标；`~` 表示自己当前单位所在轴；`/tp <玩家UUID/短ID/名字>` 传送自己到该玩家；`/tp <玩家1|选择器> <玩家2|选择器>` 传送玩家/选择器单位到目标玩家/选择器位置；`/tp <玩家|选择器> <x> <y>` 可批量传送到地图格坐标；选择器同 `/kill`，目标选择器取第一个有效单位作为坐标。
-- `/effect [选择器|玩家UUID] <效果ID> [叠加数] [秒数]`：管理员为选择器或指定玩家当前单位添加可叠加状态效果；无选择器时默认自己，默认持续120秒，例如 `/effect @e[team=2,unit=mono] fast 3`；`/effect [目标] clear [效果ID]` 可清除指定效果，不写效果ID则清除全部状态效果。
+- `/kill <玩家UUID/三位UID/#游戏ID/名字|选择器>`：管理员击杀指定玩家当前单位或目标选择器匹配单位；支持标准 Minecraft 风格选择器 `@e`（全部有效单位）、`@a`（所有玩家）、`@p`（最近玩家）、`@r`（随机玩家/单位）、`@s`（自己）及方括号条件 `team=`、`type=`/`unit=`、`name=`、`distance=`（格，支持 `..20`/`5..20`/`10..`/`15`，别名 `r=`/`rm=`）、`limit=`/`c=`、`sort=nearest|furthest|random|arbitrary`、`player=true|false`、`ob=true|false`、`guest=true|false`（均支持 `!` 取反、逗号后空格与引号含空格名字，如 `/kill @e[type=!mono,type=!poly,team=!1,distance=..20,limit=5,sort=nearest]`）；兼容旧写法 `@t[2]`、`@u[mono]`、`@t[2,mono]`。
+- `/tp`：管理员传送指令（与 `/kill` 共用同一套引号/空格感知选择器解析）。无参数传送自己到鼠标；`/tp <x> <y>`、`/tp <x,y>` 或 `/tp ~ ~` 传送自己到地图格坐标；`/tp <玩家UUID/三位ID/名字>` 传送自己到该玩家；`/tp <来源玩家|选择器> <目标玩家|选择器|x y>` 批量传送匹配单位到目标位置（目标选择器取第一个有效单位）。
+- `/effect [选择器|玩家UUID] <效果ID> [叠加数] [秒数]`：管理员为选择器或指定玩家当前单位添加可叠加状态效果；无选择器时默认自己，默认持续120秒，支持引号与逗号后空格（例如 `/effect @e[team=!1, unit=mono, distance=..30] fast 3`）；`/effect [目标] clear [效果ID]` 清除指定或全部状态效果。
 - `/mapcmd <地图脚本指令>`：打开当前地图脚本提供的特定指令，例如地图脚本 `/shop` 与服务器商店冲突时可用 `/mapcmd shop`。
-- `/team [队伍ID] [玩家ID]`：3++级/4级可调整自己的队伍，指定他人仍需管理员权限；自换队也会全服广播，列队伍/切队伍不再受地图 `@banTeam` 标签限制。
+- `/team [队伍ID|队伍名] [玩家|选择器]`：3++级/4级可调整自己的队伍，指定他人或选择器（如 `/team 2 @a[team=1]`、`/team crux @a[ob=false]`）需管理员权限；支持选中无单位玩家（如观察者 `@a[ob=true]`），列队伍/切队伍不再受地图 `@banTeam` 标签限制。
 - `/pvpteam [队伍ID]`（别名 `换队`/`pvp换队`）：3+级及以上仅PVP模式切换自己的队伍；队伍取活跃且有核心、且未被 `@banTeam` 禁用的队伍（参考原版 SA betterTeam 换队指令）。
 - `/host [地图ID] [@map[...]]`、`/gameover [队伍]`：3++/4级/admin强制换图（可选附加 `@map[...]` 启动参数）或结束对局；3++需在15秒内重复输入确认，成功后共享5分钟冷却。
-- `/banX <3位ID> <分钟> <原因>`、`/unbanX <玩家3位ID/UUID/账号UID|封禁ID>`：3++/4级封禁/解封玩家账号主体；3++只能处理低于3++的玩家（目标分层边界），可解除任意操作人的封禁，封禁时长不受限。
+- `/banX <3位ID> <分钟> <原因>`、`/unbanX <玩家3位ID/UUID/账号UID|封禁ID>`：3++/4级封禁/解封玩家账号主体；3++只能处理低于3++的玩家（目标分层边界），可解除任意操作人的封禁，封禁时长不受限（惩罚/封禁/账户指令禁止使用 `@a`/`@e` 等群体选择器）。
 - `/banip <在线玩家3位ID/#游戏ID/名字> [分钟] [原因]`：3++/4级按在线玩家封禁其当前 IP；3++目标边界与 `/banX` 相同，时长不受限。
 - `/banips`、`/unbanip <ip>`：查看当前 IP 封禁列表（含 UUID/玩家名）并解除 IP 封禁；3++可解除任意操作人的IP封禁。
 - `/banlist`、`/bans`、`/封禁列表`：统一分页查看未到期的玩家/账号封禁与 IP 封禁，显示原因、剩余时长、关联ID/UUID与操作人；点开条目可立即解封。
@@ -144,6 +144,7 @@ mdtserver/config/scripts/coreMindustry/menu.kts
 - `/unloadmapscript <ID|路径|@标签>`、`/mapscripts`：管理员手动关闭指定地图脚本/模式（同样支持 `@标签`），或列出当前启用的地图脚本。关闭时会显式创建 ScriptAgent 事务、检查最终状态，且不额外扫描磁盘；已实测 `tags/flood` 与 `14668` 可加载后再正常停用。
 - `/posts`、`/posts trash`：帖子管理/回收站快捷入口；保护锁在帖子详情页内设置或解除。
 - `/wikiadmin`、`/wikiadmin trash`：Wiki 管理/回收站快捷入口；保护锁在 Wiki 页面或管理页内设置或解除。
+- `/clearUnit`、`/spawn [类型ID|名称] [队伍ID|名称] [数量] [armor] [@s|选择器坐标]`：清理全部单位，或按单位名/队伍名及 `@s`/选择器坐标召唤单位（单次最多 200 只）。
 - `/serverstats [status|on|off]`：服务器状态统计；`status` 所有人可查看；`on`/`off`（别名 `统计`/`状态统计`）仅4级/admin或控制台。统计 Web 见 `docs/server-status-stats.md`。
 
 没有加入固定分区但当前玩家可见的指令，会在玩家点击“其他指令”后动态出现在该列表中。

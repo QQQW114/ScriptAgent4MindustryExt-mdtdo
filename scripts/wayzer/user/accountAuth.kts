@@ -908,6 +908,9 @@ command("deleteaccount", "管理指令：删除玩家账号") {
         if (!canManageAccount(player)) returnReply("[red]权限不足：需要账号管理权限".with())
         if (arg.isEmpty()) replyUsage()
         val target = arg[0]
+        if (SelectorSyntax.isSelectorToken(target)) {
+            returnReply("[red]账号删除指令禁止使用群体/目标选择器（$target），请指定单个账号目标。".with())
+        }
         val operator = player
         val consoleConfirmed = operator == null && arg.getOrNull(1)?.lowercase() == "confirm"
         if (operator == null && !consoleConfirmed) {
