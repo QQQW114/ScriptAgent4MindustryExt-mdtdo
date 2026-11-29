@@ -15,7 +15,7 @@ MDT DO 是一套完整的 Mindustry 专服产品，统一维护游戏服务端�
 | `stats-web/` | `stats-web/` | 独立门户 Web（三页静态前端 + Windows PowerShell HttpListener 后端，默认 `127.0.0.1:8090`） |
 | `email-service/` | `email-service/` | 仅主服本地发信服务（`127.0.0.1:40150`，阿里云 DirectMail，只发 QQ 邮箱验证码） |
 | `updater/` | `updater/` | 生产自动更新器（主服 `main` / 分服 `mdc-do`、运行中热更新、自动备份与回滚） |
-| `tools/` | `tools/` | 统一本地静态体检、冷启动与热重载调试 CLI（`mdt-dev.ps1`、`scan-nested-block-comment.ps1`） |
+| `tools/` | `tools/` | 统一本地静态体检、冷启动与热重载调试 CLI（`mdt-dev.ps1`、`scan-nested-block-comment.ps1`）及 AI Agent 菜单可视化预览工具（`menu-preview/`） |
 | `docs/` | `docs/` | 现行架构、工作流、调试运维手册与各系统规范文档 |
 | `.scratch/` | `.scratch/` | 本地临时草稿箱（`.gitignore` 忽略，存放测试计划与排查笔记，永不入库） |
 
@@ -96,6 +96,7 @@ MDT DO 是一套完整的 Mindustry 专服产品，统一维护游戏服务端�
 |---|---|---|
 | `/help` 分区帮助菜单 | `scripts/coreMindustry/menu.kts` | [help-menu.md](help-menu.md) |
 | MenuV3 服务端菜单与跨菜单导航 | `scripts/coreMindustry/lib/menuV3.kt`、`menuNav.kt` | [custom-menu.md](custom-menu.md) |
+| Agent 菜单可视化预览与布局体检 | `tools/menu-preview/**`、`scripts/wayzer/cmds/menuPreviewCapture.kts` | [../tools/menu-preview/README.md](../tools/menu-preview/README.md) |
 | 门户 Web（状态/上传/审核/日志） | `stats-web/**` | [web-portal.md](web-portal.md) / [../stats-web/README.md](../stats-web/README.md) |
 | 服务器状态统计 JSON 契约 | `scripts/wayzer/ext/serverStats.kts` | [server-status-stats.md](server-status-stats.md) |
 | 游戏内实时事件流 JSONL 契约 | `scripts/wayzer/ext/liveEventFeed.kts` | [live-events-feed.md](live-events-feed.md) |

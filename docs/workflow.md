@@ -53,22 +53,27 @@ flowchart LR
 - 涉及玩家可见或运维部署变化时，在根目录 `CHANGELOG.md` 的 `Unreleased` 下追加 **1 行**摘要。
 
 ### 第 4 步：强制执行本地门禁脚本
-所有验收统一走 `tools/mdt-dev.ps1`（完整命令见 [docs/dev-and-debug.md](dev-and-debug.md)）：
+所有验收统一走 `tools/mdt-dev.ps1`（完整命令见 [docs/dev-and-debug.md](dev-and-debug.md)）。
+
+> **作用域硬规则**：`mdt-dev.ps1 check` 仅是**轻量、快速的静态文本预检小工具**，**不调用 Kotlin / ScriptAgent 编译器、不启动服务端**，只能拦截常见静态违规，**绝对不能替代冷启动验收**。凡改动任何 `.kts` 或 `.kt` 脚本，最终完成改动前**必须**冷启动服务端跑通 `verify -Mode cold`（改 `.kt` 核心库必须加 `-ClearCache`）；仅纯文档、纯 `tools/` 非脚本改动或纯同步已验收代码可豁免冷启动，且须在交付说明中明确写出。
 
 ```powershell
-# 1) 必跑：静态体检（无需服务端，秒级；覆盖 KDoc/listenTo/Depends/编码/文档卫生/敏感文件）
+# 1) 轻量静态预检（秒级文本/规范检查，不编译 Kotlin，不可替代冷启动）
 pwsh -NoProfile -File tools\mdt-dev.ps1 check
 
-# 2) 脚本改动：开发途中改纯 .kts 可快速热重载
+# 2) 脚本改动：开发途中改纯 .kts 可快速热重载（最终交付前仍须冷启动一次）
 pwsh -NoProfile -File tools\mdt-dev.ps1 reload -Scripts wayzer/cmds/xxx
 
-# 3) 脚本改动提 PR 前必跑：冷启动全量验收（改 .kt 核心库必须加 -ClearCache）
+# 3) 脚本改动最终完成必跑：冷启动全量验收（改 .kt 核心库必须加 -ClearCache）
 pwsh -NoProfile -File tools\mdt-dev.ps1 verify -Mode cold
-#    协作者独立克隆仓库请加 -SyncToServer
+#    协作者独立克隆仓库请加 -SyncToServer；交付须贴出启动汇总/scriptdiag/listFailed
 
 # 4) Web / 邮件服务改动跑隔离冒烟
 pwsh -NoProfile -File tools\mdt-dev.ps1 smoke-web
 pwsh -NoProfile -File tools\mdt-dev.ps1 smoke-email
+
+# 5) 菜单改动（AI Agent 视觉自检必跑：抓拍多视口 PNG 拼图并直接读图核对）
+pwsh -NoProfile -File tools\mdt-dev.ps1 menu-preview -Command "/posts" -DebugOverlay -AutoStart
 ```
 
 ### 第 5 步：标准 PR 交付并结束会话

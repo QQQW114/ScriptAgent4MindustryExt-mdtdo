@@ -1,0 +1,1699 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>Mindustry Menu Preview</title>
+<style>
+  @font-face {
+    font-family: 'MindustryDef';
+    src: url('/assets/fonts/font.woff') format('woff');
+    font-display: block;
+  }
+  @font-face {
+    font-family: 'MindustryIcon';
+    src: url('/assets/fonts/icon.ttf') format('truetype');
+    font-display: block;
+  }
+  @font-face {
+    font-family: 'MindustryMono';
+    src: url('/assets/fonts/monospace.woff') format('woff');
+    font-display: block;
+  }
+  @font-face {
+    font-family: 'MindustryTech';
+    src: url('/assets/fonts/tech.ttf') format('truetype');
+    font-display: block;
+  }
+
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+  }
+
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #171b24;
+    font-family: 'MindustryDef', 'Microsoft YaHei', 'Noto Sans SC', sans-serif;
+    color: #ffffff;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  #viewport {
+    position: relative;
+    width: 100vw;
+    height: 100vh;
+    overflow: hidden;
+    background:
+      radial-gradient(circle at 35% 30%, rgba(45, 58, 78, 0.45), rgba(14, 17, 23, 0.92)),
+      repeating-linear-gradient(0deg, rgba(255,255,255,0.025) 0 1px, transparent 1px 32px),
+      repeating-linear-gradient(90deg, rgba(255,255,255,0.025) 0 1px, transparent 1px 32px),
+      #141820;
+  }
+
+  .mdt-backdrop {
+    position: absolute;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.9);
+  }
+
+  /* Dialog shells */
+  .mdt-dialog {
+    position: absolute;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    color: #ffffff;
+  }
+  .mdt-dialog.fill-parent {
+    inset: 0;
+    width: 100%;
+    height: 100%;
+  }
+  .mdt-dialog.packed {
+    left: 50%;
+    top: 50%;
+    transform: translate(-50%, -50%);
+    max-width: none;
+    max-height: none;
+  }
+
+  .mdt-title-table {
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    flex-shrink: 0;
+  }
+  .mdt-title-text {
+    color: #ffd37f;
+    text-align: center;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 100%;
+  }
+  .mdt-accent-bar {
+    background: #ffd37f;
+    flex-shrink: 0;
+  }
+
+  .mdt-cont {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+  }
+  .mdt-dialog.fill-parent .mdt-cont {
+    flex: 1 1 auto;
+    min-height: 0;
+    width: 100%;
+  }
+
+  .mdt-buttons-bar {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  /* Tables & cells */
+  .mdt-table {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+  }
+  .mdt-table-row {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+  .mdt-cell {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+  .mdt-cell.grow-x {
+    flex: 1 1 auto;
+    width: 100%;
+  }
+  .mdt-cell.fill-x > * {
+    width: 100%;
+  }
+  .mdt-cell.fill-y > * {
+    height: 100%;
+  }
+
+  /* Text & labels */
+  .mdt-label {
+    white-space: pre;
+    line-height: 1.32;
+    word-break: break-word;
+    overflow-wrap: anywhere;
+  }
+  .mdt-label.wrap {
+    white-space: pre-wrap;
+    width: 100%;
+  }
+  .mdt-inline-icon {
+    font-family: 'MindustryIcon', 'MindustryDef', sans-serif;
+    font-style: normal;
+  }
+
+  /* Buttons */
+  .mdt-btn {
+    position: relative;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+    color: #ffffff;
+    background: #000000;
+    border: 3px solid #454545;
+    image-rendering: pixelated;
+    user-select: none;
+  }
+  .mdt-btn.fallback-bevel {
+    background: #000000;
+    border: none;
+    box-shadow: inset 0 0 0 3px #454545;
+    clip-path: polygon(
+      8px 0, calc(100% - 8px) 0,
+      100% 8px, 100% calc(100% - 8px),
+      calc(100% - 8px) 100%, 8px 100%,
+      0 calc(100% - 8px), 0 8px
+    );
+  }
+  .mdt-btn.fallback-bevel.is-checked {
+    box-shadow: inset 0 0 0 3px #ffd37f;
+  }
+  .mdt-btn.fallback-bevel.is-disabled {
+    box-shadow: inset 0 0 0 3px #2e2e2e;
+  }
+  .mdt-btn.style-flatt {
+    background: #000000;
+    border: none;
+  }
+  .mdt-btn.style-grayt {
+    background: #1a1a1a;
+    border: none;
+  }
+  .mdt-btn.style-cleart {
+    background: transparent;
+    border: none;
+  }
+  .mdt-btn.style-nonet {
+    background: transparent;
+    border: none;
+    color: #bfbfbf;
+  }
+  .mdt-btn.style-flatBordert,
+  .mdt-btn.style-squareTogglet {
+    background: rgba(0, 0, 0, 0.85);
+    border: 3px solid #454545;
+  }
+  .mdt-btn.is-checked {
+    border-color: #ffd37f;
+  }
+  .mdt-btn.is-disabled {
+    color: #7f7f7f;
+    opacity: 0.78;
+  }
+  .mdt-btn-bg {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    z-index: 0;
+    image-rendering: pixelated;
+  }
+  .mdt-btn-icon {
+    position: relative;
+    z-index: 1;
+    font-family: 'MindustryIcon', 'MindustryDef', sans-serif;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    line-height: 1;
+  }
+  .mdt-btn-label {
+    position: relative;
+    z-index: 1;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    text-align: center;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    white-space: pre-wrap;
+    word-break: break-word;
+    overflow-wrap: anywhere;
+    line-height: 1.22;
+  }
+  .mdt-btn-label-inner {
+    width: 100%;
+    text-align: center;
+  }
+
+  /* ScrollPane */
+  .mdt-pane-outer {
+    position: relative;
+    display: flex;
+    flex-direction: row;
+    overflow: hidden;
+  }
+  .mdt-pane-scroll {
+    flex: 1 1 auto;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+  }
+  .mdt-pane-scrollbar {
+    flex-shrink: 0;
+    position: relative;
+    background: rgba(30, 30, 30, 0.85);
+    border: 2px solid #454545;
+    image-rendering: pixelated;
+  }
+  .mdt-pane-knob {
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: 0;
+    background: #ffd37f;
+    image-rendering: pixelated;
+  }
+
+  /* Field / Check / Slider / Image / Space */
+  .mdt-field {
+    width: 100%;
+    min-height: 36px;
+    padding: 6px 10px;
+    color: #ffffff;
+    border-bottom: 3px solid #454545;
+    background: rgba(0, 0, 0, 0.55);
+    display: flex;
+    align-items: center;
+  }
+  .mdt-field.is-hint {
+    color: #7f7f7f;
+  }
+  .mdt-check {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .mdt-check-box {
+    image-rendering: pixelated;
+    display: inline-block;
+    flex-shrink: 0;
+  }
+  .mdt-slider {
+    position: relative;
+    width: 100%;
+    min-height: 36px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .mdt-slider-track {
+    position: absolute;
+    left: 0;
+    right: 0;
+    height: 12px;
+    background: #252525;
+    border: 2px solid #454545;
+  }
+  .mdt-slider-knob {
+    position: absolute;
+    width: 18px;
+    height: 32px;
+    background: #ffd37f;
+    border: 2px solid #222;
+  }
+  .mdt-slider-label {
+    position: relative;
+    z-index: 2;
+    font-weight: 600;
+  }
+  .mdt-image-placeholder {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: rgba(255, 80, 80, 0.18);
+    border: 2px dashed #e55454;
+    color: #ff9999;
+    font-size: 11px;
+    text-align: center;
+    overflow: hidden;
+  }
+
+  /* Debug overlay HUD */
+  #debug-layer {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    z-index: 9999;
+  }
+  .dbg-hud {
+    position: absolute;
+    top: 8px;
+    left: 8px;
+    background: rgba(10, 14, 22, 0.88);
+    border: 1px solid rgba(255, 211, 127, 0.65);
+    border-radius: 4px;
+    padding: 6px 10px;
+    font-family: Consolas, 'Microsoft YaHei', monospace;
+    font-size: 12px;
+    line-height: 1.45;
+    color: #e6edf3;
+    max-width: calc(100vw - 16px);
+  }
+  .dbg-badge-pass { color: #38d667; font-weight: 700; }
+  .dbg-badge-warn { color: #ffd37f; font-weight: 700; }
+  .dbg-badge-err  { color: #ff5c5c; font-weight: 700; }
+  .dbg-box {
+    position: absolute;
+    pointer-events: none;
+  }
+  .dbg-tag {
+    position: absolute;
+    font-family: Consolas, monospace;
+    font-size: 11px;
+    font-weight: 700;
+    padding: 1px 4px;
+    border-radius: 2px;
+    white-space: nowrap;
+  }
+</style>
+</head>
+<body>
+<div id="viewport">
+  <div class="mdt-backdrop"></div>
+  <div id="mount"></div>
+  <div id="debug-layer"></div>
+</div>
+
+<script>
+(() => {
+  // Exact Arc Colors.java + Mindustry UI.loadColors table
+  const NAMED_COLORS = (() => {
+    const base = {
+      CLEAR: 'rgba(0,0,0,0)',
+      BLACK: '#000000',
+      WHITE: '#ffffff',
+      LIGHT_GRAY: '#bfbfbf',
+      GRAY: '#7f7f7f',
+      DARK_GRAY: '#3f3f3f',
+      LIGHT_GREY: '#bfbfbf',
+      GREY: '#7f7f7f',
+      DARK_GREY: '#3f3f3f',
+      BLUE: '#4169e1', // overridden to royal in Arc Colors.java
+      NAVY: '#000080',
+      ROYAL: '#4169e1',
+      SLATE: '#708090',
+      SKY: '#87ceeb',
+      CYAN: '#00ffff',
+      TEAL: '#008080',
+      GREEN: '#38d667', // overridden in Arc Colors.java
+      ACID: '#7fff00',
+      LIME: '#32cd32',
+      FOREST: '#228b22',
+      OLIVE: '#6b8e23',
+      YELLOW: '#ffff00',
+      GOLD: '#ffd700',
+      GOLDENROD: '#daa520',
+      ORANGE: '#ffa500',
+      BROWN: '#8b4513',
+      TAN: '#d2b48c',
+      BRICK: '#b22222',
+      RED: '#e55454', // overridden in Arc Colors.java
+      SCARLET: '#ff341c',
+      CRIMSON: '#dc143c',
+      CORAL: '#ff7f50',
+      SALMON: '#fa8072',
+      PINK: '#ff69b4',
+      MAGENTA: '#ff00ff',
+      PURPLE: '#a020f0',
+      VIOLET: '#ee82ee',
+      MAROON: '#b03060',
+    };
+    const map = Object.create(null);
+    for (const [k, v] of Object.entries(base)) {
+      map[k] = v;
+      map[k.toLowerCase().replace(/_/g, '')] = v;
+    }
+    // Mindustry UI.loadColors()
+    map['accent'] = '#ffd37f';
+    map['unlaunched'] = '#8982ed';
+    map['highlight'] = '#ffe0a5';
+    map['stat'] = '#ffd37f';
+    map['negstat'] = '#e55454';
+    return map;
+  })();
+
+  // Fuzzy color map for detecting likely typos like [light_gray]
+  const FUZZY_COLOR_KEYS = new Set(Object.keys(NAMED_COLORS).map(k => k.toLowerCase().replace(/_/g, '')));
+
+  const ninePatchCache = new Map();
+  let assetsAvailable = false;
+
+  async function loadImage(url) {
+    return new Promise((resolve, reject) => {
+      const img = new Image();
+      img.crossOrigin = 'anonymous';
+      img.onload = () => resolve(img);
+      img.onerror = () => reject(new Error('load failed: ' + url));
+      img.src = url;
+    });
+  }
+
+  async function loadNinePatch(name) {
+    if (ninePatchCache.has(name)) return ninePatchCache.get(name);
+    try {
+      const img = await loadImage('/assets/ui/' + name + '.9.png');
+      const w = img.naturalWidth;
+      const h = img.naturalHeight;
+      const srcCanvas = document.createElement('canvas');
+      srcCanvas.width = w;
+      srcCanvas.height = h;
+      const sctx = srcCanvas.getContext('2d');
+      sctx.drawImage(img, 0, 0);
+      const data = sctx.getImageData(0, 0, w, h).data;
+      const alphaAt = (x, y) => data[(y * w + x) * 4 + 3];
+
+      const cw = w - 2;
+      const ch = h - 2;
+      const top = [];
+      for (let x = 1; x < w - 1; x++) if (alphaAt(x, 0) > 128) top.push(x - 1);
+      const left = [];
+      for (let y = 1; y < h - 1; y++) if (alphaAt(0, y) > 128) left.push(y - 1);
+
+      const splitL = top.length ? top[0] : Math.floor(cw / 3);
+      const splitR = top.length ? (cw - 1 - top[top.length - 1]) : Math.floor(cw / 3);
+      const splitT = left.length ? left[0] : Math.floor(ch / 3);
+      const splitB = left.length ? (ch - 1 - left[left.length - 1]) : Math.floor(ch / 3);
+
+      const crop = document.createElement('canvas');
+      crop.width = cw;
+      crop.height = ch;
+      crop.getContext('2d').drawImage(img, 1, 1, cw, ch, 0, 0, cw, ch);
+      const patch = {
+        url: crop.toDataURL('image/png'),
+        cw, ch,
+        L: splitL, R: splitR, T: splitT, B: splitB,
+      };
+      ninePatchCache.set(name, patch);
+      assetsAvailable = true;
+      return patch;
+    } catch {
+      ninePatchCache.set(name, null);
+      return null;
+    }
+  }
+
+  function applyNinePatch(el, patch, scl) {
+    if (!patch) return;
+    el.style.background = 'transparent';
+    el.style.borderStyle = 'solid';
+    el.style.borderColor = 'transparent';
+    el.style.borderWidth = `${Math.round(patch.T * scl)}px ${Math.round(patch.R * scl)}px ${Math.round(patch.B * scl)}px ${Math.round(patch.L * scl)}px`;
+    el.style.borderImageSource = `url(${patch.url})`;
+    el.style.borderImageSlice = `${patch.T} ${patch.R} ${patch.B} ${patch.L} fill`;
+    el.style.borderImageWidth = `${Math.round(patch.T * scl)}px ${Math.round(patch.R * scl)}px ${Math.round(patch.B * scl)}px ${Math.round(patch.L * scl)}px`;
+    el.style.borderImageRepeat = 'stretch';
+  }
+
+  function applyNinePatchBgOverlay(el, patch, scl) {
+    if (!patch) return;
+    el.style.background = 'transparent';
+    el.style.border = 'none';
+    const bg = document.createElement('div');
+    bg.className = 'mdt-btn-bg';
+    bg.style.borderStyle = 'solid';
+    bg.style.borderColor = 'transparent';
+    const wT = Math.round(patch.T * scl);
+    const wR = Math.round(patch.R * scl);
+    const wB = Math.round(patch.B * scl);
+    const wL = Math.round(patch.L * scl);
+    bg.style.borderWidth = `${wT}px ${wR}px ${wB}px ${wL}px`;
+    bg.style.borderImageSource = `url(${patch.url})`;
+    bg.style.borderImageSlice = `${patch.T} ${patch.R} ${patch.B} ${patch.L} fill`;
+    bg.style.borderImageWidth = `${wT}px ${wR}px ${wB}px ${wL}px`;
+    bg.style.borderImageRepeat = 'stretch';
+    el.insertBefore(bg, el.firstChild);
+  }
+
+  function applyNinePatchPaddingZero(el, patch, scl) {
+    if (!patch) return;
+    el.style.background = 'transparent';
+    el.style.borderStyle = 'solid';
+    el.style.borderColor = 'transparent';
+    const bT = Math.max(1, Math.round(patch.T * scl * 0.45));
+    const bR = Math.max(1, Math.round(patch.R * scl * 0.45));
+    const bB = Math.max(1, Math.round(patch.B * scl * 0.45));
+    const bL = Math.max(1, Math.round(patch.L * scl * 0.45));
+    el.style.borderWidth = `${bT}px ${bR}px ${bB}px ${bL}px`;
+    el.style.borderImageSource = `url(${patch.url})`;
+    el.style.borderImageSlice = `${patch.T} ${patch.R} ${patch.B} ${patch.L} fill`;
+    el.style.borderImageWidth = `${Math.round(patch.T * scl)}px ${Math.round(patch.R * scl)}px ${Math.round(patch.B * scl)}px ${Math.round(patch.L * scl)}px`;
+    el.style.borderImageRepeat = 'stretch';
+  }
+
+  // Exact port of UiDslParser.java
+  function parseMsui(src) {
+    let pos = 0;
+    let lastQuoted = false;
+    const NODE_TYPES = new Set([
+      'table', 'pane', 'stack', 'label', 'image', 'button', 'imageButton',
+      'field', 'check', 'slider', 'space', 'defaults', 'buttonTable'
+    ]);
+
+    function atEnd() { return pos >= src.length; }
+    function peek() { return src[pos]; }
+    function skipWs() {
+      while (!atEnd()) {
+        const c = src[pos];
+        if (/\s/.test(c)) { pos++; continue; }
+        if (c === '/' && pos + 1 < src.length && src[pos + 1] === '/') {
+          while (!atEnd() && src[pos] !== '\n') pos++;
+          continue;
+        }
+        break;
+      }
+    }
+    function readBareToken() {
+      const start = pos;
+      while (!atEnd()) {
+        const c = src[pos];
+        if (/\s/.test(c) || c === '{' || c === '}' || c === ':') break;
+        pos++;
+      }
+      return src.slice(start, pos);
+    }
+    function parseString() {
+      pos++; // "
+      let out = '';
+      while (!atEnd() && src[pos] !== '"') {
+        const c = src[pos];
+        if (c === '\\' && pos + 1 < src.length) {
+          const nxt = src[pos + 1];
+          out += (nxt === 'n' ? '\n' : nxt);
+          pos += 2;
+          continue;
+        }
+        out += c;
+        pos++;
+      }
+      if (!atEnd() && src[pos] === '"') pos++;
+      return out;
+    }
+    function parseValue() {
+      skipWs();
+      if (!atEnd() && peek() === '"') {
+        lastQuoted = true;
+        return parseString();
+      }
+      lastQuoted = false;
+      return readBareToken();
+    }
+    function coerce(raw) {
+      if (lastQuoted) return raw;
+      if (raw === 'true') return true;
+      if (raw === 'false') return false;
+      if (raw !== '' && !Number.isNaN(Number(raw))) return Number(raw);
+      return raw;
+    }
+    function shorthandKey(type) {
+      return type === 'image' ? 'region' : 'text';
+    }
+    function parseStatementsInto(node) {
+      skipWs();
+      while (!atEnd() && peek() !== '}') {
+        const ident = readBareToken();
+        if (!ident) { pos++; skipWs(); continue; }
+        if (ident === 'row') {
+          node.entries.push({ key: 'row', value: true });
+          skipWs();
+          continue;
+        }
+        const isNodeType = NODE_TYPES.has(ident);
+        skipWs();
+        if (!atEnd() && peek() === ':') {
+          pos++;
+          const raw = parseValue();
+          if (isNodeType) {
+            const child = { type: ident, entries: [{ key: shorthandKey(ident), value: raw }] };
+            skipWs();
+            if (!atEnd() && peek() === '{') {
+              pos++;
+              parseStatementsInto(child);
+              if (!atEnd() && peek() === '}') pos++;
+            }
+            node.entries.push({ key: ident, value: child, isNode: true });
+          } else {
+            node.entries.push({ key: ident, value: coerce(raw) });
+          }
+        } else if (!atEnd() && peek() === '{') {
+          pos++;
+          const child = { type: ident, entries: [] };
+          parseStatementsInto(child);
+          if (!atEnd() && peek() === '}') pos++;
+          node.entries.push({ key: ident, value: child, isNode: true });
+        } else if (isNodeType) {
+          node.entries.push({ key: ident, value: { type: ident, entries: [] }, isNode: true });
+        }
+        skipWs();
+      }
+    }
+
+    const root = { type: 'table', entries: [] };
+    parseStatementsInto(root);
+    return root;
+  }
+
+  function resolveBundleText(raw, bundle) {
+    if (typeof raw !== 'string') return '';
+    if (raw.length > 1 && (raw[0] === '@' || raw[0] === '$')) {
+      const k = raw.slice(1);
+      if (bundle && Object.prototype.hasOwnProperty.call(bundle, k)) {
+        return bundle[k];
+      }
+    }
+    return raw;
+  }
+
+  // Exact port of GlyphLayout.parseColorMarkup
+  function renderMarkup(rawText, defaultColor, bundle, lintCtx, sourceLabel) {
+    const str = resolveBundleText(rawText == null ? '' : String(rawText), bundle);
+    const frag = document.createDocumentFragment();
+    const colorStack = [defaultColor || '#ffffff'];
+    let curColor = colorStack[0];
+    let buf = '';
+
+    function flush() {
+      if (!buf) return;
+      // Split out Private Use Area chars for MindustryIcon font
+      let i = 0;
+      while (i < buf.length) {
+        const code = buf.charCodeAt(i);
+        const isPua = code >= 0xE800 && code <= 0xF8FF;
+        let j = i + 1;
+        while (j < buf.length) {
+          const c2 = buf.charCodeAt(j);
+          if ((c2 >= 0xE800 && c2 <= 0xF8FF) !== isPua) break;
+          j++;
+        }
+        const span = document.createElement('span');
+        span.style.color = curColor;
+        if (isPua) span.className = 'mdt-inline-icon';
+        span.textContent = buf.slice(i, j);
+        frag.appendChild(span);
+        i = j;
+      }
+      buf = '';
+    }
+
+    for (let i = 0; i < str.length; i++) {
+      const ch = str[i];
+      if (ch !== '[') {
+        buf += ch;
+        continue;
+      }
+      if (i + 1 >= str.length) {
+        buf += '[';
+        break;
+      }
+      const next = str[i + 1];
+      if (next === '[') {
+        buf += '[';
+        i++;
+        continue;
+      }
+      if (next === ']') {
+        flush();
+        if (colorStack.length > 1) colorStack.pop();
+        curColor = colorStack[colorStack.length - 1];
+        i++;
+        continue;
+      }
+      const closeIdx = str.indexOf(']', i + 1);
+      if (closeIdx === -1) {
+        buf += '[';
+        continue;
+      }
+      const tag = str.slice(i + 1, closeIdx);
+      if (tag.startsWith('#')) {
+        const hex = tag.slice(1);
+        if (/^[0-9a-fA-F]{1,8}$/.test(hex) && hex.length !== 7) {
+          let padded = hex;
+          if (padded.length <= 6) padded = padded.padEnd(6, '0') + 'ff';
+          const r = parseInt(padded.slice(0, 2), 16);
+          const g = parseInt(padded.slice(2, 4), 16);
+          const b = parseInt(padded.slice(4, 6), 16);
+          const a = parseInt(padded.slice(6, 8), 16) / 255;
+          flush();
+          const css = a >= 0.999 ? `rgb(${r},${g},${b})` : `rgba(${r},${g},${b},${a.toFixed(3)})`;
+          colorStack.push(css);
+          curColor = css;
+          i = closeIdx;
+          continue;
+        }
+      } else if (Object.prototype.hasOwnProperty.call(NAMED_COLORS, tag)) {
+        flush();
+        const css = NAMED_COLORS[tag];
+        colorStack.push(css);
+        curColor = css;
+        i = closeIdx;
+        continue;
+      } else {
+        // Check if this looks like an intended Mindustry color tag typo (e.g. [light_gray] -> [lightgray])
+        const normalized = tag.toLowerCase().replace(/_/g, '');
+        if (tag.length > 0 && /^[A-Za-z_]+$/.test(tag) && FUZZY_COLOR_KEYS.has(normalized)) {
+          lintCtx.invalidColorTags.push({
+            tag: '[' + tag + ']',
+            suggested: '[' + normalized + ']',
+            source: sourceLabel,
+            snippet: str.slice(Math.max(0, i - 8), Math.min(str.length, closeIdx + 18)).replace(/\n/g, '\\n'),
+          });
+        }
+      }
+      // Unrecognized tag renders literally just like GlyphLayout.java!
+      buf += '[';
+    }
+    flush();
+    return frag;
+  }
+
+  function stripMarkupPlain(raw) {
+    if (!raw) return '';
+    return String(raw).replace(/\[(?:#[0-9a-fA-F]{1,8}|[A-Za-z_]*)]/g, '').trim();
+  }
+
+  function evalCondition(cond, viewportW, viewportH, scl) {
+    const c = String(cond || '').trim();
+    if (c === 'portrait') return viewportH > viewportW;
+    if (c === 'landscape') return viewportH <= viewportW;
+    const parts = c.split(/\s+/);
+    if (parts.length !== 3) return true;
+    const dim = parts[0] === 'width' ? (viewportW / scl) : (parts[0] === 'height' ? (viewportH / scl) : 0);
+    const num = Number(parts[2]);
+    if (Number.isNaN(num)) return true;
+    switch (parts[1]) {
+      case '>=': return dim >= num;
+      case '>':  return dim > num;
+      case '<=': return dim <= num;
+      case '<':  return dim < num;
+      default:   return true;
+    }
+  }
+
+  function mapAlignJustify(align) {
+    switch (align) {
+      case 'left': case 'topLeft': case 'bottomLeft': case 'botLeft': return 'flex-start';
+      case 'right': case 'topRight': case 'bottomRight': case 'botRight': return 'flex-end';
+      default: return 'center';
+    }
+  }
+  function mapTextAlign(align) {
+    switch (align) {
+      case 'left': case 'topLeft': case 'bottomLeft': case 'botLeft': return 'left';
+      case 'right': case 'topRight': case 'bottomRight': case 'botRight': return 'right';
+      default: return 'center';
+    }
+  }
+
+  function getProp(node, key, defVal) {
+    for (const e of node.entries) {
+      if (!e.isNode && e.key === key) return e.value;
+    }
+    return defVal;
+  }
+
+  // Crisp SVG fallback icons for collaborators without official icon.ttf
+  const FALLBACK_ICON_SVGS = {
+    left: '<svg viewBox="0 0 24 24" width="1em" height="1em" fill="currentColor"><path d="M15 5l-7 7 7 7v-4h6v-6h-6V5z"/></svg>',
+    right: '<svg viewBox="0 0 24 24" width="1em" height="1em" fill="currentColor"><path d="M9 5l7 7-7 7v-4H3v-6h6V5z"/></svg>',
+    up: '<svg viewBox="0 0 24 24" width="1em" height="1em" fill="currentColor"><path d="M5 15l7-7 7 7h-4v6H9v-6H5z"/></svg>',
+    down: '<svg viewBox="0 0 24 24" width="1em" height="1em" fill="currentColor"><path d="M5 9l7 7 7-7h-4V3H9v6H5z"/></svg>',
+    ok: '<svg viewBox="0 0 24 24" width="1em" height="1em" fill="currentColor"><path d="M9 16.2L4.8 12l-1.4 1.4L9 19 21 7l-1.4-1.4z"/></svg>',
+    cancel: '<svg viewBox="0 0 24 24" width="1em" height="1em" fill="currentColor"><path d="M19 6.4L17.6 5 12 10.6 6.4 5 5 6.4 10.6 12 5 17.6 6.4 19 12 13.4 17.6 19 19 17.6 13.4 12z"/></svg>',
+    add: '<svg viewBox="0 0 24 24" width="1em" height="1em" fill="currentColor"><path d="M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6v2z"/></svg>',
+    trash: '<svg viewBox="0 0 24 24" width="1em" height="1em" fill="currentColor"><path d="M6 19a2 2 0 002 2h8a2 2 0 002-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z"/></svg>',
+    edit: '<svg viewBox="0 0 24 24" width="1em" height="1em" fill="currentColor"><path d="M3 17.25V21h3.75L17.81 9.94l-3.75-3.75L3 17.25zM20.71 7.04a1 1 0 000-1.41l-2.34-2.34a1 1 0 00-1.41 0l-1.83 1.83 3.75 3.75 1.83-1.83z"/></svg>',
+    book: '<svg viewBox="0 0 24 24" width="1em" height="1em" fill="currentColor"><path d="M18 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V4a2 2 0 00-2-2zM6 4h5v8l-2.5-1.5L6 12V4z"/></svg>',
+    lock: '<svg viewBox="0 0 24 24" width="1em" height="1em" fill="currentColor"><path d="M18 8h-1V6a5 5 0 00-10 0v2H6a2 2 0 00-2 2v10a2 2 0 002 2h12a2 2 0 002-2V10a2 2 0 00-2-2zm-6 9a2 2 0 110-4 2 2 0 010 4zm3.1-9H8.9V6a3.1 3.1 0 016.2 0v2z"/></svg>',
+    chat: '<svg viewBox="0 0 24 24" width="1em" height="1em" fill="currentColor"><path d="M20 2H4a2 2 0 00-2 2v18l4-4h14a2 2 0 002-2V4a2 2 0 00-2-2z"/></svg>',
+    star: '<svg viewBox="0 0 24 24" width="1em" height="1em" fill="currentColor"><path d="M12 17.27L18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z"/></svg>',
+    refresh: '<svg viewBox="0 0 24 24" width="1em" height="1em" fill="currentColor"><path d="M17.65 6.35A8 8 0 1019.73 14h-2.08a6 6 0 11-1.42-6.23L13 11h7V4l-2.35 2.35z"/></svg>',
+    home: '<svg viewBox="0 0 24 24" width="1em" height="1em" fill="currentColor"><path d="M10 20v-6h4v6h5v-8h3L12 3 2 12h3v8z"/></svg>',
+    menu: '<svg viewBox="0 0 24 24" width="1em" height="1em" fill="currentColor"><path d="M3 18h18v-2H3v2zm0-5h18v-2H3v2zm0-7v2h18V6H3z"/></svg>',
+    warning: '<svg viewBox="0 0 24 24" width="1em" height="1em" fill="currentColor"><path d="M1 21h22L12 2 1 21zm12-3h-2v-2h2v2zm0-4h-2v-4h2v4z"/></svg>',
+    info: '<svg viewBox="0 0 24 24" width="1em" height="1em" fill="currentColor"><path d="M12 2a10 10 0 100 20 10 10 0 000-20zm1 15h-2v-6h2v6zm0-8h-2V7h2v2z"/></svg>',
+  };
+
+  function makeFallbackCheckboxSvg(checked, sizePx) {
+    const div = document.createElement('span');
+    div.className = 'mdt-check-box';
+    div.style.width = sizePx + 'px';
+    div.style.height = sizePx + 'px';
+    div.style.display = 'inline-flex';
+    div.style.alignItems = 'center';
+    div.style.justifyContent = 'center';
+    div.innerHTML = checked
+      ? `<svg viewBox="0 0 24 24" width="${sizePx}" height="${sizePx}"><rect x="2" y="2" width="20" height="20" fill="#000" stroke="#ffd37f" stroke-width="2.5"/><path d="M6 12l4 4 8-8" fill="none" stroke="#ffd37f" stroke-width="3"/></svg>`
+      : `<svg viewBox="0 0 24 24" width="${sizePx}" height="${sizePx}"><rect x="2" y="2" width="20" height="20" fill="#000" stroke="#454545" stroke-width="2.5"/></svg>`;
+    return div;
+  }
+
+  async function renderMenu(config) {
+    const { frame, viewport, debug, bundle, iconCodes, knownUiSprites, captureWarnings, assetFlags } = config;
+    const hasIconTtf = !!(assetFlags && assetFlags.iconTtf);
+    const hasUiSprites = !!(assetFlags && assetFlags.uiSprites);
+    const scl = viewport.scl || 1.0;
+    const vw = viewport.width;
+    const vh = viewport.height;
+
+    const mount = document.getElementById('mount');
+    const debugLayer = document.getElementById('debug-layer');
+    mount.innerHTML = '';
+    debugLayer.innerHTML = '';
+
+    // Preload official 9-patch textures
+    const patches = {
+      button: await loadNinePatch('button'),
+      buttonDown: await loadNinePatch('button-down'),
+      buttonDisabled: await loadNinePatch('button-disabled'),
+      pane: await loadNinePatch('pane'),
+      windowEmpty: await loadNinePatch('window-empty'),
+      scroll: await loadNinePatch('scroll'),
+      underline: await loadNinePatch('underline'),
+      underlineWhite: await loadNinePatch('underline-white'),
+      flatDown: await loadNinePatch('flat-down-base'),
+      sliderBack: await loadNinePatch('slider-back'),
+    };
+
+    const fontPx = 18 * scl;
+    const shadowY = Math.max(1, Math.round(2 * scl));
+    document.body.style.fontSize = fontPx + 'px';
+    document.body.style.textShadow = `0 ${shadowY}px 0 #3f3f3f`;
+
+    const lintCtx = {
+      invalidColorTags: [],
+      v3RootIgnoredProps: [],
+      v3DuplicateClose: [],
+      v3WrapInPaneWithPack: false,
+      missingIcons: [],
+      emptyButtons: 0,
+      captureWarnings: captureWarnings || [],
+    };
+
+    const uiIcons = (iconCodes && iconCodes.uiIcons) || {};
+    const iconcAll = (iconCodes && iconCodes.iconc) || {};
+    const spriteSet = new Set(knownUiSprites || []);
+
+    function lookupIconChar(name) {
+      if (!name) return null;
+      if (Object.prototype.hasOwnProperty.call(uiIcons, name)) return String.fromCharCode(uiIcons[name]);
+      if (Object.prototype.hasOwnProperty.call(iconcAll, name)) return String.fromCharCode(iconcAll[name]);
+      return null;
+    }
+
+    function createButtonEl(text, opts = {}) {
+      const btn = document.createElement('div');
+      const styleName = opts.style || 'defaultt';
+      btn.className = 'mdt-btn style-' + styleName;
+      if (opts.checked) btn.classList.add('is-checked');
+      if (opts.disabled) btn.classList.add('is-disabled');
+
+      // Apply official 9-patch matching Styles.java (overlay so 50px button retains authentic ~46px text height)
+      if (styleName === 'defaultt' || styleName === 'togglet') {
+        const p = opts.disabled ? patches.buttonDisabled : (opts.checked ? patches.buttonDown : patches.button);
+        if (p) applyNinePatchBgOverlay(btn, p, scl);
+        else btn.classList.add('fallback-bevel');
+      } else if (styleName === 'flatBordert' || styleName === 'squareTogglet') {
+        if (patches.pane) applyNinePatchBgOverlay(btn, patches.pane, scl);
+        else btn.classList.add('fallback-bevel');
+      } else if (styleName === 'flatTogglet' && opts.checked) {
+        if (patches.flatDown) applyNinePatchBgOverlay(btn, patches.flatDown, scl);
+      }
+
+      if (opts.icon) {
+        const glyph = lookupIconChar(opts.icon);
+        const iconSpan = document.createElement('span');
+        iconSpan.className = 'mdt-btn-icon';
+        iconSpan.style.width = (32 * scl) + 'px';
+        iconSpan.style.height = (32 * scl) + 'px';
+        iconSpan.style.fontSize = (24 * scl) + 'px';
+        iconSpan.style.marginRight = (6 * scl) + 'px';
+        const baseName = opts.icon.endsWith('Small') ? opts.icon.slice(0, -5) : opts.icon;
+        if (glyph && hasIconTtf) {
+          iconSpan.textContent = glyph;
+        } else if (glyph && FALLBACK_ICON_SVGS[baseName]) {
+          iconSpan.innerHTML = FALLBACK_ICON_SVGS[baseName];
+        } else if (glyph) {
+          iconSpan.textContent = '◆';
+          iconSpan.style.fontSize = (16 * scl) + 'px';
+        } else if (spriteSet.has(opts.icon)) {
+          iconSpan.textContent = '▣';
+        } else {
+          iconSpan.textContent = '?';
+          iconSpan.style.color = '#e55454';
+          lintCtx.missingIcons.push({ name: opts.icon, context: 'button.icon' });
+        }
+        btn.appendChild(iconSpan);
+      }
+
+      const labelWrap = document.createElement('div');
+      labelWrap.className = 'mdt-btn-label';
+      labelWrap.style.padding = `${Math.round(2 * scl)}px ${Math.round(6 * scl)}px`;
+
+      const labelInner = document.createElement('div');
+      labelInner.className = 'mdt-btn-label-inner';
+      const defaultColor = opts.disabled ? '#7f7f7f' : (styleName === 'nonet' ? '#bfbfbf' : '#ffffff');
+      labelInner.appendChild(renderMarkup(text, defaultColor, bundle, lintCtx, opts.source || 'button'));
+      labelWrap.appendChild(labelInner);
+      btn.appendChild(labelWrap);
+      btn.dataset.plainText = stripMarkupPlain(text);
+      return btn;
+    }
+
+    let dialogEl = null;
+
+    if (frame.kind === 'menu' || frame.kind === 'followUpMenu') {
+      // Exact Menus.newMenuDialog(title, message, options)
+      dialogEl = document.createElement('div');
+      dialogEl.className = 'mdt-dialog fill-parent';
+
+      const cont = document.createElement('div');
+      cont.className = 'mdt-cont';
+      cont.style.padding = (6 * scl) + 'px';
+
+      const titleTable = document.createElement('div');
+      titleTable.className = 'mdt-title-table';
+      titleTable.style.width = (400 * scl) + 'px';
+
+      const titleLabel = document.createElement('div');
+      titleLabel.className = 'mdt-title-text';
+      titleLabel.style.fontSize = fontPx + 'px';
+      titleLabel.style.padding = `${4 * scl}px 0`;
+      titleLabel.appendChild(renderMarkup(frame.title || '', '#ffd37f', bundle, lintCtx, 'title'));
+      titleTable.appendChild(titleLabel);
+      cont.appendChild(titleTable);
+
+      const bar = document.createElement('div');
+      bar.className = 'mdt-accent-bar';
+      bar.style.width = (400 * scl) + 'px';
+      bar.style.height = (4 * scl) + 'px';
+      bar.style.margin = `${2 * scl}px 0`;
+      cont.appendChild(bar);
+
+      // ScrollPane with .growX(), centered content
+      const paneOuter = document.createElement('div');
+      paneOuter.className = 'mdt-pane-outer';
+      paneOuter.style.maxHeight = Math.max(100, vh - 80 * scl) + 'px';
+      paneOuter.style.maxWidth = '100%';
+
+      const paneScroll = document.createElement('div');
+      paneScroll.className = 'mdt-pane-scroll';
+      paneScroll.style.padding = `${4 * scl}px`;
+
+      if (frame.message) {
+        const msgEl = document.createElement('div');
+        msgEl.className = 'mdt-label wrap';
+        msgEl.style.width = (400 * scl) + 'px';
+        msgEl.style.textAlign = 'center';
+        msgEl.style.marginBottom = (6 * scl) + 'px';
+        msgEl.appendChild(renderMarkup(frame.message, '#ffffff', bundle, lintCtx, 'message'));
+        paneScroll.appendChild(msgEl);
+      }
+
+      const options = Array.isArray(frame.options) ? frame.options : [];
+      options.forEach((row, rIdx) => {
+        if (!Array.isArray(row) || row.length === 0) return;
+        const rowEl = document.createElement('div');
+        rowEl.className = 'mdt-table-row';
+        const fullWidth = 400 - (row.length - 1) * 8;
+        const w = Math.trunc(fullWidth / row.length);
+        const lastW = fullWidth - w * (row.length - 1);
+        row.forEach((opt, cIdx) => {
+          if (opt === null || opt === undefined) return;
+          if (String(opt).trim() === '') lintCtx.emptyButtons++;
+          const btnW = (cIdx === row.length - 1 ? lastW : w) * scl;
+          const btnH = 50 * scl;
+          const btn = createButtonEl(opt, { source: `option[${rIdx}][${cIdx}]` });
+          btn.style.width = btnW + 'px';
+          btn.style.height = btnH + 'px';
+          btn.style.margin = (4 * scl) + 'px';
+          rowEl.appendChild(btn);
+        });
+        paneScroll.appendChild(rowEl);
+      });
+
+      paneOuter.appendChild(paneScroll);
+      cont.appendChild(paneOuter);
+      dialogEl.appendChild(cont);
+      mount.appendChild(dialogEl);
+
+      // Add scrollbar indicator if legacy pane overflows maxHeight
+      if (paneScroll.scrollHeight > paneOuter.clientHeight + 2) {
+        const barW = Math.round(14 * scl);
+        const sb = document.createElement('div');
+        sb.className = 'mdt-pane-scrollbar';
+        sb.style.width = barW + 'px';
+        applyNinePatch(sb, patches.scroll, scl * 0.5);
+        const knob = document.createElement('div');
+        knob.className = 'mdt-pane-knob';
+        const ratio = Math.max(0.12, Math.min(1, paneOuter.clientHeight / paneScroll.scrollHeight));
+        knob.style.height = Math.round(paneOuter.clientHeight * ratio) + 'px';
+        sb.appendChild(knob);
+        paneOuter.appendChild(sb);
+      }
+    } else if (frame.kind === 'menuBuilder') {
+      // Exact Menus.menuBuilder + BaseDialog + UiTreeBuilder
+      const rootAst = parseMsui(frame.msui || '');
+      const fillScreen = frame.fillScreen !== false;
+
+      dialogEl = document.createElement('div');
+      dialogEl.className = 'mdt-dialog ' + (fillScreen ? 'fill-parent' : 'packed');
+      if (!fillScreen && patches.windowEmpty) {
+        // BaseDialog defaultDialog uses windowEmpty (transparent border frame)
+        dialogEl.style.padding = (6 * scl) + 'px';
+      }
+
+      if (frame.title !== null && frame.title !== undefined) {
+        const titleTable = document.createElement('div');
+        titleTable.className = 'mdt-title-table';
+        titleTable.style.marginBottom = (3 * scl) + 'px';
+
+        const titleLabel = document.createElement('div');
+        titleLabel.className = 'mdt-title-text';
+        titleLabel.style.fontSize = fontPx + 'px';
+        titleLabel.style.padding = `${3 * scl}px ${8 * scl}px`;
+        titleLabel.appendChild(renderMarkup(frame.title, '#ffd37f', bundle, lintCtx, 'title'));
+        titleTable.appendChild(titleLabel);
+
+        const bar = document.createElement('div');
+        bar.className = 'mdt-accent-bar';
+        bar.style.width = '100%';
+        bar.style.height = (3 * scl) + 'px';
+        bar.style.margin = `${4 * scl}px 0`;
+        titleTable.appendChild(bar);
+        dialogEl.appendChild(titleTable);
+      }
+
+      const cont = document.createElement('div');
+      cont.className = 'mdt-cont';
+      cont.style.padding = (3 * scl) + 'px';
+
+      // Check root ignored props (UiTreeBuilder only applies background/margin/align on root).
+      // Only warn on root width/fillX/growX if child tables do NOT carry their own explicit width.
+      const ROOT_ALLOWED = new Set(['background', 'margin', 'align', 'row']);
+      const rootChildNodes = rootAst.entries.filter(e => e.isNode);
+      const childrenCarryWidth = rootChildNodes.length > 0 && rootChildNodes.some(c =>
+        c.value.entries.some(ce => !ce.isNode && ce.key === 'width')
+      );
+      for (const e of rootAst.entries) {
+        if (!e.isNode && !ROOT_ALLOWED.has(e.key)) {
+          if (e.key === 'width' && childrenCarryWidth) continue;
+          lintCtx.v3RootIgnoredProps.push(e.key);
+        }
+      }
+
+      // Check wrapInPane=true + fillScreen=false pattern (single child pane in root)
+      if (!fillScreen && rootChildNodes.length === 1 && rootChildNodes[0].value.type === 'pane') {
+        lintCtx.v3WrapInPaneWithPack = true;
+      }
+
+      function applyCellProps(cellEl, el, props) {
+        const p = Object.create(null);
+        for (const e of props) {
+          if (!e.isNode) p[e.key] = e.value;
+        }
+        const padAll = typeof p.pad === 'number' ? p.pad : 0;
+        const padT = (typeof p.padTop === 'number' ? p.padTop : padAll) * scl;
+        const padR = (typeof p.padRight === 'number' ? p.padRight : padAll) * scl;
+        const padB = (typeof p.padBottom === 'number' ? p.padBottom : padAll) * scl;
+        const padL = (typeof p.padLeft === 'number' ? p.padLeft : padAll) * scl;
+        if (padT || padR || padB || padL) {
+          cellEl.style.padding = `${padT}px ${padR}px ${padB}px ${padL}px`;
+        }
+
+        const sizeVal = typeof p.size === 'number' ? p.size : null;
+        const wVal = typeof p.width === 'number' ? p.width : sizeVal;
+        const hVal = typeof p.height === 'number' ? p.height : sizeVal;
+        if (wVal !== null) {
+          el.style.width = (wVal * scl) + 'px';
+          el.style.minWidth = (wVal * scl) + 'px';
+        }
+        if (hVal !== null) {
+          el.style.height = (hVal * scl) + 'px';
+          el.style.minHeight = (hVal * scl) + 'px';
+        }
+        if (typeof p.minWidth === 'number') el.style.minWidth = (p.minWidth * scl) + 'px';
+        if (typeof p.maxWidth === 'number') el.style.maxWidth = (p.maxWidth * scl) + 'px';
+        if (typeof p.minHeight === 'number') el.style.minHeight = (p.minHeight * scl) + 'px';
+        if (typeof p.maxHeight === 'number') el.style.maxHeight = (p.maxHeight * scl) + 'px';
+
+        if (p.grow || p.growX || p.expand || p.expandX) {
+          cellEl.classList.add('grow-x');
+          if (wVal === null) el.style.width = '100%';
+        }
+        if (p.fill || p.fillX) {
+          cellEl.classList.add('fill-x');
+        }
+        if (p.grow || p.growY || p.expand || p.expandY) {
+          cellEl.style.flexGrow = '1';
+        }
+        if (p.align) {
+          cellEl.style.justifyContent = mapAlignJustify(p.align);
+        }
+        if (p.color && typeof p.color === 'string') {
+          el.style.color = p.color.startsWith('#') ? p.color : (NAMED_COLORS[p.color] || p.color);
+        }
+      }
+
+      function applyTableBg(tableEl, bgName) {
+        if (!bgName) return;
+        const bgMap = {
+          black: 'rgba(0,0,0,1)', black9: 'rgba(0,0,0,0.9)', black8: 'rgba(0,0,0,0.8)',
+          black6: 'rgba(0,0,0,0.6)', black5: 'rgba(0,0,0,0.5)', black3: 'rgba(0,0,0,0.3)',
+          grayPanel: '#1a1a1a', grayPanelDark: '#0d0d0d', none: 'transparent',
+        };
+        if (bgMap[bgName]) {
+          tableEl.style.background = bgMap[bgName];
+        } else if (bgName === 'pane' || bgName === 'button') {
+          applyNinePatch(tableEl, patches[bgName], scl);
+        } else {
+          tableEl.style.background = 'rgba(20,20,25,0.75)';
+        }
+      }
+
+      function buildNodeEl(node, cellProps) {
+        switch (node.type) {
+          case 'table': {
+            const t = document.createElement('div');
+            t.className = 'mdt-table';
+            const bg = getProp(node, 'background', null);
+            if (bg) applyTableBg(t, bg);
+            const margin = getProp(node, 'margin', null);
+            if (typeof margin === 'number') t.style.padding = (margin * scl) + 'px';
+            const align = getProp(node, 'align', null);
+            if (align) t.style.alignItems = mapAlignJustify(align);
+            buildIntoTable(t, node.entries);
+            return t;
+          }
+          case 'pane': {
+            const outer = document.createElement('div');
+            outer.className = 'mdt-pane-outer';
+            const scroll = document.createElement('div');
+            scroll.className = 'mdt-pane-scroll';
+            const inner = document.createElement('div');
+            inner.className = 'mdt-table';
+            inner.style.width = '100%';
+            buildIntoTable(inner, node.entries);
+            scroll.appendChild(inner);
+            outer.appendChild(scroll);
+            outer.dataset.isPane = 'true';
+            outer.dataset.paneId = getProp(node, 'id', '') || '';
+            return outer;
+          }
+          case 'stack': {
+            const st = document.createElement('div');
+            st.style.position = 'relative';
+            st.style.display = 'grid';
+            for (const e of node.entries) {
+              if (!e.isNode) continue;
+              const cond = getProp(e.value, 'condition', null);
+              if (cond && !evalCondition(cond, vw, vh, scl)) continue;
+              const childEl = buildNodeEl(e.value, e.value.entries);
+              if (childEl) {
+                childEl.style.gridArea = '1 / 1';
+                st.appendChild(childEl);
+              }
+            }
+            return st;
+          }
+          case 'label': {
+            const lbl = document.createElement('div');
+            lbl.className = 'mdt-label';
+            if (getProp(node, 'wrap', false)) lbl.classList.add('wrap');
+            const la = getProp(node, 'labelAlign', null);
+            if (la) lbl.style.textAlign = mapTextAlign(la);
+            const style = getProp(node, 'style', null);
+            if (style === 'monoLabel') {
+              lbl.style.fontFamily = "'MindustryMono', monospace";
+              lbl.style.fontSize = (16 * scl) + 'px';
+            } else if (style === 'techLabel') {
+              lbl.style.fontFamily = "'MindustryTech', sans-serif";
+            } else if (style === 'outlineLabel') {
+              lbl.style.textShadow = `-1px -1px 0 #3f3f3f, 1px -1px 0 #3f3f3f, -1px 1px 0 #3f3f3f, 1px 1px 0 #3f3f3f`;
+            }
+            const text = getProp(node, 'text', '');
+            lbl.appendChild(renderMarkup(text, '#ffffff', bundle, lintCtx, 'label'));
+            return lbl;
+          }
+          case 'button': {
+            const text = getProp(node, 'text', '');
+            const plain = stripMarkupPlain(text);
+            if (plain === '关闭' || plain === '返回') {
+              lintCtx.v3DuplicateClose.push(plain);
+            }
+            return createButtonEl(text, {
+              icon: getProp(node, 'icon', null),
+              style: getProp(node, 'style', 'defaultt'),
+              checked: !!getProp(node, 'checked', false),
+              disabled: !!getProp(node, 'disabled', false),
+              source: 'button:' + (getProp(node, 'clicked', '') || plain),
+            });
+          }
+          case 'imageButton': {
+            const icon = getProp(node, 'icon', '');
+            return createButtonEl('', {
+              icon,
+              style: getProp(node, 'style', 'defaultt'),
+              checked: !!getProp(node, 'checked', false),
+              disabled: !!getProp(node, 'disabled', false),
+              source: 'imageButton:' + icon,
+            });
+          }
+          case 'buttonTable': {
+            const btn = document.createElement('div');
+            btn.className = 'mdt-btn';
+            applyNinePatchPaddingZero(btn, patches.button, scl);
+            const inner = document.createElement('div');
+            inner.className = 'mdt-table';
+            buildIntoTable(inner, node.entries);
+            btn.appendChild(inner);
+            return btn;
+          }
+          case 'field': {
+            const f = document.createElement('div');
+            const text = getProp(node, 'text', '');
+            const hint = getProp(node, 'hint', '');
+            f.className = 'mdt-field' + (!text && hint ? ' is-hint' : '');
+            applyNinePatchPaddingZero(f, patches.underline, scl);
+            f.textContent = text || hint || '';
+            return f;
+          }
+          case 'check': {
+            const c = document.createElement('div');
+            c.className = 'mdt-check';
+            const checked = !!getProp(node, 'checked', false);
+            const sz = Math.round(28 * scl);
+            if (hasUiSprites) {
+              const box = document.createElement('img');
+              box.className = 'mdt-check-box';
+              box.src = '/assets/ui/' + (checked ? 'check-on.png' : 'check-off.png');
+              box.style.width = sz + 'px';
+              box.style.height = sz + 'px';
+              c.appendChild(box);
+            } else {
+              c.appendChild(makeFallbackCheckboxSvg(checked, sz));
+            }
+            const t = document.createElement('span');
+            t.appendChild(renderMarkup(getProp(node, 'text', ''), '#ffffff', bundle, lintCtx, 'check'));
+            c.appendChild(t);
+            return c;
+          }
+          case 'slider': {
+            const s = document.createElement('div');
+            s.className = 'mdt-slider';
+            const min = Number(getProp(node, 'min', 0));
+            const max = Number(getProp(node, 'max', 1));
+            const def = Number(getProp(node, 'defaultValue', min));
+            const pct = max > min ? Math.max(0, Math.min(1, (def - min) / (max - min))) : 0;
+            const trk = document.createElement('div');
+            trk.className = 'mdt-slider-track';
+            const knb = document.createElement('div');
+            knb.className = 'mdt-slider-knob';
+            knb.style.left = `calc(${(pct * 100).toFixed(1)}% - 9px)`;
+            const lbl = document.createElement('div');
+            lbl.className = 'mdt-slider-label';
+            const txt = getProp(node, 'text', null);
+            lbl.textContent = txt ? `${resolveBundleText(txt, bundle)}: ${def}` : String(def);
+            s.appendChild(trk);
+            s.appendChild(knb);
+            s.appendChild(lbl);
+            return s;
+          }
+          case 'image': {
+            const reg = getProp(node, 'region', getProp(node, 'icon', 'error'));
+            const glyph = lookupIconChar(reg);
+            if (glyph) {
+              const span = document.createElement('div');
+              span.className = 'mdt-btn-icon';
+              span.style.fontSize = (32 * scl) + 'px';
+              span.textContent = glyph;
+              return span;
+            }
+            if (spriteSet.has(reg)) {
+              const img = document.createElement('img');
+              img.src = '/assets/ui/' + reg + '.png';
+              img.style.objectFit = 'contain';
+              img.style.imageRendering = 'pixelated';
+              return img;
+            }
+            lintCtx.missingIcons.push({ name: reg, context: 'image.region' });
+            const ph = document.createElement('div');
+            ph.className = 'mdt-image-placeholder';
+            ph.textContent = reg;
+            return ph;
+          }
+          case 'space': {
+            const sp = document.createElement('div');
+            sp.className = 'mdt-space';
+            return sp;
+          }
+          default:
+            return null;
+        }
+      }
+
+      function buildIntoTable(tableEl, entries) {
+        const defaults = [];
+        let curRow = null;
+        function ensureRow() {
+          if (!curRow) {
+            curRow = document.createElement('div');
+            curRow.className = 'mdt-table-row';
+            curRow.style.width = '100%';
+            tableEl.appendChild(curRow);
+          }
+          return curRow;
+        }
+        for (const e of entries) {
+          if (e.key === 'row') {
+            curRow = null;
+            continue;
+          }
+          if (e.isNode) {
+            const node = e.value;
+            if (node.type === 'defaults') {
+              for (const de of node.entries) defaults.push(de);
+              continue;
+            }
+            const cond = getProp(node, 'condition', null);
+            if (cond && !evalCondition(cond, vw, vh, scl)) continue;
+
+            const mergedProps = [...defaults, ...node.entries.filter(x => !x.isNode)];
+            const el = buildNodeEl(node, mergedProps);
+            if (!el) continue;
+
+            const cell = document.createElement('div');
+            cell.className = 'mdt-cell';
+            applyCellProps(cell, el, mergedProps);
+            cell.appendChild(el);
+            ensureRow().appendChild(cell);
+          } else {
+            if (e.key === 'background') applyTableBg(tableEl, e.value);
+            else if (e.key === 'margin' && typeof e.value === 'number') tableEl.style.padding = (e.value * scl) + 'px';
+            else if (e.key === 'align') tableEl.style.alignItems = mapAlignJustify(e.value);
+          }
+        }
+      }
+
+      buildIntoTable(cont, rootAst.entries);
+      dialogEl.appendChild(cont);
+
+      // BaseDialog.addCloseButton(): ALWAYS added by Menus.java:58!
+      const buttonsBar = document.createElement('div');
+      buttonsBar.className = 'mdt-buttons-bar';
+      buttonsBar.style.padding = (3 * scl) + 'px';
+      const backBtn = createButtonEl('@back', { icon: 'left', style: 'defaultt', source: 'BaseDialog.addCloseButton' });
+      backBtn.style.width = (210 * scl) + 'px';
+      backBtn.style.height = (64 * scl) + 'px';
+      backBtn.style.margin = (3 * scl) + 'px';
+      backBtn.dataset.nativeBack = 'true';
+      buttonsBar.appendChild(backBtn);
+      dialogEl.appendChild(buttonsBar);
+
+      mount.appendChild(dialogEl);
+
+      // Attach authentic scrollbar visual to any ScrollPane whose inner content exceeds pane height
+      dialogEl.querySelectorAll('.mdt-pane-outer').forEach(paneOuter => {
+        const scroll = paneOuter.querySelector('.mdt-pane-scroll');
+        if (!scroll) return;
+        const paneH = paneOuter.clientHeight;
+        const contentH = scroll.scrollHeight;
+        if (paneH > 0 && contentH > paneH + 2) {
+          const barW = Math.round(16 * scl);
+          const sb = document.createElement('div');
+          sb.className = 'mdt-pane-scrollbar';
+          sb.style.width = barW + 'px';
+          applyNinePatch(sb, patches.scroll, scl * 0.5);
+          const knob = document.createElement('div');
+          knob.className = 'mdt-pane-knob';
+          const ratio = Math.max(0.12, Math.min(1, paneH / contentH));
+          knob.style.height = Math.round(paneH * ratio) + 'px';
+          sb.appendChild(knob);
+          paneOuter.appendChild(sb);
+        }
+      });
+    } else if (frame.kind === 'textInput') {
+      dialogEl = document.createElement('div');
+      dialogEl.className = 'mdt-dialog packed';
+      dialogEl.style.width = (440 * scl) + 'px';
+      dialogEl.style.padding = (12 * scl) + 'px';
+      applyNinePatch(dialogEl, patches.pane, scl);
+
+      const titleLabel = document.createElement('div');
+      titleLabel.className = 'mdt-title-text';
+      titleLabel.style.marginBottom = (6 * scl) + 'px';
+      titleLabel.appendChild(renderMarkup(frame.title || '', '#ffd37f', bundle, lintCtx, 'title'));
+      dialogEl.appendChild(titleLabel);
+
+      const bar = document.createElement('div');
+      bar.className = 'mdt-accent-bar';
+      bar.style.width = '100%';
+      bar.style.height = (3 * scl) + 'px';
+      bar.style.marginBottom = (8 * scl) + 'px';
+      dialogEl.appendChild(bar);
+
+      if (frame.message) {
+        const msg = document.createElement('div');
+        msg.className = 'mdt-label wrap';
+        msg.style.textAlign = 'center';
+        msg.style.marginBottom = (10 * scl) + 'px';
+        msg.appendChild(renderMarkup(frame.message, '#ffffff', bundle, lintCtx, 'message'));
+        dialogEl.appendChild(msg);
+      }
+
+      const field = document.createElement('div');
+      field.className = 'mdt-field' + (frame.def ? '' : ' is-hint');
+      field.style.marginBottom = (12 * scl) + 'px';
+      applyNinePatchPaddingZero(field, patches.underline, scl);
+      field.textContent = frame.def || (frame.numeric ? '(仅数字输入框)' : '(文本输入框)');
+      dialogEl.appendChild(field);
+
+      const btnRow = document.createElement('div');
+      btnRow.className = 'mdt-table-row';
+      const cancelBtn = createButtonEl('@cancel', { source: 'textInput.cancel' });
+      cancelBtn.style.width = (140 * scl) + 'px';
+      cancelBtn.style.height = (50 * scl) + 'px';
+      cancelBtn.style.margin = (4 * scl) + 'px';
+      const okBtn = createButtonEl('@ok', { source: 'textInput.ok' });
+      okBtn.style.width = (140 * scl) + 'px';
+      okBtn.style.height = (50 * scl) + 'px';
+      okBtn.style.margin = (4 * scl) + 'px';
+      btnRow.appendChild(cancelBtn);
+      btnRow.appendChild(okBtn);
+      dialogEl.appendChild(btnRow);
+      mount.appendChild(dialogEl);
+    } else if (frame.kind === 'infoMessage') {
+      dialogEl = document.createElement('div');
+      dialogEl.className = 'mdt-dialog packed';
+      dialogEl.style.maxWidth = (600 * scl) + 'px';
+      dialogEl.style.padding = (14 * scl) + 'px';
+      applyNinePatch(dialogEl, patches.pane, scl);
+      const msg = document.createElement('div');
+      msg.className = 'mdt-label wrap';
+      msg.style.textAlign = 'center';
+      msg.style.marginBottom = (12 * scl) + 'px';
+      msg.appendChild(renderMarkup(frame.message || '', '#ffffff', bundle, lintCtx, 'infoMessage'));
+      dialogEl.appendChild(msg);
+      const okBtn = createButtonEl('@ok', { source: 'infoMessage.ok' });
+      okBtn.style.width = (160 * scl) + 'px';
+      okBtn.style.height = (50 * scl) + 'px';
+      dialogEl.appendChild(okBtn);
+      mount.appendChild(dialogEl);
+    }
+
+    await document.fonts.ready;
+    // Let layout settle one frame
+    await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+
+    // Measure exact DOM bounds & detect visual defects
+    const metrics = {
+      viewport: { name: viewport.name, width: vw, height: vh, scl },
+      assetsLoaded: assetsAvailable,
+      dialogRect: null,
+      overflowX: 0,
+      overflowY: 0,
+      clippedButtons: [],
+      scrollPanes: [],
+      invalidColorTags: lintCtx.invalidColorTags,
+      v3RootIgnoredProps: lintCtx.v3RootIgnoredProps,
+      v3DuplicateClose: lintCtx.v3DuplicateClose,
+      v3WrapInPaneWithPack: lintCtx.v3WrapInPaneWithPack,
+      missingIcons: lintCtx.missingIcons,
+      emptyButtons: lintCtx.emptyButtons,
+      captureWarnings: lintCtx.captureWarnings,
+    };
+
+    if (dialogEl) {
+      const r = dialogEl.getBoundingClientRect();
+      metrics.dialogRect = {
+        x: Math.round(r.left),
+        y: Math.round(r.top),
+        width: Math.round(r.width),
+        height: Math.round(r.height),
+      };
+      const ovL = Math.max(0, Math.round(-r.left));
+      const ovR = Math.max(0, Math.round(r.right - vw));
+      const ovT = Math.max(0, Math.round(-r.top));
+      const ovB = Math.max(0, Math.round(r.bottom - vh));
+      metrics.overflowX = ovL + ovR;
+      metrics.overflowY = ovT + ovB;
+
+      dialogEl.querySelectorAll('.mdt-btn').forEach((btn, idx) => {
+        const inner = btn.querySelector('.mdt-btn-label-inner');
+        const wrap = btn.querySelector('.mdt-btn-label');
+        if (!inner || !wrap) return;
+        const availH = wrap.clientHeight;
+        const needH = inner.scrollHeight;
+        const availW = wrap.clientWidth;
+        const needW = inner.scrollWidth;
+        if (needH > availH + 2 || needW > availW + 4) {
+          const br = btn.getBoundingClientRect();
+          metrics.clippedButtons.push({
+            index: idx,
+            text: (btn.dataset.plainText || '').slice(0, 60),
+            boxHeight: Math.round(br.height),
+            availHeight: Math.round(availH),
+            textHeight: Math.round(needH),
+            clipY: Math.max(0, Math.round(needH - availH)),
+            clipX: Math.max(0, Math.round(needW - availW)),
+            rect: { x: Math.round(br.left), y: Math.round(br.top), w: Math.round(br.width), h: Math.round(br.height) },
+          });
+        }
+      });
+
+      dialogEl.querySelectorAll('.mdt-pane-outer').forEach((paneOuter, idx) => {
+        const scroll = paneOuter.querySelector('.mdt-pane-scroll');
+        if (!scroll) return;
+        const pr = paneOuter.getBoundingClientRect();
+        const hiddenPx = Math.max(0, Math.round(scroll.scrollHeight - paneOuter.clientHeight));
+        metrics.scrollPanes.push({
+          index: idx,
+          id: paneOuter.dataset.paneId || '',
+          clientHeight: Math.round(paneOuter.clientHeight),
+          scrollHeight: Math.round(scroll.scrollHeight),
+          hiddenPx,
+          rect: { x: Math.round(pr.left), y: Math.round(pr.top), w: Math.round(pr.width), h: Math.round(pr.height) },
+        });
+      });
+    }
+
+    // Optional debug overlay
+    if (debug && dialogEl) {
+      const issueCount =
+        (metrics.overflowX > 0 ? 1 : 0) +
+        (metrics.overflowY > 0 ? 1 : 0) +
+        metrics.clippedButtons.length +
+        metrics.invalidColorTags.length +
+        metrics.v3DuplicateClose.length +
+        metrics.v3RootIgnoredProps.length +
+        (metrics.v3WrapInPaneWithPack ? 1 : 0) +
+        metrics.missingIcons.length +
+        metrics.captureWarnings.length;
+
+      const hud = document.createElement('div');
+      hud.className = 'dbg-hud';
+      const dr = metrics.dialogRect;
+      const statusSpan = issueCount === 0
+        ? '<span class="dbg-badge-pass">PASS</span>'
+        : `<span class="dbg-badge-err">${issueCount} ISSUE(S)</span>`;
+      const lines = [
+        `${statusSpan} | ${frame.kind}${frame.fillScreen === false ? ' (pack)' : ''} | ${viewport.name} (${vw}×${vh} @ scl=${scl})`,
+        `Dialog: ${dr.width}×${dr.height} (overflow X=${metrics.overflowX}px, Y=${metrics.overflowY}px) | Assets=${assetsAvailable ? 'official' : 'fallback'}`,
+      ];
+      if (metrics.clippedButtons.length) lines.push(`<span class="dbg-badge-warn">Button Clip: ${metrics.clippedButtons.length}</span>`);
+      if (metrics.invalidColorTags.length) lines.push(`<span class="dbg-badge-err">Bad Color Tags: ${metrics.invalidColorTags.map(x => x.tag).slice(0, 4).join(', ')}</span>`);
+      if (metrics.v3DuplicateClose.length) lines.push(`<span class="dbg-badge-warn">V3 Duplicate Close: ${metrics.v3DuplicateClose.join(', ')} (+ native @back)</span>`);
+      if (metrics.v3WrapInPaneWithPack) lines.push(`<span class="dbg-badge-warn">V3 wrapInPane=true with fillScreen=false</span>`);
+      hud.innerHTML = lines.join('<br>');
+      debugLayer.appendChild(hud);
+
+      // Dialog outline
+      const dBox = document.createElement('div');
+      dBox.className = 'dbg-box';
+      dBox.style.left = Math.max(0, dr.x) + 'px';
+      dBox.style.top = Math.max(0, dr.y) + 'px';
+      dBox.style.width = Math.min(vw - Math.max(0, dr.x), dr.width + Math.min(0, dr.x)) + 'px';
+      dBox.style.height = Math.min(vh - Math.max(0, dr.y), dr.height + Math.min(0, dr.y)) + 'px';
+      dBox.style.border = (metrics.overflowX > 0 || metrics.overflowY > 0)
+        ? '2px dashed #ff5252'
+        : '1px dashed rgba(56, 214, 103, 0.7)';
+      debugLayer.appendChild(dBox);
+
+      // Clipped buttons highlights
+      metrics.clippedButtons.forEach(cb => {
+        const b = document.createElement('div');
+        b.className = 'dbg-box';
+        b.style.left = cb.rect.x + 'px';
+        b.style.top = cb.rect.y + 'px';
+        b.style.width = cb.rect.w + 'px';
+        b.style.height = cb.rect.h + 'px';
+        b.style.border = '2px solid #ffa500';
+        const tag = document.createElement('div');
+        tag.className = 'dbg-tag';
+        tag.style.right = '2px';
+        tag.style.top = '2px';
+        tag.style.background = '#ffa500';
+        tag.style.color = '#000';
+        tag.textContent = `CLIP +${cb.clipY}px`;
+        b.appendChild(tag);
+        debugLayer.appendChild(b);
+      });
+
+      // ScrollPane markers
+      metrics.scrollPanes.forEach(sp => {
+        if (sp.hiddenPx <= 0) return;
+        const b = document.createElement('div');
+        b.className = 'dbg-box';
+        b.style.left = sp.rect.x + 'px';
+        b.style.top = sp.rect.y + 'px';
+        b.style.width = sp.rect.w + 'px';
+        b.style.height = sp.rect.h + 'px';
+        b.style.border = '1px dotted #00ffff';
+        const tag = document.createElement('div');
+        tag.className = 'dbg-tag';
+        tag.style.right = '4px';
+        tag.style.bottom = '2px';
+        tag.style.background = 'rgba(0,255,255,0.85)';
+        tag.style.color = '#000';
+        tag.textContent = `SCROLL +${sp.hiddenPx}px`;
+        b.appendChild(tag);
+        debugLayer.appendChild(b);
+      });
+    }
+
+    return metrics;
+  }
+
+  window.__renderMenu = renderMenu;
+})();
+</script>
+</body>
+</html>

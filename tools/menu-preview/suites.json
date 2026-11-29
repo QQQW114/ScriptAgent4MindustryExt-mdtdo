@@ -1,0 +1,146 @@
+{
+  "suites": {
+    "core": [
+      {
+        "name": "help-root-admin",
+        "command": "/help",
+        "role": "admin4",
+        "mobile": false,
+        "clicks": "",
+        "desc": "V1 MenuBuilder：/help 首页（管理员视角）"
+      },
+      {
+        "name": "help-player-list",
+        "command": "/help",
+        "role": "admin4",
+        "mobile": false,
+        "clicks": "text:玩家指令",
+        "desc": "V1 MenuBuilder：/help -> 玩家指令列表（含分页）"
+      },
+      {
+        "name": "maps-v2",
+        "command": "/maps",
+        "role": "admin4",
+        "mobile": false,
+        "clicks": "",
+        "desc": "V2 MenuV2：/maps 地图列表"
+      },
+      {
+        "name": "achievements-v3",
+        "command": "/achievements",
+        "role": "admin4",
+        "mobile": false,
+        "clicks": "",
+        "desc": "V3 MenuV3：/achievements 成就系统（管理员视角）"
+      },
+      {
+        "name": "wiki-v3-index-and-read",
+        "command": "/wiki",
+        "role": "admin4",
+        "mobile": false,
+        "clicks": "0",
+        "desc": "V3 MenuV3：/wiki 列表 -> 正文阅读页"
+      },
+      {
+        "name": "posts-v3-index",
+        "command": "/posts",
+        "role": "admin4",
+        "mobile": false,
+        "clicks": "",
+        "desc": "V3 MenuV3：/posts 帖子分区首页（管理员视角）"
+      },
+      {
+        "name": "quickops-v3",
+        "command": "/quickops",
+        "role": "admin4",
+        "mobile": false,
+        "clicks": "",
+        "desc": "V3 MenuV3：/quickops 协管快捷操作菜单"
+      },
+      {
+        "name": "account-v1",
+        "command": "/account",
+        "role": "guest",
+        "mobile": false,
+        "clicks": "",
+        "desc": "V1 MenuBuilder：/account 账号菜单（游客视角）"
+      }
+    ],
+    "v3": [
+      {
+        "name": "achievements-v3",
+        "command": "/achievements",
+        "role": "admin4",
+        "mobile": false,
+        "clicks": "next",
+        "desc": "V3：成就页 + 翻页"
+      },
+      {
+        "name": "wiki-v3",
+        "command": "/wiki",
+        "role": "admin4",
+        "mobile": false,
+        "clicks": "0",
+        "desc": "V3：Wiki 列表 + 阅读页"
+      },
+      {
+        "name": "posts-v3-desktop",
+        "command": "/posts",
+        "role": "admin4",
+        "mobile": false,
+        "clicks": "0",
+        "desc": "V3：帖子分区 + 列表（桌面）"
+      },
+      {
+        "name": "posts-v3-mobile",
+        "command": "/posts",
+        "role": "admin4",
+        "mobile": true,
+        "clicks": "",
+        "desc": "V3：帖子分区（移动端 MOBILE_SCALE=0.85）"
+      },
+      {
+        "name": "quickops-v3",
+        "command": "/quickops",
+        "role": "admin4",
+        "mobile": false,
+        "clicks": "next",
+        "desc": "V3：协管快捷操作 + 翻页"
+      }
+    ],
+    "v2": [
+      {
+        "name": "help-root-guest",
+        "command": "/help",
+        "role": "guest",
+        "mobile": false,
+        "clicks": "",
+        "desc": "V1/旧管线：/help 首页（游客视角）"
+      },
+      {
+        "name": "help-player-list",
+        "command": "/help",
+        "role": "admin4",
+        "mobile": false,
+        "clicks": "text:玩家指令,next",
+        "desc": "V1/旧管线：/help -> 玩家指令 + 翻页"
+      },
+      {
+        "name": "maps-v2",
+        "command": "/maps",
+        "role": "admin4",
+        "mobile": false,
+        "clicks": "next",
+        "desc": "V2：/maps + 翻页"
+      },
+      {
+        "name": "vote-list-v1",
+        "command": "/vote",
+        "role": "admin4",
+        "mobile": false,
+        "clicks": "",
+        "desc": "V1/旧管线：/vote 投票列表"
+      }
+    ]
+  }
+}

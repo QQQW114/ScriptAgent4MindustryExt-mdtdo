@@ -15,7 +15,7 @@ warning：本仓库包含大量 AI 辅助生成与维护的代码与文档，稳
 | `stats-web/` | 独立服务器门户 Web（状态看板、实时事件流、DP/地图投稿审核、日志面板） |
 | `email-service/` | 主服本地 QQ 邮箱验证码发信服务（`127.0.0.1:40150`，仅 `main` 分支） |
 | `updater/` | 生产自动更新器（主服 `main` / 分服 `mdc-do`、支持运行中热更新与回滚） |
-| `tools/` | 面向协作者与 Agent 的本地静态体检、冷启动与热重载调试工具（`mdt-dev.ps1`） |
+| `tools/` | 面向协作者与 Agent 的本地静态体检、冷启动/热重载调试工具（`mdt-dev.ps1`）及 AI Agent 菜单可视化预览工具（`tools/menu-preview/`） |
 | `docs/` | 架构路由、开发工作流、调试手册、部署规范与各系统现行文档 |
 | `.scratch/` | 本地临时草稿箱（`.gitignore` 忽略，存放测试计划与排查笔记，不入库） |
 
@@ -44,6 +44,12 @@ pwsh -NoProfile -File tools\mdt-dev.ps1 check
 
 # 2. 如有本地测试服：复制 tools/dev-local.example.json 为 tools/dev-local.json 填 serverDir 后运行冷启动验收
 pwsh -NoProfile -File tools\mdt-dev.ps1 verify -Mode cold -SyncToServer
+
+# 3. 涉及菜单改动时（专为 AI Agent 视觉自检设计；人类可直接进游戏测试）：
+#    零第三方依赖，克隆即用（内置倒角+SVG 降级；可选运行 node tools\menu-preview\sync-assets.mjs --download 拉取官方字体贴图）
+pwsh -NoProfile -File tools\mdt-dev.ps1 menu-preview -Command "/posts" -DebugOverlay -AutoStart -SyncToServer
+#    无本地测试服时亦可离线渲染 .msui 草稿：
+pwsh -NoProfile -File tools\mdt-dev.ps1 menu-preview -InputFile .scratch\draft.msui -Title "草稿预览" -DebugOverlay
 ```
 
 ## 许可与上游

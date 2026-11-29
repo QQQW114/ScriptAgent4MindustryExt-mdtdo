@@ -12,7 +12,7 @@
 | `stats-web/` | 独立门户 Web（Windows PowerShell HttpListener，零外部依赖） |
 | `email-service/` | 主服本地 QQ 邮箱验证码发信服务（`127.0.0.1:40150`，不含密钥） |
 | `updater/` | 生产自动更新器（主服 `main` / 分服 `mdc-do`、支持运行中热更新与回滚） |
-| `tools/` | 本地静态体检、冷启动与热重载调试脚本（`mdt-dev.ps1`） |
+| `tools/` | 本地静态体检、冷启动与热重载调试脚本（`mdt-dev.ps1`）及 AI Agent 菜单可视化预览工具（`tools/menu-preview/`） |
 | `docs/` | 现行架构、工作流与各系统规范文档（只记现行事实） |
 | `.scratch/` | 本地临时草稿箱（除 README 外全部 `.gitignore`，放测试计划与排查笔记） |
 
@@ -33,6 +33,7 @@
    - 修改 `scripts/` 时配置本机测试服路径（复制 `tools/dev-local.example.json` 为 `tools/dev-local.json`），运行：
      `pwsh -NoProfile -File tools\mdt-dev.ps1 verify -Mode cold -SyncToServer`（改 `.kt` 库必须加 `-ClearCache`）。
    - 修改 `stats-web/` 或 `email-service/` 时运行 `smoke-web` / `smoke-email`。
+   - 涉及菜单（`MenuBuilder` / `MenuV2` / `MenuV3`）改动时，AI Agent 须运行 `pwsh -NoProfile -File tools\mdt-dev.ps1 menu-preview ...` 生成多视口 PNG 拼图并读图核对（无需官方资产即可零配置开箱使用，也可用 `tools/menu-preview/sync-assets.mjs` 拉取官方字体与贴图；详见 `tools/menu-preview/README.md`）。
 4. **最小文档同步**：
    - 行为/配置/指令变化 → 同步修改对应 1 篇 `docs/<系统>.md`（只写现行事实），并在 `CHANGELOG.md` 顶部补充 1 行摘要。
    - 测试计划、排查记录、过程草稿放 `.scratch/`（不入库）或写在 PR 描述里，**不要提交进 `docs/`**。
