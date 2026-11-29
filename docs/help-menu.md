@@ -39,6 +39,10 @@
 
 ## 维护方式
 
+> **AI Agent 视觉自检**：修改 `/help` 分区文案、颜色标记或旧式 `MenuBuilder` / `MenuV2` 菜单后，请运行
+> `pwsh -NoProfile -File tools\mdt-dev.ps1 menu-preview -Command "/help" -Clicks "text:玩家指令,next" -DebugOverlay -AutoStart`（或 `-Suite v2`），
+> 直接查看 `.scratch/menu-preview/` 生成的多视口 PNG 拼图与 `lint.json`，核对 400×50 按钮是否折行裁切、颜色标记是否生效（如 `[lightgray]` 而非 `[light_gray]`）。详见 [../tools/menu-preview/README.md](../tools/menu-preview/README.md)。
+
 分区表在：
 
 ```text

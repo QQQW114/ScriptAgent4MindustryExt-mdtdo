@@ -53,6 +53,9 @@
    - IP 风控增加复杂行为语义规则（互骂/刷屏/票滥用判定）；
    - 自定义小音效切换至 Sound 通道或为此修改客户端；
    - 将游戏控制台 6859 端口暴露到公网（仅允许本机回环监听）。
+7. **菜单改动必须可视化自检（AI Agent 专用）**：
+   - 人类维护者可以直接进游戏核对菜单，但 AI Agent 无法靠读 `.kts` 源码确认最终渲染效果；
+   - 凡新增或修改任何 `MenuBuilder` / `PagedMenuBuilder` / `MenuV2` / `MenuV3` 菜单的文案、颜色标记、按钮列数、宽/高、分页、滚动区或跨菜单跳转，交付前**必须**运行 `tools/mdt-dev.ps1 menu-preview` 渲染多视口 PNG 拼图并直接读图核对，同时复查 `lint.json`（视口越界、按钮文字裁切、无效颜色标签如 `[light_gray]`、叠窗残留等），详见 [tools/menu-preview/README.md](tools/menu-preview/README.md)。
 
 ---
 
@@ -70,22 +73,42 @@
 
 ---
 
-## 5. 交付前强制验收命令
+## 5. 工具作用域与交付前强制验收（严禁只跑 `check` 交差）
+
+> **核心定位（必读）**：`tools/mdt-dev.ps1 check` **只是一个轻量化、秒级、只做文本/正则扫描的快速预检小工具**（查 KDoc `/*`、`listen<T>`、`@file:Depends`、编码、文档卫生、敏感文件与双仓漂移），**完全不运行 Kotlin / ScriptAgent 编译器，也不启动 JVM / 服务端**。
+> 语法错误、类型/签名不匹配、缺 import、`onEnable` 初始化崩溃、H2 迁移报错或 `.kt` 核心库导致的旧 `.ktc` 缓存不兼容，`check` **一律查不出来**——哪怕写错语法，`check` 仍可能输出 `PASS`。**绝对禁止用 `check PASS` 替代服务端冷启动验收。**
+
+### 按改动类型的强制验收矩阵
+
+| 本次改动范围 | 必跑验收命令 | 交付前必须贴出的实测证据 |
+|---|---|---|
+| **任意 `.kts` 脚本改动** | `check` + **`verify -Mode cold`** | 真实冷启动输出的 `启动汇总`（`出错0`）、`scriptdiag count`（`失败0`）、`sa listFailed`（空） |
+| **`.kt` 核心库改动**（`wayzer/lib/*.kt`、`vote.lib.kt`） | `check` + **`verify -Mode cold -ClearCache`** | 同上 + 明确已清缓存全量重编（严禁热重载） |
+| **菜单 UI 改动** | 以上脚本冷启动验收 + **`menu-preview`** | 输出目录路径、直接读图核对结论与 `lint.json` 复查结果 |
+| **`stats-web` / `email-service` 改动** | `check` + **`smoke-web` / `smoke-email`** | 隔离冒烟 `PASS` 结果 |
+| **纯文档 / 纯 `tools/` 非脚本工具 / 仅同步已冷启动验收的代码** | `check` | **必须在交付说明中显式写明**：本次未改动任何 `.kts`/`.kt`，豁免冷启动 |
+
+> **双仓注意**：若在嵌套开源仓 `ScriptAgent4MindustryExt-mdtdo/` 内改动了 `scripts/`，不能只在该仓跑 `check` 了事；必须切回主工作区 `server/mdtdo/` 执行 `verify -Mode cold`（或配置 `tools/dev-local.json` 后加 `-SyncToServer`），确保真实服务端冷启动通过。
 
 ```powershell
-# 1. 一键静态体检（无需服务端，秒级；覆盖 KDoc/listenTo/Depends/编码/文档卫生/敏感文件）
+# 1. 轻量静态预检（仅快速排查文本/规范问题，不编译 Kotlin，不可替代冷启动）
 pwsh -NoProfile -File tools\mdt-dev.ps1 check
 
-# 2. 脚本改动：标准冷启动全量验收（编译出错0 + scriptdiag失败0 + listFailed空 + 自动停服）
+# 2. 脚本改动最终必跑：标准冷启动全量验收（编译出错0 + scriptdiag失败0 + listFailed空 + 自动停服）
 pwsh -NoProfile -File tools\mdt-dev.ps1 verify -Mode cold
 #    如改了 .kt 核心库，必须加 -ClearCache；协作者独立克隆仓库请加 -SyncToServer
 
-# 3. 调试中途改纯 .kts 可用热重载加速：
+# 3. 调试中途改纯 .kts 可用热重载加速（交付前仍须补跑一次 verify -Mode cold）：
 pwsh -NoProfile -File tools\mdt-dev.ps1 reload -Scripts wayzer/cmds/xxx
 
 # 4. Web / 邮件服务改动跑隔离冒烟：
 pwsh -NoProfile -File tools\mdt-dev.ps1 smoke-web
 pwsh -NoProfile -File tools\mdt-dev.ps1 smoke-email
+
+# 5. 菜单改动（AI Agent 视觉自检必跑；输出 PNG 拼图与 lint.json 到 .scratch/menu-preview/）：
+pwsh -NoProfile -File tools\mdt-dev.ps1 menu-preview -Command "/posts" -DebugOverlay -AutoStart
+#    支持 -Clicks "text:玩家指令,next"、-Role guest|level1|admin4、-Mobile、-Suite core|v3|v2、
+#    以及离线无服务端模式 -InputFile .scratch\draft.msui（详见 tools/menu-preview/README.md）
 ```
 
 完整协作流程、PR 规范与分服同步规则见 [docs/workflow.md](docs/workflow.md) 与 [CONTRIBUTING.md](CONTRIBUTING.md)。

@@ -1,5 +1,11 @@
 # 自定义菜单（160.1 服务端下发菜单）：尝试、回退与参考实现
 
+> **AI Agent 改菜单必用：菜单可视化渲染与自动体检（`tools/mdt-dev.ps1 menu-preview`）**
+>
+> 人类维护者可以直接进游戏查看菜单，但 AI Agent 改完或新增 `MenuV3` / `MenuV2` / `MenuBuilder` 页面后，**不要凭源码猜测排版**，必须运行：
+> `pwsh -NoProfile -File tools\mdt-dev.ps1 menu-preview -Command "/posts" -DebugOverlay -AutoStart`（支持 `-Clicks` 多步翻页点击、`-Mobile` 移动端缩放、`-Suite v3` 批量回归与 `-InputFile draft.msui` 离线预览），
+> 然后直接读取 `.scratch/menu-preview/<时间>/frame-*-sheet.png` 与 `lint.json` 核对实际渲染效果、视口溢出、按钮折行裁切与坏色标。详见 [../tools/menu-preview/README.md](../tools/menu-preview/README.md)。
+
 > **2026-09-19 补充：跨菜单"返回上一页"（`MenuNav`）**
 >
 > 问题：帮助菜单（`coreMindustry/menu.kts`）等入口用 `RootCommands.handleInput` 打开其它系统菜单

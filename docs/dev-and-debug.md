@@ -27,6 +27,7 @@ pwsh -NoProfile -File tools\mdt-dev.ps1 status
    }
    ```
    确保本机测试服 `server.properties` 已开启 `socketInput=true`（仅绑定 `localhost`），并使用本仓库新版 `mdtserver/start-server.ps1`（含 `-Once` / `-Headless` / `-PidFile` 支持）。随后执行带 `-SyncToServer` 的命令即可自动同步 `scripts/`（自动保护 `data/`、`external-cp/`、`cache/`）并跑完整验收。
+3. **AI Agent 菜单可视化预览（`menu-preview`）**：零外部依赖、克隆即用（无官方 Mindustry 资产时自动启用内置倒角按钮 + SVG 图标降级模式，布局与自动体检一致；如需升级为官方 `font.woff` + `icon.ttf` + 九宫格贴图，可运行 `node tools/menu-preview/sync-assets.mjs --download` 或在 `tools/dev-local.json` 填写 `mindustryAssetsDir`）。无本地测试服时亦可用 `-InputFile draft.msui` 离线渲染，详见 [../tools/menu-preview/README.md](../tools/menu-preview/README.md)。
 
 ---
 
@@ -34,7 +35,7 @@ pwsh -NoProfile -File tools\mdt-dev.ps1 status
 
 | 命令 | 适用场景 | 行为与验收标准 |
 |---|---|---|
-| `mdt-dev.ps1 check` | 每次改完代码或文档必跑 | 7 项静态门禁：KDoc 嵌套 `/*`、`listen<T>` 误用、`contextScript` ↔ `@file:Depends` 缺失、`.ps1` BOM / `.bat` ASCII+CRLF、文档防退化 Linter、敏感文件防泄漏、双仓漂移 |
+| `mdt-dev.ps1 check` | 每次改完代码或文档的**轻量快速静态预检** | 7 项纯文本/正则扫描：KDoc 嵌套 `/*`、`listen<T>` 误用、`contextScript` ↔ `@file:Depends` 缺失、`.ps1` BOM / `.bat` ASCII+CRLF、文档防退化 Linter、敏感文件防泄漏、双仓漂移。**注意：不编译 Kotlin、不启动服务端，不能替代脚本改动后的 `verify -Mode cold`** |
 | `mdt-dev.ps1 start [-ClearCache] [-ForceRestart] [-SyncToServer]` | 启动后台无头开发服持续调试 | 检查端口 → 可选清缓存 → 调用 `start-server.ps1 -Once -Headless` → 等待新控制台日志出现 `共找到N/加载N/启用N/出错0` 与 `Server loaded.` → 自动经 6859 复核 `scriptdiag count` 与 `sa listFailed`；超时自动抓 `jstack` |
 | `mdt-dev.ps1 stop` | 停止开发服 | 仅按 PID 文件与本工作区命令行精准结束进程树（绝不误杀其他 Java 进程），等待 6567/6859 释放 |
 | `mdt-dev.ps1 status` | 查看本机服务状态 | 输出托管进程 PID、6567/6859/8090/40150 端口状态、在线 `scriptdiag count` / `sa listFailed` 与双仓差异 |
@@ -44,6 +45,7 @@ pwsh -NoProfile -File tools\mdt-dev.ps1 status
 | `mdt-dev.ps1 logs [-Type console\|game\|script\|error] [-Tail 80]` | 快速排查最新日志 | 一键读取最新 `console-*.log`、`log-0.txt`、`script-load/current.log` 或 `script-load/last-error.log` |
 | `mdt-dev.ps1 smoke-web [-Port 18090]` | Web 门户改动冒烟 | 在独立临时目录与端口起实例，验证 `/api/health`、`/api/status`、`/api/events` 与三页面均 200 后自动清理 |
 | `mdt-dev.ps1 smoke-email [-Port 40159]` | 邮件服务改动冒烟 | 用临时 `mockSend=true` 配置验证 `/health`(200)、无 Token(401)、非 QQ 域名(400)、合法 mock 发信(200) 后自动清理 |
+| `mdt-dev.ps1 menu-preview [-Command "/posts"] [-Suite core] [-InputFile ...]` | 菜单可视化渲染与布局体检 | 控制台虚拟玩家抓取真实菜单（V1/V2/V3）或离线渲染 `.msui`/JSON，输出多视口 PNG、拼图与 `lint.json` 到 `.scratch/menu-preview/`（加 `-AutoStart` 自动启停开发服，详见 `tools/menu-preview/README.md`） |
 
 ### 主工作区双仓同步（`tools/sync-repo.ps1`，仅主工作区使用）
 
