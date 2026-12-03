@@ -5,6 +5,7 @@
 
 ## Unreleased
 
+- **IP 准入风控**：新增 `wayzer/security/ipAccessGuard.kts` 与 `/ipaccess`，连接握手期按机房/数据中心、VPN、Tor、Cloudflare 四类 CIDR 名单拒绝入服；名单异步加载为内存区间表（握手零 IO），支持白名单、`log` 观察模式与运行时下载更新。
 - **MDC 经济账户化重构**：MDC 的读写、获取、展示、转账/红包、商店、面对面读博与排行榜统一收口为仅已登录账号（`account:<id>`）可用，彻底阻断冒用他人 UUID 继承、转出或借注册/登录窃取 MDC；移除 `ConnectAsyncEvent` 写库与主线程同步查库，仅对原先已绑定同一账号的旧设备在认证成功后并回历史残留，并修复 `/trustpoint` 自动定位账号与防误改。
 - **标准 Minecraft 风格目标选择器升级**：基于 `SelectorSyntax` 升级 `wayzer/cmds/unitSelector.lib.kt`，支持玩家与单位双模型（含无单位观察者）、`@e/@a/@p/@r/@s`、否定条件 `!`、`distance/r/rm`、`limit/c`、`sort=nearest|furthest|random|arbitrary`、`player/ob/guest`、精准中文报错与单目标护栏（惩罚/封禁/账户命令禁群选），并全面接入 `/kill`、`/tp`、`/effect`、`/team` 与 `/spawn`（兼容旧 `@t[...]`/`@u[...]`）。
 - **通用抽奖系统**：新增 `/lottery`（`/抽奖`，`/skill` 主菜单并列入口，已登录且资历 ≥ 2 级开放）与 `/lotteryadmin`，内置能力/武器双槽模块化架构（32 主力单位、23 能力 + 22 武器共 45 模块、14 款招牌预设含 T5 180 秒限时）、混沌枪膛与 MenuV3 工业横幅四页签大厅及大世界演出，`MdtLotteryPity` 持久化 80 抽保底，详见 `docs/lottery-system.md`。
