@@ -15,7 +15,6 @@ import coreMindustry.IMenuOpenGuard
 import coreMindustry.MenuBuilder
 import coreMindustry.PagedMenuBuilder
 import coreMindustry.UtilNextChat.OnChat
-import coreMindustry.lib.SelectorSyntaxException
 import mindustry.gen.Groups
 import mindustry.gen.Player
 import wayzer.cmds.resolveSingleOnlinePlayer
@@ -1297,33 +1296,8 @@ command("security", "管理指令：MDT安全风控") {
     }
 }
 
-private fun resolveOnlineBanIpTarget(text: String): Player? =
+fun resolveOnlineBanIpTarget(text: String): Player? =
     resolveSingleOnlinePlayer(text, fuzzy = false, allowSelector = false)
-
-command("banip", "管理指令：根据在线玩家封禁其IP") {
-    usage = "<玩家3位ID/#游戏ID/名字> [时间|分钟] [原因]"
-    aliases = listOf("封ip", "封禁ip")
-    requirePermission("wayzer.admin.banIp")
-    body {
-        if (arg.isEmpty()) replyUsage()
-        val target = try {
-            resolveOnlineBanIpTarget(arg[0])
-        } catch (e: SelectorSyntaxException) {
-            returnReply("[red]${e.message}".with())
-        } ?: returnReply("[red]未找到在线玩家，离线玩家可从 /recentplayers 最近玩家面板封禁IP。".with())
-        var minutes = arg.getOrNull(1)?.toLongOrNull()?.takeIf { it > 0 }
-        player?.let { operator ->
-            if (!with(trustLevel) { canModerateTrustTarget(operator, target) }) {
-                returnReply("[red]你不能封禁同级或更高等级玩家的IP。".with())
-            }
-        }
-        val reasonStart = if (minutes == null) 1 else 2
-        val reason = arg.drop(reasonStart).joinToString(" ").ifBlank { "管理员根据玩家封禁IP: ${target.plainName()}" }
-        val ip = manualBanIp(playerIp(target), minutes, reason, player, target.uuid(), target.plainName())
-            ?: returnReply("[red]无法封禁目标IP（可能是本地/内网IP，或安全风控已关闭）。".with())
-        reply("[green]已封禁 [white]{target.name}[green] 的IP：[white]$ip [gray]原因：$reason".with("target" to target))
-    }
-}
 
 command("unbanip", "管理指令：解除IP封禁") {
     usage = "<ip>"

@@ -23,6 +23,7 @@
 package wayzer.ext
 
 import coreMindustry.MenuBuilder
+import coreMindustry.MenuV3
 import coreMindustry.PagedMenuBuilder
 import coreMindustry.lib.MenuNav
 import coreMindustry.lib.RootCommands
@@ -47,6 +48,10 @@ import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.max
+import kotlin.time.Duration.Companion.seconds
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.yield
 
 private data class TapState(
     var x: Int,
@@ -88,6 +93,24 @@ private data class RecentPlayerRecord(
     val lastSeen: Long,
 )
 
+/**
+ * 离线玩家「最近一次 IP」解析结果，供 /banipuid、/banip 使用。
+ * - uid：已尽量规范化为账号主体（account:<id>）；游客为游戏 UUID。
+ * - uuid：游戏 UUID；账号主体查不到 UUID 时为空串。
+ * - name：最近一次玩家名；ip：最近一次 IP（由调用方再规范化）。
+ * - source："recent"（最近玩家记录）/ "online"（在线玩家）/ "account"（账号表最近登录 IP）。
+ */
+data class OfflinePlayerIpTarget(
+    val uid: String,
+    val uuid: String,
+    val name: String,
+    val ip: String,
+    val lastSeen: Long,
+    val source: String,
+)
+
+private data class RecentSearchHit(val record: RecentPlayerRecord, val matchedFields: Set<String>)
+
 private data class ModerationDuration(val minutes: Int?)
 
 private val playerReputation = contextScript<PlayerReputation>()
@@ -109,6 +132,16 @@ private val tapStates = mutableMapOf<Player, TapState>()
 private val profileCache = ConcurrentHashMap<String, CachedProfileView>()
 private val lastInfoOpenAt = mutableMapOf<String, Long>()
 private val RECENT_PLAYERS_KEY = "playerInfo.recentPlayers.v1"
+// 最近玩家记录上限 / 分页 / 搜索预算。.kts 脚本顶层会被编译到脚本类中，不能使用 const val，
+// 因此这里统一用 private val（与仓库其它脚本一致）。
+private val RECENT_PLAYERS_LIMIT = 1000
+private val RECENT_PLAYERS_PAGE_SIZE = 100
+private val RECENT_SEARCH_RESULT_LIMIT = 100
+private val RECENT_SEARCH_BUDGET_MILLIS = 8_000L
+private val RECENT_SEARCH_YIELD_EVERY = 64
+private val recentSearchRunning = ConcurrentHashMap<String, Boolean>()
+// 与 securityGuard 的 IP 规范化口径一致：优先取 IPv4 片段，否则 trim 并去掉 % 后缀。
+private val RECENT_IPV4_REGEX = Regex("""\d{1,3}(?:\.\d{1,3}){3}""")
 private val EFFECTIVE_DISLIKE_RECENT_DAYS = 7L
 private val TAP_CHAIN_TIMEOUT_MILLIS = 1_200L
 private val PROFILE_CACHE_TTL_MILLIS by config.key(60_000L, "玩家信息面板资料缓存兜底刷新时间(ms)")
@@ -341,7 +374,8 @@ private fun loadRecentPlayers(): MutableList<RecentPlayerRecord> =
             }.getOrNull()
         }
         .sortedByDescending { it.lastSeen }
-        .take(80)
+        .distinctBy { it.uid.ifBlank { it.uuid } }
+        .take(RECENT_PLAYERS_LIMIT)
         .toMutableList()
 
 private fun recentPlayersSnapshot(): List<RecentPlayerRecord>? =
@@ -363,7 +397,7 @@ private fun saveRecentPlayers(records: List<RecentPlayerRecord>) {
     if (!recentPlayerRecordingEnabled()) return
     val text = records
         .sortedByDescending { it.lastSeen }
-        .take(80)
+        .take(RECENT_PLAYERS_LIMIT)
         .joinToString("\n") { record ->
             listOf(
                 encodeRecentField(record.uid),
@@ -419,7 +453,7 @@ private fun recordRecentPlayerAsync(snapshot: PlayerSnapshot) {
             .filterNot { it.uid == record.uid || it.uuid == record.uuid }
             .toMutableList()
         updated.add(0, record)
-        val trimmed = updated.sortedByDescending { it.lastSeen }.take(80).toMutableList()
+        val trimmed = updated.sortedByDescending { it.lastSeen }.take(RECENT_PLAYERS_LIMIT).toMutableList()
         synchronized(recentPlayersLock) {
             recentPlayersCache = trimmed
         }
@@ -918,7 +952,15 @@ private suspend fun showRecentPlayerPanel(viewer: Player, record: RecentPlayerRe
     val profile = if (profileStatsEnabled()) withContext(Dispatchers.IO) {
         loadPlayerProfileViewFromStorage(record.uid, record.name, authed = null, admin = false)
     } else null
-    MenuBuilder<Unit>("最近玩家信息") {
+
+    lateinit var menu: MenuV3
+    menu = MenuV3(viewer) {
+        // 详情页：内容按 rootWidth 限宽居中，不铺满窗口、不依赖 wrapInPane 滚动。
+        fillScreen = false
+        wrapInPane = false
+        rootWidth = 540f
+        title = "[cyan]最近玩家信息"
+
         val identityText = """
             |[cyan]名字：[white]${record.name}
             |[cyan]短ID：[white]${record.shortId}
@@ -940,22 +982,36 @@ private suspend fun showRecentPlayerPanel(viewer: Player, record: RecentPlayerRe
             """.trimMargin()
         } ?: "[gray]玩家资料统计显示已关闭。"
         msg = "$identityText\n$profileText"
+
         val targetData = record.toPlayerData()
         if (canStaffBanTarget(viewer, targetData)) {
+            // 封禁流程会打开旧式 textInput 菜单，必须先关闭本页，避免两个弹窗叠加。
             option("ban掉ta") {
+                menu.close()
                 banAccountFlow(viewer, record.name, targetData)
             }
             option("ban掉ta的ip") {
+                menu.close()
                 banIpFlow(viewer, record.name, record.ip, targetData, record.uuid)
             }
         }
         newRow()
-        option("返回最近玩家") { openRecentPlayersMenu(viewer) }
-        option("关闭") {}
-    }.sendTo(viewer, 60_000)
+        option("返回最近玩家") {
+            menu.close()
+            openRecentPlayersMenu(viewer)
+        }
+        // 不再放自定义"关闭"按钮：MenuV3 页面底部有原版对话框自带的返回大按钮（服务端去不掉）。
+    }
+    menu.send().awaitWithTimeout(120.seconds)
 }
 
-private suspend fun openRecentPlayersMenu(viewer: Player) {
+private fun recentPlayerOptionText(record: RecentPlayerRecord): String {
+    val online = record.onlinePlayer() != null
+    return "[white]${record.name} [gray](${record.shortId})\n" +
+            "[gray]${record.ip} | ${formatAgo(record.lastSeen)} | ${if (online) "[green]在线" else "[light_gray]离线"}"
+}
+
+private suspend fun openRecentPlayersMenu(viewer: Player, page: Int = 1) {
     if (!recentPlayerRecordingEnabled()) {
         viewer.sendMessage("[yellow]最近玩家记录功能已被管理员关闭；已有记录仍保留在数据库中。")
         return
@@ -964,6 +1020,7 @@ private suspend fun openRecentPlayersMenu(viewer: Player) {
         viewer.sendMessage("[red]权限不足：只有3++协管、4级/admin可以查看最近玩家管理面板。")
         return
     }
+    // 只读内存缓存（最多 1000 条）：分页与搜索都在内存里做，不再碰数据库。
     val records = loadRecentPlayersCached()
     if (!recentPlayerRecordingEnabled()) {
         viewer.sendMessage("[yellow]最近玩家记录功能状态已变化，请重新打开菜单。")
@@ -973,16 +1030,320 @@ private suspend fun openRecentPlayersMenu(viewer: Player) {
         viewer.sendMessage("[yellow]暂无最近玩家记录。")
         return
     }
-    PagedMenuBuilder(records) { record ->
-        val online = record.onlinePlayer() != null
-        val line = "[white]${record.name} [gray](${record.shortId})\n" +
-                "[gray]${record.ip} | ${formatAgo(record.lastSeen)} | ${if (online) "[green]在线" else "[light_gray]离线"}"
-        option(line) { showRecentPlayerPanel(viewer, record) }
-    }.apply {
-        title = "最近玩家(80)"
-        msg = "点击可打开玩家面板；离线玩家也可继续封禁账号或IP。"
-        sendTo(viewer, 60_000)
+    val pageCount = maxOf(1, (records.size + RECENT_PLAYERS_PAGE_SIZE - 1) / RECENT_PLAYERS_PAGE_SIZE)
+    val safePage = page.coerceIn(1, pageCount)
+    val startIndex = (safePage - 1) * RECENT_PLAYERS_PAGE_SIZE
+    val endIndex = minOf(startIndex + RECENT_PLAYERS_PAGE_SIZE, records.size)
+    val slice = records.subList(startIndex, endIndex)
+
+    lateinit var menu: MenuV3
+    menu = MenuV3(viewer) {
+        // 大列表页：显式 pane 提供滚动区；fillScreen=false 时 wrapInPane 拿不到可分配高度，不能用。
+        fillScreen = false
+        wrapInPane = false
+        rootWidth = 540f
+        title = "[cyan]最近玩家"
+        msg = """
+            |[cyan]共 [white]${records.size}[cyan] 条记录，每页最多 [white]$RECENT_PLAYERS_PAGE_SIZE[cyan] 条；当前第 [white]$safePage/$pageCount[cyan] 页（[white]${startIndex + 1}-$endIndex/${records.size}[cyan]）。
+            |[gray]点击条目可打开玩家面板；搜索支持玩家名 / 短ID / UUID / IP。
+        """.trimMargin()
+
+        field("recent-player-search", "搜索：玩家名 / 短ID / UUID / IP", 64)
+        column(2) {
+            option("[cyan]搜索最近玩家") { result ->
+                val keyword = result.stringOrNull("recent-player-search")?.trim().orEmpty()
+                if (keyword.isEmpty()) {
+                    viewer.sendMessage("[yellow]请输入搜索关键字")
+                    return@option
+                }
+                val key = viewer.uuid()
+                if (recentSearchRunning.putIfAbsent(key, true) != null) {
+                    viewer.sendMessage("[yellow]已有搜索正在进行，请等待上一次搜索完成。")
+                    return@option
+                }
+                try {
+                    // 先关菜单（避免重复点击/叠菜单），搜索完成后再打开结果页。
+                    menu.close()
+                    viewer.sendMessage("[yellow]正在搜索最近玩家……")
+                    val searchStartedAt = System.currentTimeMillis()
+                    val (hits, timedOut) = withContext(Dispatchers.IO) {
+                        searchRecentPlayerRecords(records, keyword)
+                    }
+                    val elapsed = System.currentTimeMillis() - searchStartedAt
+                    // 搜索阶段结束就释放并发锁：下面会打开结果页/列表页并挂起等待关闭，
+                    // 若留到 finally 才移除，玩家在结果页里无法立刻发起下一次搜索。
+                    recentSearchRunning.remove(key)
+                    if (!Groups.player.contains(viewer)) return@option
+                    if (hits.isEmpty()) {
+                        viewer.sendMessage("[yellow]没有找到匹配的最近玩家：[white]$keyword")
+                        openRecentPlayersMenu(viewer, safePage)
+                    } else {
+                        showRecentSearchResultsMenu(viewer, keyword, hits, elapsed, timedOut, safePage)
+                    }
+                } finally {
+                    recentSearchRunning.remove(key)
+                }
+            }
+            option("[light_gray]刷新记录") {
+                menu.close()
+                openRecentPlayersMenu(viewer, safePage)
+            }
+        }
+
+        pane("recent-players-list", 360f) {
+            slice.forEach { record ->
+                option(recentPlayerOptionText(record)) {
+                    menu.close()
+                    showRecentPlayerPanel(viewer, record)
+                }
+            }
+        }
+
+        column(3) {
+            option("<- 上一页") {
+                if (safePage <= 1) {
+                    viewer.sendMessage("[yellow]已经是第一页")
+                } else {
+                    menu.close()
+                    openRecentPlayersMenu(viewer, safePage - 1)
+                }
+            }
+            // 页码占位：点击不重发页面，避免无意义的整页刷新。
+            option("[white]$safePage/$pageCount") {}
+            option("下一页 ->") {
+                if (safePage >= pageCount) {
+                    viewer.sendMessage("[yellow]已经是最后一页")
+                } else {
+                    menu.close()
+                    openRecentPlayersMenu(viewer, safePage + 1)
+                }
+            }
+        }
     }
+    menu.send().awaitWithTimeout(300.seconds)
+}
+
+// ---- 最近玩家内存搜索（2026-12）：只在 IO 线程遍历 ≤1000 条缓存，分批 yield，8 秒预算 ----
+
+private fun matchedFieldsOf(record: RecentPlayerRecord, keyword: String): Set<String> {
+    val fields = linkedSetOf<String>()
+    if (record.name.contains(keyword, ignoreCase = true)) fields += "name"
+    if (record.shortId.equals(keyword, ignoreCase = true) || record.shortId.contains(keyword, ignoreCase = true)) fields += "shortId"
+    if (record.uuid.contains(keyword, ignoreCase = true)) fields += "uuid"
+    if (record.ip.contains(keyword, ignoreCase = true)) fields += "ip"
+    return fields
+}
+
+private suspend fun searchRecentPlayerRecords(
+    records: List<RecentPlayerRecord>,
+    keyword: String,
+): Pair<List<RecentSearchHit>, Boolean> {
+    val hits = LinkedHashMap<String, RecentSearchHit>()
+    val searchStartedAt = System.currentTimeMillis()
+    var timedOut = false
+    for ((index, record) in records.withIndex()) {
+        if ((index + 1) % RECENT_SEARCH_YIELD_EVERY == 0) {
+            yield()
+            if (System.currentTimeMillis() - searchStartedAt >= RECENT_SEARCH_BUDGET_MILLIS) {
+                timedOut = true
+                break
+            }
+        }
+        val fields = matchedFieldsOf(record, keyword)
+        if (fields.isEmpty()) continue
+        val identity = record.uid.ifBlank { record.uuid }.ifBlank { "${record.name}|${record.ip}" }
+        hits.putIfAbsent(identity, RecentSearchHit(record, fields))
+        if (hits.size >= RECENT_SEARCH_RESULT_LIMIT) break
+    }
+    return hits.values.toList() to timedOut
+}
+
+private fun highlightKeyword(text: String, keyword: String): String {
+    if (keyword.isEmpty()) return text
+    val builder = StringBuilder()
+    var index = 0
+    while (true) {
+        val found = text.indexOf(keyword, index, ignoreCase = true)
+        if (found < 0) {
+            builder.append(text.substring(index))
+            break
+        }
+        builder.append(text.substring(index, found))
+        builder.append("[yellow]")
+        builder.append(text.substring(found, found + keyword.length))
+        builder.append("[]")
+        index = found + keyword.length
+    }
+    return builder.toString()
+}
+
+private fun recentSearchResultText(hit: RecentSearchHit, keyword: String): String {
+    val record = hit.record
+    val online = record.onlinePlayer() != null
+    // 与 MenuV3 的 2 行按钮高度匹配（3 行会在固定按钮高度里被裁切）。
+    return "[white]${highlightKeyword(record.name, keyword)} [gray](${highlightKeyword(record.shortId, keyword)}) | " +
+            "${if (online) "[green]在线" else "[light_gray]离线"} | [gray]IP：${highlightKeyword(record.ip, keyword)}\n" +
+            "[gray]UUID：${highlightKeyword(record.uuid, keyword)} | 最后在线：${formatAgo(record.lastSeen)}"
+}
+
+private suspend fun showRecentSearchResultsMenu(
+    viewer: Player,
+    keyword: String,
+    hits: List<RecentSearchHit>,
+    elapsedMs: Long,
+    timedOut: Boolean,
+    returnPage: Int,
+) {
+    val limitTip = if (hits.size >= RECENT_SEARCH_RESULT_LIMIT) {
+        "\n[yellow]结果已达 [white]$RECENT_SEARCH_RESULT_LIMIT[yellow] 条上限，仅展示前 [white]$RECENT_SEARCH_RESULT_LIMIT[yellow] 条；可加长关键字缩小范围。"
+    } else ""
+    val timeoutTip = if (timedOut) {
+        "\n[yellow]已达到 [white]${RECENT_SEARCH_BUDGET_MILLIS / 1000}[yellow] 秒搜索预算，结果可能不完整。"
+    } else ""
+
+    lateinit var menu: MenuV3
+    menu = MenuV3(viewer) {
+        fillScreen = false
+        wrapInPane = false
+        rootWidth = 540f
+        title = "[cyan]最近玩家搜索"
+        msg = "[cyan]搜索：\"$keyword\"[cyan] — 命中 [white]${hits.size}[cyan] 条（已按 uid/uuid 去重），耗时 [white]${elapsedMs}[cyan]ms。" +
+                timeoutTip + limitTip
+        pane("recent-search-results", 360f) {
+            hits.forEach { hit ->
+                option(recentSearchResultText(hit, keyword)) {
+                    menu.close()
+                    showRecentPlayerPanel(viewer, hit.record)
+                }
+            }
+        }
+        option("[yellow]返回最近玩家列表") {
+            menu.close()
+            openRecentPlayersMenu(viewer, returnPage)
+        }
+    }
+    menu.send().awaitWithTimeout(300.seconds)
+}
+
+// ---- 最近玩家 IP 解析（2026-12）：供 /banipuid、/banip 做离线 IP 封禁 ----
+
+private fun looksLikeRecentSubjectUid(input: String): Boolean =
+    input.startsWith("account:", ignoreCase = true) || input.length >= 16
+
+private fun hasUsableRecentIp(ip: String): Boolean =
+    ip.isNotBlank() && !ip.equals("unknown", ignoreCase = true)
+
+private fun normalizeRecentIp(raw: String?): String =
+    raw?.let { RECENT_IPV4_REGEX.find(it)?.value ?: it.trim().substringBefore('%') }
+        ?.takeIf { it.isNotBlank() }
+        ?: "unknown"
+
+private fun RecentPlayerRecord.matchesOfflineKeyword(keyword: String, plainKeyword: String): Boolean =
+    uid.equals(keyword, ignoreCase = true) ||
+            uuid.equals(keyword, ignoreCase = true) ||
+            shortId.equals(keyword, ignoreCase = true) ||
+            name.equals(keyword, ignoreCase = true) ||
+            name.replace(" ", "").equals(plainKeyword, ignoreCase = true)
+
+private fun normalizeRecentPlayerUid(uid: String): String {
+    if (uid.isBlank() || uid.startsWith("account:")) return uid
+    val account = MdtStorage.getAccountForSubjectUid(uid) ?: return uid
+    return MdtStorage.accountSubjectUid(account.id)
+}
+
+private fun resolveRecentIpTargetFromAccount(keyword: String): OfflinePlayerIpTarget? {
+    if (!looksLikeRecentSubjectUid(keyword)) return null
+    val subjectUid = if (keyword.startsWith("account:", ignoreCase = true)) {
+        "account:" + keyword.substringAfter(':').trim()
+    } else keyword
+    if (subjectUid == "account:") return null
+    val account = MdtStorage.getAccountForSubjectUid(subjectUid)
+    val normalizedUid = account?.let { MdtStorage.accountSubjectUid(it.id) } ?: subjectUid
+    // 账号主体与游戏主体都查一次：账号主体行通常存在，查不到时退回输入主体。
+    val sameSubject = normalizedUid == subjectUid
+    val fallbackName = if (sameSubject) null else MdtStorage.getSubjectName(subjectUid)
+    val name = MdtStorage.getSubjectName(normalizedUid) ?: fallbackName
+    val fallbackIp = if (sameSubject) null else MdtStorage.getSubjectLastIp(subjectUid)
+    val ip = MdtStorage.getSubjectLastIp(normalizedUid) ?: fallbackIp
+    if (ip == null || !hasUsableRecentIp(ip)) return null
+    return OfflinePlayerIpTarget(
+        uid = normalizedUid,
+        uuid = if (subjectUid.startsWith("account:")) "" else subjectUid,
+        name = name.orEmpty(),
+        ip = ip,
+        lastSeen = 0L,
+        source = "account",
+    )
+}
+
+/**
+ * 按 3位ID/UUID/账号UID（account:<id>）/玩家名 解析玩家最近一次 IP。
+ * 只读最近玩家缓存（最多 1000 条）+ 必要时单次账号表查询，不做全库扫描，找不到返回 null。
+ */
+suspend fun resolveOfflinePlayerIpTarget(input: String): OfflinePlayerIpTarget? {
+    val keyword = input.trim()
+    if (keyword.isEmpty()) return null
+    val plainKeyword = keyword.replace(" ", "")
+    val records = loadRecentPlayersCached()
+    val hit = records
+        .filter { hasUsableRecentIp(it.ip) && it.matchesOfflineKeyword(keyword, plainKeyword) }
+        .maxByOrNull { it.lastSeen }
+    if (hit == null && !looksLikeRecentSubjectUid(keyword)) return null
+    return withContext(Dispatchers.IO) {
+        if (hit != null) {
+            // uid 规范化：游客 UUID 若已绑定账号，尽量换成账号主体；查询失败时退回原 uid。
+            val normalizedUid = runCatching { normalizeRecentPlayerUid(hit.uid) }.getOrDefault(hit.uid)
+            OfflinePlayerIpTarget(
+                uid = normalizedUid,
+                uuid = hit.uuid,
+                name = hit.name,
+                ip = hit.ip,
+                lastSeen = hit.lastSeen,
+                source = "recent",
+            )
+        } else {
+            runCatching { resolveRecentIpTargetFromAccount(keyword) }.getOrNull()
+        }
+    }
+}
+
+/**
+ * 按 IP 解析最近使用它的玩家（在线玩家优先，其次最近玩家记录）。找不到返回 null。
+ * 仅供 /banip 做目标等级边界检查与封禁记录元数据。
+ */
+suspend fun resolvePlayerTargetByIp(ip: String): OfflinePlayerIpTarget? {
+    val targetIp = normalizeRecentIp(ip)
+    if (targetIp == "unknown") return null
+    val online = Groups.player.firstOrNull { player ->
+        with(securityGuard) { playerIpForAdmin(player) } == targetIp
+    }
+    if (online != null) {
+        val data = PlayerData[online]
+        return OfflinePlayerIpTarget(
+            uid = data.id,
+            uuid = data.uuid,
+            name = online.plainName().ifBlank { online.name },
+            ip = targetIp,
+            lastSeen = System.currentTimeMillis(),
+            source = "online",
+        )
+    }
+    val records = loadRecentPlayersCached()
+    val hit = records
+        .filter { hasUsableRecentIp(it.ip) && normalizeRecentIp(it.ip) == targetIp }
+        .maxByOrNull { it.lastSeen }
+        ?: return null
+    val normalizedUid = withContext(Dispatchers.IO) {
+        runCatching { normalizeRecentPlayerUid(hit.uid) }.getOrDefault(hit.uid)
+    }
+    return OfflinePlayerIpTarget(
+        uid = normalizedUid,
+        uuid = hit.uuid,
+        name = hit.name,
+        ip = targetIp,
+        lastSeen = hit.lastSeen,
+        source = "recent",
+    )
 }
 
 listen<EventType.PlayerLeave> {
@@ -1010,6 +1371,7 @@ onDisable {
     tapStates.clear()
     profileCache.clear()
     lastInfoOpenAt.clear()
+    recentSearchRunning.clear()
     synchronized(recentPlayersLock) {
         recentSaveJob?.cancel()
         recentSaveJob = null
@@ -1050,7 +1412,7 @@ onEnable {
                 recentPlayersCache = (current + loaded)
                     .distinctBy { it.uid.ifBlank { it.uuid } }
                     .sortedByDescending { it.lastSeen }
-                    .take(80)
+                    .take(RECENT_PLAYERS_LIMIT)
                     .toMutableList()
             }
         }
@@ -1098,7 +1460,7 @@ command("playerinfo", "打开玩家信息/交互面板") {
     }
 }
 
-command("recentplayers", "管理指令：最近游玩玩家面板") {
+command("recentplayers", "管理指令：最近游玩玩家面板（最多1000条，支持搜索）") {
     aliases = listOf("recent", "最近玩家", "最近游玩")
     attr(ClientOnly)
     requirePermission("wayzer.admin.recentPlayers")
