@@ -69,6 +69,7 @@ import wayzer.lib.MdtStorage
 import wayzer.lib.PlayerData
 import java.lang.reflect.Modifier
 import java.time.LocalDate
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.roundToInt
 import kotlin.random.Random
 
@@ -126,7 +127,78 @@ private val SKILL_TAB_LEVEL3 = 2
 private val SKILL_TAB_SHOP = 3
 private val SKILL_TAB_PROTOCOL = 4
 private val SKILL_TAB_ADMIN = 5
-private val SKILL_CENTER_PAGE_SIZE = 5
+private val SKILL_CENTER_PAGE_SIZE = 4
+
+// 技能中心 UI 比例偏好（不改 .kt，复用 MdtStorage.getSetting/setSetting 异步落盘）
+private val SKILL_SCALE_MIN_PCT = 55
+private val SKILL_SCALE_MAX_PCT = 130
+private val SKILL_SCALE_STEP_PCT = 5
+private val SKILL_SCALE_DEFAULT_PCT = 100
+private val SKILL_SCALE_CACHE_TTL_MILLIS = 10 * 60_000L
+private val SKILL_SCALE_FLUSH_INTERVAL_MILLIS = 15_000L
+private val SKILL_SCALE_KEY_PREFIX = "skill.uiScale."
+
+private val skillScaleCache = ConcurrentHashMap<String, Int>()
+private val skillScaleTouchedAt = ConcurrentHashMap<String, Long>()
+private val skillScaleDirty = ConcurrentHashMap<String, Int>()
+
+@Volatile
+private var skillScaleLoopEnabled = false
+
+private fun skillScaleUid(player: Player): String = PlayerData[player].id
+
+private suspend fun skillScalePct(player: Player): Int {
+    val uid = skillScaleUid(player)
+    val now = System.currentTimeMillis()
+    skillScaleTouchedAt[uid] = now
+    skillScaleCache[uid]?.let { return it }
+    val loaded = runCatching {
+        withContext(Dispatchers.IO) { MdtStorage.getSetting(SKILL_SCALE_KEY_PREFIX + uid) }
+    }.getOrNull()?.trim()?.toIntOrNull()
+        ?.coerceIn(SKILL_SCALE_MIN_PCT, SKILL_SCALE_MAX_PCT)
+        ?: SKILL_SCALE_DEFAULT_PCT
+    skillScaleCache[uid] = loaded
+    return loaded
+}
+
+private suspend fun skillUiScale(player: Player): Float =
+    MenuV3.defaultScale(player) * (skillScalePct(player) / 100f)
+
+private suspend fun changeSkillScale(player: Player, deltaPct: Int): Int {
+    val uid = skillScaleUid(player)
+    val next = (skillScalePct(player) + deltaPct).coerceIn(SKILL_SCALE_MIN_PCT, SKILL_SCALE_MAX_PCT)
+    skillScaleCache[uid] = next
+    skillScaleTouchedAt[uid] = System.currentTimeMillis()
+    skillScaleDirty[uid] = next
+    return next
+}
+
+private fun setSkillScalePct(player: Player, pct: Int): Int {
+    val uid = skillScaleUid(player)
+    val clamped = pct.coerceIn(SKILL_SCALE_MIN_PCT, SKILL_SCALE_MAX_PCT)
+    skillScaleCache[uid] = clamped
+    skillScaleTouchedAt[uid] = System.currentTimeMillis()
+    skillScaleDirty[uid] = clamped
+    return clamped
+}
+
+private fun resetSkillScale(player: Player) {
+    setSkillScalePct(player, SKILL_SCALE_DEFAULT_PCT)
+}
+
+private fun flushSkillScale() {
+    skillScaleDirty.entries.toList().forEach { (uid, pct) ->
+        val value = if (pct == SKILL_SCALE_DEFAULT_PCT) null else pct.toString()
+        runCatching { MdtStorage.setSetting(SKILL_SCALE_KEY_PREFIX + uid, value) }
+            .onSuccess { skillScaleDirty.remove(uid, pct) }
+            .onFailure { logger.warning("[Skills] UI缩放偏好落库失败($uid): ${it.message}") }
+    }
+    val deadline = System.currentTimeMillis() - SKILL_SCALE_CACHE_TTL_MILLIS
+    skillScaleCache.keys.filter { (skillScaleTouchedAt[it] ?: 0L) < deadline }.forEach {
+        skillScaleCache.remove(it)
+        skillScaleTouchedAt.remove(it)
+    }
+}
 
 fun skillMenuNameColor(category: SkillMenuCategory): String = when (category) {
     SkillMenuCategory.Common -> "[cyan]"
@@ -161,7 +233,7 @@ private fun compactSkillRule(rule: String): String = rule
     .replace("，", " ")
     .trim()
 
-private fun formatSkillCenterV3Option(entry: SkillMenuEntry): String {
+private fun formatSkillCenterV3Option(entry: SkillMenuEntry, singleLine: Boolean = false): String {
     val cleanDesc = if (entry.category == SkillMenuCategory.Admin) {
         entry.description.removePrefix("管理员技能：").trim()
     } else entry.description
@@ -171,6 +243,16 @@ private fun formatSkillCenterV3Option(entry: SkillMenuEntry): String {
     val titlePart = when {
         entry.code.startsWith("proto_") -> entry.displayName
         else -> "${skillMenuNameColor(entry.category)}${entry.displayName}[]"
+    }
+    if (singleLine) {
+        val shortEffect = if (effect.length > 10) effect.take(10) + "…" else effect
+        val compact = compactSkillRule(rule)
+        val shortRule = if (compact.length > 14) compact.take(14) + "…" else compact
+        return buildString {
+            append(titlePart)
+            if (shortEffect.isNotBlank()) append(" [lightgray]$shortEffect")
+            if (shortRule.isNotBlank()) append(" [gold]($shortRule)")
+        }
     }
     return buildString {
         append(titlePart)
@@ -197,8 +279,17 @@ private fun skillCenterRestrictionHint(): String {
     return if (flags.isEmpty()) "[green]正常开放[]" else flags.joinToString("[gray] / ")
 }
 
-private fun skillExtraEntryLabel(entry: SkillMainMenuEntry): String =
-    entry.optionText.lineSequence().firstOrNull()?.trim().orEmpty().ifBlank { entry.code }
+private fun skillExtraEntryLabel(entry: SkillMainMenuEntry, compact: Boolean = false): String {
+    if (compact) {
+        return when (entry.code.lowercase()) {
+            "lottery_hall" -> "[gold]抽奖[]"
+            "hybrid" -> "[pink]杂交[]"
+            "godmenu" -> "[gold]神权[]"
+            else -> entry.optionText.lineSequence().firstOrNull()?.trim().orEmpty().take(4).ifBlank { entry.code }
+        }
+    }
+    return entry.optionText.lineSequence().firstOrNull()?.trim().orEmpty().ifBlank { entry.code }
+}
 
 private fun skillExtraEntryIcon(code: String): String = when (code.lowercase()) {
     "lottery_hall" -> "effect"
@@ -247,6 +338,10 @@ suspend fun openSkillCenterMenuV3(
         rootWidth = 620f
         optionHeight = 46f
         cellPad = 3f
+        val scalePct = skillScalePct(player)
+        val effScale = skillUiScale(player)
+        uiScale = effScale
+        val compactMode = effScale < 0.88f || player.con.mobile
 
         var tab by stateKey(normalizedInitialTab, keyPrefix = "skillCenterTab")
         var page by stateKey(selectedPage.coerceAtLeast(1), keyPrefix = "skillCenterPage")
@@ -259,7 +354,7 @@ suspend fun openSkillCenterMenuV3(
             SKILL_TAB_ADMIN -> adminEntries
             else -> commonEntries
         }
-        val perPage = SKILL_CENTER_PAGE_SIZE
+        val perPage = if (player.con.mobile) 3 else SKILL_CENTER_PAGE_SIZE
         val totalPages = ((activeList.size + perPage - 1) / perPage).coerceAtLeast(1)
         val curPage = page.coerceIn(1, totalPages)
         page = curPage
@@ -364,6 +459,14 @@ suspend fun openSkillCenterMenuV3(
             )
         }
 
+        // UI 比例调节条（放中上部便于手机横屏直接点到，样式与帖子系统保持一致）
+        column(4) {
+            option("缩小 −") { changeSkillScale(player, -SKILL_SCALE_STEP_PCT); refresh() }
+            option("[lightgray]缩放 ${scalePct}%") { refresh() }
+            option("放大 ＋") { changeSkillScale(player, SKILL_SCALE_STEP_PCT); refresh() }
+            option("重置") { resetSkillScale(player); refresh() }
+        }
+
         if (activeList.isEmpty()) {
             panel("skillCenterEmpty", background = "pane-solid", margin = 10f) {
                 val emptyMsg = when (tab) {
@@ -393,7 +496,7 @@ suspend fun openSkillCenterMenuV3(
             }
         } else {
             pageItems.forEach { entry ->
-                option(formatSkillCenterV3Option(entry)) {
+                option(formatSkillCenterV3Option(entry, singleLine = compactMode)) {
                     close()
                     launch(Dispatchers.game) { RootCommands.handleInput(entry.command, player, "/") }
                 }
@@ -422,8 +525,8 @@ suspend fun openSkillCenterMenuV3(
         }
 
         // 底部快捷扩展入口（技能商店 + 抽奖/杂交/神权等注册入口）
-        val quickButtons = buildList<Triple<String, String, suspend () -> Unit>> {
-            add(Triple("[cyan]技能商店", "box") {
+        val quickButtons = buildList<Triple<String, String?, suspend () -> Unit>> {
+            add(Triple(if (compactMode) "[cyan]商店" else "[cyan]技能商店", if (compactMode) null else "box") {
                 MenuNav.push(player, "返回技能中心") {
                     launch(Dispatchers.game) { openSkillCenterMenuV3(player, tab, curPage) }
                 }
@@ -431,7 +534,7 @@ suspend fun openSkillCenterMenuV3(
                 launch(Dispatchers.game) { RootCommands.handleInput("/skillshop", player, "/") }
             })
             extraEntries.forEach { entry ->
-                add(Triple(skillExtraEntryLabel(entry), skillExtraEntryIcon(entry.code)) {
+                add(Triple(skillExtraEntryLabel(entry, compact = compactMode), if (compactMode) null else skillExtraEntryIcon(entry.code)) {
                     MenuNav.push(player, "返回技能中心") {
                         launch(Dispatchers.game) { openSkillCenterMenuV3(player, tab, curPage) }
                     }
@@ -922,9 +1025,21 @@ onEnable {
         SkillMenuEntry("puremodeon", "开启本局纯净模式", SkillMenuCategory.Admin, "管理员技能：立即禁用当前局普通技能与3级技能", "/skill puremodeon"),
         SkillMenuEntry("puremodeoff", "关闭本局纯净模式", SkillMenuCategory.Admin, "管理员技能：关闭当前局纯净模式并保留地图原有技能限制", "/skill puremodeoff"),
     ).forEach { SkillMenuRegistry.register(it) }
+    skillScaleLoopEnabled = true
+    launch(Dispatchers.IO) {
+        delay(5_000)
+        while (skillScaleLoopEnabled) {
+            delay(SKILL_SCALE_FLUSH_INTERVAL_MILLIS)
+            runCatching { flushSkillScale() }.onFailure {
+                logger.warning("[Skills] UI缩放偏好定时落库异常: ${it.message}")
+            }
+        }
+    }
 }
 
 onDisable {
+    skillScaleLoopEnabled = false
+    runCatching { flushSkillScale() }
     listOf(
         "clearself", "kill", "cola", "heal", "copper", "shield", "health", "fullheal", "monomother", "lowwallkiller",
         "summonpoly", "summonunloader", "illuminator", "basicdefense", "extinguish", "disarm", "fortune", "sourcelottery", "coreshard", "corezone", "flying", "landing", "runfaster", "boundmega", "laststand", "rocket",
@@ -979,5 +1094,30 @@ command("admin", "打开管理员技能分类".with(), commands = SkillCommands)
     body {
         if (!categoryVisible(player!!, SkillMenuCategory.Admin)) returnReply("[red]需要资历 4 级/信任4级/已登录admin 才能查看该分类".with())
         openSkillCategoryMenu(player!!, SkillMenuCategory.Admin)
+    }
+}
+
+command("scale", "调整技能页面UI缩放比例（55-130 或 reset）".with(), commands = SkillCommands) {
+    usage = "[55-130|reset]"
+    aliases = listOf("缩放", "比例", "uiscale")
+    attr(ClientOnly)
+    body {
+        val p = player!!
+        val raw = arg.firstOrNull()?.trim()?.lowercase()
+        if (raw.isNullOrBlank()) {
+            val cur = skillScalePct(p)
+            returnReply("[cyan]当前技能页面缩放：[white]${cur}%[gray]（可用 /skill scale 55~130 或 /skill scale reset 调整）".with())
+        }
+        if (raw == "reset" || raw == "重置" || raw == "default") {
+            resetSkillScale(p)
+            p.sendMessage("[green]已重置技能页面缩放为 [white]${SKILL_SCALE_DEFAULT_PCT}%[green]。")
+            openSkillMainMenu(p)
+            return@body
+        }
+        val pct = raw.removeSuffix("%").toIntOrNull()
+            ?: returnReply("[red]请输入 $SKILL_SCALE_MIN_PCT~$SKILL_SCALE_MAX_PCT 之间的整数，或 reset。".with())
+        val clamped = setSkillScalePct(p, pct)
+        p.sendMessage("[green]已将技能页面缩放调整为 [white]${clamped}%[green]。")
+        openSkillMainMenu(p)
     }
 }

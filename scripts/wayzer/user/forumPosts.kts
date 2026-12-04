@@ -84,10 +84,10 @@ private val FORUM_SCALE_STEP_PCT = 5
 private val FORUM_SCALE_DEFAULT_PCT = 100
 private val FORUM_SCALE_CACHE_TTL_MILLIS = 10 * 60_000L
 private val FORUM_SCALE_FLUSH_INTERVAL_MILLIS = 15_000L
-// 菜单版式（2026-09-13 MenuV3 接入）：内容限宽、正文/评论阅读区高度
-private val FORUM_MENU_WIDTH = 860f
-private val FORUM_READ_PANE_HEIGHT = 340f
-private val FORUM_COMMENT_PANE_HEIGHT = 380f
+// 菜单版式（统一 V3 阅读档）：与 Wiki 一致限宽 720f，正文/评论滚动区独立限高
+private val FORUM_MENU_WIDTH = 680f
+private val FORUM_READ_PANE_HEIGHT = 290f
+private val FORUM_COMMENT_PANE_HEIGHT = 300f
 private val FORUM_INPUT_TIMEOUT_MILLIS = 30 * 60_000
 private val FORUM_CLEANUP_DATE_KEY = "forum.cleanup.lastDate"
 private val FORUM_POST_HISTORY_KEY = "forum.postChangeHistory"
@@ -139,9 +139,8 @@ private suspend fun forumScalePct(player: Player): Int {
 private suspend fun forumUiScale(player: Player): Float =
     MenuV3.defaultScale(player) * (forumScalePct(player) / 100f)
 
-/** 仅 1 级及以上（且帖子系统开启时）可调。 */
-private fun canAdjustForumScale(player: Player): Boolean =
-    forumEnabled() && with(trustLevel) { hasTrustLevel(player, "1") }
+/** 帖子系统开启时全员可调阅读缩放，偏好与 Wiki 共享。 */
+private fun canAdjustForumScale(player: Player): Boolean = forumEnabled()
 
 private suspend fun changeForumScale(player: Player, deltaPct: Int) {
     val uid = forumScaleUid(player)
@@ -577,11 +576,12 @@ private suspend fun openForumIndex(player: Player, initialPage: Int = 1) {
     var selectedPage = initialPage
 
     MenuV3(player) {
-        // 帖子/阅读类页面：内容按 rootWidth 限宽居中，对话框按内容 pack（不铺满窗口）
+        // 统一 V3 阅读档：限宽 720f 居中，支持玩家个性化缩放（与 Wiki 共享）
         fillScreen = false
         wrapInPane = false
         rootWidth = FORUM_MENU_WIDTH
-        // 玩家个性化缩放（移动端默认 0.85 会再乘一次，见 forumUiScale）
+        optionHeight = 46f
+        cellPad = 3f
         uiScale = forumUiScale(player)
 
         val (sections, stats) = db { forumSectionsCached() to forumStatsCached() }
@@ -589,11 +589,18 @@ private suspend fun openForumIndex(player: Player, initialPage: Int = 1) {
         selectedPage = selectedPage.coerceIn(1, totalPage)
         val pageItems = sections.drop((selectedPage - 1) * FORUM_SECTION_LIST_PAGE_SIZE).take(FORUM_SECTION_LIST_PAGE_SIZE)
 
-        title = "帖子分区"
-        msg = "[cyan]当前帖子总数：[white]${stats.currentPosts}[]，[cyan]总发帖数：[white]${stats.totalPosts}"
+        title = "帖子社区 · 分区"
+        panel("forumIndexHeader", background = "pane-solid", margin = 8f) {
+            label(
+                "[pink]玩家交流社区  [gray]|  [cyan]当前帖子：[white]${stats.currentPosts}  [gray]|  [cyan]历史总发帖：[white]${stats.totalPosts}",
+                align = "center",
+                wrap = true,
+            )
+        }
+        accentBar("#ff9ff3", 3f)
 
         pageItems.forEach { section ->
-            option(sectionOptionText(section)) {
+            option(sectionOptionText(section), icon = "chat") {
                 if (canViewForumSection(player, section.code)) {
                     openForumPostList(player, section.code)
                 } else {
@@ -605,37 +612,47 @@ private suspend fun openForumIndex(player: Player, initialPage: Int = 1) {
         repeat(FORUM_SECTION_LIST_PAGE_SIZE - pageItems.size) { space() }
 
         column(3) {
-            option("<-") { selectedPage = (selectedPage - 1).coerceAtLeast(1); refresh() }
-            option("$selectedPage/$totalPage") { refresh() }
-            option("->") { selectedPage = (selectedPage + 1).coerceAtMost(totalPage); refresh() }
+            option(if (selectedPage > 1) "[cyan]◀ 上一页" else "[gray]上一页") {
+                if (selectedPage > 1) {
+                    selectedPage -= 1
+                    refresh()
+                }
+            }
+            option("[white]第 $selectedPage / $totalPage 页") { refresh() }
+            option(if (selectedPage < totalPage) "[cyan]下一页 ▶" else "[gray]下一页") {
+                if (selectedPage < totalPage) {
+                    selectedPage += 1
+                    refresh()
+                }
+            }
         }
 
-        column(2) {
-            if (manager) option("管理分区") { close(); openForumSectionManageMenu(player) }
-            if (canTrash) option("回收站") { close(); openForumTrashMenu(player) }
-            option("最近变更") { close(); openForumPostHistoryMenu(player) }
-            option("格式帮助") { close(); openForumFormatHelp(player) }
+        val toolButtons = buildList<Triple<String, String, suspend () -> Unit>> {
+            if (manager) add(Triple("[gold]管理分区", "edit") { close(); openForumSectionManageMenu(player) })
+            if (canTrash) add(Triple("[orange]回收站", "trash") { close(); openForumTrashMenu(player) })
+            add(Triple("[lightgray]最近变更", "list") { close(); openForumPostHistoryMenu(player) })
+            add(Triple("[cyan]格式帮助", "info") { close(); openForumFormatHelp(player) })
         }
-        // 界面缩放（2026-09-13）：1级及以上可调，个性化配置落库，改动立即重绘本页
+        column(toolButtons.size.coerceIn(2, 4)) {
+            toolButtons.forEach { (btnLabel, icon, act) ->
+                option(btnLabel, icon = icon) { act() }
+            }
+        }
+
         if (canAdjustForumScale(player)) {
             val scalePct = forumScalePct(player)
             column(4) {
                 option("缩小 −") { changeForumScale(player, -FORUM_SCALE_STEP_PCT); refresh() }
-                option("缩放 $scalePct%") { refresh() }
+                option("[lightgray]阅读缩放 $scalePct%") { refresh() }
                 option("放大 ＋") { changeForumScale(player, FORUM_SCALE_STEP_PCT); refresh() }
                 option("重置") { resetForumScale(player); refresh() }
             }
         }
-        // 返回上一页（从 MDT帮助 等入口进入时才有）。
-        // 注意：v160 的 `Menus.menuBuilder` 会**无条件**给对话框加一个原版"返回"大按钮
-        // （`Menus.java:58` → `BaseDialog.addCloseButton()` = `@back` + Icon.left + 210x64），服务端无法移除，
-        // 因此这里**不再重复放"关闭"**，退出统一用原版那个；按钮也改名"返回上一页"以免两个"返回"混淆。
+
         val navBack = MenuNav.peek(player)
         if (navBack != null) {
-            option("返回上一菜单") {
+            option("返回上一页", icon = "left") {
                 val navTarget = MenuNav.take(player)
-                // 必须先关掉当前菜单：打开旧式聊天菜单不会自动收掉 v160 的服务端对话框，
-                // 否则旧菜单（已失效）会留在屏幕上与新菜单叠加（2026-09-19 用户实测反馈）
                 close()
                 navTarget?.let { target ->
                     runCatching { target.action() }.onFailure {
@@ -796,6 +813,8 @@ private suspend fun openForumPostList(player: Player, sectionCode: String = "all
         fillScreen = false
         wrapInPane = false
         rootWidth = FORUM_MENU_WIDTH
+        optionHeight = 46f
+        cellPad = 3f
         uiScale = forumUiScale(player)
 
         val offset = (selectedPage - 1).coerceAtLeast(0) * FORUM_LIST_PAGE_SIZE
@@ -807,11 +826,15 @@ private suspend fun openForumPostList(player: Player, sectionCode: String = "all
         selectedPage = selectedPage.coerceIn(1, totalPage)
 
         title = "帖子：${section.name}"
-        msg = if (totalPosts == 0) {
-            "[yellow]当前分区暂无帖子。\n[gray]${section.description}"
-        } else {
-            "[cyan]${section.description}\n[gray]仅加载当前页 ${pageItems.size} 条 / 共 $totalPosts 条"
+        panel("forumListHeader", background = "pane-solid", margin = 8f) {
+            val tip = if (totalPosts == 0) {
+                "[yellow]当前分区暂无帖子。\n[lightgray]${section.description}"
+            } else {
+                "[pink]${section.description}  [gray]|  [lightgray]第 $selectedPage/$totalPage 页（共 $totalPosts 帖）"
+            }
+            label(tip, align = "center", wrap = true)
         }
+        accentBar("#ff9ff3", 3f)
 
         pageItems.forEach { item ->
             option(item.text) { openForumPost(player, item.post.id, section.code, listPage = selectedPage) }
@@ -819,15 +842,25 @@ private suspend fun openForumPostList(player: Player, sectionCode: String = "all
         repeat(FORUM_LIST_PAGE_SIZE - pageItems.size) { space() }
 
         column(3) {
-            option("<-") { selectedPage = (selectedPage - 1).coerceAtLeast(1); refresh() }
-            option("$selectedPage/$totalPage") { refresh() }
-            option("->") { selectedPage = (selectedPage + 1).coerceAtMost(totalPage); refresh() }
+            option(if (selectedPage > 1) "[cyan]◀ 上一页" else "[gray]上一页") {
+                if (selectedPage > 1) {
+                    selectedPage -= 1
+                    refresh()
+                }
+            }
+            option("[white]第 $selectedPage / $totalPage 页") { refresh() }
+            option(if (selectedPage < totalPage) "[cyan]下一页 ▶" else "[gray]下一页") {
+                if (selectedPage < totalPage) {
+                    selectedPage += 1
+                    refresh()
+                }
+            }
         }
 
-        column(3) {
-            if (canPost) option("发布帖子") { close(); createForumPostFlow(player, section.code) }
-            option("格式帮助") { close(); openForumFormatHelp(player) }
-            option("返回分区") { openForumIndex(player) }
+        column(if (canPost) 3 else 2) {
+            if (canPost) option("[green]发布帖子", icon = "add") { close(); createForumPostFlow(player, section.code) }
+            option("[cyan]格式帮助", icon = "info") { close(); openForumFormatHelp(player) }
+            option("返回分区", icon = "left") { openForumIndex(player) }
         }
     }.send().awaitWithTimeout(FORUM_MENU_TIMEOUT_MILLIS.milliseconds)
 }
@@ -863,36 +896,57 @@ private suspend fun openForumPost(
         fillScreen = false
         wrapInPane = false
         rootWidth = FORUM_MENU_WIDTH
+        optionHeight = 44f
+        cellPad = 3f
         uiScale = forumUiScale(player)
 
         selectedPage = selectedPage.coerceIn(1, pages.size)
         val time = FORUM_TIME_FORMATTER.format(post.createdAt)
         title = post.title
-        msg = """
-            |[gray]帖子 #[white]${post.id}[]  [gray]作者：[white]${post.authorName}[]  [gray]$time
-            |[gray]分区：[white]${postSection.name}
-            |${if (protected) "[red]保护锁：[white]已开启，仅4级/admin可编辑或删除" else "[gray]保护锁：未开启"}
-            |[gray]页数：[white]$selectedPage/${pages.size}[]${if (social) "  [gray]通过此页可直接为作者点赞/点踩。" else ""}
-        """.trimMargin()
 
-        // 阅读区：**只有正文**在滚动区域内（滚动条不影响下面按钮的宽度），左对齐 + 自动换行
+        panel("forumPostMetaCard", background = "pane-solid", margin = 8f) {
+            val lockText = if (protected) "[red]已保护（仅4级可改）[]" else "[green]正常[]"
+            label(
+                """
+                    |[cyan]#${post.id}  [gray]|  [cyan]作者：[white]${post.authorName}[]  [gray]|  [lightgray]$time
+                    |[pink]分区：[white]${postSection.name}  [gray]|  [cyan]第 [white]$selectedPage/${pages.size}[cyan] 页  [gray]|  [cyan]状态：$lockText
+                """.trimMargin(),
+                align = "center",
+                wrap = true,
+            )
+        }
+        accentBar("#ff9ff3", 3f)
+
+        // 阅读正文区：独立滚动容器 + 底板卡片 + 左对齐自动换行
         pane("forumBody", FORUM_READ_PANE_HEIGHT) {
-            label(pages[selectedPage - 1], align = "left", wrap = true)
+            panel("forumBodyPaper", background = "pane-solid", margin = 10f) {
+                label(pages[selectedPage - 1], align = "left", wrap = true)
+            }
         }
 
         column(3) {
-            option("<-") { selectedPage = (selectedPage - 1).coerceAtLeast(1); refresh() }
-            option("$selectedPage/${pages.size}") { refresh() }
-            option("->") { selectedPage = (selectedPage + 1).coerceAtMost(pages.size); refresh() }
+            option(if (selectedPage > 1) "[cyan]◀ 上一页" else "[gray]上一页") {
+                if (selectedPage > 1) {
+                    selectedPage -= 1
+                    refresh()
+                }
+            }
+            option("[white]第 $selectedPage / ${pages.size} 页") { refresh() }
+            option(if (selectedPage < pages.size) "[cyan]下一页 ▶" else "[gray]下一页") {
+                if (selectedPage < pages.size) {
+                    selectedPage += 1
+                    refresh()
+                }
+            }
         }
         if (social) {
             column(2) {
-                option("为作者点赞") {
+                option("[green]为作者点赞", icon = "up") {
                     val ok = with(reputation) { likePlayer(player, post.authorUid, post.authorName) }
                     if (ok && db { MdtStorage.incrementForumPostAuthorReaction(post.id, "like") }) clearForumCache()
                     openForumPost(player, post.id, sectionCode, selectedPage)
                 }
-                option("为作者点踩") {
+                option("[red]为作者点踩", icon = "down") {
                     val ok = with(reputation) { dislikePlayer(player, post.authorUid, post.authorName) }
                     if (ok && db { MdtStorage.incrementForumPostAuthorReaction(post.id, "dislike") }) clearForumCache()
                     openForumPost(player, post.id, sectionCode, selectedPage)
@@ -900,16 +954,16 @@ private suspend fun openForumPost(
             }
         }
         column(3) {
-            option("发布评论") { close(); createForumCommentFlow(player, post.id, sectionCode) }
-            option("查看评论（${post.commentCount}条）") {
+            option("[green]发布评论", icon = "add") { close(); createForumCommentFlow(player, post.id, sectionCode) }
+            option("[cyan]评论 (${post.commentCount})", icon = "chat") {
                 openForumComments(player, post.id, sectionCode, postPage = selectedPage, listPage = listPage)
             }
-            option("分享到聊天") { shareForumPostToChat(player, post.id, sectionCode) }
+            option("[lightgray]分享到聊天", icon = "chat") { shareForumPostToChat(player, post.id, sectionCode) }
         }
         if (canEdit || canAdmin) {
-            column(2) {
-                if (canEdit) option("修改帖子") { close(); editForumPostFlow(player, post.id, sectionCode) }
-                if (canAdmin) option(if (protected) "解除保护锁（4）" else "设置保护锁（4）") {
+            column(if (canEdit && canAdmin) 2 else 1) {
+                if (canEdit) option("[gold]修改帖子", icon = "edit") { close(); editForumPostFlow(player, post.id, sectionCode) }
+                if (canAdmin) option(if (protected) "[green]解除保护锁" else "[orange]设置保护锁", icon = if (protected) "lockOpen" else "lock") {
                     if (db { MdtStorage.setForumPostProtected(post.id, !protected) }) clearForumCache()
                     player.sendMessage(if (protected) "[green]已解除帖子保护锁" else "[green]已设置保护锁，4级以下不可编辑/删除")
                     openForumPost(player, post.id, sectionCode, selectedPage)
@@ -918,23 +972,30 @@ private suspend fun openForumPost(
         }
         if (canManage) {
             val locked = db { post.id in lockedForumPostIdsCached() }
-            column(3) {
-                option(if (post.pinned) "取消置顶" else "置顶此帖") {
+            val manageBtns = buildList<Triple<String, String, suspend () -> Unit>> {
+                add(Triple(if (post.pinned) "[yellow]取消置顶" else "[gold]置顶此帖", "star") {
                     if (db { MdtStorage.setForumPostPinned(post.id, !post.pinned) }) clearForumCache()
                     player.sendMessage(if (post.pinned) "[green]已取消置顶" else "[green]已置顶此帖")
                     openForumPost(player, post.id, sectionCode, selectedPage)
-                }
-                option(if (locked) "解除清理锁定" else "锁定防清理") {
+                })
+                add(Triple(if (locked) "[green]解除防清理" else "[orange]锁定防清理", if (locked) "lockOpen" else "lock") {
                     if (db { MdtStorage.setForumPostLocked(post.id, !locked) }) clearForumCache()
                     player.sendMessage(if (locked) "[green]已解除帖子自动清理锁定" else "[green]已锁定此帖，自动清理不会删除它")
                     openForumPost(player, post.id, sectionCode, selectedPage)
+                })
+                if (!protected || canAdmin) {
+                    add(Triple("[scarlet]删除此帖", "trash") { close(); confirmDeleteForumPost(player, post.id, sectionCode) })
                 }
-                if (!protected || canAdmin) option("删除此帖") { close(); confirmDeleteForumPost(player, post.id, sectionCode) }
+            }
+            column(manageBtns.size.coerceIn(1, 3)) {
+                manageBtns.forEach { (btnLabel, icon, act) ->
+                    option(btnLabel, icon = icon) { act() }
+                }
             }
         }
-        column(3) {
-            option("格式帮助") { close(); openForumFormatHelp(player, post.id, sectionCode) }
-            option("返回列表") { openForumPostList(player, sectionCode, listPage) }
+        column(2) {
+            option("[cyan]格式帮助", icon = "info") { close(); openForumFormatHelp(player, post.id, sectionCode) }
+            option("返回列表", icon = "left") { openForumPostList(player, sectionCode, listPage) }
         }
     }.send().awaitWithTimeout(FORUM_MENU_TIMEOUT_MILLIS.milliseconds)
 }
@@ -989,6 +1050,8 @@ private suspend fun openForumComments(
         fillScreen = false
         wrapInPane = false
         rootWidth = FORUM_MENU_WIDTH
+        optionHeight = 46f
+        cellPad = 3f
         uiScale = forumUiScale(player)
 
         val offset = (selectedPage - 1).coerceAtLeast(0) * FORUM_COMMENT_PAGE_SIZE
@@ -998,36 +1061,53 @@ private suspend fun openForumComments(
         val totalPage = maxOf(1, (totalComments + FORUM_COMMENT_PAGE_SIZE - 1) / FORUM_COMMENT_PAGE_SIZE)
         selectedPage = selectedPage.coerceIn(1, totalPage)
         title = "评论：${post.title}"
-        msg = if (totalComments == 0) {
-            "[yellow]当前暂无评论。"
-        } else {
-            "[gray]帖子 #[white]${post.id}[] / 评论 $totalComments 条 / 当前页加载 ${comments.size} 条"
+
+        panel("forumCommentHeader", background = "pane-solid", margin = 8f) {
+            val tip = if (totalComments == 0) {
+                "[yellow]当前暂无评论，欢迎抢占沙发。"
+            } else {
+                "[cyan]帖子 #[white]${post.id}  [gray]|  [pink]共 $totalComments 条评论  [gray]|  [lightgray]第 $selectedPage/$totalPage 页"
+            }
+            label(tip, align = "center", wrap = true)
         }
+        accentBar("#ff9ff3", 3f)
+
         if (totalComments > 0) {
-            // 评论正文同样放进阅读区（滚动条只影响正文）
             pane("forumComments", FORUM_COMMENT_PANE_HEIGHT) {
-                label(
-                    buildString {
-                        comments.forEach { comment ->
-                            appendLine("[cyan]#${comment.id} [white]${comment.authorName}[] [gray]${FORUM_TIME_FORMATTER.format(comment.createdAt)}")
-                            appendLine(MdtTextFormat.render(comment.body))
-                            appendLine()
-                        }
-                    }.trimEnd(),
-                    align = "left",
-                    wrap = true,
-                )
+                panel("forumCommentsPaper", background = "pane-solid", margin = 10f) {
+                    label(
+                        buildString {
+                            comments.forEach { comment ->
+                                appendLine("[cyan]#${comment.id} [white]${comment.authorName}[] [gray]${FORUM_TIME_FORMATTER.format(comment.createdAt)}")
+                                appendLine(MdtTextFormat.render(comment.body))
+                                appendLine()
+                            }
+                        }.trimEnd(),
+                        align = "left",
+                        wrap = true,
+                    )
+                }
             }
         }
 
         column(3) {
-            option("<-") { selectedPage = (selectedPage - 1).coerceAtLeast(1); refresh() }
-            option("$selectedPage/$totalPage") { refresh() }
-            option("->") { selectedPage = (selectedPage + 1).coerceAtMost(totalPage); refresh() }
+            option(if (selectedPage > 1) "[cyan]◀ 上一页" else "[gray]上一页") {
+                if (selectedPage > 1) {
+                    selectedPage -= 1
+                    refresh()
+                }
+            }
+            option("[white]第 $selectedPage / $totalPage 页") { refresh() }
+            option(if (selectedPage < totalPage) "[cyan]下一页 ▶" else "[gray]下一页") {
+                if (selectedPage < totalPage) {
+                    selectedPage += 1
+                    refresh()
+                }
+            }
         }
-        column(3) {
-            option("发布评论") { close(); createForumCommentFlow(player, post.id, sectionCode) }
-            option("返回帖子") { openForumPost(player, post.id, sectionCode, postPage, listPage) }
+        column(2) {
+            option("[green]发布评论", icon = "add") { close(); createForumCommentFlow(player, post.id, sectionCode) }
+            option("返回帖子", icon = "left") { openForumPost(player, post.id, sectionCode, postPage, listPage) }
         }
     }.send().awaitWithTimeout(FORUM_MENU_TIMEOUT_MILLIS.milliseconds)
 }
