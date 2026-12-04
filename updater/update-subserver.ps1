@@ -97,7 +97,8 @@ param(
     [string]$SourceZip = '',
     [switch]$KeepTemp,
     [switch]$NoHotReload,
-    [string]$HotReload = ''
+    [string]$HotReload = '',
+    [switch]$NoAssets
 )
 
 $ErrorActionPreference = 'Stop'
@@ -111,9 +112,9 @@ $subBranch = $Branch
 if ([string]::IsNullOrWhiteSpace($subBranch)) { $subBranch = 'mdc-do' }
 
 Write-Host ('=' * 78) -ForegroundColor Cyan
-Write-Host 'MDT 分服（MDC DO）快速同步：只同步插件 scripts' -ForegroundColor Cyan
+Write-Host 'MDT 分服（MDC DO）快速同步：插件 scripts + 服务器资源 assets' -ForegroundColor Cyan
 Write-Host ('  分支：{0}（分服应使用不含账号系统的分支）{1}' -f $subBranch, $(if ($DryRun) { '    [DryRun 预览]' } else { '' }))
-Write-Host '  不部署 email-service / 账号系统；严格镜像，保护 data/external-cp/cache' -ForegroundColor DarkGray
+Write-Host '  不部署 email-service / 账号系统；scripts 严格镜像（保护 data/external-cp/cache），assets 只新增/更新' -ForegroundColor DarkGray
 Write-Host ('=' * 78) -ForegroundColor Cyan
 
 if ($subBranch -eq 'main' -or $subBranch -like 'release/*' -or $subBranch -like 'feat/account*') {
@@ -140,7 +141,32 @@ $cli = @{
     HotReload   = $HotReload
 }
 
-$exitCode = [int](Invoke-MdtUpdater -Kind 'plugins' -UpdaterDir $UpdaterDir -Cli $cli)
+$isRollback = ([bool]$Rollback -or -not [string]::IsNullOrWhiteSpace($RollbackTo))
+$runAssets = (-not [bool]$NoAssets -and -not $isRollback)
+$exitCodes = New-Object System.Collections.Generic.List[int]
+
+$scriptExit = [int](Invoke-MdtUpdater -Kind 'plugins' -UpdaterDir $UpdaterDir -Cli $cli)
+$exitCodes.Add($scriptExit)
+
+if ($runAssets) {
+    if ($scriptExit -ne 0 -and $scriptExit -ne 3) {
+        Write-Host ''
+        Write-Host ('插件阶段未成功（退出码 {0}），跳过服务器资源 assets 同步。' -f $scriptExit) -ForegroundColor Yellow
+    } else {
+        Write-Host ''
+        Write-Host '---------- 阶段 2/2：服务器资源 assets（只新增/更新，同步贴图/音效）----------' -ForegroundColor Cyan
+        $assetsExit = [int](Invoke-MdtUpdater -Kind 'assets' -UpdaterDir $UpdaterDir -Cli $cli)
+        $exitCodes.Add($assetsExit)
+        Write-Host ''
+        Write-Host ('阶段 2/2 结果：服务器资源 assets 退出码 {0}' -f $assetsExit) -ForegroundColor $(if ($assetsExit -eq 0) { 'Green' } else { 'Yellow' })
+    }
+}
+
+$exitCode = 0
+foreach ($code in $exitCodes) { if ($code -eq 1) { $exitCode = 1; break } }
+if ($exitCode -eq 0) { foreach ($code in $exitCodes) { if ($code -eq 2) { $exitCode = 2; break } } }
+if ($exitCode -eq 0) { foreach ($code in $exitCodes) { if ($code -eq 3) { $exitCode = 3; break } } }
+
 Write-Host ''
 Write-Host ('分服快速同步结束：退出码 {0}。' -f $exitCode) -ForegroundColor $(if ($exitCode -eq 0) { 'Green' } else { 'Yellow' })
 exit $exitCode

@@ -124,6 +124,7 @@ param(
     [string]$HotReload = '',
     [switch]$NoEmailService,
     [switch]$NoScripts,
+    [switch]$NoAssets,
     [switch]$NoRestartEmailService
 )
 
@@ -139,6 +140,7 @@ if ([string]::IsNullOrWhiteSpace($mainBranch)) { $mainBranch = 'main' }
 
 $isRollback = ([bool]$Rollback -or -not [string]::IsNullOrWhiteSpace($RollbackTo))
 $runScripts = -not [bool]$NoScripts
+$runAssets = (-not [bool]$NoAssets -and -not $isRollback)
 $runEmail = -not [bool]$NoEmailService
 
 if ($isRollback) {
@@ -152,20 +154,22 @@ if ($isRollback) {
         Write-Host '提示：本次是回滚模式：只回滚插件 scripts；email-service 不回滚（如需要请单独运行 update-email-service.bat -Rollback -RollbackTo <备份>）。' -ForegroundColor Yellow
     }
 }
-if (-not $runScripts -and -not $runEmail) {
-    Write-Host '错误：-NoScripts 与 -NoEmailService 同时指定，没有可执行的操作。' -ForegroundColor Red
+if (-not $runScripts -and -not $runAssets -and -not $runEmail) {
+    Write-Host '错误：-NoScripts、-NoAssets 与 -NoEmailService 同时指定，没有可执行的操作。' -ForegroundColor Red
     exit 2
 }
 
 Write-Host ('=' * 78) -ForegroundColor Cyan
 Write-Host 'MDT 主服（MDT DO）快速同步' -ForegroundColor Cyan
-Write-Host ('  分支：{0}    插件 scripts：{1}    email-service：{2}{3}' -f
+Write-Host ('  分支：{0}    插件 scripts：{1}    资源 assets：{2}    email-service：{3}{4}' -f
     $mainBranch,
     $(if ($runScripts) { '同步' } else { '跳过' }),
+    $(if ($runAssets) { '同步' } else { '跳过' }),
     $(if ($runEmail) { '同步' } else { '跳过' }),
     $(if ($DryRun) { '    [DryRun 预览]' } else { '' }))
 Write-Host '  阶段 1 = 插件 scripts（严格镜像，保护 data/external-cp/cache，可运行中热重载）' -ForegroundColor DarkGray
-Write-Host '  阶段 2 = email-service（只新增/更新，保护 config.json 与 logs/dist）' -ForegroundColor DarkGray
+Write-Host '  阶段 2 = 服务器资源 assets（只新增/更新，同步贴图/音效到 config\assets）' -ForegroundColor DarkGray
+Write-Host '  阶段 3 = email-service（只新增/更新，保护 config.json 与 logs/dist）' -ForegroundColor DarkGray
 Write-Host ('=' * 78) -ForegroundColor Cyan
 
 function New-PhaseCli {
@@ -215,26 +219,41 @@ if ($runEmail -and -not $isRollback) {
 
 if ($runScripts) {
     Write-Host ''
-    Write-Host '---------- 阶段 1/2：插件 scripts（严格镜像 + 可选运行中热重载）----------' -ForegroundColor Cyan
+    Write-Host '---------- 阶段 1/3：插件 scripts（严格镜像 + 可选运行中热重载）----------' -ForegroundColor Cyan
     $cli = New-PhaseCli -PhaseBranch $mainBranch
     $scriptExit = [int](Invoke-MdtUpdater -Kind 'plugins' -UpdaterDir $UpdaterDir -Cli $cli)
     $exitCodes.Add($scriptExit)
     Write-Host ''
-    Write-Host ('阶段 1/2 结果：插件 scripts 退出码 {0}' -f $scriptExit) -ForegroundColor $(if ($scriptExit -eq 0) { 'Green' } else { 'Yellow' })
+    Write-Host ('阶段 1/3 结果：插件 scripts 退出码 {0}' -f $scriptExit) -ForegroundColor $(if ($scriptExit -eq 0) { 'Green' } else { 'Yellow' })
+}
+
+if ($runAssets) {
+    if ($runScripts -and $scriptExit -ne 0 -and $scriptExit -ne 3) {
+        Write-Host ''
+        Write-Host ('阶段 1/3 未成功（退出码 {0}），跳过服务器资源 assets 阶段。' -f $scriptExit) -ForegroundColor Yellow
+    } else {
+        Write-Host ''
+        Write-Host '---------- 阶段 2/3：服务器资源 assets（只新增/更新，同步贴图/音效）----------' -ForegroundColor Cyan
+        $cli = New-PhaseCli -PhaseBranch $mainBranch
+        $assetsExit = [int](Invoke-MdtUpdater -Kind 'assets' -UpdaterDir $UpdaterDir -Cli $cli)
+        $exitCodes.Add($assetsExit)
+        Write-Host ''
+        Write-Host ('阶段 2/3 结果：服务器资源 assets 退出码 {0}' -f $assetsExit) -ForegroundColor $(if ($assetsExit -eq 0) { 'Green' } else { 'Yellow' })
+    }
 }
 
 if ($runEmail) {
     if ($runScripts -and $scriptExit -ne 0 -and $scriptExit -ne 3) {
         Write-Host ''
-        Write-Host ('阶段 1/2 未成功（退出码 {0}），为安全起见跳过 email-service 阶段（脚本未更新成功时不要继续改生产）。' -f $scriptExit) -ForegroundColor Yellow
+        Write-Host ('阶段 1/3 未成功（退出码 {0}），为安全起见跳过 email-service 阶段（脚本未更新成功时不要继续改生产）。' -f $scriptExit) -ForegroundColor Yellow
     } else {
         Write-Host ''
-        Write-Host '---------- 阶段 2/2：email-service（只新增/更新，保护 config.json 与 logs/dist）----------' -ForegroundColor Cyan
+        Write-Host '---------- 阶段 3/3：email-service（只新增/更新，保护 config.json 与 logs/dist）----------' -ForegroundColor Cyan
         $cli = New-PhaseCli -PhaseBranch $mainBranch
         $emailExit = [int](Invoke-MdtUpdater -Kind 'email' -UpdaterDir $UpdaterDir -Cli $cli)
         $exitCodes.Add($emailExit)
         Write-Host ''
-        Write-Host ('阶段 2/2 结果：email-service 退出码 {0}' -f $emailExit) -ForegroundColor $(if ($emailExit -eq 0) { 'Green' } else { 'Yellow' })
+        Write-Host ('阶段 3/3 结果：email-service 退出码 {0}' -f $emailExit) -ForegroundColor $(if ($emailExit -eq 0) { 'Green' } else { 'Yellow' })
         if ($emailExit -eq 0 -and -not $DryRun -and -not $NoRestartEmailService) {
             try {
                 $restartConfig = Get-EffectiveConfig -UpdaterDir $UpdaterDir -Cli (New-PhaseCli -PhaseBranch $mainBranch)

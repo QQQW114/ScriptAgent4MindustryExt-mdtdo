@@ -210,6 +210,19 @@ function Sync-RepoScriptsToServer {
     if ($LASTEXITCODE -ge 8) {
         throw "robocopy 同步脚本失败（退出码 $LASTEXITCODE）"
     }
+    $srcAssets = Join-Path $RepoRoot "assets"
+    $dstAssets = Join-Path $TargetServerDir "config\assets"
+    if ((Test-Path -LiteralPath $srcAssets -PathType Container) -and
+        -not [string]::Equals($srcAssets.TrimEnd('\'), $dstAssets.TrimEnd('\'), [System.StringComparison]::OrdinalIgnoreCase)) {
+        if (-not (Test-Path -LiteralPath $dstAssets)) {
+            New-Item -ItemType Directory -Force -Path $dstAssets | Out-Null
+        }
+        Write-Host "[Sync] 同步服务器资源 $srcAssets -> $dstAssets（只新增/更新）" -ForegroundColor Cyan
+        & robocopy $srcAssets $dstAssets /E /NFL /NDL /NJH /NJS /NP | Out-Null
+        if ($LASTEXITCODE -ge 8) {
+            throw "robocopy 同步服务器资源失败（退出码 $LASTEXITCODE）"
+        }
+    }
 }
 
 function Read-PidMeta {

@@ -11,7 +11,8 @@ MDT DO 是一套完整的 Mindustry 专服产品，统一维护游戏服务端�
 
 | 路径（开源仓） | 本地主工作区对应路径 | 职责 |
 |---|---|---|
-| `scripts/` | `mdtserver/config/scripts/` | ScriptAgent 3.4.0 服务端插件树（`bootStrap` / `coreLibrary` / `coreMindustry` / `wayzer` / `mapScript` / `lemon`） |
+| `scripts/` | `mdtserver/config/scripts/` | ScriptAgent 3.4.0 服务端插件树（`bootStrap` / `coreLibrary` / `coreMindustry` / `wayzer` / `mapScript` / `lemon`）与脚本同目录贴图资源 |
+| `assets/` | `mdtserver/config/assets/` | 服务器级静态资源（`sounds/` 预置小音效、贴图等，经 `sync-repo.ps1` 与 `updater/` 同步到 `config/assets/`） |
 | `stats-web/` | `stats-web/` | 独立门户 Web（三页静态前端 + Windows PowerShell HttpListener 后端，默认 `127.0.0.1:8090`） |
 | `email-service/` | `email-service/` | 仅主服本地发信服务（`127.0.0.1:40150`，阿里云 DirectMail，只发 QQ 邮箱验证码） |
 | `updater/` | `updater/` | 生产自动更新器（主服 `main` / 分服 `mdc-do`、运行中热更新、自动备份与回滚） |
