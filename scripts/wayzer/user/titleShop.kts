@@ -7,8 +7,10 @@
 package wayzer.user
 
 import arc.util.Strings
-import coreMindustry.MenuBuilder
-import coreMindustry.PagedMenuBuilder
+import coreMindustry.MenuV3
+import coreMindustry.lib.MenuNav
+import coreMindustry.lib.RootCommands
+import kotlin.time.Duration.Companion.seconds
 import wayzer.lib.MdtStorage
 import wayzer.lib.PlayerData
 import java.lang.Integer.toUnsignedString
@@ -190,28 +192,77 @@ private suspend fun buyTitleShopItem(player: Player, item: MdtStorage.TitleShopI
 
 private suspend fun openTitleShop(player: Player, forceRefresh: Boolean = false) {
     val items = db { loadSortedItems(includeDisabled = false, forceRefresh = forceRefresh).filter { it.enabled } }
-    if (items.isEmpty()) {
-        MenuBuilder<Unit>("称号商店") {
-            msg = "[yellow]当前暂无称号商品。"
-            option("关闭") {}
-        }.sendTo(player, 60_000)
-        return
-    }
+    val perPage = 6
+    MenuV3(player) {
+        fillScreen = false
+        wrapInPane = false
+        rootWidth = 600f
+        optionHeight = 54f
+        cellPad = 4f
 
-    object : PagedMenuBuilder<MdtStorage.TitleShopItemRecord>(items, prePage = 6) {
-        override suspend fun renderItem(item: MdtStorage.TitleShopItemRecord) {
-            val tag = if (isCustomItem(item)) "[pink]自定义[]" else "[cyan]称号[]"
-            option("${item.id}. $tag ${titleShopDisplayName(item)}\n[gray]${itemRequirementText(item)}") {
-                buyTitleShopItem(player, item)
+        var page by stateKey(1, keyPrefix = "titleShopPage")
+        val totalPages = ((items.size + perPage - 1) / perPage).coerceAtLeast(1)
+        val curPage = page.coerceIn(1, totalPages)
+        page = curPage
+        val pageItems = items.drop((curPage - 1) * perPage).take(perPage)
+
+        title = "称号商店"
+        panel("titleShopHeader", background = "pane-solid", margin = 8f) {
+            val tip = if (items.isEmpty()) {
+                "[yellow]当前暂无称号商品。"
+            } else {
+                "[acid]点击商品即可购买  [gray]|  [lightgray]固定称号重复拥有不扣 MDC；自定义称号输入正确后扣费"
+            }
+            label(tip, align = "center", wrap = true)
+        }
+        accentBar("#ffd37f", 3f)
+
+        if (items.isNotEmpty()) {
+            pageItems.forEach { item ->
+                val tag = if (isCustomItem(item)) "[pink]自定义[]" else "[cyan]称号[]"
+                option("${item.id}. $tag ${titleShopDisplayName(item)}\n[lightgray]${itemRequirementText(item)}") {
+                    close()
+                    launch(Dispatchers.game) { buyTitleShopItem(player, item) }
+                }
+            }
+            repeat((perPage - pageItems.size).coerceAtLeast(0)) { space() }
+
+            column(3) {
+                option(if (curPage > 1) "[cyan]◀ 上一页" else "[gray]上一页") {
+                    if (curPage > 1) {
+                        page = curPage - 1
+                        refresh()
+                    }
+                }
+                option("[white]第 $curPage / $totalPages 页") { refresh() }
+                option(if (curPage < totalPages) "[cyan]下一页 ▶" else "[gray]下一页") {
+                    if (curPage < totalPages) {
+                        page = curPage + 1
+                        refresh()
+                    }
+                }
             }
         }
 
-        override suspend fun build() {
-            title = "[yellow]称号商店"
-            msg = "[acid]点击商品即可购买。固定称号重复拥有时不会扣MDC；自定义称号输入正确后才会扣MDC。"
-            super.build()
+        column(if (MenuNav.peek(player) != null) 2 else 1) {
+            option("[gold]打开称号面板", icon = "star") {
+                MenuNav.push(player, "返回称号商店") {
+                    launch(Dispatchers.game) { openTitleShop(player) }
+                }
+                close()
+                launch(Dispatchers.game) { RootCommands.handleInput("/title", player, "/") }
+            }
+            if (MenuNav.peek(player) != null) {
+                option("返回上一页", icon = "left") {
+                    val navTarget = MenuNav.take(player)
+                    close()
+                    if (navTarget != null) {
+                        launch(Dispatchers.game) { runCatching { navTarget.action() } }
+                    }
+                }
+            }
         }
-    }.sendTo(player, 60_000)
+    }.send().awaitWithTimeout(180.seconds)
 }
 
 private fun listItemsText(includeDisabled: Boolean = true, forceRefresh: Boolean = false): String {

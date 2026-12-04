@@ -11,11 +11,12 @@ MDT DO 是一套完整的 Mindustry 专服产品，统一维护游戏服务端�
 
 | 路径（开源仓） | 本地主工作区对应路径 | 职责 |
 |---|---|---|
-| `scripts/` | `mdtserver/config/scripts/` | ScriptAgent 3.4.0 服务端插件树（`bootStrap` / `coreLibrary` / `coreMindustry` / `wayzer` / `mapScript` / `lemon`） |
+| `scripts/` | `mdtserver/config/scripts/` | ScriptAgent 3.4.0 服务端插件树（`bootStrap` / `coreLibrary` / `coreMindustry` / `wayzer` / `mapScript` / `lemon`）与脚本同目录贴图资源 |
+| `assets/` | `mdtserver/config/assets/` | 服务器级静态资源（`sounds/` 预置小音效、贴图等，经 `sync-repo.ps1` 与 `updater/` 同步到 `config/assets/`） |
 | `stats-web/` | `stats-web/` | 独立门户 Web（三页静态前端 + Windows PowerShell HttpListener 后端，默认 `127.0.0.1:8090`） |
 | `email-service/` | `email-service/` | 仅主服本地发信服务（`127.0.0.1:40150`，阿里云 DirectMail，只发 QQ 邮箱验证码） |
 | `updater/` | `updater/` | 生产自动更新器（主服 `main` / 分服 `mdc-do`、运行中热更新、自动备份与回滚） |
-| `tools/` | `tools/` | 统一本地静态体检、冷启动与热重载调试 CLI（`mdt-dev.ps1`、`scan-nested-block-comment.ps1`） |
+| `tools/` | `tools/` | 统一本地静态体检、冷启动与热重载调试 CLI（`mdt-dev.ps1`、`scan-nested-block-comment.ps1`）及 AI Agent 菜单可视化预览工具（`menu-preview/`） |
 | `docs/` | `docs/` | 现行架构、工作流、调试运维手册与各系统规范文档 |
 | `.scratch/` | `.scratch/` | 本地临时草稿箱（`.gitignore` 忽略，存放测试计划与排查笔记，永不入库） |
 
@@ -67,6 +68,7 @@ MDT DO 是一套完整的 Mindustry 专服产品，统一维护游戏服务端�
 | 惩罚与检举体系 | `scripts/wayzer/ext/playerMute.kts`、`playerBuildBan.kts`、`cmds/voteOb.kts`、`voteMute.kts`、`user/punishmentReport.kts` | [punishment-system-design.md](punishment-system-design.md) |
 | 数据库与持久化 | `scripts/coreLibrary/db/`、`DBConnector.kts`、`wayzer/lib/MdtStorage.kt`、`databaseFeatureSettings.kts` | [database-system.md](database-system.md) |
 | 技能系统 | `scripts/wayzer/user/ext/skills*.kts`、`wayzer/user/skillShop.kts` | [skill-system.md](skill-system.md) |
+| 抽奖系统 | `scripts/wayzer/user/ext/skillsLottery.kts`、`skillsLotteryUnits.kts` | [lottery-system.md](lottery-system.md) |
 | 商店系统 | `scripts/wayzer/user/shopCore.kts`、`titleShop.kts`、`skillShop.kts` | [shop-system.md](shop-system.md) |
 | 成就系统 | `scripts/wayzer/user/achievement.kts` | [achievement-system.md](achievement-system.md) |
 | 帖子系统 | `scripts/wayzer/user/forumPosts.kts` | [forum-posts.md](forum-posts.md) |
@@ -77,7 +79,8 @@ MDT DO 是一套完整的 Mindustry 专服产品，统一维护游戏服务端�
 
 | 模块 | 主要脚本路径 | 权威领域文档 |
 |---|---|---|
-| 安全风控与反刷 | `scripts/wayzer/security/securityGuard.kts`、`forceObAutoCleaner.kts` | [security-guard.md](security-guard.md) |
+| 安全风控与反刷 | `scripts/wayzer/security/securityGuard.kts`、`security/banIpCommands.kts`、`forceObAutoCleaner.kts` | [security-guard.md](security-guard.md) |
+| IP 准入风控（机房/VPN/Tor） | `scripts/wayzer/security/ipAccessGuard.kts` | [ip-access-guard.md](ip-access-guard.md) |
 | DOS 黑名单 IP 白名单 | `scripts/wayzer/security/dosWhitelist.kts` | [dos-ip-whitelist.md](dos-ip-whitelist.md) |
 | 批量框选拆除监控 | `scripts/wayzer/ext/idleBreakGuard.kts` | [idleBreakGuard.md](idleBreakGuard.md) |
 | 逻辑绘图/显示器管控 | `scripts/wayzer/security/logicDrawGuard.kts` | [logic-draw-guard.md](logic-draw-guard.md) |
@@ -95,6 +98,7 @@ MDT DO 是一套完整的 Mindustry 专服产品，统一维护游戏服务端�
 |---|---|---|
 | `/help` 分区帮助菜单 | `scripts/coreMindustry/menu.kts` | [help-menu.md](help-menu.md) |
 | MenuV3 服务端菜单与跨菜单导航 | `scripts/coreMindustry/lib/menuV3.kt`、`menuNav.kt` | [custom-menu.md](custom-menu.md) |
+| Agent 菜单可视化预览与布局体检 | `tools/menu-preview/**`、`scripts/wayzer/cmds/menuPreviewCapture.kts` | [../tools/menu-preview/README.md](../tools/menu-preview/README.md) |
 | 门户 Web（状态/上传/审核/日志） | `stats-web/**` | [web-portal.md](web-portal.md) / [../stats-web/README.md](../stats-web/README.md) |
 | 服务器状态统计 JSON 契约 | `scripts/wayzer/ext/serverStats.kts` | [server-status-stats.md](server-status-stats.md) |
 | 游戏内实时事件流 JSONL 契约 | `scripts/wayzer/ext/liveEventFeed.kts` | [live-events-feed.md](live-events-feed.md) |

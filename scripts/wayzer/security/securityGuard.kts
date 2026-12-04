@@ -6,6 +6,7 @@
 @file:Depends("wayzer/user/accountGuestControl", "今日游客观战控制")
 @file:Depends("wayzer/user/trustLevel", "信任等级权限")
 @file:Depends("wayzer/reGrief/trafficMonitor", "上行流量估算")
+@file:Depends("wayzer/cmds/unitSelector", "统一单玩家查找与选择器护栏")
 
 package wayzer.security
 
@@ -16,6 +17,7 @@ import coreMindustry.PagedMenuBuilder
 import coreMindustry.UtilNextChat.OnChat
 import mindustry.gen.Groups
 import mindustry.gen.Player
+import wayzer.cmds.resolveSingleOnlinePlayer
 import wayzer.lib.ConnectAsyncEvent
 import wayzer.lib.MdtStorage
 import wayzer.lib.PlayerData
@@ -26,6 +28,7 @@ import wayzer.user.AccountGuestControl
 import wayzer.user.TrustLevel
 import java.time.Duration
 import java.time.LocalDate
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.random.Random
 
 name = "MDT安全风控"
@@ -131,7 +134,7 @@ private val connectCounters = mutableMapOf<String, WindowCounter>()
 private val chatCounters = mutableMapOf<String, WindowCounter>()
 private val menuCounters = mutableMapOf<String, WindowCounter>()
 private val strikeStates = mutableMapOf<String, StrikeState>()
-private val lastGuestTips = mutableMapOf<String, Long>()
+private val lastGuestTips = ConcurrentHashMap<String, Long>()
 private val securitySpectatedGuests = mutableSetOf<String>()
 private val guardedGuestUuids = mutableSetOf<String>()
 private val pendingGuardGuestUuids = mutableSetOf<String>()
@@ -1220,6 +1223,19 @@ onEnable {
             delay(Duration.ofMillis(trafficCheckIntervalMillis.coerceAtLeast(5_000L)).toMillis())
             activeMode()
             checkTrafficPressure()
+            val now = System.currentTimeMillis()
+            val staleCutoff = now - 30 * 60_000L
+            synchronized(lock) {
+                strikeStates.entries.removeIf { it.value.lastAt < staleCutoff }
+                recentByIp.entries.removeIf { entry ->
+                    entry.value.removeIf { now - it.at > connectWindowMillis }
+                    entry.value.isEmpty()
+                }
+                connectCounters.entries.removeIf { it.value.times.isEmpty() && it.value.lastPenaltyAt < staleCutoff }
+                chatCounters.entries.removeIf { it.value.times.isEmpty() && it.value.lastPenaltyAt < staleCutoff }
+                menuCounters.entries.removeIf { it.value.times.isEmpty() && it.value.lastPenaltyAt < staleCutoff }
+            }
+            lastGuestTips.entries.removeIf { it.value < staleCutoff }
         }
     }
 }
@@ -1257,7 +1273,7 @@ command("security", "管理指令：MDT安全风控") {
                 val reason = arg.drop(reasonStart).joinToString(" ").ifBlank { "管理员手动封禁IP" }
                 val bannedIp = manualBanIp(ip, minutes, reason, player)
                     ?: returnReply("[red]无法封禁该IP（可能是本地/内网IP，或安全风控已关闭）。".with())
-                reply("[green]已封禁IP：[white]$bannedIp [gray]原因：$reason".with())
+                reply("[green]已封禁IP：[white]{ip} [gray]原因：{reason}".with("ip" to bannedIp, "reason" to reason))
             }
             "unbanip", "解ip", "解除ip" -> {
                 val ip = normalizeIp(arg.getOrNull(1) ?: returnReply("[red]请输入IP".with()))
@@ -1273,12 +1289,19 @@ command("security", "管理指令：MDT安全风控") {
                 val strike = synchronized(lock) { strikeStates[ip] }
                 reply(
                     """
-                    |[cyan]安全风控查询：[white]$ip
-                    |[white]在线玩家：[yellow]${targetPlayer?.name ?: "无/按IP查询"}
-                    |[white]封禁状态：${if (ban == null) "[green]无" else "[red]剩余 ${formatLeftMillis(ban.until - System.currentTimeMillis())}，原因：${ban.reason}"}
-                    |[white]近期连接数：[yellow]${recent.size}[] / 不同身份：[yellow]${recent.map { it.identity }.distinct().size}
-                    |[white]异常次数：[yellow]${strike?.strikes ?: 0}
-                    """.trimMargin().with()
+                    |[cyan]安全风控查询：[white]{ip}
+                    |[white]在线玩家：[yellow]{name}
+                    |[white]封禁状态：{banStatus}
+                    |[white]近期连接数：[yellow]{recentSize}[] / 不同身份：[yellow]{identities}
+                    |[white]异常次数：[yellow]{strikes}
+                    """.trimMargin().with(
+                        "ip" to ip,
+                        "name" to (targetPlayer?.name ?: "无/按IP查询"),
+                        "banStatus" to if (ban == null) "[green]无" else "[red]剩余 ${formatLeftMillis(ban.until - System.currentTimeMillis())}，原因：${ban.reason}",
+                        "recentSize" to recent.size,
+                        "identities" to recent.map { it.identity }.distinct().size,
+                        "strikes" to (strike?.strikes ?: 0),
+                    )
                 )
             }
             "reset", "重置" -> {
@@ -1294,44 +1317,8 @@ command("security", "管理指令：MDT安全风控") {
     }
 }
 
-private fun resolveOnlineBanIpTarget(text: String): Player? {
-    val fixed = text.trim()
-    if (fixed.isBlank()) return null
-    if (fixed.startsWith("#")) {
-        fixed.substring(1).toIntOrNull()?.let { id -> Groups.player.getByID(id)?.let { return it } }
-    }
-    PlayerData.findByShortId(fixed)?.player?.let { return it }
-    val plain = fixed.replace(" ", "")
-    return Groups.player.find {
-        it.uuid() == fixed ||
-                PlayerData[it].id == fixed ||
-                PlayerData[it].shortId.equals(fixed, ignoreCase = true) ||
-                it.name.replace(" ", "") == plain ||
-                it.plainName().replace(" ", "") == plain
-    }
-}
-
-command("banip", "管理指令：根据在线玩家封禁其IP") {
-    usage = "<玩家3位ID/#游戏ID/名字> [时间|分钟] [原因]"
-    aliases = listOf("封ip", "封禁ip")
-    requirePermission("wayzer.admin.banIp")
-    body {
-        if (arg.isEmpty()) replyUsage()
-        val target = resolveOnlineBanIpTarget(arg[0])
-            ?: returnReply("[red]未找到在线玩家，离线玩家可从 /recentplayers 最近玩家面板封禁IP。".with())
-        var minutes = arg.getOrNull(1)?.toLongOrNull()?.takeIf { it > 0 }
-        player?.let { operator ->
-            if (!with(trustLevel) { canModerateTrustTarget(operator, target) }) {
-                returnReply("[red]你不能封禁同级或更高等级玩家的IP。".with())
-            }
-        }
-        val reasonStart = if (minutes == null) 1 else 2
-        val reason = arg.drop(reasonStart).joinToString(" ").ifBlank { "管理员根据玩家封禁IP: ${target.plainName()}" }
-        val ip = manualBanIp(playerIp(target), minutes, reason, player, target.uuid(), target.plainName())
-            ?: returnReply("[red]无法封禁目标IP（可能是本地/内网IP，或安全风控已关闭）。".with())
-        reply("[green]已封禁 [white]{target.name}[green] 的IP：[white]$ip [gray]原因：$reason".with("target" to target))
-    }
-}
+fun resolveOnlineBanIpTarget(text: String): Player? =
+    resolveSingleOnlinePlayer(text, fuzzy = false, allowSelector = false)
 
 command("unbanip", "管理指令：解除IP封禁") {
     usage = "<ip>"

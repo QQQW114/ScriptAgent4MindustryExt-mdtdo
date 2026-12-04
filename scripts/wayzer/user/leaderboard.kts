@@ -4,7 +4,9 @@
 
 package wayzer.user
 
-import coreMindustry.MenuBuilder
+import coreMindustry.MenuV3
+import coreMindustry.lib.MenuNav
+import kotlin.time.Duration.Companion.seconds
 import wayzer.lib.DatabaseFeature
 import wayzer.lib.DatabaseFeatureChangedEvent
 import wayzer.lib.ForumPostCreatedEvent
@@ -49,8 +51,16 @@ private fun ensureLeaderboardEnabled(player: Player): Boolean {
 private suspend fun <T> db(block: () -> T): T = withContext(Dispatchers.IO) { block() }
 
 private val rankCategories = listOf(
-    RankCategory("points_current", "MDC排行", "当前持有 MDC 数量排行。") { MdtStorage.topCurrentTrustPoints(RANK_LIMIT) },
-    RankCategory("points_total", "累计MDC排行", "历史累计获得 MDC 数量排行。") { MdtStorage.topTotalTrustPoints(RANK_LIMIT) },
+    RankCategory("points_current", "MDC排行", "当前持有 MDC 数量排行。") {
+        MdtStorage.topCurrentTrustPoints(RANK_LIMIT * 5)
+            .filter { it.uid.startsWith("account:") }
+            .take(RANK_LIMIT)
+    },
+    RankCategory("points_total", "累计MDC排行", "历史累计获得 MDC 数量排行。") {
+        MdtStorage.topTotalTrustPoints(RANK_LIMIT * 5)
+            .filter { it.uid.startsWith("account:") }
+            .take(RANK_LIMIT)
+    },
     RankCategory("forum_posts", "发帖数排行", "历史累计发帖数排行。") { MdtStorage.topForumPosts(RANK_LIMIT) },
     RankCategory("received_likes", "被赞排行", "玩家收到的赞总数排行。") { MdtStorage.topReceivedLikes(RANK_LIMIT) },
     RankCategory("received_dislikes", "被踩排行", "玩家收到的踩总数排行。") { MdtStorage.topReceivedDislikes(RANK_LIMIT) },
@@ -113,35 +123,68 @@ private fun formatEntries(entries: List<MdtStorage.LeaderboardEntry>): String {
     }.joinToString("\n")
 }
 
-private suspend fun openRankCategory(player: Player, category: RankCategory, forceRefresh: Boolean = false) {
+private suspend fun openLeaderboard(player: Player, initialCategoryIndex: Int = 0) {
     if (!ensureLeaderboardEnabled(player)) return
-    val entries = db { loadRankEntriesCached(category, forceRefresh) }
-    if (!ensureLeaderboardEnabled(player)) return
-    MenuBuilder<Unit>("排行榜：${category.title}") {
-        msg = """
-            |[cyan]${category.description}
-            |[gray]最多显示前 $RANK_LIMIT 名；离线玩家优先显示最近记录名，取不到则显示UID。
-            |
-            |${formatEntries(entries)}
-        """.trimMargin()
-        option("刷新") { openRankCategory(player, category, forceRefresh = true) }
-        option("返回上一菜单") { openLeaderboard(player) }
-        option("关闭") {}
-    }.sendTo(player, 60_000)
-}
+    MenuV3(player) {
+        fillScreen = false
+        wrapInPane = false
+        rootWidth = 620f
+        optionHeight = 46f
+        cellPad = 4f
 
-private suspend fun openLeaderboard(player: Player) {
-    if (!ensureLeaderboardEnabled(player)) return
-    MenuBuilder<Unit>("MDT排行榜") {
-        msg = "[cyan]请选择要查看的排行榜。\n[gray]排行榜来自已落盘的MDC、帖子、赞踩、认可统计。"
-        rankCategories.forEachIndexed { index, category ->
-            option("${index + 1}. ${category.title}\n[gray]${category.description}") {
-                openRankCategory(player, category)
+        var selectedIdx by stateKey(initialCategoryIndex.coerceIn(0, rankCategories.lastIndex), keyPrefix = "rankCatIdx")
+        var forceNextRefresh by stateKey(false, keyPrefix = "rankForceRefresh")
+
+        val category = rankCategories[selectedIdx.coerceIn(0, rankCategories.lastIndex)]
+        val entries = db { loadRankEntriesCached(category, forceNextRefresh) }
+        forceNextRefresh = false
+
+        title = "MDT 排行榜"
+
+        // 3x3 紧凑切榜按钮，单页切换无需反复退回上级菜单
+        column(3) {
+            rankCategories.forEachIndexed { index, cat ->
+                val shortTitle = cat.title.removeSuffix("排行")
+                val labelText = if (index == selectedIdx) "[gold]▶ $shortTitle[]" else "[lightgray]$shortTitle"
+                option(labelText) {
+                    if (selectedIdx != index) {
+                        selectedIdx = index
+                    }
+                    refresh()
+                }
             }
-            newRow()
         }
-        option("关闭") {}
-    }.sendTo(player, 60_000)
+
+        accentBar("#ffd37f", 3f)
+
+        panel("rankBoardCard", background = "pane-solid", margin = 10f) {
+            label(
+                """
+                    |[gold]${category.title}[]  [gray]|  [lightgray]${category.description}
+                    |[gray]最多显示前 $RANK_LIMIT 名；离线玩家优先显示最近记录名。
+                """.trimMargin(),
+                align = "center",
+                wrap = true,
+            )
+            label(formatEntries(entries), align = "left", wrap = true)
+        }
+
+        column(if (MenuNav.peek(player) != null) 2 else 1) {
+            option("[cyan]刷新当前榜单", icon = "refresh") {
+                forceNextRefresh = true
+                refresh()
+            }
+            if (MenuNav.peek(player) != null) {
+                option("返回上一页", icon = "left") {
+                    val navTarget = MenuNav.take(player)
+                    close()
+                    if (navTarget != null) {
+                        launch(Dispatchers.game) { runCatching { navTarget.action() } }
+                    }
+                }
+            }
+        }
+    }.send().awaitWithTimeout(180.seconds)
 }
 
 listenTo<TrustPointChangedEvent> {

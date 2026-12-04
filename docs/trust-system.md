@@ -10,16 +10,15 @@
 ## 玩家指令
 
 - `/account`、`/账号`：打开账号注册/登录菜单。
-- `/register`、`/注册`：注册 QQ 账号并自动登录；注册前游客 UUID 已落库的当前/累计 MDC 会合并到新账号主体，来源游客 MDC 清零/删除以避免重复使用。
+- `/register`、`/注册`：注册 QQ 账号并自动登录；注册后解锁 MDC 经济（不继承未认证游客 UUID 的历史余额）。
 - `/login`、`/登录`：登录已有 QQ 账号。
 - `/changepassword`、`/passwd`、`/改密`、`/修改密码`：修改当前账号密码。
 - `/deleteownaccount`、`/注销账号`、`/账号注销`：注销当前登录账号，需要当前密码与确认菜单。
-- `/points`、`/积分`、`/mdc`、`/credit`：查看自己的当前MDC与累计MDC。
-- 若当前客户端 UUID 已绑定账号但会话未登录：`/points`、`/pay`、`/redpacket` 会提示先 `/login`；连接/登录时该 UUID 的 MDC 会自动并回账号，游客态不能扣除。
+- `/points`、`/积分`、`/mdc`、`/credit`：查看自己的当前MDC与累计MDC（仅限已登录账号；未登录游客不持有且无法使用 MDC）。
 - MDC发生获得/失去时，在线玩家会收到仅自己可见的统一短提示，例如 `MDC-10（技能消耗）`。
 - `/seniority`、`/资历`、`/playtime`、`/在线时长`：查看自己的资历等级、累计在线时长、当前/累计MDC与下一资历等级条件。
-- `/pay <玩家id/3位id> <数量> [留言]`：向其他玩家转账MDC；别名 `/transfer`、`/转账`、`/付款`、`/mdcpay`。
-- `/redpacket <总MDC> <份数> [留言]`：发MDC红包；别名 `/hongbao`、`/hb`、`/红包`、`/发红包`。
+- `/pay <玩家id/3位id> <数量> [留言]`：向其他已登录玩家转账MDC（发送方与接收方均须已登录账号）；别名 `/transfer`、`/转账`、`/付款`、`/mdcpay`。
+- `/redpacket <总MDC> <份数> [留言]`：发MDC红包（仅限已登录账号）；别名 `/hongbao`、`/hb`、`/红包`、`/发红包`。
 - `/grab <红包ID>`：抢MDC红包；不填ID时显示当前可抢红包；别名 `/抢红包`、`/开红包`、`/抢`、`/grabredpacket`。
 - `/redpackets [all]`：查看红包列表；别名 `/红包列表`、`/hblist`。
 - `/recognize <玩家id/3位id>`、`/认可 <玩家id/3位id>`：认可一名玩家。
@@ -42,7 +41,7 @@
   - 别名：`/adminplayer`、`/op`、`/设管理`
 - `/reputation <玩家id/3位id> [赞|踩] [set|add] [数量]`：查看或修改玩家被赞/被踩数量。
   - 别名：`/rep`、`/口碑`、`/赞踩`
-- `/trustpoint <玩家id/3位id> [set|add|spend|totalSet|totalAdd] [数量]`：查看或修改玩家MDC。
+- `/trustpoint <玩家3位id/UUID/QQ/account:id> [set|add|spend|totalSet|totalAdd] [数量]`：查看或修改已绑定账号的MDC（传入已绑定游戏UUID或3位ID时自动定位到 `account:<id>`；未绑定游客主体仅支持只读查看历史残留，不可修改）。
   - 别名：`/tpoint`、`/改积分`、`/改mdc`（`/改积分` 保留兼容旧用法）
 - `/serverfeatures`：4级/admin或控制台查看服务器功能总览/打开菜单，保留旧子指令兼容。
 - `/mdcmultiplier`、`/forumtoggle`、`/registerrequirement`、`/socialactions`、`/defaultboundlevel`：拆分后的五个服务器功能管理根指令。
@@ -127,7 +126,7 @@
 
 ## 当前MDC来源与流转
 
-- 注册迁移：未登录游客注册新账号成功后，会把该 UUID 主体已落库的当前MDC与累计MDC合并到 `account:<id>`；只迁移 MDC，不迁移游客 UUID 上的手动信任等级/等级锁。
+- 账号归属与历史残留并回：所有 MDC 来源均仅向已登录账号主体（`account:<id>`）发放；仅当原先已绑定该账号的旧设备 UUID 经自动登录（UUID + USID）或手动 `/login` 验证同一账号时，才会把该 UUID 上历史残留的当前/累计 MDC 并回所属账号（不迁移信任等级或等级锁）。
 - 一局游戏贡献结算：要求本局时长至少 `15` 分钟，且个人在线超过 `60` 秒、活跃至少 `60` 秒；按贡献分发 MDC，活跃约每 `10` 分钟 `+2` MDC，PVP胜利最多约额外 `+2` MDC，单局最多 `48` MDC。
   - 4级管理员可通过 `/mdcmultiplier <0~20>` 修改服务器结算倍率，默认 `×1`、最多两位小数；与 `/skill doublemdcreward` 的本局额外 `×2` 叠乘。
 - 结算后发送 `gg`：`+3` MDC，要求本局时长至少 `5` 分钟，每局每名玩家只奖励一次。
@@ -142,12 +141,14 @@
 
 玩家间流转：
 
+- 转账、发红包、抢红包、商店消费与面对面读博均要求参与方已登录账号（`account:<id>`）；未登录游客无法转出、收款或消费 MDC。
 - 转账与红包只改变“当前MDC”，不会增加接收者的“累计MDC”。
 - 转账：发送者当前MDC减少，接收者当前MDC增加。
 - 红包：发包时先扣除发包者当前MDC；每份至少 `1 MDC`；单个红包最多 `50` 份。
 - 红包 `10` 分钟后过期，未抢完的剩余MDC会退回发包者当前MDC。
 - 发包者不能抢自己的红包；同一玩家对同一个红包只能抢一次；未登录游客不能抢红包。
 - 红包抢完时会广播领奖者列表、手气王和手气榜。
+- 系统抽奖红包（`system:lottery`，由全服 300 抽共享保底自动触发）：复用 `/grab <ID>` 与 `/redpackets` 领取展示，不扣除发包者余额且过期不退款，采用均值 ±35% 的有界均值随机算法，所有已登录账号（含触发者）均可领取，领得 MDC 同时计入当前与累计 MDC，且不受“玩家转账/红包开关”停用影响。
 
 说明：管理指令手动修改被赞/被踩数量只用于修正统计与触发等级检查，不自动补发“收到赞”的MDC；如需补MDC请使用 `/trustpoint`。同IP判断优先使用在线连接IP，离线目标使用账号主体最后登录IP。
 
@@ -190,7 +191,7 @@
 ### 3++ 协管白名单
 
 - 地图/对局：`/host`、`/gameover`、`/gamepause`；`/host` 与 `/gameover` 需在15秒内重复输入确认，成功后共享5分钟冷却并记录日志。
-- 处罚：`/banX`、`/unbanX`、`/banlist`、`/banip`、`/unbanip`、`/banips`、`/forceOB`、`/recentplayers`；**只能处理低于3++的玩家**（目标分层边界），封禁时长不受限，可解除任意操作人（4级/协管/系统）施加的账号与IP封禁。
+- 处罚：`/banX`、`/unbanX`、`/banlist`、`/banip`、`/banipuid`、`/unbanip`、`/banips`、`/forceOB`、`/recentplayers`；**只能处理低于3++的玩家**（目标分层边界），封禁时长不受限，可解除任意操作人（4级/协管/系统）施加的账号与IP封禁。
 - 安全/内容：`/security`（**完全开放**：普通/增强风控、重置、手动封禁/解封IP、今日游客观战开关等与4级相同）、`/logicdraw`、`/blockban`、`/blockunban`、`/forceobclean status|run`；3++不能修改强制观战自动清理的长期开关。
 - 点歌应急：`/music stopall`、`/music cancel`；不能修改单曲大小/时长/缓存限制。
 - 3++得到与4级相同的管理图标，但不获得 `suffix.admin`，因此不能使用 `/suffixmark` 修改或隐藏后缀。

@@ -535,9 +535,7 @@
      * 需要后端支持 ?token= 查询参数鉴权；否则请用 logsDownloadBlob（小文件兼容模式）。
      */
     logsDownloadUrl: function (name) {
-      var token = Session.token() || '';
-      return '/api/logs/download?name=' + encodeURIComponent(String(name || '')) +
-        (token ? '&token=' + encodeURIComponent(token) : '');
+      return '/api/logs/download?name=' + encodeURIComponent(String(name || ''));
     },
 
     /**
@@ -615,7 +613,7 @@
      * 后端 /api/health 新字段：console={enabled,reachable,host,port,lastError}。
      */
     health: function () {
-      return request('GET', '/api/health', { timeout: 8000 }).then(function (d) {
+      return request('GET', '/api/health', { timeout: 8000, auth: !!Session.token() }).then(function (d) {
         d = d || {};
         var consoleInfo = (d.console && typeof d.console === 'object') ? d.console : null;
         return {

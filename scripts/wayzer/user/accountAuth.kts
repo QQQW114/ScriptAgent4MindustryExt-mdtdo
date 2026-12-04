@@ -7,16 +7,18 @@
 @file:Depends("wayzer/user/seniorityLevel", "资历等级")
 @file:Depends("wayzer/user/trustPromotion", "信任晋升检测")
 @file:Depends("wayzer/user/serverFeatureSettings", "服务器功能设置")
+@file:Depends("wayzer/user/trustPoint", "MDC")
 
 package wayzer.user
 
-import coreMindustry.MenuBuilder
+import coreMindustry.MenuV3
+import coreMindustry.lib.MenuNav
 import coreLibrary.lib.event.RequestPermissionEvent
+import kotlin.time.Duration.Companion.seconds
 import wayzer.lib.MdtStorage
 import wayzer.lib.PlayerData
 import wayzer.lib.ServerFeatureSettings
-import wayzer.lib.TrustPointChangedEvent
-import kotlin.random.Random
+import java.util.concurrent.ConcurrentHashMap
 
 private val passwordTool = contextScript<AccountPassword>()
 private val textInput = contextScript<coreMindustry.UtilTextInput>()
@@ -24,17 +26,17 @@ private val ipGuard = contextScript<AccountIpGuard>()
 private val trustLevel = contextScript<TrustLevel>()
 private val seniorityLevel = contextScript<SeniorityLevel>()
 private val trustPromotion = contextScript<TrustPromotion>()
+private val trustPoint = contextScript<TrustPoint>()
+private val activeAuthFlows = ConcurrentHashMap<String, Boolean>()
 
 private val QQ_MIN_LENGTH = 5
 private val QQ_MAX_LENGTH = 12
 private val PASSWORD_MAX_LENGTH = 64
 private val LOGIN_FAIL_LIMIT = 5
 private val LOGIN_BLOCK_MILLIS = 60_000L
-private val CAPTCHA_LENGTH = 4
-private val REGISTER_CAPTCHA_MIN_ONLINE_MILLIS = 60L * 60L * 1000L
+private val REGISTER_ONLINE_HOURS_KEY = "serverFeatures.registrationOnlineRequirementHours"
 
 private val minPasswordLength by config.key(6, "账号密码最小长度")
-private val captchaExpireMillis by config.key(5 * 60_000L, "注册验证码有效期(ms)")
 private val sessionOnlineCacheMaxEntries by config.key(5_000, "本次启动注册在线时长缓存最大离线UUID数")
 
 private data class LoginFailState(
@@ -51,20 +53,24 @@ private data class AccountLookupResult(
     val subjectUid: String,
 )
 
-private data class CaptchaState(
-    val code: String,
-    val expiresAt: Long,
-)
-
 private val loginFails = mutableMapOf<String, LoginFailState>()
-private val loginCaptchas = mutableMapOf<String, CaptchaState>()
 private val sessionOnlineMillis = mutableMapOf<String, Long>()
 private val sessionJoinAtMillis = mutableMapOf<String, Long>()
 private val sessionLastSeenAtMillis = mutableMapOf<String, Long>()
 private val ipv4Regex = Regex("""\d{1,3}(?:\.\d{1,3}){3}""")
 
+/** 注册前要求的“本次启动累计在线小时数”，0=关闭；旧版布尔开关自动兼容成 0/1 小时。 */
+private fun registrationOnlineRequirementHours(): Int {
+    MdtStorage.getSetting(REGISTER_ONLINE_HOURS_KEY)?.toIntOrNull()?.let { return it.coerceIn(0, 72) }
+    val legacyEnabled = ServerFeatureSettings.getOrNull()?.registrationOnlineRequirementEnabled() ?: true
+    return if (legacyEnabled) 1 else 0
+}
+
+private fun registrationOnlineRequirementMillis(): Long =
+    registrationOnlineRequirementHours().toLong() * 60L * 60L * 1000L
+
 private fun registrationOnlineRequirementEnabled(): Boolean =
-    ServerFeatureSettings.getOrNull()?.registrationOnlineRequirementEnabled() ?: true
+    registrationOnlineRequirementHours() > 0
 
 private fun defaultBoundTrustLevelCode(): String =
     ServerFeatureSettings.getOrNull()?.defaultBoundTrustLevelCode()?.takeIf { it in setOf("1", "2", "3") } ?: "1"
@@ -80,9 +86,7 @@ private fun denyAccountAdmin(operator: Player?): Boolean {
 
 private val registerWarning = """
     请务必加入QQ群并牢记账号密码。
-    账号以 QQ 号作为唯一标识。
-    如果没有你的 QQ，后续账号清理、误封申诉、找回密码都可能无法处理。
-    请不要使用他人的 QQ 注册。
+    请使用本人的真实 QQ 号注册，不要使用他人 QQ 号。
 """.trimIndent()
 
 private fun normalizeQq(input: String): String? {
@@ -142,7 +146,6 @@ private fun pruneSessionOnlineCache(now: Long = System.currentTimeMillis()) {
         if (removeCount <= 0) break
         sessionOnlineMillis.remove(key)
         sessionLastSeenAtMillis.remove(key)
-        loginCaptchas.remove(key)
         removeCount--
     }
     if (removeCount > 0) {
@@ -164,24 +167,33 @@ private fun formatSessionOnlineDuration(millis: Long, roundUp: Boolean = false):
     return parts.joinToString("")
 }
 
-private fun registerCaptchaOnlineStatus(player: Player, prefix: String = "[yellow]注册验证码获取条件："): String {
-    if (!registrationOnlineRequirementEnabled()) {
-        return "$prefix [green]管理员已关闭一小时在线要求，可立即输入 [gold]/captcha[green] 获取验证码。\n" +
-                "[gray]登录不需要验证码；注册仍需4位验证码以防止误操作。"
+private fun registrationOnlineStatusText(player: Player, prefix: String = "[yellow]注册在线时长要求："): String {
+    val hours = registrationOnlineRequirementHours()
+    if (hours <= 0) {
+        return "$prefix [green]管理员已关闭注册在线时长要求，可直接输入 [gold]/register[green] 注册。"
     }
     val online = currentSessionOnlineMillis(player).coerceAtLeast(0L)
-    val required = REGISTER_CAPTCHA_MIN_ONLINE_MILLIS
+    val required = registrationOnlineRequirementMillis()
     val left = (required - online).coerceAtLeast(0L)
     val onlineText = formatSessionOnlineDuration(online)
     val progress = if (left > 0) {
         val leftText = formatSessionOnlineDuration(left, roundUp = true)
-        "[gray]你当前累计在线：[white]$onlineText[gray] / [white]1小时[gray]；还需要继续在线：[gold]$leftText[gray]。"
+        "[gray]你当前累计在线：[white]$onlineText[gray] / [white]${hours}小时[gray]；还需要继续在线：[gold]$leftText[gray]。"
     } else {
-        "[green]你已满足注册验证码在线条件：[white]$onlineText[green] / 1小时；现在可以输入 [gold]/captcha[green] 获取验证码。"
+        "[green]你已满足注册在线条件：[white]$onlineText[green] / ${hours}小时；现在可以输入 [gold]/register[green] 注册。"
     }
-    return "$prefix 本次服务器启动内累计在线满 [gold]1小时[yellow]。\n" +
+    return "$prefix 本次服务器启动内累计在线满 [gold]${hours}小时[yellow]。\n" +
             "$progress\n" +
-            "[gray]该时长只在本次服务端启动内统计；已有账号可直接使用 [gold]/login[] 登录，登录不需要验证码。"
+            "[gray]该时长只在本次服务端启动内统计；已有账号可直接使用 [gold]/login[] 登录（登录不受此限制）。"
+}
+
+private fun registrationOnlineRequirementError(player: Player): String? {
+    val hours = registrationOnlineRequirementHours()
+    if (hours <= 0) return null
+    val online = currentSessionOnlineMillis(player)
+    if (online >= registrationOnlineRequirementMillis()) return null
+    return "[yellow]注册需要本次启动累计在线满 ${hours} 小时。\n" +
+            registrationOnlineStatusText(player)
 }
 
 private fun checkLoginCooldown(player: Player): Boolean {
@@ -223,72 +235,6 @@ private fun recordLoginFailure(player: Player) {
 
 private fun clearLoginFailure(player: Player) {
     loginFailKeys(player).forEach { loginFails.remove(it) }
-}
-
-private fun captchaKey(player: Player): String = player.uuid()
-
-private fun issueCaptcha(player: Player): String {
-    val code = Random.nextInt(0, 10_000).toString().padStart(CAPTCHA_LENGTH, '0')
-    loginCaptchas[captchaKey(player)] = CaptchaState(
-        code = code,
-        expiresAt = System.currentTimeMillis() + captchaExpireMillis.coerceAtLeast(60_000L),
-    )
-    return code
-}
-
-private fun registerCaptchaOnlineError(player: Player): String? {
-    if (!registrationOnlineRequirementEnabled()) return null
-    val online = currentSessionOnlineMillis(player)
-    val required = REGISTER_CAPTCHA_MIN_ONLINE_MILLIS
-    if (online >= required) return null
-    return "[yellow]为防止批量注册，暂不能获取注册验证码。\n" +
-            registerCaptchaOnlineStatus(player)
-}
-
-private fun captchaLeftSeconds(player: Player): Long {
-    val state = loginCaptchas[captchaKey(player)] ?: return 0L
-    return ((state.expiresAt - System.currentTimeMillis()) / 1000L).coerceAtLeast(0L)
-}
-
-private fun hasValidCaptcha(player: Player): Boolean {
-    val state = loginCaptchas[captchaKey(player)] ?: return false
-    if (state.expiresAt <= System.currentTimeMillis()) {
-        loginCaptchas.remove(captchaKey(player))
-        return false
-    }
-    return true
-}
-
-private suspend fun verifyCaptchaFlow(player: Player, title: String): Boolean {
-    if (!hasValidCaptcha(player)) {
-        player.sendMessage(
-            "[yellow]请先输入 [gold]/captcha[] 获取4位注册验证码，再继续注册。\n" +
-                    registerCaptchaOnlineStatus(player, "[yellow]如果获取失败，请查看还需在线多久：")
-        )
-        return false
-    }
-    val state = loginCaptchas[captchaKey(player)] ?: return false
-    val leftSeconds = captchaLeftSeconds(player)
-    val lengthLimit = CAPTCHA_LENGTH
-    val input = with(textInput) {
-        textInput(
-            player,
-            "$title - 验证码",
-            "请输入你刚才通过 /captcha 获取的4位验证码。\n验证码剩余：${leftSeconds}秒。",
-            lengthLimit = lengthLimit,
-            isNumeric = true,
-            timeoutMillis = 60_000,
-        )
-    }?.trim() ?: return false
-
-    return if (input == state.code && state.expiresAt > System.currentTimeMillis()) {
-        loginCaptchas.remove(captchaKey(player))
-        true
-    } else {
-        loginCaptchas.remove(captchaKey(player))
-        player.sendMessage("[red]验证码错误或已过期，请重新输入 [gold]/captcha[] 获取新注册验证码。")
-        false
-    }
 }
 
 private fun currentAccount(player: Player): MdtStorage.AccountRecord? {
@@ -396,12 +342,14 @@ private fun ensureAccountCanLoginHere(player: Player, account: MdtStorage.Accoun
     return true
 }
 
-private fun finishLogin(
+private suspend fun finishLogin(
     player: Player,
     account: MdtStorage.AccountRecord,
     action: String,
-    migrateGuestMdcFromUid: String? = null,
 ): Boolean {
+    if (!Groups.player.contains(player) || player.con == null) return false
+    val targetSubjectUid = MdtStorage.accountSubjectUid(account.id)
+    if (MdtStorage.activeBanEnforcer?.invoke(player, listOf(targetSubjectUid)) == true) return false
     if (!ensureAccountCanLoginHere(player, account)) return false
     if (!with(ipGuard) { allowAccountLogin(player, account) }) return false
 
@@ -409,28 +357,40 @@ private fun finishLogin(
     val oldLevel = with(trustLevel) { getTrustLevelCode(data.id, player) }
     val oldSeniorityLevel = with(seniorityLevel) { getSeniorityLevelCode(data.id, player) }
     val defaultLevel = defaultBoundTrustLevelCode()
-    val subjectUid = MdtStorage.recordAccountLogin(
-        player.uuid(),
-        account.id,
-        player.con.address,
-        player.usid(),
-        player.plainName(),
-        minimumTrustLevelCode = defaultLevel,
-        minimumSeniorityLevelCode = defaultLevel,
-    )
+    val uuid = player.uuid()
+    val address = player.con?.address ?: return false
+    val usid = player.usid()
+    val plainName = player.plainName()
+    // 必须在 recordAccountLogin 写入绑定前读取旧绑定状态：
+    // 只有原本就已绑定到此账号的设备 UUID 才允许并回历史残留 MDC，
+    // 绝不允许新绑定/未绑定 UUID 在 /login 或 /register 时把历史游客 MDC 并入当前账号。
+    val (previouslyBoundSameAccount, subjectUid) = withContext(Dispatchers.IO) {
+        val prev = MdtStorage.getAccountForGameUuid(uuid)?.id == account.id
+        val uid = MdtStorage.recordAccountLogin(
+            uuid,
+            account.id,
+            address,
+            usid,
+            plainName,
+            minimumTrustLevelCode = defaultLevel,
+            minimumSeniorityLevelCode = defaultLevel,
+        )
+        prev to uid
+    }
+    if (!Groups.player.contains(player) || player.con == null) return false
     // recordAccountLogin 可能刚把旧账号的信任/资历抬到新默认等级；
     // 清掉该主体的旧缓存，避免同一进程内显示迁移前等级。
     with(trustLevel) { invalidateTrustLevelCache(subjectUid) }
     with(seniorityLevel) { invalidateSeniorityLevelCache(subjectUid) }
     data.addId(subjectUid, asPrimary = true)
     with(ipGuard) { onAccountAuthed(player) }
-    val migratedMdc = migrateGuestMdcFromUid
-        ?.takeIf { it != subjectUid }
-        ?.let { guestUid ->
-            runCatching { MdtStorage.migrateTrustPoints(guestUid, subjectUid) }
-                .onFailure { e -> logger.warning("注册后迁移游客MDC失败: guest=$guestUid account=$subjectUid error=${e.message}") }
+    val migratedMdc = if (previouslyBoundSameAccount) {
+        withContext(Dispatchers.IO) {
+            runCatching { with(trustPoint) { migrateBoundUuidMdcToAccount(uuid, subjectUid) } }
+                .onFailure { e -> logger.warning("登录时并回旧设备残留MDC失败: uuid=$uuid account=$subjectUid error=${e.message}") }
                 .getOrNull()
         }
+    } else null
     val effectiveUid = PlayerData[player].id
     val newLevel = with(trustLevel) { getTrustLevelCode(effectiveUid, player) }
     val newSeniorityLevel = with(seniorityLevel) { getSeniorityLevelCode(effectiveUid, player) }
@@ -443,11 +403,8 @@ private fun finishLogin(
     with(trustPromotion) { checkTrustLevel(subjectUid) }
     player.sendMessage("[green]${action}成功，请退出重进改变登录态，已登录 QQ 账号：[white]${account.qq}[]")
     if (migratedMdc?.changed == true) {
-        val changedUids = mutableSetOf(subjectUid)
-        migrateGuestMdcFromUid?.let { changedUids += it }
-        launch { TrustPointChangedEvent(changedUids).emitAsync() }
         player.sendMessage(
-            "[green]已保留注册前游客MDC：当前 +[white]${migratedMdc.migratedCurrent}[green]，累计 +[white]${migratedMdc.migratedTotal}[green]。" +
+            "[green]已将旧设备残留 MDC 并入账号：当前 +[white]${migratedMdc.migratedCurrent}[green]，累计 +[white]${migratedMdc.migratedTotal}[green]。" +
                     " 当前账号余额：[gold]${migratedMdc.targetCurrent} MDC"
         )
     }
@@ -467,8 +424,9 @@ private suspend fun askQq(player: Player, title: String, message: String = "请�
 
 private suspend fun askPassword(player: Player, title: String, message: String): String? {
     val passwordMaxLength = PASSWORD_MAX_LENGTH
+    // 注册/登录输入放宽到 180 秒，避免玩家在密码框里思考时被 60 秒超时打断。
     return with(textInput) {
-        textInput(player, title, message, lengthLimit = passwordMaxLength, timeoutMillis = 60_000)
+        textInput(player, title, message, lengthLimit = passwordMaxLength, timeoutMillis = 180_000)
     }?.trim()?.takeIf { it.isNotEmpty() }
 }
 
@@ -493,109 +451,279 @@ private suspend fun askNewPasswordTwice(player: Player, title: String): String? 
 suspend fun openAccountMenu(player: Player) {
     val authed = PlayerData[player].authed
     val account = if (authed) currentAccount(player) else null
-    val captchaStatus = if (!authed) "\n${registerCaptchaOnlineStatus(player, "[gray]注册验证码状态：")}" else ""
-    val registerRequirementText = if (registrationOnlineRequirementEnabled()) {
-        "注册前需本次启动累计在线满1小时，并输入 [gold]/captcha[] 获取4位注册验证码。"
-    } else {
-        "管理员已关闭注册一小时要求；可立即输入 [gold]/captcha[] 获取4位注册验证码。"
-    }
-    MenuBuilder<Unit>("MDT账号系统") {
-        msg = """
-            |[cyan]当前状态：[white]${if (authed) "已登录" else "未登录"}
-            |[cyan]当前账号：[white]${account?.qq ?: "无"}
-            |[gray]同一客户端通常会自动登录；默认未登录玩家仍可游玩。
-            |[gray]登录账号不需要验证码；$registerRequirementText$captchaStatus
-            |
-            |[yellow]注册提示：
-            |$registerWarning
-        """.trimMargin()
-        if (!authed) {
-            option("登录账号") { loginFlow(player) }
-            option("注册账号") { registerFlow(player) }
-        } else {
-            option("退出登录") { logoutAccountFlow(player) }
-            option("修改密码") { changePasswordFlow(player) }
-            option("注销账号") { deleteOwnAccountFlow(player) }
+    val registerRequirementText = if (registrationOnlineRequirementEnabled())
+        "注册前需本次启动累计在线满 ${registrationOnlineRequirementHours()} 小时（管理员可调，0=关闭）。"
+    else
+        "管理员已关闭注册在线时长要求，可直接注册。"
+    MenuV3(player) {
+        fillScreen = false
+        wrapInPane = false
+        rootWidth = 580f
+        optionHeight = 50f
+        cellPad = 4f
+
+        title = "MDT 账号中心"
+        panel("accountStatusCard", background = "pane-solid", margin = 8f) {
+            val statusText = if (authed) "[green]已登录[]" else "[yellow]未登录（游客）[]"
+            label(
+                """
+                    |[cyan]当前状态：$statusText  [gray]|  [cyan]当前账号：[white]${account?.qq ?: "无"}
+                    |[lightgray]同一客户端通常会自动登录；登录账号不需要验证码。
+                    |[lightgray]$registerRequirementText
+                """.trimMargin(),
+                align = "center",
+                wrap = true,
+            )
         }
-        newRow()
-        option("关闭") { }
-    }.sendTo(player, 60_000)
+        accentBar(if (authed) "#84f491" else "#5ce1e6", 3f)
+        panel("accountRegisterTip", background = "pane-solid", margin = 6f) {
+            label("[yellow]注册提示：\n$registerWarning", align = "center", wrap = true)
+        }
+
+        if (!authed) {
+            column(2) {
+                option("[green]登录账号", icon = "ok") {
+                    close()
+                    launch(Dispatchers.game) { loginFlow(player) }
+                }
+                option("[cyan]注册账号", icon = "add") {
+                    close()
+                    launch(Dispatchers.game) { registerFlow(player) }
+                }
+            }
+        } else {
+            column(2) {
+                option("[cyan]修改密码", icon = "lock") {
+                    close()
+                    launch(Dispatchers.game) { changePasswordFlow(player) }
+                }
+                option("[yellow]退出登录", icon = "exit") {
+                    close()
+                    launch(Dispatchers.game) { logoutAccountFlow(player) }
+                }
+            }
+            option("[scarlet]注销账号（永久清空数据）", icon = "trash") {
+                close()
+                launch(Dispatchers.game) { deleteOwnAccountFlow(player) }
+            }
+        }
+
+        if (MenuNav.peek(player) != null) {
+            option("返回上一页", icon = "left") {
+                val navTarget = MenuNav.take(player)
+                close()
+                if (navTarget != null) {
+                    launch(Dispatchers.game) { runCatching { navTarget.action() } }
+                }
+            }
+        }
+    }.send().awaitWithTimeout(180.seconds)
+}
+
+/** 注册成功后的欢迎页（仅注册流程显示；可随时关闭，不影响后续；登录/注册失败不显示）。 */
+private suspend fun showRegisterWelcome(player: Player) {
+    runCatching {
+        MenuV3(player) {
+            title = "欢迎来到 MDTDO"
+            onCancel = { close() }
+            msg = """
+                |[green]恭喜你已经完成账号注册！
+                |
+                |[gray]请尽快加入服务器交流群，群号可输入 [white]/wiki[] 查看。
+                |[gray]请常关注 [white]/wiki[] 和 [white]/post[]。
+                |[gray]双击你或他人的核心机，可以快速打开玩家面板。
+                |
+                |[gold]欢迎来到 MDTDO！
+            """.trimMargin()
+            option("[green]关闭") { close() }
+        }.send()
+    }.onFailure {
+        logger.warning("显示注册欢迎页失败 uuid=${player.uuid()}: ${it.message}")
+    }
 }
 
 suspend fun registerFlow(player: Player) {
-    if (PlayerData[player].authed) {
-        player.sendMessage("[yellow]你已经登录账号，无需注册")
+    val flowKey = player.uuid()
+    if (activeAuthFlows.putIfAbsent(flowKey, true) != null) {
+        player.sendMessage("[yellow]你已有一个正在进行的账号操作，请先完成或取消当前弹窗")
         return
     }
-    val guestUid = PlayerData[player].id
-    MdtStorage.getAccountForGameUuid(player.uuid())?.let {
-        player.sendMessage("[yellow]此客户端已注册/绑定过 QQ 账号：[white]${it.qq}[]，请使用 /login 登录")
-        return
+    try {
+        if (PlayerData[player].authed) {
+            player.sendMessage("[yellow]你已经登录账号，无需注册")
+            return
+        }
+        withContext(Dispatchers.IO) { MdtStorage.getAccountForGameUuid(player.uuid()) }?.let {
+            player.sendMessage("[yellow]此客户端已注册/绑定过 QQ 账号：[white]${it.qq}[]，请使用 /login 登录")
+            return
+        }
+        if (!with(ipGuard) { allowAccountRegister(player) }) return
+        registrationOnlineRequirementError(player)?.let { player.sendMessage(it); return }
+        val qq = askQq(player, "注册账号", "请输入你的 QQ 号（${QQ_MIN_LENGTH}-${QQ_MAX_LENGTH} 位数字）") ?: return
+        if (withContext(Dispatchers.IO) { MdtStorage.findAccountByQq(qq) } != null) {
+            player.sendMessage("[red]此 QQ 已注册，请使用 /login 登录；如忘记密码请联系管理员")
+            return
+        }
+        val password = askNewPasswordTwice(player, "注册账号") ?: return
+        if (!Groups.player.contains(player) || player.con == null) return
+        if (PlayerData[player].authed) {
+            player.sendMessage("[yellow]你已经登录账号，无需注册")
+            return
+        }
+        withContext(Dispatchers.IO) { MdtStorage.getAccountForGameUuid(player.uuid()) }?.let {
+            player.sendMessage("[yellow]此客户端已注册/绑定过 QQ 账号：[white]${it.qq}[]，请使用 /login 登录")
+            return
+        }
+        if (!with(ipGuard) { allowAccountRegister(player) }) return
+        if (withContext(Dispatchers.IO) { MdtStorage.findAccountByQq(qq) } != null) {
+            player.sendMessage("[red]此 QQ 已注册，请使用 /login 登录；如忘记密码请联系管理员")
+            return
+        }
+        val passwordHash = withContext(Dispatchers.Default) {
+            with(passwordTool) { hashPassword(password) }
+        }
+        val account = withContext(Dispatchers.IO) { MdtStorage.createAccount(qq, passwordHash) }
+        if (account == null) {
+            player.sendMessage("[red]注册失败：此 QQ 可能已被注册")
+            return
+        }
+        if (finishLogin(player, account, "注册")) {
+            showRegisterWelcome(player)
+        }
+    } finally {
+        activeAuthFlows.remove(flowKey)
     }
-    if (!with(ipGuard) { allowAccountRegister(player) }) return
-    if (!verifyCaptchaFlow(player, "注册账号")) return
-
-    val qq = askQq(player, "注册账号", "$registerWarning\n\n请输入要注册的 QQ 号：") ?: return
-    if (MdtStorage.findAccountByQq(qq) != null) {
-        player.sendMessage("[red]此 QQ 已注册，请使用 /login 登录；如忘记密码请联系管理员")
-        return
-    }
-    val password = askNewPasswordTwice(player, "注册账号") ?: return
-    val account = MdtStorage.createAccount(qq, with(passwordTool) { hashPassword(password) })
-    if (account == null) {
-        player.sendMessage("[red]注册失败：此 QQ 可能已被注册")
-        return
-    }
-    finishLogin(player, account, "注册", migrateGuestMdcFromUid = guestUid)
 }
 
 suspend fun loginFlow(player: Player) {
-    if (PlayerData[player].authed) {
-        player.sendMessage("[yellow]你已经登录账号")
+    val flowKey = player.uuid()
+    if (activeAuthFlows.putIfAbsent(flowKey, true) != null) {
+        player.sendMessage("[yellow]你已有一个正在进行的账号操作，请先完成或取消当前弹窗")
         return
     }
-    if (!checkLoginCooldown(player)) return
+    try {
+        if (PlayerData[player].authed) {
+            player.sendMessage("[yellow]你已经登录账号")
+            return
+        }
+        if (!checkLoginCooldown(player)) return
 
-    val qq = askQq(player, "登录账号") ?: return
-    val password = askPassword(player, "登录账号", "请输入账号密码。\n不要把密码或账号发到聊天栏(废话)。") ?: return
-    val account = MdtStorage.findAccountByQq(qq)
-    if (account == null || !with(passwordTool) { verifyPassword(password, account.passwordHash) }) {
-        recordLoginFailure(player)
-        player.sendMessage("[red]账号或密码错误")
-        return
+        val qq = askQq(player, "登录账号") ?: return
+        val password = askPassword(player, "登录账号", "请输入账号密码。\n不要把密码或账号发到聊天栏(废话)。") ?: return
+        if (!Groups.player.contains(player) || player.con == null) return
+        if (PlayerData[player].authed) {
+            player.sendMessage("[yellow]你已经登录账号")
+            return
+        }
+        if (!checkLoginCooldown(player)) return
+        val account = withContext(Dispatchers.IO) { MdtStorage.findAccountByQq(qq) }
+        val passwordOk = if (account != null) {
+            withContext(Dispatchers.Default) {
+                with(passwordTool) { verifyPassword(password, account.passwordHash) }
+            }
+        } else false
+        if (account == null || !passwordOk) {
+            recordLoginFailure(player)
+            player.sendMessage("[red]账号或密码错误")
+            return
+        }
+        finishLogin(player, account, "登录")
+    } finally {
+        activeAuthFlows.remove(flowKey)
     }
-    finishLogin(player, account, "登录")
 }
 
 suspend fun changePasswordFlow(player: Player) {
-    val account = currentAccount(player)
+    val account = withContext(Dispatchers.IO) { currentAccount(player) }
     if (!PlayerData[player].authed || account == null) {
         player.sendMessage("[red]请先登录账号")
         return
     }
     val oldPassword = askPassword(player, "修改密码", "请输入当前密码。") ?: return
-    if (!with(passwordTool) { verifyPassword(oldPassword, account.passwordHash) }) {
+    val oldOk = withContext(Dispatchers.Default) {
+        with(passwordTool) { verifyPassword(oldPassword, account.passwordHash) }
+    }
+    if (!oldOk) {
         player.sendMessage("[red]当前密码错误")
         return
     }
     val newPassword = askNewPasswordTwice(player, "修改密码") ?: return
-    MdtStorage.updateAccountPassword(account.id, with(passwordTool) { hashPassword(newPassword) })
-    player.sendMessage("[green]密码修改成功，请牢记新密码")
+    // 弹窗等待期间若会话已被强制退出或密码已被管理员重置，必须拒绝继续改密。
+    val latestAccount = withContext(Dispatchers.IO) { currentAccount(player) }
+    if (!PlayerData[player].authed || latestAccount == null || latestAccount.id != account.id) {
+        player.sendMessage("[red]登录状态已失效，请重新登录后再修改密码")
+        return
+    }
+    val latestOldOk = withContext(Dispatchers.Default) {
+        with(passwordTool) { verifyPassword(oldPassword, latestAccount.passwordHash) }
+    }
+    if (!latestOldOk) {
+        player.sendMessage("[red]当前密码校验已失效，请确认账号密码后重试")
+        return
+    }
+    val newHash = withContext(Dispatchers.Default) {
+        with(passwordTool) { hashPassword(newPassword) }
+    }
+    val revokedOthers = withContext(Dispatchers.IO) {
+        MdtStorage.resetAccountPasswordAndRevokeDeviceBindings(
+            latestAccount.id,
+            newHash,
+            keepGameUuid = player.uuid(),
+        )
+    } ?: run {
+        player.sendMessage("[red]修改密码失败：账号不存在或已注销")
+        return
+    }
+    logoutAccountSessions(
+        latestAccount.id,
+        "[yellow]QQ账号 [white]${latestAccount.qq}[yellow] 已修改密码，当前会话已退出登录；请使用新密码重新 [gold]/login[]",
+        except = player,
+    )
+    val revokedNote = if (revokedOthers > 0)
+        "；已吊销其他 [white]$revokedOthers[green] 台设备的自动登录（本机保留）"
+    else ""
+    player.sendMessage("[green]密码修改成功，请牢记新密码$revokedNote")
 }
 
-private suspend fun confirmAdminPasswordReset(admin: Player, qq: String, passwordLength: Int): Boolean {
+private suspend fun confirmAdminPasswordReset(
+    admin: Player,
+    qq: String,
+    passwordLength: Int,
+    onlineHolderName: String? = null,
+): Boolean {
     var confirmed = false
-    MenuBuilder<Unit>("确认重置密码") {
-        msg = """
-            |[red]确认要重置此账号密码吗？
-            |[cyan]QQ账号：[white]$qq
-            |[cyan]新密码长度：[white]$passwordLength
-            |
-            |[yellow]密码将由脚本内部加密保存。
-        """.trimMargin()
-        option("确认重置") { confirmed = true }
-        option("取消") { }
-    }.sendTo(admin, 60_000)
+    val onlineNote = onlineHolderName?.let {
+        "\n[yellow]当前在线会话：[white]$it[yellow]（重置后将立即退出登录，不踢出服务器）"
+    }.orEmpty()
+    MenuV3(admin) {
+        fillScreen = false
+        wrapInPane = false
+        rootWidth = 560f
+        optionHeight = 48f
+        cellPad = 4f
+
+        title = "确认重置密码"
+        panel("confirmResetCard", background = "pane-solid", margin = 8f) {
+            label(
+                """
+                    |[red]确认要重置此账号密码吗？
+                    |[cyan]QQ账号：[white]$qq  [gray]|  [cyan]新密码长度：[white]$passwordLength
+                    |[yellow]密码将由脚本内部加密保存。
+                    |[yellow]重置后该账号名下所有设备的自动登录都会失效，且当前在线会话会立即退出登录，需要重新用新密码 /login 一次。$onlineNote
+                """.trimMargin(),
+                align = "center",
+                wrap = true,
+            )
+        }
+        accentBar("#ff6b6b", 3f)
+        column(2) {
+            option("[scarlet]确认重置", icon = "ok") {
+                confirmed = true
+                close()
+            }
+            option("[lightgray]取消", icon = "cancel") { close() }
+        }
+    }.send().awaitWithTimeout(60.seconds)
     return confirmed
 }
 
@@ -610,45 +738,105 @@ private suspend fun adminResetPassword(admin: Player?, qq: String, newPassword: 
         admin?.sendMessage("[red]账号不存在：$qq") ?: logger.warning("账号不存在：$qq")
         return false
     }
-    if (admin != null && !confirmAdminPasswordReset(admin, qq, newPassword.length)) {
+    val onlineHolder = onlinePlayerBySubject(MdtStorage.accountSubjectUid(account.id))
+    if (admin != null && !confirmAdminPasswordReset(admin, qq, newPassword.length, onlineHolder?.plainName())) {
         admin.sendMessage("[yellow]已取消重置密码")
         return false
     }
-    MdtStorage.updateAccountPassword(account.id, with(passwordTool) { hashPassword(newPassword) })
-    admin?.sendMessage("[green]已重置 QQ账号 [white]$qq[green] 的密码") ?: logger.info("已重置 QQ账号 $qq 的密码")
+    val revokedDevices = MdtStorage.resetAccountPasswordAndRevokeDeviceBindings(
+        account.id,
+        with(passwordTool) { hashPassword(newPassword) },
+    ) ?: run {
+        admin?.sendMessage("[red]重置密码失败：账号不存在或写入失败：$qq")
+            ?: logger.warning("重置密码失败：账号不存在或写入失败：$qq")
+        return false
+    }
+    val loggedOutSessions = logoutAccountSessions(
+        account.id,
+        "[yellow]QQ账号 [white]$qq[yellow] 已被管理员重置密码，当前会话已退出登录；请使用新密码重新 [gold]/login[]",
+    )
+    val notes = buildList {
+        if (revokedDevices > 0) add("已吊销 [white]$revokedDevices[green] 台设备的自动登录")
+        if (loggedOutSessions > 0) add("已退出 [white]$loggedOutSessions[green] 个在线会话（未踢出服务器）")
+    }
+    val detailNote = if (notes.isNotEmpty()) {
+        "，" + notes.joinToString("，") + "；相关设备需用新密码重新 /login"
+    } else ""
+    admin?.sendMessage("[green]已重置 QQ账号 [white]$qq[green] 的密码$detailNote")
+        ?: logger.info("已重置 QQ账号 $qq 的密码；吊销设备自动登录 $revokedDevices 台，退出在线会话 $loggedOutSessions 个")
     return true
 }
 
 private suspend fun confirmAccountDeletion(operator: Player, qq: String, title: String = "确认删除账号"): Boolean {
     var confirmed = false
-    MenuBuilder<Unit>(title) {
-        msg = """
-            |[red]此操作会删除账号登录记录、解除设备绑定，并清空该账号相关业务数据。
-            |[cyan]QQ账号：[white]$qq
-            |
-            |[yellow]将一并删除该账号主体及已绑定游戏UUID主体下的MDC、称号、赞踩、认可、成就、技能、随机形态、禁言、帖子/评论、红包记录等数据。
-        """.trimMargin()
-        option("确认删除") { confirmed = true }
-        option("取消") { }
-    }.sendTo(operator, 60_000)
+    MenuV3(operator) {
+        fillScreen = false
+        wrapInPane = false
+        rootWidth = 560f
+        optionHeight = 48f
+        cellPad = 4f
+
+        this.title = title
+        panel("confirmDeleteCard", background = "pane-solid", margin = 8f) {
+            label(
+                """
+                    |[red]此操作会删除账号登录记录、解除设备绑定，并清空该账号相关业务数据。
+                    |[cyan]QQ账号：[white]$qq
+                    |[yellow]将一并删除该账号主体及已绑定游戏UUID主体下的MDC、称号、赞踩、认可、成就、技能、随机形态、禁言、帖子/评论、红包记录等数据。
+                """.trimMargin(),
+                align = "center",
+                wrap = true,
+            )
+        }
+        accentBar("#ff6b6b", 3f)
+        column(2) {
+            option("[scarlet]确认删除", icon = "trash") {
+                confirmed = true
+                close()
+            }
+            option("[lightgray]取消", icon = "cancel") { close() }
+        }
+    }.send().awaitWithTimeout(60.seconds)
     return confirmed
 }
 
-private fun logoutDeletedAccount(accountId: Int, qq: String, reason: String) {
+private fun downgradeOnlineSessionToGuest(online: Player, subjectUid: String) {
+    val data = PlayerData[online]
+    val oldLevel = with(trustLevel) { getTrustLevelCode(data.id, online) }
+    val oldSeniorityLevel = with(seniorityLevel) { getSeniorityLevelCode(data.id, online) }
+    data.removeId(subjectUid)
+    val newLevel = with(trustLevel) { getTrustLevelCode(data.id, online) }
+    val newSeniorityLevel = with(seniorityLevel) { getSeniorityLevelCode(data.id, online) }
+    if (oldLevel != newLevel) {
+        with(trustLevel) { emitTrustLevelChanged(data.id, oldLevel, newLevel) }
+    }
+    if (oldSeniorityLevel != newSeniorityLevel) {
+        with(seniorityLevel) { emitSeniorityLevelChanged(data.id, oldSeniorityLevel, newSeniorityLevel) }
+    }
+    with(trustPromotion) { checkTrustLevel(data.id) }
+}
+
+private fun logoutAccountSessions(
+    accountId: Int,
+    message: String,
+    except: Player? = null,
+): Int {
     val subjectUid = MdtStorage.accountSubjectUid(accountId)
+    var loggedOut = 0
     Groups.player.forEach { online ->
+        if (online === except) return@forEach
         val data = PlayerData[online]
         if (data.id == subjectUid || subjectUid in data.ids) {
-            val oldLevel = with(trustLevel) { getTrustLevelCode(data.id, online) }
-            data.removeId(subjectUid)
-            val newLevel = with(trustLevel) { getTrustLevelCode(data.id, online) }
-            if (oldLevel != newLevel) {
-                with(trustLevel) { emitTrustLevelChanged(data.id, oldLevel, newLevel) }
-            }
-            with(trustPromotion) { checkTrustLevel(data.id) }
-            online.sendMessage("[yellow]QQ账号 [white]$qq[yellow] 已被${reason}，当前会话已退出登录")
+            downgradeOnlineSessionToGuest(online, subjectUid)
+            online.sendMessage(message)
+            loggedOut++
         }
     }
+    return loggedOut
+}
+
+private fun logoutDeletedAccount(accountId: Int, qq: String, reason: String) {
+    logoutAccountSessions(accountId, "[yellow]QQ账号 [white]$qq[yellow] 已被${reason}，当前会话已退出登录")
 }
 
 private suspend fun adminDeleteAccount(operator: Player?, target: String, confirmedByConsole: Boolean = false): Boolean {
@@ -692,12 +880,19 @@ suspend fun deleteOwnAccountFlow(player: Player) {
         player.sendMessage("[yellow]已取消注销账号")
         return
     }
-    val deleted = MdtStorage.deleteAccount(account.id)
+    val latestAccount = currentAccount(player)
+    if (!PlayerData[player].authed || latestAccount == null || latestAccount.id != account.id ||
+        !with(passwordTool) { verifyPassword(password, latestAccount.passwordHash) }
+    ) {
+        player.sendMessage("[red]登录状态或密码校验已失效，请重新登录后再注销账号")
+        return
+    }
+    val deleted = MdtStorage.deleteAccount(latestAccount.id)
     if (!deleted) {
         player.sendMessage("[red]注销账号失败，请联系管理员")
         return
     }
-    logoutDeletedAccount(account.id, account.qq, "注销")
+    logoutDeletedAccount(latestAccount.id, latestAccount.qq, "注销")
 }
 
 suspend fun logoutAccountFlow(player: Player) {
@@ -706,16 +901,9 @@ suspend fun logoutAccountFlow(player: Player) {
         player.sendMessage("[red]你尚未登录账号，无需退出")
         return
     }
-    val data = PlayerData[player]
     val subjectUid = MdtStorage.accountSubjectUid(account.id)
-    val oldLevel = with(trustLevel) { getTrustLevelCode(data.id, player) }
-    data.removeId(subjectUid)
+    downgradeOnlineSessionToGuest(player, subjectUid)
     MdtStorage.logoutDevice(player.uuid())
-    val newLevel = with(trustLevel) { getTrustLevelCode(data.id, player) }
-    if (oldLevel != newLevel) {
-        with(trustLevel) { emitTrustLevelChanged(data.id, oldLevel, newLevel) }
-    }
-    with(trustPromotion) { checkTrustLevel(data.id) }
     player.sendMessage(
         "[green]已退出登录 QQ 账号 [white]${account.qq}[green]。\n[gray]本机已解除自动登录，下次进服需手动 [gold]/login[gray]。".with()
     )
@@ -745,13 +933,37 @@ listen<EventType.PlayerJoin> {
     sessionJoinAtMillis[key] = now
     sessionLastSeenAtMillis[key] = now
     pruneSessionOnlineCache(now)
-    if (!PlayerData[player].authed) {
-        val registerText = if (registrationOnlineRequirementEnabled()) {
-            "注册需本次启动累计在线满1小时后用 [gold]/captcha[] 获取验证码。"
-        } else {
-            "管理员已关闭注册一小时要求，可立即用 [gold]/captcha[] 获取验证码后注册。"
+    val data = PlayerData[player]
+    if (data.authed) {
+        // 自动登录已通过 UUID+USID 校验并成功入服：在 IO 协程一次性并回该旧设备 UUID 历史上残留的 MDC。
+        val uuid = player.uuid()
+        val subjectUid = data.id
+        launch(Dispatchers.IO) {
+            val migrated = with(trustPoint) { migrateBoundUuidMdcToAccount(uuid, subjectUid) }
+            if (migrated?.changed == true) {
+                launch(Dispatchers.game) {
+                    if (Groups.player.contains(player) && PlayerData[player].id == subjectUid) {
+                        player.sendMessage(
+                            "[green]已将旧设备残留 MDC 自动并入账号：当前 +[white]${migrated.migratedCurrent}[green]，累计 +[white]${migrated.migratedTotal}[green]。" +
+                                    " 当前账号余额：[gold]${migrated.targetCurrent} MDC"
+                        )
+                    }
+                }
+            }
         }
-        player.sendMessage("[yellow]你尚未登录账号。已有账号可直接输入 [gold]/login[] 登录；$registerText")
+    } else {
+        launch(Dispatchers.IO) {
+            val enabled = registrationOnlineRequirementEnabled()
+            val hours = if (enabled) registrationOnlineRequirementHours() else 0
+            launch(Dispatchers.game) {
+                if (!Groups.player.contains(player) || PlayerData[player].authed) return@launch
+                val registerText = if (enabled)
+                    "注册需本次启动累计在线满 $hours 小时后输入 /register。"
+                else
+                    "管理员已关闭注册在线时长要求，可直接输入 /register 注册。"
+                player.sendMessage("[yellow]你尚未登录账号。已有账号可直接输入 [gold]/login[] 登录；$registerText")
+            }
+        }
     }
 }
 
@@ -771,12 +983,10 @@ listen<EventType.PlayerLeave> {
     pruneSessionOnlineCache(now)
     // 不在离线时清空登录失败记录：否则批量尝试密码可通过重连绕过 UUID/IP 冷却。
     pruneLoginFailures()
-    loginCaptchas.remove(captchaKey(it.player))
 }
 
 listen<EventType.ResetEvent> {
     loginFails.clear()
-    loginCaptchas.clear()
 }
 
 onEnable {
@@ -789,40 +999,13 @@ onEnable {
     pruneSessionOnlineCache(now)
 }
 
-command("captcha", "获取注册验证码") {
-    aliases = listOf("验证码", "authcode", "code")
-    attr(ClientOnly)
-    body {
-        val p = player!!
-        if (PlayerData[p].authed) {
-            returnReply("[yellow]你已经登录账号，无需获取验证码。".with())
-        }
-        registerCaptchaOnlineError(p)?.let { returnReply(it.with()) }
-        val code = issueCaptcha(p)
-        val onlineText = formatSessionOnlineDuration(currentSessionOnlineMillis(p))
-        val conditionText = if (registrationOnlineRequirementEnabled()) {
-            "[gray]已满足注册在线条件：本次启动累计在线 [white]$onlineText[gray] / 1小时。"
-        } else {
-            "[green]管理员已关闭注册一小时在线要求。"
-        }
-        reply(
-            """
-            |[cyan]你的注册验证码是：[gold]$code
-            |[gray]有效期：${captchaExpireMillis.coerceAtLeast(60_000L) / 1000L}秒。
-            |$conditionText
-            |[yellow]请继续输入 /register，并在弹窗中填写该验证码。
-        """.trimMargin().with()
-        )
-    }
-}
-
-command("account", "打开账号注册/登录页面") {
+command("account", "打开账号注册/登录菜单") {
     aliases = listOf("账号")
     attr(ClientOnly)
     body { openAccountMenu(player!!) }
 }
 
-command("register", "注册MDTDO账号") {
+command("register", "注册 MDT 账号（注册后绑定并解锁完整功能）") {
     aliases = listOf("注册")
     attr(ClientOnly)
     body { registerFlow(player!!) }
@@ -884,6 +1067,9 @@ command("deleteaccount", "管理指令：删除玩家账号") {
         if (!canManageAccount(player)) returnReply("[red]权限不足：需要账号管理权限".with())
         if (arg.isEmpty()) replyUsage()
         val target = arg[0]
+        if (SelectorSyntax.isSelectorToken(target)) {
+            returnReply("[red]账号删除指令禁止使用群体/目标选择器（{token}），请指定单个账号目标。".with("token" to target))
+        }
         val operator = player
         val consoleConfirmed = operator == null && arg.getOrNull(1)?.lowercase() == "confirm"
         if (operator == null && !consoleConfirmed) {
@@ -901,8 +1087,8 @@ command("accountqq", "管理指令：查询玩家对应QQ账号") {
         if (!canManageAccount(player)) returnReply("[red]权限不足：需要账号管理权限".with())
         if (arg.isEmpty()) replyUsage()
         val lookup = resolveAccountRef(arg[0])
-            ?: returnReply("[red]未找到账号：${arg[0]}，可使用玩家3位ID、完整UUID、account:<id> 或 QQ账号".with())
-        reply(accountLookupText(lookup).with())
+            ?: returnReply("[red]未找到账号：{input}，可使用玩家3位ID、完整UUID、account:<id> 或 QQ账号".with("input" to arg[0]))
+        reply("{text}".with("text" to accountLookupText(lookup)))
     }
 }
 

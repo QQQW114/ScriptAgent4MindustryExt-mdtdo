@@ -170,6 +170,26 @@ SA 3.4 不应继续把数据库 Provider 放在 `DBApi.kts` 内的旧 `ServiceRe
   - `level_locked`：是否锁定资历自动调整。
   - `play_millis`：累计在线时长；指令以小时为单位显示/设置。
 
+### 抽奖保底与全服共享池
+
+由 `wayzer/user/ext/skillsLottery.kts` 通过 `DBApi.registerTable` 注册以下三张表，全部读写在 `Dispatchers.IO` 执行：
+
+- `MdtLotteryPity`
+  - `uid`（主键，`varchar(64)`）：账号主体 ID。
+  - `pity`（`int`）：当前传说 80 抽保底累计抽数，命中传说/超越或触发 80 抽保底时归零。
+  - `updatedAt`（`long`）：最近更新时间戳（毫秒）。
+- `MdtLotteryExtraState`
+  - `uid`（主键，`varchar(64)`）：账号主体 ID。
+  - `pity300`（`int`）：个人 300 抽超越大保底累计抽数，命中超越或触发 300 抽大保底时归零。
+  - `lastFreeDrawDate`（`varchar(16)`）：最近一次每日免费抽的服务器本地日期键（`yyyy-MM-dd`）。
+  - `updatedAt`（`long`）：最近更新时间戳（毫秒）。
+- `MdtLotteryGlobalState`
+  - `key`（主键，`varchar(32)`）：固定为 `"global"`。
+  - `resonanceCount`（`int`）：全服 300 抽共享池当前充能抽数（仅付费抽计数，命中超越额外 +50，满 300 溢出结转）。
+  - `totalRounds`（`int`）：全服共享保底历史累计触发轮次。
+  - `roundMvpJson`（`text`）：本轮各玩家付费充能贡献统计，用于满 300 抽时公示本轮 MVP。
+  - `updatedAt`（`long`）：最近更新时间戳（毫秒）。
+
 ### 赞/踩
 
 - `MdtReputationStats`

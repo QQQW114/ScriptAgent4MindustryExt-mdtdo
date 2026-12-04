@@ -197,10 +197,8 @@ function Read-PortalRequestBody {
     # R2-1：全局停滞预算**只作用于大 body**（Content-Length > 64KB，实际只有上传）。
     # 登录/审核/驳回等小 JSON 请求走「每请求独立 200ms 停滞上限」这条路径，
     # 所以上传方向的慢连接再也无法把管理面拖成 408（第 2 轮的回归）。
-    # 预算耗尽时对大 body 返回 busy（调用方回 503 + Retry-After），而不是 408 ——
-    # 408 会让客户端立刻重发、撞同一堵墙；503 明确告诉它"服务端忙，稍后再来"。
-    $isLargeBody = ($length -gt 65536)
-    $budgetDisabled = ($budgetMs -le 0) -or (-not $isLargeBody)
+    # 预算覆盖全请求体（含小请求与大上传 64KB 之后），防止慢包滴流绕过停滞预算卡死单线程主循环。
+    $budgetDisabled = ($budgetMs -le 0)
     $nowStart = Get-PortalNowMillis
     if (-not $budgetDisabled -and ($nowStart - [long]$script:PortalReadWindowStart) -ge $budgetWindowMs) {
         $script:PortalReadWindowStart = $nowStart
@@ -222,24 +220,28 @@ function Read-PortalRequestBody {
     }
     $stream = $request.InputStream
     $started = Get-PortalNowMillis
-    $deadline = $started + $timeoutMs
+    $effectiveTimeout = if ($length -le 65536 -and $timeoutMs -gt 5000) { 5000 } else { $timeoutMs }
+    $deadline = $started + $effectiveTimeout
     $offset = 0
     try {
         while ($offset -lt $buffer.Length) {
             if ((Get-PortalNowMillis) -ge $deadline) {
+                try { $stream.Close() } catch { }
                 return @{ ok = $false; tooLarge = $false; timeout = $true; bytes = $null; length = [long]$offset; reason = "deadline" }
             }
             $want = [int][Math]::Min(65536, $buffer.Length - $offset)
-            $chargeBudget = (-not $budgetDisabled) -and ($offset -lt 65536)
+            $chargeBudget = (-not $budgetDisabled)
             $readStart = Get-PortalNowMillis
             $task = $stream.ReadAsync($buffer, $offset, $want)
             while (-not $task.IsCompleted) {
                 $now = Get-PortalNowMillis
                 if ($now -ge $deadline) {
+                    try { $stream.Close() } catch { }
                     return @{ ok = $false; tooLarge = $false; timeout = $true; bytes = $null; length = [long]$offset; reason = "deadline" }
                 }
                 if (($now - $readStart) -ge $effectiveStall) {
                     if ($chargeBudget) { $script:PortalReadStallUsedMs = [long]$script:PortalReadStallUsedMs + ($now - $readStart) }
+                    try { $stream.Close() } catch { }
                     return @{ ok = $false; tooLarge = $false; timeout = $true; bytes = $null; length = [long]$offset; reason = "stall" }
                 }
                 try { [void]$task.Wait(50) } catch { }
@@ -691,7 +693,14 @@ function Get-PortalStaticTarget {
     }
     $leaf = $segments[$segments.Count - 1]
     $leafLower = $leaf.ToLowerInvariant()
-    if ($leafLower -eq "web-config.json" -or $leafLower -eq "web-config.ps1" -or $leafLower -eq "start-web.ps1" -or $leafLower -eq "start-web.bat") {
+    # 静态白名单：仅允许顶层前端页面与 assets/ 目录，防止自定义 -Config JSON 或备份文件被下载。
+    $firstSegLower = $segments[0].ToLowerInvariant()
+    $allowedRootFiles = @("index.html", "upload.html", "admin.html", "favicon.ico", "robots.txt")
+    if ($segments.Count -eq 1) {
+        if ($allowedRootFiles -notcontains $leafLower) {
+            return @{ ok = $false; reason = "denied" }
+        }
+    } elseif ($firstSegLower -ne "assets") {
         return @{ ok = $false; reason = "denied" }
     }
     $ext = Get-PortalFileExtension -FileName $leaf
@@ -707,6 +716,15 @@ function Get-PortalStaticTarget {
     } catch {
         return @{ ok = $false; reason = "not found" }
     }
+    try {
+        $cfgPath = Get-PortalString $Config.configPath ""
+        if ($cfgPath -ne "") {
+            $cfgFull = [System.IO.Path]::GetFullPath($cfgPath)
+            if ($full.Equals($cfgFull, [System.StringComparison]::OrdinalIgnoreCase)) {
+                return @{ ok = $false; reason = "denied" }
+            }
+        }
+    } catch { }
     try {
         if (-not (Test-PortalPathInside -ChildPath $full -ParentDir $webRoot)) {
             return @{ ok = $false; reason = "outside root" }

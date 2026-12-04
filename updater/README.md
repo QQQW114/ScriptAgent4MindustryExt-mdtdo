@@ -4,7 +4,8 @@
 里配置的**绝对路径**，一条命令把 GitHub 插件仓库里的最新内容**严格镜像**同步到生产环境：
 
 - 服务器插件脚本：仓库 `scripts/**` → `serverScriptsPath`（服务器运行中时，严格镜像后通过
-  **console socket 逐个 `sa load`/`sa unload` 热重载**，并尾随脚本加载日志确认完成；首次部署 socket 需停服一次）；
+  **console socket 逐个 `sa load`/`sa unload` 热重载**，并尾随脚本加载日志确认完成；同目录的 `.png`/`.ogg` 等静态资源随镜像直接写入，不阻断热重载；首次部署 socket 需停服一次）；
+- 服务器静态资源：仓库 `assets/**` → `serverAssetsPath`（留空自动 `<serverScriptsPath>\..\assets`，默认只新增/更新，保护服务器本地额外放入的音效/贴图；无需停服）；
 - 服务器门户 Web：仓库 `stats-web/**` → `statsWebPath`（更新后需重启 Web 进程）；
 - 邮件服务（主服 MDT DO）：仓库 `email-service/**` → `emailServicePath`（只新增/更新，
   **保护生产 `config.json` 与 `logs\`/`dist\`**，更新成功后自动重启计划任务 `MDT Email Service` 使新代码生效）；
@@ -27,6 +28,7 @@ updater/
 ├─ update-mainserver-scripts.bat         # ★ 主服只更新 scripts(main)，不检查/不更新 email-service
 ├─ update-subserver.ps1 / .bat          # ★ 分服（MDC DO）快速同步：只 scripts(默认 mdc-do)
 ├─ update-email-service.ps1 / .bat      # ★ 只同步 email-service（保护 config.json / logs）
+├─ update-assets.ps1 / .bat             # ★ 只同步服务器静态资源 assets（只增改不删，支持回滚）
 ├─ update-plugins.ps1 / .bat            # ① 严格镜像更新服务器插件脚本（运行中可 console socket 逐个热重载）
 ├─ update-web.ps1 / .bat                # ② 严格镜像更新 Web 门户（不碰游戏服）
 ├─ update-plugins-clear-cache.ps1 / .bat# ③ 清空编译缓存 + 严格镜像更新插件（须停服）

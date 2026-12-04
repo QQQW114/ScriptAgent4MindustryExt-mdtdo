@@ -2,9 +2,10 @@
 
 package wayzer.user
 
-import coreMindustry.MenuBuilder
+import coreMindustry.MenuV3
 import coreMindustry.lib.MenuNav
 import coreMindustry.lib.RootCommands
+import kotlin.time.Duration.Companion.seconds
 
 private data class ShopEntry(
     val code: String,
@@ -35,35 +36,61 @@ fun listShops(): List<String> = shopEntries.keys.toList()
 private fun shopEntriesCached(): List<ShopEntry> =
     shopEntrySnapshot ?: shopEntries.values.toList().also { shopEntrySnapshot = it }
 
+private fun shopEntryIcon(code: String): String = when (code.lowercase()) {
+    "title" -> "star"
+    "skill" -> "play"
+    else -> "box"
+}
+
 private suspend fun openShopList(player: Player) {
     val entries = shopEntriesCached()
-    MenuBuilder<Unit>("商店列表") {
-        if (entries.isEmpty()) {
-            msg = """
-                |[yellow]当前暂无开放商店。
-                |[gray]后续会在这里添加称号商店、技能商店等入口。
-            """.trimMargin()
-            option("关闭") {}
-        } else {
-            msg = "[acid]请选择要打开的商店："
-            entries.forEach { entry ->
-                val optionName = if (entry.description.isBlank()) entry.name else "${entry.name}\n[gray]${entry.description}"
-                option(optionName) {
-                    if (entry.command.isBlank()) {
-                        player.sendMessage("[yellow]该商店暂未开放")
-                    } else {
-                        RootCommands.handleInput(entry.command, player, "/")
-                    }
-                }
-                newRow()
+    MenuV3(player) {
+        fillScreen = false
+        wrapInPane = false
+        rootWidth = 560f
+        optionHeight = 56f
+        cellPad = 4f
+
+        title = "MDT 商店大厅"
+        panel("shopListHeader", background = "pane-solid", margin = 8f) {
+            val text = if (entries.isEmpty()) {
+                "[yellow]当前暂无开放商店。\n[lightgray]后续会在这里添加称号商店、技能商店等入口。"
+            } else {
+                "[cyan]请选择要进入的商店  [gray]|  [lightgray]共 ${entries.size} 个商店开放"
             }
-            // 从玩家面板等入口进入时才有"上一页"（2026-09-19：入口记父页，本菜单加一行）
-            if (MenuNav.peek(player) != null) {
-                option("返回上一菜单") { MenuNav.take(player)?.let { it.action() } }
-            }
-            option("关闭") {}
+            label(text, align = "center", wrap = true)
         }
-    }.sendTo(player, 60_000)
+        accentBar("#ffd37f", 3f)
+
+        entries.forEach { entry ->
+            val optionName = if (entry.description.isBlank()) {
+                "[gold]${entry.name}[]"
+            } else {
+                "[gold]${entry.name}[]\n[lightgray]${entry.description}"
+            }
+            option(optionName, icon = shopEntryIcon(entry.code)) {
+                if (entry.command.isBlank()) {
+                    player.sendMessage("[yellow]该商店暂未开放")
+                } else {
+                    MenuNav.push(player, "返回商店大厅") {
+                        launch(Dispatchers.game) { openShopList(player) }
+                    }
+                    close()
+                    launch(Dispatchers.game) { RootCommands.handleInput(entry.command, player, "/") }
+                }
+            }
+        }
+
+        if (MenuNav.peek(player) != null) {
+            option("返回上一页", icon = "left") {
+                val navTarget = MenuNav.take(player)
+                close()
+                if (navTarget != null) {
+                    launch(Dispatchers.game) { runCatching { navTarget.action() } }
+                }
+            }
+        }
+    }.send().awaitWithTimeout(180.seconds)
 }
 
 command("shop", "打开商店列表") {

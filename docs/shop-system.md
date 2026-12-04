@@ -14,7 +14,7 @@
 
 - `/shop`、`/商店`、`/shops`：打开商店列表。
 - `/titleshop`、`/称号商店`：直接打开称号商店。
-- `/skillshop`、`/技能商店`：直接打开技能商店。
+- `/skillshop [protocol]`、`/技能商店 [协议]`：直接打开技能商店（MenuV3 双页签：常规商店技能 / 协议技能；传入 `protocol` 或 `协议` 直接定位协议技能页签）。
 
 称号商店购买规则：
 
@@ -64,7 +64,9 @@
 
 ## 技能商店
 
-技能商店当前商品在 `skillShop.kts` 内预设，购买后会写入 `MdtPlayerSkills`，并在 `/skill` -> `特殊/商店技能` 中显示可用技能。
+技能商店使用 **MenuV3 双页签界面**（`常规商店技能` | `协议技能`），商品在 `skillShop.kts` 内预设，购买后写入 `MdtPlayerSkills`，并在 `/skill` -> `特殊/商店技能` 对应页签中显示与释放。
+
+### 常规商店技能（ID `1..19`）
 
 | ID | 技能code | 商品 | 售价 | 要求 |
 |---|---|---|---:|---|
@@ -85,8 +87,28 @@
 | `15` | `ultirandom` | 终极随机 | `200` MDC | 最低 `1` 级 |
 | `16` | `missilestorm` | 导弹风暴 | `100` MDC | 最低 `1` 级 |
 | `17` | `fishonlyyou` | 此生只属鱼你 | `10` MDC | 最低 `2` 级 |
+| `18` | `missileburst` | 导弹连射 | `100` MDC | 最低 `1` 级 |
+| `19` | `facephd` | 对面对面读博 | `200` MDC | 最低 `1` 级 |
 
-具体使用消耗、冷却和限制见 `docs/skill-system.md`。
+### 协议技能分区（ID `20..30`，与 `/lottery` 抽奖互通）
+
+协议技能既可通过 `/lottery` 免费抽中（传说/超越档优先未拥有项），也可在 `/skillshop protocol` 以高价直接购买，两者共享 `MdtPlayerSkills` 永久拥有记录，统一要求资历 ≥ `2` 级。
+
+| ID | 级别 | 技能code | 商品 | 商店直购价 | 使用消耗与冷却 |
+|---|---|---|---|---:|---|
+| `20` | 传说（`[gold]`） | `proto_full_battery` | 能源满充协议 | `5000` MDC | 45 MDC，一局一次 |
+| `21` | 传说（`[gold]`） | `proto_overdrive600` | 过充超速协议 | `5000` MDC | 25 MDC，冷却 500s |
+| `22` | 传说（`[gold]`） | `proto_last_breath` | 最后一息协议 | `8000` MDC | 60 MDC，一局一次 |
+| `23` | 传说（`[gold]`） | `proto_fireworks` | 烟花庆祝协议 | `1500` MDC | 50 MDC，冷却 500s（全图可用） |
+| `24` | 传说（`[gold]`） | `proto_res_supply` | 资源补充协议 | `5000` MDC | 60 MDC，冷却 500s |
+| `25` | 超越（`[red]`） | `proto_turtle` | 王八协议 | `8888` MDC | 100 MDC，冷却 1000s |
+| `26` | 超越（`[red]`） | `proto_hunter` | 猎击协议 | `10888` MDC | 100 MDC，冷却 600s |
+| `27` | 超越（`[red]`） | `proto_medic_all` | 救护协议 | `16888` MDC | 138 MDC，一局一次 |
+| `28` | 超越（`[red]`） | `proto_portal` | 传送协议 | `16888` MDC | 98 MDC，冷却 600s |
+| `29` | 超越（`[red]`） | `proto_repair_all` | 修复协议 | `16888` MDC | 168 MDC，冷却 600s |
+| `30` | 超越（`[red]`） | `proto_reinforce` | 支援协议 | `18888` MDC | 188 MDC，冷却 600s |
+
+具体效果、限制与实现细节见 `docs/skill-system.md` 与 `docs/lottery-system.md`。
 
 ## 持久化表
 

@@ -4,11 +4,12 @@
 
 package wayzer.cmds
 
-import coreMindustry.MenuV2
-import coreMindustry.renderPaged
+import coreMindustry.MenuV3
+import coreMindustry.lib.MenuNav
 import coreLibrary.lib.CommandContext
 import coreLibrary.lib.CommandInfo
 import coreLibrary.lib.Commands
+import kotlin.time.Duration.Companion.seconds
 import wayzer.MapRegistry
 
 val mapsPrePage by config.key(9, "/maps每页显示数")
@@ -68,23 +69,87 @@ command("maps", "列出服务器地图") {
         val player = player ?: returnReply(menu("服务器地图 By WayZer", maps, page, mapsPrePage) { info ->
             template.with("info" to info)
         })
-        MenuV2(player) {
-            title = "服务器地图($filter)"
-            msg = "SA4Mindustry By WayZer\n" +
-                    "点击选项可发起投票换图"
-            val url = "https://www.mindustry.top"
-            option("点击打开Mindustry资源站，查看更多地图\n$url") {
-                Call.openURI(player.con, url)
-            }
-            renderPaged(maps, page, mapsPrePage) {
-                option(template.with("info" to it).toPlayer(player)) {
-                    if (!player.hasPermission("wayzer.vote.map")) {
-                        player.sendMessage("[red]你没有投票换图的权限".with())
-                        return@option
-                    }
-                    voteMap.voteMap(player, it)
+        MenuV3(player) {
+            fillScreen = false
+            wrapInPane = false
+            rootWidth = 620f
+            optionHeight = 50f
+            cellPad = 4f
+
+            var curFilter by stateKey(filter.orEmpty(), keyPrefix = "mapsFilter")
+            var curPage by stateKey(page.coerceAtLeast(1), keyPrefix = "mapsPage")
+
+            val activeMaps = if (curFilter.isBlank()) maps else MapRegistry.searchMaps(curFilter)
+            val perPage = mapsPrePage.coerceIn(4, 5)
+            val totalPages = ((activeMaps.size + perPage - 1) / perPage).coerceAtLeast(1)
+            val safePage = curPage.coerceIn(1, totalPages)
+            curPage = safePage
+            val pageItems = activeMaps.drop((safePage - 1) * perPage).take(perPage)
+
+            title = if (curFilter.isBlank()) "服务器地图列表" else "服务器地图：$curFilter"
+
+            field("mapSearch", hint = "输入地图名 / 模式 / 标签筛选...", maxLength = 32)
+            column(2) {
+                option("[cyan]筛选地图", icon = "zoom") { res ->
+                    curFilter = res.stringOrNull("mapSearch")?.trim().orEmpty()
+                    curPage = 1
+                    refresh()
+                }
+                option("[gold]打开 Mindustry 资源站", icon = "map") {
+                    Call.openURI(player.con, "https://www.mindustry.top")
                 }
             }
-        }.send().awaitWithTimeout()
+            accentBar("#84f491", 3f)
+
+            panel("mapsTip", background = "pane-solid", margin = 6f) {
+                val filterTip = if (curFilter.isBlank()) "全部地图" else "筛选“$curFilter”"
+                label("[green]$filterTip（共 ${activeMaps.size} 张）  [gray]|  [lightgray]点击地图发起投票换图", align = "center", wrap = true)
+            }
+
+            if (pageItems.isEmpty()) {
+                panel("mapsEmpty", background = "pane-solid", margin = 10f) {
+                    label("[yellow]未找到匹配的地图，请更换关键字或清空后筛选。", align = "center", wrap = true)
+                }
+                repeat((perPage - 2).coerceAtLeast(0)) { space() }
+            } else {
+                pageItems.forEach { info ->
+                    option(template.with("info" to info).toPlayer(player)) {
+                        if (!player.hasPermission("wayzer.vote.map")) {
+                            player.sendMessage("[red]你没有投票换图的权限".with())
+                            return@option
+                        }
+                        close()
+                        launch(Dispatchers.game) { voteMap.voteMap(player, info) }
+                    }
+                }
+                repeat((perPage - pageItems.size).coerceAtLeast(0)) { space() }
+            }
+
+            column(3) {
+                option(if (safePage > 1) "[cyan]◀ 上一页" else "[gray]上一页") {
+                    if (safePage > 1) {
+                        curPage = safePage - 1
+                        refresh()
+                    }
+                }
+                option("[white]第 $safePage / $totalPages 页") { refresh() }
+                option(if (safePage < totalPages) "[cyan]下一页 ▶" else "[gray]下一页") {
+                    if (safePage < totalPages) {
+                        curPage = safePage + 1
+                        refresh()
+                    }
+                }
+            }
+
+            if (MenuNav.peek(player) != null) {
+                option("返回上一页", icon = "left") {
+                    val navTarget = MenuNav.take(player)
+                    close()
+                    if (navTarget != null) {
+                        launch(Dispatchers.game) { runCatching { navTarget.action() } }
+                    }
+                }
+            }
+        }.send().awaitWithTimeout(180.seconds)
     }
 }

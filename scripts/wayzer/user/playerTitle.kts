@@ -4,7 +4,10 @@
 
 package wayzer.user
 
-import coreMindustry.MenuBuilder
+import coreMindustry.MenuV3
+import coreMindustry.lib.MenuNav
+import coreMindustry.lib.RootCommands
+import kotlin.time.Duration.Companion.seconds
 import wayzer.lib.MdtStorage
 import wayzer.lib.PlayerData
 import wayzer.lib.PlayerTitleChangedEvent
@@ -282,68 +285,98 @@ private fun optionTitle(code: String, currentCode: String?): String {
 
 private suspend fun showTitleMenu(player: Player) {
     val uid = playerUid(player)
-    var selectedPage = 1
 
-    object : MenuBuilder<Unit>(true) {
-        override suspend fun build() {
-            val currentCode = playerEquippedTitleCode(uid, player)
-            val items = playerAvailableTitleCodes(uid, player)
-            val totalPage = maxOf(1, (items.size + TITLES_PER_PAGE - 1) / TITLES_PER_PAGE)
-            selectedPage = selectedPage.coerceIn(1, totalPage)
-            val start = (selectedPage - 1) * TITLES_PER_PAGE
-            val pageItems = items.drop(start).take(TITLES_PER_PAGE)
+    MenuV3(player) {
+        fillScreen = false
+        wrapInPane = false
+        rootWidth = 580f
+        optionHeight = 50f
+        cellPad = 4f
 
-            title = "[yellow]称号面板"
-            msg = """
-                |[acid]点击即可佩戴称号。
-                |[gray]正式称号与随机形态头衔相互独立；随机形态会额外显示在称号后方。
-                |[cyan]当前称号：[white]${playerTitleName(uid, player) ?: "暂无"}
-            """.trimMargin()
+        var selectedPage by stateKey(1, keyPrefix = "titleMenuPage")
 
-            val guest = isGuest(player)
-            val noTitleTip = if (guest) "\n[gray]未绑定/游客默认仍会显示 [green][游客][]；绑定后此选项才会完全隐藏头衔" else ""
-            option(
-                if (currentCode == null) "[green]√[] 不佩戴头衔$noTitleTip"
-                else "[gray]○[] 不佩戴头衔${if (guest) "（绑定后生效）" else ""}$noTitleTip"
-            ) {
-                clearEquippedTitle(player)
-                player.sendMessage(
-                    if (guest) "[green]已取消手动佩戴称号；未绑定/游客默认仍会显示 [green][游客][]"
-                    else "[green]已取消佩戴称号"
-                )
+        val currentCode = playerEquippedTitleCode(uid, player)
+        val items = playerAvailableTitleCodes(uid, player)
+        val totalPage = maxOf(1, (items.size + TITLES_PER_PAGE - 1) / TITLES_PER_PAGE)
+        val curPage = selectedPage.coerceIn(1, totalPage)
+        selectedPage = curPage
+        val start = (curPage - 1) * TITLES_PER_PAGE
+        val pageItems = items.drop(start).take(TITLES_PER_PAGE)
+        val guest = isGuest(player)
+
+        title = "称号面板"
+        panel("titleHeaderCard", background = "pane-solid", margin = 8f) {
+            val guestNote = if (guest) "\n[lightgray]未绑定/游客默认仍显示 [green][游客][]，绑定后可完全隐藏头衔" else ""
+            label(
+                """
+                    |[cyan]当前佩戴：[white]${playerTitleName(uid, player) ?: "暂无"}  [gray]|  [lightgray]拥有 ${items.size} 个称号
+                    |[lightgray]点击下方称号即可切换；正式称号与随机形态头衔相互独立。$guestNote
+                """.trimMargin(),
+                align = "center",
+                wrap = true,
+            )
+        }
+        accentBar("#ffd37f", 3f)
+
+        option(
+            if (currentCode == null) "[green]▶ 不佩戴头衔（当前）[]"
+            else "[lightgray]不佩戴头衔${if (guest) "（绑定后生效）" else ""}"
+        ) {
+            clearEquippedTitle(player)
+            player.sendMessage(
+                if (guest) "[green]已取消手动佩戴称号；未绑定/游客默认仍会显示 [green][游客][]"
+                else "[green]已取消佩戴称号"
+            )
+            refresh()
+        }
+
+        pageItems.forEach { code ->
+            option(optionTitle(code, currentCode)) {
+                if (equipTitle(player, code)) {
+                    player.sendMessage("[green]已佩戴称号：${titleDisplay(code)}")
+                } else {
+                    player.sendMessage("[red]你暂未拥有该称号或该称号不可用")
+                }
                 refresh()
             }
-            newRow()
+        }
+        repeat((TITLES_PER_PAGE - pageItems.size).coerceAtLeast(0)) { space() }
 
-            pageItems.forEach { code ->
-                option(optionTitle(code, currentCode)) {
-                    if (equipTitle(player, code)) {
-                        player.sendMessage("[green]已佩戴称号：${titleDisplay(code)}")
-                    } else {
-                        player.sendMessage("[red]你暂未拥有该称号或该称号不可用")
-                    }
+        column(3) {
+            option(if (curPage > 1) "[cyan]◀ 上一页" else "[gray]上一页") {
+                if (curPage > 1) {
+                    selectedPage = curPage - 1
                     refresh()
                 }
-                newRow()
             }
-            repeat(TITLES_PER_PAGE - pageItems.size) {
-                option("") { refresh() }
-                newRow()
+            option("[white]第 $curPage / $totalPage 页") { refresh() }
+            option(if (curPage < totalPage) "[cyan]下一页 ▶" else "[gray]下一页") {
+                if (curPage < totalPage) {
+                    selectedPage = curPage + 1
+                    refresh()
+                }
             }
-
-            option("<-") {
-                selectedPage = (selectedPage - 1).coerceAtLeast(1)
-                refresh()
-            }
-            option("$selectedPage/$totalPage") { refresh() }
-            option("->") {
-                selectedPage = (selectedPage + 1).coerceAtMost(totalPage)
-                refresh()
-            }
-            newRow()
-            option("关闭") {}
         }
-    }.sendTo(player, 60_000)
+
+        column(if (MenuNav.peek(player) != null) 2 else 1) {
+            option("[gold]前往称号商店", icon = "box") {
+                MenuNav.push(player, "返回称号面板") {
+                    launch(Dispatchers.game) { showTitleMenu(player) }
+                }
+                close()
+                launch(Dispatchers.game) { RootCommands.handleInput("/titleshop", player, "/") }
+            }
+            if (MenuNav.peek(player) != null) {
+                option("返回上一页", icon = "left") {
+                    val navTarget = MenuNav.take(player)
+                    close()
+                    if (navTarget != null) {
+                        launch(Dispatchers.game) { runCatching { navTarget.action() } }
+                    }
+                }
+            }
+        }
+    }.send().awaitWithTimeout(180.seconds)
 }
 
 registerVarForType<Player>().apply {

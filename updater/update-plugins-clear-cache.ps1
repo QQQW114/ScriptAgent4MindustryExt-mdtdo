@@ -84,7 +84,8 @@ param(
     [string]$Branch = '',
     [string]$Repo = '',
     [string]$SourceZip = '',
-    [switch]$KeepTemp
+    [switch]$KeepTemp,
+    [switch]$NoAssets
 )
 
 $ErrorActionPreference = 'Stop'
@@ -109,5 +110,12 @@ $cli = @{
     KeepTemp    = [bool]$KeepTemp
 }
 
-$exitCode = Invoke-MdtUpdater -Kind 'plugins-clear-cache' -UpdaterDir $UpdaterDir -Cli $cli
-exit $exitCode
+$isRollback = ([bool]$Rollback -or -not [string]::IsNullOrWhiteSpace($RollbackTo))
+$scriptExit = [int](Invoke-MdtUpdater -Kind 'plugins-clear-cache' -UpdaterDir $UpdaterDir -Cli $cli)
+if (-not [bool]$NoAssets -and -not $isRollback -and $scriptExit -eq 0) {
+    Write-Host ''
+    Write-Host '---------- 同步服务器资源 assets（只新增/更新，贴图/音效等）----------' -ForegroundColor Cyan
+    $assetsExit = [int](Invoke-MdtUpdater -Kind 'assets' -UpdaterDir $UpdaterDir -Cli $cli)
+    if ($assetsExit -ne 0) { $scriptExit = $assetsExit }
+}
+exit $scriptExit

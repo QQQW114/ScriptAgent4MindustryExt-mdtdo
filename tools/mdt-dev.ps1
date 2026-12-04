@@ -9,7 +9,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet("help", "check", "start", "stop", "status", "cmd", "reload", "verify", "logs", "smoke-web", "smoke-email")]
+    [ValidateSet("help", "check", "start", "stop", "status", "cmd", "reload", "verify", "logs", "smoke-web", "smoke-email", "menu-preview")]
     [string]$Action = "help",
 
     [Parameter(Position = 1)]
@@ -35,7 +35,22 @@ param(
     [ValidateSet("console", "game", "script", "error")]
     [string]$Type = "console",
     [int]$Tail = 80,
-    [int]$Port = 0
+    [int]$Port = 0,
+    [ValidateSet("guest", "level1", "admin4")]
+    [string]$Role = "admin4",
+    [switch]$Mobile,
+    [string]$Clicks = "",
+    [string]$Viewports = "desktop-1080p,desktop-720p,mobile-portrait",
+    [string]$InputFile = "",
+    [string]$Suite = "",
+    [string]$OutDir = "",
+    [switch]$DebugOverlay,
+    [switch]$NoContactSheet,
+    [switch]$AutoStart,
+    [string]$Frame = "all",
+    [string]$AssetsDir = "",
+    [string]$Title = "",
+    [switch]$FillScreen
 )
 
 $ErrorActionPreference = "Stop"
@@ -195,6 +210,19 @@ function Sync-RepoScriptsToServer {
     if ($LASTEXITCODE -ge 8) {
         throw "robocopy 同步脚本失败（退出码 $LASTEXITCODE）"
     }
+    $srcAssets = Join-Path $RepoRoot "assets"
+    $dstAssets = Join-Path $TargetServerDir "config\assets"
+    if ((Test-Path -LiteralPath $srcAssets -PathType Container) -and
+        -not [string]::Equals($srcAssets.TrimEnd('\'), $dstAssets.TrimEnd('\'), [System.StringComparison]::OrdinalIgnoreCase)) {
+        if (-not (Test-Path -LiteralPath $dstAssets)) {
+            New-Item -ItemType Directory -Force -Path $dstAssets | Out-Null
+        }
+        Write-Host "[Sync] 同步服务器资源 $srcAssets -> $dstAssets（只新增/更新）" -ForegroundColor Cyan
+        & robocopy $srcAssets $dstAssets /E /NFL /NDL /NJH /NJS /NP | Out-Null
+        if ($LASTEXITCODE -ge 8) {
+            throw "robocopy 同步服务器资源失败（退出码 $LASTEXITCODE）"
+        }
+    }
 }
 
 function Read-PidMeta {
@@ -281,7 +309,7 @@ function Invoke-StaticChecks {
     $errors = New-Object System.Collections.Generic.List[string]
     $warnings = New-Object System.Collections.Generic.List[string]
 
-    Write-Host ("=== MDT DO 静态体检（布局: {0}）===" -f $RepoLayout) -ForegroundColor Cyan
+    Write-Host ("=== MDT DO 轻量静态预检（布局: {0}；仅文本/正则检查，不编译 Kotlin）===" -f $RepoLayout) -ForegroundColor Cyan
 
     $scriptFiles = @(Get-ChildItem -LiteralPath $ScriptsSourceDir -Recurse -File | Where-Object {
         ($_.Extension -ieq ".kts" -or $_.Extension -ieq ".kt") -and
@@ -553,9 +581,10 @@ function Invoke-StaticChecks {
         foreach ($dw in $docWarns) { $warnings.Add("文档建议: $dw") }
     }
 
-    # [6/7] 敏感文件防泄漏 & 核心库修改告警
+    # [6/7] 敏感文件防泄漏 & 核心库/脚本变更识别
     $sensitiveHits = New-Object System.Collections.Generic.List[string]
     $libChangeWarns = New-Object System.Collections.Generic.List[string]
+    $scriptChanges = New-Object System.Collections.Generic.List[string]
     $gitExe = Get-Command git -ErrorAction SilentlyContinue
     if ($null -ne $gitExe -and (Test-Path -LiteralPath (Join-Path $RepoRoot ".git"))) {
         $stLines = @(& git -C $RepoRoot status --porcelain -uall 2>$null)
@@ -566,6 +595,9 @@ function Invoke-StaticChecks {
                 $pathPart -match '(^|/)(web-data/|scripts/data/|scripts/cache/|\.scratch/(?!README\.md$))' -or
                 $pathPart -match '\.(mv\.db|sqlite|sqlite3|pid)$') {
                 $sensitiveHits.Add($pathPart)
+            }
+            if ($pathPart -match '(^|/)scripts/.*\.(kts|kt)$' -and $pathPart -notmatch '/(cache|data|external-cp)/') {
+                $scriptChanges.Add($pathPart)
             }
             if ($pathPart -match 'wayzer/(vote\.lib\.kt|lib/[^/]+\.kt)$') {
                 $realDiff = (& git -C $RepoRoot diff --ignore-cr-at-eol -- $pathPart 2>$null)
@@ -602,11 +634,18 @@ function Invoke-StaticChecks {
     if ($errors.Count -gt 0) {
         Write-Host "`n--- 失败详情 ($($errors.Count)) ---" -ForegroundColor Red
         foreach ($e in $errors) { Write-Host "  [ERR]  $e" -ForegroundColor Red }
-        Write-Host "`n静态体检结果：FAIL" -ForegroundColor Red
+        Write-Host "`n静态预检结果：FAIL" -ForegroundColor Red
         return $false
     }
 
-    Write-Host "`n静态体检结果：PASS（全部门禁通过）" -ForegroundColor Green
+    Write-Host "`n静态预检结果：PASS（7/7 静态规则通过；仅轻量文本预检，不编译 Kotlin，不能替代服务端冷启动）" -ForegroundColor Green
+    if ($libChangeWarns.Count -gt 0) {
+        Write-Host "  [必做下一步] 检测到核心库 .kt 改动 -> 最终交付前必须执行: pwsh -NoProfile -File tools\mdt-dev.ps1 verify -Mode cold -ClearCache" -ForegroundColor Yellow
+    } elseif ($scriptChanges.Count -gt 0) {
+        Write-Host ("  [必做下一步] 检测到 {0} 个脚本文件改动 -> 最终交付前必须冷启动验收: pwsh -NoProfile -File tools\mdt-dev.ps1 verify -Mode cold" -f $scriptChanges.Count) -ForegroundColor Yellow
+    } else {
+        Write-Host "  [提示] 如本次任务改动了任何 .kts/.kt（含已提交或待同步脚本），最终交付前仍须执行: verify -Mode cold" -ForegroundColor DarkGray
+    }
     return $true
 }
 
@@ -1063,7 +1102,191 @@ function Invoke-SmokeEmail {
     }
 }
 
-# ---------- 6. 状态面板（status） ----------
+# ---------- 6. 菜单可视化渲染与布局体检（menu-preview） ----------
+function Invoke-MenuPreview {
+    $previewDir = Join-Path $ToolDir "menu-preview"
+    $renderScript = Join-Path $previewDir "render.mjs"
+    if (-not (Test-Path -LiteralPath $renderScript)) {
+        throw "未找到菜单渲染脚本: $renderScript"
+    }
+    $nodeExe = (Get-Command node -ErrorAction SilentlyContinue).Source
+    if ([string]::IsNullOrWhiteSpace($nodeExe)) {
+        throw "未找到 Node.js，请安装 Node.js 22+ 后重试。"
+    }
+
+    $targetOutDir = if (-not [string]::IsNullOrWhiteSpace($OutDir)) {
+        $OutDir
+    } else {
+        Join-Path $RepoRoot (".scratch\menu-preview\" + (Get-Date -Format "yyyyMMdd-HHmmss"))
+    }
+    New-Item -ItemType Directory -Force -Path $targetOutDir | Out-Null
+    $targetOutDir = (Resolve-Path -LiteralPath $targetOutDir).Path
+
+    function Invoke-NodeRender {
+        param(
+            [string]$InputPath,
+            [string]$RenderOutDir,
+            [string]$VpSpec
+        )
+        $nodeArgs = New-Object System.Collections.Generic.List[string]
+        $nodeArgs.Add($renderScript)
+        $nodeArgs.Add("--input"); $nodeArgs.Add($InputPath)
+        $nodeArgs.Add("--out-dir"); $nodeArgs.Add($RenderOutDir)
+        $nodeArgs.Add("--viewports"); $nodeArgs.Add($VpSpec)
+        $nodeArgs.Add("--frame"); $nodeArgs.Add($Frame)
+        if ($DebugOverlay) { $nodeArgs.Add("--debug") }
+        if ($NoContactSheet) { $nodeArgs.Add("--no-contact-sheet") }
+        $effAssetsDir = $AssetsDir
+        if ([string]::IsNullOrWhiteSpace($effAssetsDir) -and $null -ne $LocalCfg -and -not [string]::IsNullOrWhiteSpace([string]$LocalCfg.mindustryAssetsDir)) {
+            $effAssetsDir = [string]$LocalCfg.mindustryAssetsDir
+        }
+        if (-not [string]::IsNullOrWhiteSpace($effAssetsDir)) { $nodeArgs.Add("--assets-dir"); $nodeArgs.Add($effAssetsDir) }
+        if ($null -ne $LocalCfg -and -not [string]::IsNullOrWhiteSpace([string]$LocalCfg.browserPath)) {
+            $nodeArgs.Add("--browser"); $nodeArgs.Add([string]$LocalCfg.browserPath)
+        }
+        if (-not [string]::IsNullOrWhiteSpace($Title)) { $nodeArgs.Add("--title"); $nodeArgs.Add($Title) }
+        if ($FillScreen) { $nodeArgs.Add("--fill-screen"); $nodeArgs.Add("true") }
+
+        & $nodeExe @($nodeArgs.ToArray())
+        if ($LASTEXITCODE -ne 0) {
+            throw "render.mjs 渲染失败（退出码 $LASTEXITCODE）"
+        }
+    }
+
+    # 模式 A：离线文件直接渲染（.json / .msui，无需启动开发服）
+    if (-not [string]::IsNullOrWhiteSpace($InputFile)) {
+        $absIn = (Resolve-Path -LiteralPath $InputFile).Path
+        Write-Host ("[MenuPreview] 离线渲染: {0} -> {1}" -f $absIn, $targetOutDir) -ForegroundColor Cyan
+        Invoke-NodeRender -InputPath $absIn -RenderOutDir $targetOutDir -VpSpec $Viewports
+        return $true
+    }
+
+    # 模式 B：开发服实时抓包（支持 -Suite 或单条 -Command）
+    $items = New-Object System.Collections.Generic.List[object]
+    if (-not [string]::IsNullOrWhiteSpace($Suite)) {
+        $suitesFile = Join-Path $previewDir "suites.json"
+        if (-not (Test-Path -LiteralPath $suitesFile)) { throw "未找到预设套件文件: $suitesFile" }
+        $suitesData = Get-Content -LiteralPath $suitesFile -Raw -Encoding UTF8 | ConvertFrom-Json
+        $suiteProp = $suitesData.suites.PSObject.Properties[$Suite]
+        if ($null -eq $suiteProp) {
+            $avail = ($suitesData.suites.PSObject.Properties.Name -join ", ")
+            throw "未知套件 '$Suite'，可选: $avail"
+        }
+        foreach ($entry in $suiteProp.Value) {
+            $items.Add($entry)
+        }
+    } else {
+        $cmdStr = if (-not [string]::IsNullOrWhiteSpace($Command)) { $Command } else { $Target }
+        if ([string]::IsNullOrWhiteSpace($cmdStr)) {
+            throw "请指定 -Command `"/help`"、-Suite core 或离线 -InputFile <file.json|.msui>。"
+        }
+        $safeName = [regex]::Replace($cmdStr.TrimStart('/'), '[^a-zA-Z0-9_-]+', '_').Trim('_')
+        if ([string]::IsNullOrWhiteSpace($safeName)) { $safeName = "menu" }
+        $items.Add([pscustomobject]@{
+            name    = $safeName
+            command = $cmdStr
+            role    = $Role
+            mobile  = [bool]$Mobile
+            clicks  = $Clicks
+            desc    = $cmdStr
+        })
+    }
+
+    $srvDir = Get-EffectiveServerDir
+    $startedByUs = $false
+    $sockOpen = Test-TcpPortOpen -HostName $SocketHost -PortNum $SocketPort -TimeoutMs 300
+    if (-not $sockOpen) {
+        if (-not $AutoStart) {
+            throw "本地开发服未运行（${SocketHost}:${SocketPort} 不可达）。请先执行 mdt-dev.ps1 start，或追加 -AutoStart 自动启停。"
+        }
+        Write-Host "[MenuPreview] 开发服未启动，按 -AutoStart 自动启动开发服..." -ForegroundColor Cyan
+        $okStart = Start-DevServerInternal
+        if (-not $okStart) { throw "自动启动开发服失败。" }
+        $startedByUs = $true
+    } elseif ($SyncToServer) {
+        Sync-RepoScriptsToServer -TargetServerDir $srvDir
+    }
+
+    try {
+        $statusResp = Get-CleanTextNoAnsi (Invoke-ConsoleSocketCommand -CmdText "menupreview status" -MaxWaitMs 4000 -IdleTimeoutMs 600)
+        if ($statusResp -notmatch 'MENUPREVIEW_STATUS ready=true') {
+            throw "开发服未加载 wayzer/cmds/menuPreviewCapture 脚本（回显: $statusResp）。请执行 reload 或冷启动。"
+        }
+        if ($statusResp -notmatch 'netServer=true') {
+            throw "开发服尚未 host 地图（netServer=false），无法触发 Call.menu/Call.menuBuilder 抓包。"
+        }
+
+        $suiteResults = New-Object System.Collections.Generic.List[object]
+        $idx = 0
+        foreach ($item in $items) {
+            $idx++
+            $itemDir = if ($items.Count -eq 1) { $targetOutDir } else { Join-Path $targetOutDir ("{0:D2}-{1}" -f $idx, $item.name) }
+            New-Item -ItemType Directory -Force -Path $itemDir | Out-Null
+            $capJson = Join-Path $itemDir "capture.json"
+            if (Test-Path -LiteralPath $capJson) { Remove-Item -LiteralPath $capJson -Force }
+
+            $itemRole = if ($item.role) { [string]$item.role } else { $Role }
+            $itemMobile = if ($null -ne $item.mobile) { ([bool]$item.mobile).ToString().ToLowerInvariant() } else { "false" }
+            $itemClicks = if ($item.clicks) { [string]$item.clicks } else { "" }
+            $itemCmd = [string]$item.command
+            $capCmd = "menupreview out=$capJson role=$itemRole mobile=$itemMobile wait=$WaitMs"
+            if (-not [string]::IsNullOrWhiteSpace($itemClicks)) {
+                $capCmd += " clicks=$itemClicks"
+            }
+            $capCmd += " -- $itemCmd"
+
+            Write-Host ("`n[MenuPreview {0}/{1}] 抓包 {2} (role={3}, mobile={4}, clicks='{5}')" -f $idx, $items.Count, $itemCmd, $itemRole, $itemMobile, $itemClicks) -ForegroundColor Cyan
+            $resp = Get-CleanTextNoAnsi (Invoke-ConsoleSocketCommand -CmdText $capCmd -MaxWaitMs ([Math]::Max($WaitMs * 4, 10000)) -IdleTimeoutMs 1500)
+
+            # 异步命令体写盘可能需要额外数百毫秒，补充短暂等待
+            $fileDeadline = (Get-Date).AddSeconds(12)
+            while (-not (Test-Path -LiteralPath $capJson) -and (Get-Date) -lt $fileDeadline) {
+                Start-Sleep -Milliseconds 120
+            }
+            if (-not (Test-Path -LiteralPath $capJson)) {
+                throw "抓包未生成快照文件: $capJson（控制台回显: $resp）"
+            }
+            if ($resp -match 'MENUPREVIEW_ERR') {
+                throw "抓包脚本报错: $resp"
+            }
+
+            $vpSpec = $Viewports
+            if ($itemMobile -eq "true" -and $Viewports -eq "desktop-1080p,desktop-720p,mobile-portrait") {
+                $vpSpec = "mobile-portrait,mobile-hi"
+            }
+            Invoke-NodeRender -InputPath $capJson -RenderOutDir $itemDir -VpSpec $vpSpec
+
+            $lintFile = Join-Path $itemDir "lint.json"
+            $lintObj = if (Test-Path -LiteralPath $lintFile) { Get-Content -LiteralPath $lintFile -Raw -Encoding UTF8 | ConvertFrom-Json } else { $null }
+            $suiteResults.Add([ordered]@{
+                name      = $item.name
+                desc      = $item.desc
+                command   = $itemCmd
+                role      = $itemRole
+                mobile    = ($itemMobile -eq "true")
+                clicks    = $itemClicks
+                dir       = $itemDir
+                capture   = $capJson
+                lint      = $lintFile
+                frames    = if ($null -ne $lintObj) { [int]$lintObj.renderedFrames } else { 0 }
+            })
+        }
+
+        if ($items.Count -gt 1) {
+            $summaryPath = Join-Path $targetOutDir "suite-summary.json"
+            [System.IO.File]::WriteAllText($summaryPath, ($suiteResults | ConvertTo-Json -Depth 6), $Utf8NoBom)
+            Write-Host ("`n[MenuPreview] 套件 '{0}' 全部完成，汇总: {1}" -f $Suite, $summaryPath) -ForegroundColor Green
+        }
+        return $true
+    } finally {
+        if ($startedByUs -and -not $KeepRunning) {
+            Write-Host "[MenuPreview] 清理自动启动的开发服..." -ForegroundColor DarkGray
+            $null = Stop-DevServerInternal -TargetServerDir $srvDir -WaitSec 20
+        }
+    }
+}
+
+# ---------- 7. 状态面板（status） ----------
 function Show-DevStatus {
     Write-Host ("=== MDT DO 本地开发环境状态（布局: {0}）===" -f $RepoLayout) -ForegroundColor Cyan
     $srvDir = ""
@@ -1107,7 +1330,7 @@ function Show-Help {
 MDT DO 标准化开发调试与验收工具（tools/mdt-dev.ps1）
 
 常用命令：
-  check                             一键静态体检（KDoc / listen<T> / contextScript依赖 / 编码 / 文档卫生 / 敏感文件）
+  check                             轻量快速静态预检（仅文本/正则检查，不编译 Kotlin，不能替代 verify -Mode cold）
   start [-ClearCache] [-ForceRestart] [-SyncToServer]
                                     非阻塞冷启动开发服并自动校验 banner、scriptdiag count、sa listFailed
   stop                              精准停止本工作区开发服并等待端口释放
@@ -1120,6 +1343,10 @@ MDT DO 标准化开发调试与验收工具（tools/mdt-dev.ps1）
                                     查看最新控制台/游戏/脚本加载/错误日志
   smoke-web [-Port 18090]           隔离端口冒烟测试 stats-web（不触碰正式配置与运行数据）
   smoke-email [-Port 40159]         隔离端口 mock 冒烟测试 email-service（不真实发信）
+  menu-preview [-Command "/posts"] [-Role admin4|level1|guest] [-Mobile] [-Clicks "0,next"]
+               [-Suite core|v3|v2] [-InputFile draft.msui|cap.json] [-Viewports ...]
+               [-DebugOverlay] [-AutoStart] [-KeepRunning] [-OutDir ...]
+                                    抓取真实菜单并渲染多视口 PNG + 拼图 + 自动布局体检报告（输出到 .scratch/menu-preview/）
 
 协作者独立克隆仓库说明：
   1) check 可在无服务端环境下直接运行；
@@ -1162,6 +1389,9 @@ switch ($Action) {
     }
     "smoke-email" {
         if (Invoke-SmokeEmail) { exit 0 } else { exit 1 }
+    }
+    "menu-preview" {
+        if (Invoke-MenuPreview) { exit 0 } else { exit 1 }
     }
     "verify" {
         $okCheck = Invoke-StaticChecks

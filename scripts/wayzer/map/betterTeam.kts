@@ -1,11 +1,14 @@
 @file:Depends("wayzer/maps", "地图管理")
 @file:Depends("wayzer/user/trustLevel", "信任等级")
+@file:Depends("wayzer/cmds/unitSelector", "目标选择器")
 
 package wayzer.map
 
 import arc.Events
 import coreLibrary.lib.CommandContext
 import coreLibrary.lib.Commands
+import coreMindustry.lib.SelectorSyntax
+import coreMindustry.lib.SelectorSyntaxException
 import mindustry.core.NetServer
 import mindustry.game.Gamemode
 import mindustry.game.Team
@@ -13,6 +16,9 @@ import mindustry.world.blocks.storage.CoreBlock
 import mindustry.world.blocks.storage.CoreBlock.CoreBuild
 import wayzer.MapLoadFinishedEvent
 import wayzer.MapManager
+import wayzer.cmds.findTeamBySelector
+import wayzer.cmds.playerSelectorHelpText
+import wayzer.cmds.resolvePlayerSelection
 import wayzer.user.TrustLevel
 
 name = "更好的队伍"
@@ -51,15 +57,7 @@ private fun mapTagValue(name: String): String? {
     return null
 }
 
-private fun parseTeamToken(token: String): Team? {
-    val value = token.trim().trim('"', '\'')
-    if (value.isBlank()) return null
-    val id = value.toIntOrNull()
-    if (id != null) return Team.all.getOrNull(id)
-    return Team.all.filterNotNull().firstOrNull { team ->
-        team.name.equals(value, ignoreCase = true)
-    }
-}
+private fun parseTeamToken(token: String): Team? = findTeamBySelector(token)
 
 private fun parseBannedTeams(): Set<Team> =
     mapTagValue("@banTeam")
@@ -200,24 +198,28 @@ fun changeTeam(p: Player, team: Team = randomTeam(p)) {
 
 export(::changeTeam)
 command("team", "队伍管理：切换队伍") {
-    usage = "[队伍,不填列出] [玩家3位id,默认自己；指定他人需管理员权限]"
+    usage = "[队伍ID/名字,不填列出] [目标玩家/选择器,默认自己；指定他人需管理员权限]"
     attr(teamCommandAccess)
     body {
-        val team = arg.getOrNull(0)?.toIntOrNull()?.let { Team.get(it) } ?: let {
+        val rawInput = arg.joinToString(" ").trim()
+        val tokens = try {
+            if (rawInput.isEmpty()) emptyList() else SelectorSyntax.tokenize(rawInput)
+        } catch (e: SelectorSyntaxException) {
+            returnReply("[red]{msg}".with("msg" to (e.message ?: "语法错误")))
+        }
+        val teamToken = tokens.getOrNull(0)
+        val team = teamToken?.let(::parseTeamToken) ?: run {
             val teams = manualTeamOptions().map { t -> "{id}({team.colorizeName}[])".with("id" to t.id, "team" to t) }
+            if (teamToken != null) {
+                returnReply("[red]未知队伍：[white]{token}[red]。[yellow]可用队伍: []{list}".with("token" to teamToken, "list" to teams))
+            }
             returnReply("[yellow]可用队伍: []{list}".with("list" to teams))
         }
-        val targetArg = arg.getOrNull(1)
-        val target = targetArg?.let {
-            if (!hasPermission("wayzer.ext.team.change")) {
-                returnReply("[red]只有管理员可以修改他人队伍。3++级玩家可直接使用 /team <队伍ID> 切换自己；3+级玩家可使用 /pvpteam 在PVP地图切换自己。".with())
-            }
-            PlayerData.findByShortId(it)?.player
-                ?: returnReply("[red]找不到玩家,请使用/list查询正确的3位id".with())
-        } ?: (player ?: returnReply("[red]请输入玩家ID".with()))
-        val oldTeam = target.team()
-        changeTeam(target, team)
-        if (targetArg == null) {
+        val targetTokens = tokens.drop(1)
+        if (targetTokens.isEmpty()) {
+            val target = player ?: returnReply("[red]控制台请指定目标玩家或选择器，例如 /team 2 @a[team=1]".with())
+            val oldTeam = target.team()
+            changeTeam(target, team)
             broadcast(
                 "[yellow]{player.name}[green] 将自己的队伍从 {oldTeam.colorizeName}[green] 调整为 {team.colorizeName}[green]。".with(
                     "player" to target,
@@ -225,7 +227,34 @@ command("team", "队伍管理：切换队伍") {
                     "team" to team,
                 )
             )
-        } else {
+            return@body
+        }
+
+        if (!hasPermission("wayzer.ext.team.change")) {
+            returnReply("[red]只有管理员可以修改他人队伍。3++级玩家可直接使用 /team <队伍ID> 切换自己；3+级玩家可使用 /pvpteam 在PVP地图切换自己。".with())
+        }
+        val targetInput = when {
+            targetTokens.size == 1 -> targetTokens[0]
+            !SelectorSyntax.isSelectorToken(targetTokens[0]) && targetTokens.none { SelectorSyntax.isSelectorToken(it) } ->
+                targetTokens.joinToString(" ")
+            else -> returnReply("[red]参数过多：多余参数 [white]{extra}[red]（含空格的条件请放在 [...] 或引号内）".with("extra" to targetTokens.drop(1).joinToString(" ")))
+        }
+        val selection = try {
+            resolvePlayerSelection(targetInput, player, allowMultiple = true, allowFuzzyPlayer = true)
+        } catch (e: SelectorSyntaxException) {
+            returnReply("[red]{msg}".with("msg" to (e.message ?: "选择器错误")))
+        } ?: returnReply("[red]找不到玩家：[white]{target}[red]。可用三位ID/#游戏ID/UUID/名字或选择器。\n[gray]选择器：{help}".with("target" to targetInput, "help" to playerSelectorHelpText()))
+
+        if (selection.players.isEmpty()) {
+            returnReply("[yellow]目标 [white]{label}[yellow] 当前没有匹配的在线玩家。".with("label" to selection.label))
+        }
+        val changes = selection.players.map { target ->
+            val oldTeam = target.team()
+            changeTeam(target, team)
+            target to oldTeam
+        }
+        if (changes.size == 1) {
+            val (target, oldTeam) = changes[0]
             broadcast(
                 "[green]管理员更改了{player.name}[green]的队伍：{oldTeam.colorizeName}[green] -> {team.colorizeName}".with(
                     "player" to target,
@@ -233,7 +262,22 @@ command("team", "队伍管理：切换队伍") {
                     "team" to team,
                 )
             )
+            if (player == null) {
+                reply("[green]已更改 {name} 的队伍：{old} -> {new}".with("name" to target.plainName(), "old" to oldTeam.name, "new" to team.name))
+            }
+        } else {
+            broadcast(
+                "[green]管理员将 [white]{label}[green]（共 [gold]{count}[green] 名玩家）的队伍调整为 {team.colorizeName}".with(
+                    "label" to selection.label,
+                    "count" to changes.size,
+                    "team" to team,
+                )
+            )
+            if (player == null) {
+                reply("[green]已将 {label}（共 {count} 名玩家）的队伍调整为 {new}".with("label" to selection.label, "count" to changes.size, "new" to team.name))
+            }
         }
+        logger.info("${player?.plainName() ?: "Console"} changed team of ${changes.size} player(s) to ${team.id}(${team.name}) by '$targetInput'")
     }
 }
 

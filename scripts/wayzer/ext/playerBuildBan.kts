@@ -1,12 +1,15 @@
 @file:Depends("wayzer/user/trustLevel", "MDT信任等级")
 @file:Depends("wayzer/ext/playerMute", "惩罚规则/事件/共享状态")
+@file:Depends("wayzer/cmds/unitSelector", "统一单玩家查找与选择器护栏")
 
 package wayzer.ext
 
 import cf.wayzer.placehold.PlaceHoldApi.with
+import coreMindustry.lib.SelectorSyntaxException
 import mindustry.gen.Groups
 import mindustry.gen.Player
 import mindustry.net.Administration
+import wayzer.cmds.resolveSingleOnlinePlayer
 import wayzer.ext.PlayerMute.PunishmentLiftedEvent
 import wayzer.lib.PlayerData
 import java.util.concurrent.ConcurrentHashMap
@@ -202,23 +205,8 @@ listenTo<PunishmentLiftedEvent> {
     }
 }
 
-private fun resolveOnlineTarget(text: String): Player? {
-    if (text.startsWith("#")) {
-        text.substring(1).toIntOrNull()?.let { id -> Groups.player.getByID(id)?.let { return it } }
-    }
-    PlayerData.findByShortId(text)?.player?.let { return it }
-    val fixed = text.trim()
-    val plain = fixed.replace(" ", "")
-    return Groups.player.find {
-        it.uuid() == fixed ||
-                PlayerData[it].id == fixed ||
-                PlayerData[it].shortId.equals(fixed, ignoreCase = true) ||
-                it.name.equals(fixed, ignoreCase = true) ||
-                it.plainName().equals(fixed, ignoreCase = true) ||
-                it.name.replace(" ", "").equals(plain, ignoreCase = true) ||
-                it.plainName().replace(" ", "").equals(plain, ignoreCase = true)
-    }
-}
+private fun resolveOnlineTarget(text: String): Player? =
+    resolveSingleOnlinePlayer(text, fuzzy = false, allowSelector = false)
 
 private fun canCommandManage(operator: Player?, target: Player): Boolean =
     operator == null || canManageBuildBan(operator, target)
@@ -264,11 +252,15 @@ command("buildban", "管理指令：禁止玩家建造") {
         if (arg[0].equals("list", ignoreCase = true) || arg[0] == "列表") {
             val online = Groups.player.toList().filter { isBuildBanned(it) }
             if (online.isEmpty()) returnReply("[green]当前没有在线玩家被禁止建造/拆除。".with())
-            returnReply(online.joinToString("\n") { p ->
+            returnReply("{text}".with("text" to online.joinToString("\n") { p ->
                 "[yellow]${p.name}[gray](${PlayerData[p].shortId})[white]：${buildBanReason(p) ?: "未填写理由"}"
-            }.with())
+            }))
         }
-        val target = resolveOnlineTarget(arg[0]) ?: returnReply("[red]未找到在线玩家".with())
+        val target = try {
+            resolveOnlineTarget(arg[0])
+        } catch (e: SelectorSyntaxException) {
+            returnReply("[red]{msg}".with("msg" to (e.message ?: "目标格式错误")))
+        } ?: returnReply("[red]未找到在线玩家".with())
         if (!canCommandManage(player, target)) returnReply("[red]权限不足：3+只能处理0/1/2级玩家，3++可处理低于3++的玩家，4级保留全局管理。".with())
         val reason = arg.drop(1).joinToString(" ").ifBlank { "未填写理由" }
         if (!disableBuild(target, reason, player)) returnReply("[yellow]操作者权限或目标等级已变化，禁建已取消。".with())
@@ -282,7 +274,11 @@ command("buildunban", "管理指令：解除玩家禁建") {
     body {
         if (arg.isEmpty()) replyUsage()
         if (!canUseBuildBanCommand(player)) returnReply("[red]权限不足：需要3+级或4级。".with())
-        val target = resolveOnlineTarget(arg[0]) ?: returnReply("[red]未找到在线玩家".with())
+        val target = try {
+            resolveOnlineTarget(arg[0])
+        } catch (e: SelectorSyntaxException) {
+            returnReply("[red]{msg}".with("msg" to (e.message ?: "目标格式错误")))
+        } ?: returnReply("[red]未找到在线玩家".with())
         if (!canCommandManage(player, target)) returnReply("[red]权限不足：3+只能处理0/1/2级玩家，3++可处理低于3++的玩家，4级保留全局管理。".with())
         if (enableBuild(target, player)) {
             reply("[green]已解除 [white]{target.name}[green] 的建造/拆除限制".with("target" to target))

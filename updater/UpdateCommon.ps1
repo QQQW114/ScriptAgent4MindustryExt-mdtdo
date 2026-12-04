@@ -4,7 +4,7 @@
 #
 # 入口脚本（update-plugins.ps1 / update-web.ps1 / update-plugins-clear-cache.ps1 /
 # update-mainserver.ps1 / update-subserver.ps1 / update-email-service.ps1）只负责解析参数，然后调用：
-#   Invoke-MdtUpdater -Kind <plugins|web|plugins-clear-cache|email> -UpdaterDir <本目录> -Cli <参数表>
+#   Invoke-MdtUpdater -Kind <plugins|web|plugins-clear-cache|email|assets> -UpdaterDir <本目录> -Cli <参数表>
 # 返回值即进程退出码（0 成功 / 1 失败 / 2 拒绝执行 / 3 文件已更新但运行中热重载失败或超时）。
 #
 # 运行中热更新：update-plugins 在服务器运行中且 console socket（server.properties 的
@@ -263,6 +263,12 @@ function Get-DefaultConfig {
         ProtectedServerFiles = @()
         ProtectedWebDirs     = @('web-data')
         ProtectedWebFiles    = @('web-config.json', 'web-config.ps1')
+        # 服务器静态资源（贴图/音效等）：仓库 assets/** → ServerAssetsPath（留空自动 <serverScriptsPath>\..\assets）；
+        # 默认只新增/更新、不删除服务器本地额外放入的资源文件
+        ServerAssetsPath         = ''
+        ProtectedAssetsDirs      = @()
+        ProtectedAssetsFiles     = @()
+        ServerAssetsPruneDeleted = $false
         # 邮件服务（主服 MDT DO）：仓库 email-service/** → EmailServicePath；默认只新增/更新、不删除本地文件
         EmailServicePath         = ''
         ProtectedEmailDirs       = @('logs', 'dist')
@@ -338,6 +344,10 @@ function Get-EffectiveConfig {
         @{ Json = 'protectedServerFiles'; Key = 'ProtectedServerFiles'; Kind = 'stringArray' },
         @{ Json = 'protectedWebDirs'; Key = 'ProtectedWebDirs'; Kind = 'stringArray' },
         @{ Json = 'protectedWebFiles'; Key = 'ProtectedWebFiles'; Kind = 'stringArray' },
+        @{ Json = 'serverAssetsPath'; Key = 'ServerAssetsPath'; Kind = 'string' },
+        @{ Json = 'protectedAssetsDirs'; Key = 'ProtectedAssetsDirs'; Kind = 'stringArray' },
+        @{ Json = 'protectedAssetsFiles'; Key = 'ProtectedAssetsFiles'; Kind = 'stringArray' },
+        @{ Json = 'serverAssetsPruneDeleted'; Key = 'ServerAssetsPruneDeleted'; Kind = 'bool' },
         @{ Json = 'emailServicePath'; Key = 'EmailServicePath'; Kind = 'string' },
         @{ Json = 'protectedEmailDirs'; Key = 'ProtectedEmailDirs'; Kind = 'stringArray' },
         @{ Json = 'protectedEmailFiles'; Key = 'ProtectedEmailFiles'; Kind = 'stringArray' },
@@ -445,6 +455,16 @@ function Get-EffectiveConfig {
 
     # 路径解析（相对路径按 updater 目录解析；推荐绝对路径）
     $config.ServerScriptsPath = Resolve-UserPath -Path ([string]$config.ServerScriptsPath) -BaseDir $UpdaterDir
+    if ([string]::IsNullOrWhiteSpace([string]$config.ServerAssetsPath)) {
+        if (-not [string]::IsNullOrWhiteSpace([string]$config.ServerScriptsPath)) {
+            $serverConfigRoot = Split-Path -Parent ([string]$config.ServerScriptsPath).TrimEnd('\')
+            if (-not [string]::IsNullOrWhiteSpace($serverConfigRoot)) {
+                $config.ServerAssetsPath = Join-Path $serverConfigRoot 'assets'
+            }
+        }
+    } else {
+        $config.ServerAssetsPath = Resolve-UserPath -Path ([string]$config.ServerAssetsPath) -BaseDir $UpdaterDir
+    }
     $config.StatsWebPath = Resolve-UserPath -Path ([string]$config.StatsWebPath) -BaseDir $UpdaterDir
     $config.EmailServicePath = Resolve-UserPath -Path ([string]$config.EmailServicePath) -BaseDir $UpdaterDir
     $config.BackupPath = Resolve-UserPath -Path ([string]$config.BackupPath) -BaseDir $UpdaterDir
@@ -535,12 +555,39 @@ function Get-KindSettings {
         [Parameter(Mandatory = $true)][string]$Kind,
         [Parameter(Mandatory = $true)]$Config
     )
+    if ($Kind -eq 'assets') {
+        $backupRoot = Join-Path ([string]$Config.BackupPath) 'assets'
+        return [pscustomobject]@{
+            Kind                     = $Kind
+            IsWeb                    = $false
+            IsEmail                  = $false
+            IsAssets                 = $true
+            SourceSubdir             = 'assets'
+            KindLabel                = '服务器资源（assets：贴图/音效等）'
+            TargetPath               = [string]$Config.ServerAssetsPath
+            ProtectedDirs            = @($Config.ProtectedAssetsDirs)
+            ProtectedFiles           = @($Config.ProtectedAssetsFiles)
+            BackupKind               = 'assets'
+            BackupRoot               = $backupRoot
+            MarkerPath               = (Join-Path $backupRoot '.last-version')
+            NeedsServerStopped       = $false
+            RequireServerStopped     = $false
+            SupportsHotReload        = $false
+            ClearCache               = $false
+            AllowMissingSourceSubdir = $true
+            AutoCreateTargetDir      = $true
+            # 默认只新增/更新，不删除服务器本地手工放置的音效/贴图；
+            # 需要严格镜像时在 config.json 设 serverAssetsPruneDeleted=true
+            PruneDeleted             = [bool]$Config.ServerAssetsPruneDeleted
+        }
+    }
     if ($Kind -eq 'email') {
         $backupRoot = Join-Path ([string]$Config.BackupPath) 'email'
         return [pscustomobject]@{
             Kind             = $Kind
             IsWeb            = $false
             IsEmail          = $true
+            IsAssets         = $false
             SourceSubdir     = 'email-service'
             KindLabel        = '邮件服务（email-service）'
             TargetPath       = [string]$Config.EmailServicePath
@@ -553,6 +600,8 @@ function Get-KindSettings {
             RequireServerStopped = $false
             SupportsHotReload = $false
             ClearCache       = $false
+            AllowMissingSourceSubdir = $false
+            AutoCreateTargetDir = $false
             # 默认不删除目标目录中仓库没有的文件（邮件服务目录可能有人工放置的脚本/密钥/备份）；
             # 需要严格镜像时在 config.json 设 emailServicePruneDeleted=true
             PruneDeleted     = [bool]$Config.EmailServicePruneDeleted
@@ -565,6 +614,7 @@ function Get-KindSettings {
             Kind             = $Kind
             IsWeb            = $true
             IsEmail          = $false
+            IsAssets         = $false
             SourceSubdir     = 'stats-web'
             KindLabel        = 'Web 门户（stats-web）'
             TargetPath       = [string]$Config.StatsWebPath
@@ -577,6 +627,8 @@ function Get-KindSettings {
             RequireServerStopped = $false
             SupportsHotReload = $false
             ClearCache       = $false
+            AllowMissingSourceSubdir = $false
+            AutoCreateTargetDir = $false
             PruneDeleted     = $true
         }
     }
@@ -585,6 +637,7 @@ function Get-KindSettings {
         Kind             = $Kind
         IsWeb            = $false
         IsEmail          = $false
+        IsAssets         = $false
         SourceSubdir     = 'scripts'
         KindLabel        = '服务器插件脚本（scripts）'
         TargetPath       = [string]$Config.ServerScriptsPath
@@ -598,6 +651,8 @@ function Get-KindSettings {
         # 运行中热更新只对普通 update-plugins 开放；清缓存版要求停服强制重编译
         SupportsHotReload = ($Kind -eq 'plugins')
         ClearCache       = ($Kind -eq 'plugins-clear-cache')
+        AllowMissingSourceSubdir = $false
+        AutoCreateTargetDir = $false
         PruneDeleted     = $true
     }
 }
@@ -759,7 +814,8 @@ function Expand-RepoZip {
 function Get-RepoSourceDir {
     param(
         [Parameter(Mandatory = $true)][string]$ExtractDir,
-        [Parameter(Mandatory = $true)][string]$SourceSubdir
+        [Parameter(Mandatory = $true)][string]$SourceSubdir,
+        [switch]$AllowMissing
     )
     $candidates = New-Object System.Collections.Generic.List[string]
     $direct = Join-Path $ExtractDir $SourceSubdir
@@ -769,6 +825,7 @@ function Get-RepoSourceDir {
         if (Test-Path -LiteralPath $child -PathType Container) { $candidates.Add($child) | Out-Null }
     }
     if ($candidates.Count -eq 0) {
+        if ($AllowMissing) { return '' }
         throw ('zip 中没有找到 {0}\ 目录（解压目录：{1}）。已中止，目标目录没有任何改动。可能仓库/分支选错了。' -f $SourceSubdir, $ExtractDir)
     }
     if ($candidates.Count -gt 1) {
@@ -779,6 +836,13 @@ function Get-RepoSourceDir {
 
 function Assert-SourceContent {
     param([Parameter(Mandatory = $true)]$Settings, [Parameter(Mandatory = $true)][string]$SourceDir)
+    if ($Settings.IsAssets) {
+        $files = @(Get-RelativeFiles -Root $SourceDir)
+        $size = 0
+        foreach ($rel in $files) { $size += (Get-Item -LiteralPath (Join-Path $SourceDir $rel)).Length }
+        Write-Log ('校验通过：assets\ 共 {0} 个资源文件（{1}）。' -f $files.Count, (Format-Bytes -Bytes $size)) 'OK'
+        return
+    }
     if ($Settings.IsEmail) {
         $required = @('server.ps1', 'Send-Email.ps1', 'start-email-service.bat', 'config.example.json')
         $missing = New-Object System.Collections.Generic.List[string]
@@ -1195,7 +1259,31 @@ function Get-HotReloadScriptIds {
     return $ids.ToArray()
 }
 
-# 找出变更中的非 .kts 文件（.kt 库 / 模块等）——运行中无法热重载，需停服或重启。
+# scripts\ 中允许在运行中随镜像直接更新的静态资源扩展名（贴图/音效/文本数据等，不需要 sa load，也不会阻断热重载）。
+$script:HotReloadSafeAssetExtensions = @(
+    '.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg',
+    '.ogg', '.mp3', '.wav',
+    '.txt', '.json', '.hjson', '.properties', '.ini', '.md'
+)
+
+function Get-HotReloadSafeAssetRelPaths {
+    param([AllowEmptyCollection()][string[]]$RelPaths = @())
+    $result = New-Object System.Collections.Generic.List[string]
+    $seen = @{}
+    foreach ($rel in @($RelPaths)) {
+        $text = [string]$rel
+        if ([string]::IsNullOrWhiteSpace($text)) { continue }
+        $text = $text.Trim().TrimStart('\').Replace('/', '\')
+        $ext = [System.IO.Path]::GetExtension($text).ToLowerInvariant()
+        if ($script:HotReloadSafeAssetExtensions -notcontains $ext) { continue }
+        if ($seen.ContainsKey($text)) { continue }
+        $seen[$text] = $true
+        $result.Add($text) | Out-Null
+    }
+    return $result.ToArray()
+}
+
+# 找出变更中的非 .kts 且非静态资源的文件（.kt 库 / 模块 / .metadata / .jar 等）——运行中无法热重载，需停服或重启。
 function Get-NonScriptRelPaths {
     param([AllowEmptyCollection()][string[]]$RelPaths = @())
     $result = New-Object System.Collections.Generic.List[string]
@@ -1204,7 +1292,9 @@ function Get-NonScriptRelPaths {
         $text = [string]$rel
         if ([string]::IsNullOrWhiteSpace($text)) { continue }
         $text = $text.Trim().TrimStart('\').Replace('/', '\')
-        if ([System.IO.Path]::GetExtension($text) -ieq '.kts') { continue }
+        $ext = [System.IO.Path]::GetExtension($text).ToLowerInvariant()
+        if ($ext -eq '.kts') { continue }
+        if ($script:HotReloadSafeAssetExtensions -contains $ext) { continue }
         if ($seen.ContainsKey($text)) { continue }
         $seen[$text] = $true
         $result.Add($text) | Out-Null
@@ -1563,6 +1653,10 @@ function Invoke-HotReloadListFailedProbe {
         } else {
             continue
         }
+        # 过滤非 ScriptAgent 脚本 ID 的普通服务端日志（例如 "[E] DP动态补丁..."）
+        if ($scriptId -notmatch '^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*$') {
+            continue
+        }
         $isFailureState = ($state -match '(?i)(fail|error|失败|异常|错误)')
         $isKnownId = (@($KnownIds) -contains $scriptId)
         $isOkState = ($state -match '(?i)(enabled|ok|success|成功)')
@@ -1904,7 +1998,7 @@ function Initialize-HotReloadContext {
         [bool]$IsRollback = $false
     )
     $context = [pscustomobject]@{
-        Applicable             = (-not $Settings.IsWeb -and -not $Settings.IsEmail)
+        Applicable             = (-not $Settings.IsWeb -and -not $Settings.IsEmail -and -not $Settings.IsAssets)
         Supported              = [bool]$Settings.SupportsHotReload
         Mode                   = [string]$Config.HotReloadMode
         ServerRunning          = $false
@@ -1923,7 +2017,7 @@ function Initialize-HotReloadContext {
         NoOpGraceSeconds       = $script:NoOpGraceSeconds
         AnnounceEnabled        = ($null -ne $Config.HotReloadAnnounce -and [bool]$Config.HotReloadAnnounce)
     }
-    if ($Settings.IsWeb -or $Settings.IsEmail) { return $context }
+    if ($Settings.IsWeb -or $Settings.IsEmail -or $Settings.IsAssets) { return $context }
     $state = Get-ServerRunState -Config $Config
     $context.ServerState = $state
     $context.ServerRunning = [bool]$state.Running
@@ -2057,10 +2151,15 @@ function Show-HotReloadPreview {
     $allChanges += @($Analysis.Modified)
     $allChanges += @($Analysis.Deleted)
     $nonScript = @(Get-NonScriptRelPaths -RelPaths $allChanges)
+    $staticAssets = @(Get-HotReloadSafeAssetRelPaths -RelPaths $allChanges)
     if ($nonScript.Count -gt 0) {
-        Write-Log ('正式执行将拒绝（退出码 2）：本次变更包含 {0} 个非 .kts 文件（.kt 模块库等），运行中无法热重载，必须停服更新（会在改动文件前中止）。' -f $nonScript.Count) 'WARN'
-        Write-FileList -Title '非 .kts 变更（需要停服）' -Files $nonScript
+        Write-Log ('正式执行将拒绝（退出码 2）：本次变更包含 {0} 个非 .kts 代码/库文件（.kt 模块库等），运行中无法热重载，必须停服更新（会在改动文件前中止）。' -f $nonScript.Count) 'WARN'
+        Write-FileList -Title '非 .kts 代码/库变更（需要停服）' -Files $nonScript
         return
+    }
+    if ($staticAssets.Count -gt 0) {
+        Write-Log ('提示：本次变更包含 {0} 个静态资源文件（贴图/音效/文本等），将随镜像直接写入磁盘（无需 sa load，不阻断热重载）。' -f $staticAssets.Count) 'OK'
+        Write-FileList -Title '静态资源变更（随镜像同步）' -Files $staticAssets
     }
     $removedIds = @(Get-HotReloadScriptIds -RelPaths @($Analysis.Deleted))
     $changedIds = @(Get-HotReloadScriptIds -RelPaths @($Analysis.Modified))
@@ -2462,6 +2561,12 @@ function Show-Preview {
     }
     if ($Settings.IsWeb) {
         foreach ($line in (Get-WebRunningHint -Config $Config)) { Write-Log $line }
+    } elseif ($Settings.IsAssets) {
+        if (@($Analysis.SkippedDeletions).Count -gt 0) {
+            Write-Log ('注意：assets 默认只新增/更新、不删除本地资源；目标目录中仓库没有的 {0} 个文件将保留（如需严格镜像请设 serverAssetsPruneDeleted=true）：' -f @($Analysis.SkippedDeletions).Count) 'WARN'
+            Write-FileList -Title '保留（不删除）的本地资源' -Files @($Analysis.SkippedDeletions)
+        }
+        Write-Log '正式执行时会先备份服务器资源目录（受保护路径不备份），再同步贴图/音效等资源；无需停服（新增小音效需换图或 /sfx reload 后由客户端加载）。'
     } elseif ($Settings.IsEmail) {
         if (@($Analysis.SkippedDeletions).Count -gt 0) {
             Write-Log ('注意：email-service 默认只新增/更新、不删除本地文件；目标目录中仓库没有的 {0} 个文件将保留（如需严格镜像请设 emailServicePruneDeleted=true）：' -f @($Analysis.SkippedDeletions).Count) 'WARN'
@@ -2474,8 +2579,8 @@ function Show-Preview {
     } else {
         Write-Log '正式执行时不会自动启动/重启服务器；更新完成后请自行启动服务器验证。'
     }
-    if ($Settings.IsWeb -or $Settings.IsEmail) {
-        # Web / 邮件服务不涉及运行中热重载
+    if ($Settings.IsWeb -or $Settings.IsEmail -or $Settings.IsAssets) {
+        # Web / 邮件服务 / 静态资源不涉及运行中脚本热重载
     } else {
         Show-HotReloadPreview -Analysis $Analysis -Context $script:HotReloadContext
     }
@@ -2553,7 +2658,12 @@ function Invoke-UpdateFlow {
     Write-Step '3/6 解压并校验仓库内容'
     $extractDir = Join-Path $script:TempDir 'extract'
     Expand-RepoZip -ZipPath $zipPath -Destination $extractDir
-    $sourceDir = Get-RepoSourceDir -ExtractDir $extractDir -SourceSubdir $Settings.SourceSubdir
+    $allowMissingSubdir = ($null -ne $Settings.AllowMissingSourceSubdir -and [bool]$Settings.AllowMissingSourceSubdir)
+    $sourceDir = Get-RepoSourceDir -ExtractDir $extractDir -SourceSubdir $Settings.SourceSubdir -AllowMissing:$allowMissingSubdir
+    if ([string]::IsNullOrWhiteSpace($sourceDir)) {
+        Write-Log ('仓库分支 {0} 中暂未包含 {1}\ 目录，跳过本次资源同步（目标目录零改动）。' -f $Config.Branch, $Settings.SourceSubdir) 'WARN'
+        return New-UpdateResult -ExitCode 0 -Summary ('仓库暂未包含 {0}\ 目录，已跳过（未做任何修改）。' -f $Settings.SourceSubdir)
+    }
     Write-Log ('zip 内 {0}\ 目录：{1}' -f $Settings.SourceSubdir, $sourceDir)
     Assert-SourceContent -Settings $Settings -SourceDir $sourceDir
     foreach ($ignored in @('docs', 'README.md', 'LICENSE.md', '.gitignore')) {
@@ -2563,13 +2673,14 @@ function Invoke-UpdateFlow {
     # ---------- 4. 严格镜像分析 ----------
     Write-Step '4/6 严格镜像分析（对比仓库与目标目录）'
     $analysis = Get-MirrorAnalysis -SourceRoot $sourceDir -TargetRoot $Settings.TargetPath -ProtectedDirs $Settings.ProtectedDirs -ProtectedFiles $Settings.ProtectedFiles
-    # email-service 默认不是严格镜像：只新增/更新，不删除目标目录中仓库没有的文件（保护人工放置的脚本/备份/密钥）。
+    # email-service / assets 默认不是严格镜像：只新增/更新，不删除目标目录中仓库没有的文件。
     $analysis | Add-Member -NotePropertyName SkippedDeletions -NotePropertyValue @()
     if (-not [bool]$Settings.PruneDeleted -and @($analysis.Deleted).Count -gt 0) {
         $skippedDeletions = @($analysis.Deleted)
         $analysis.Deleted = @()
         $analysis | Add-Member -NotePropertyName SkippedDeletions -NotePropertyValue $skippedDeletions -Force
-        Write-Log ('本次不删除本地文件：email-service 默认只新增/更新、不删除（目标目录中仓库没有的 {0} 个文件会保留；如需严格镜像请在 config.json 设 emailServicePruneDeleted=true）。' -f $skippedDeletions.Count) 'WARN'
+        $pruneHint = if ($Settings.IsAssets) { 'serverAssetsPruneDeleted=true' } else { 'emailServicePruneDeleted=true' }
+        Write-Log ('本次不删除本地文件：{0} 默认只新增/更新、不删除（目标目录中仓库没有的 {1} 个文件会保留；如需严格镜像请在 config.json 设 {2}）。' -f $Settings.SourceSubdir, $skippedDeletions.Count, $pruneHint) 'WARN'
         Write-FileList -Title '保留（不删除）的本地文件' -Files $skippedDeletions -ConsoleLimit 20
     }
     Write-MirrorReport -Analysis $analysis -Settings $Settings
@@ -2581,25 +2692,31 @@ function Invoke-UpdateFlow {
 
     # ---------- 4.1 运行中热重载：变更类型预检（必须在改动任何文件之前） ----------
     $hotReload = $script:HotReloadContext
-    $hotReloadActive = ($null -ne $hotReload -and [bool]$hotReload.UseHotReload -and -not $Settings.IsWeb -and -not $Settings.IsEmail)
+    $hotReloadActive = ($null -ne $hotReload -and [bool]$hotReload.UseHotReload -and -not $Settings.IsWeb -and -not $Settings.IsEmail -and -not $Settings.IsAssets)
     if ($hotReloadActive) {
         $allChanges = @()
         $allChanges += @($analysis.Added)
         $allChanges += @($analysis.Modified)
         $allChanges += @($analysis.Deleted)
         $nonScriptChanges = @(Get-NonScriptRelPaths -RelPaths $allChanges)
+        $staticAssetChanges = @(Get-HotReloadSafeAssetRelPaths -RelPaths $allChanges)
         if ($nonScriptChanges.Count -gt 0) {
             $detailLines = New-Object System.Collections.Generic.List[string]
             foreach ($rel in $nonScriptChanges) { $detailLines.Add('  - ' + [string]$rel) | Out-Null }
             $message = @(
-                ('REFUSED: 本次更新包含 {0} 个非 .kts 文件（.kt 模块库/依赖等）变更，运行中热重载无法安全处理，已在改动文件前中止。' -f $nonScriptChanges.Count),
+                ('REFUSED: 本次更新包含 {0} 个非 .kts 代码/库文件（.kt 模块库/依赖等）变更，运行中热重载无法安全处理，已在改动文件前中止。' -f $nonScriptChanges.Count),
                 ($detailLines -join [Environment]::NewLine),
                 '请关闭服务器后重新运行本脚本（可加 -DryRun 先预览）。',
-                '热重载只适合纯 .kts 脚本变更；.kt 库/依赖改动必须停服更新并重启服务器。'
+                '热重载只适合 .kts 脚本与静态资源（贴图/音效等）变更；.kt 库/依赖改动必须停服更新并重启服务器。'
             ) -join [Environment]::NewLine
             throw $message
         }
-        Write-Log ('运行中热更新预检通过：本次变更全部为 .kts 脚本（{0} 个）；将先逐个 sa unload 将被删除的脚本（文件还在时）→ 严格镜像 → 再逐个 sa load 变更/新增脚本。' -f (@(Get-HotReloadScriptIds -RelPaths $allChanges)).Count) 'OK'
+        $ktsChangeCount = (@(Get-HotReloadScriptIds -RelPaths $allChanges)).Count
+        if ($staticAssetChanges.Count -gt 0) {
+            Write-Log ('运行中热更新预检通过：.kts 脚本 {0} 个 + 静态资源 {1} 个（贴图/音效等随镜像直接写入，无需 sa load）。' -f $ktsChangeCount, $staticAssetChanges.Count) 'OK'
+        } else {
+            Write-Log ('运行中热更新预检通过：本次变更全部为 .kts 脚本（{0} 个）；将先逐个 sa unload 将被删除的脚本（文件还在时）→ 严格镜像 → 再逐个 sa load 变更/新增脚本。' -f $ktsChangeCount) 'OK'
+        }
     }
 
     # ---------- 4.1.1 运行中热重载：服务端广播（say）判定（best-effort） ----------
@@ -2769,6 +2886,14 @@ function Invoke-UpdateFlow {
     Write-Log ('严格镜像完成：新增 {0} / 修改 {1} / 删除 {2} / 未变 {3}；复制与哈希校验通过。' -f $analysis.Added.Count, $analysis.Modified.Count, $analysis.Deleted.Count, $analysis.UnchangedCount) 'OK'
     if ($Settings.IsWeb) {
         foreach ($line in (Get-WebRunningHint -Config $Config)) { Write-Log $line 'WARN' }
+    } elseif ($Settings.IsAssets) {
+        Write-Log '服务器资源（assets：贴图/音效等）已同步完成，无需重启游戏服。' 'OK'
+        if (@($analysis.SkippedDeletions).Count -gt 0) {
+            Write-Log ('已保留目标目录中仓库没有的 {0} 个本地资源文件（未删除，见上方清单）。' -f @($analysis.SkippedDeletions).Count)
+        }
+        if ($analysis.Added.Count -gt 0 -or $analysis.Modified.Count -gt 0) {
+            Write-Log '提示：若新增或替换了 assets\sounds 下的小音效，换图或执行 /sfx reload 后客户端将加载新音频。'
+        }
     } elseif ($Settings.IsEmail) {
         Write-Log '邮件服务文件已更新（受保护的 config.json / logs / dist 未被改动）。更新器不会重启邮件服务：' 'WARN'
         foreach ($line in (Get-EmailServiceRunningHint)) { Write-Log $line 'WARN' }
@@ -2935,13 +3060,13 @@ function Invoke-RollbackFlow {
     }
 
     $rollbackChangedRelPaths = @()
-    if ($null -ne $script:HotReloadContext -and [bool]$script:HotReloadContext.UseHotReload -and -not $Settings.IsWeb -and -not $Settings.IsEmail) {
+    if ($null -ne $script:HotReloadContext -and [bool]$script:HotReloadContext.UseHotReload -and -not $Settings.IsWeb -and -not $Settings.IsEmail -and -not $Settings.IsAssets) {
         $rollbackChangedRelPaths = @(Get-RollbackChangedRelPaths -BackupDir $backup.FullName -TargetRoot $Settings.TargetPath)
     }
     # ---------- 运行中热重载 · 阶段一（回滚）：恢复前先卸载将被删除的新增脚本 ----------
     # 同更新流程：必须先 unload（文件还在）再删文件，避免 SA 事务卡住 console socket。
     $hotReloadCtx = $script:HotReloadContext
-    $hotReloadActive = ($null -ne $hotReloadCtx -and [bool]$hotReloadCtx.UseHotReload -and -not $Settings.IsWeb -and -not $Settings.IsEmail)
+    $hotReloadActive = ($null -ne $hotReloadCtx -and [bool]$hotReloadCtx.UseHotReload -and -not $Settings.IsWeb -and -not $Settings.IsEmail -and -not $Settings.IsAssets)
     $preUnloadInfo = $null
     $doAnnounce = $false
     if ($hotReloadActive) {
@@ -3012,6 +3137,8 @@ function Invoke-RollbackFlow {
 
     if ($Settings.IsWeb) {
         foreach ($line in (Get-WebRunningHint -Config $Config)) { Write-Log $line 'WARN' }
+    } elseif ($Settings.IsAssets) {
+        Write-Log '服务器资源（assets）已回滚完成。如回滚了小音效，换图或执行 /sfx reload 后生效。' 'OK'
     } elseif ($Settings.IsEmail) {
         Write-Log '邮件服务文件已回滚（受保护的 config.json / logs / dist 未被改动）。请重启邮件服务进程，旧文件才会生效。' 'WARN'
     } elseif ($null -ne $hotReloadInfo -and [bool]$hotReloadInfo.Attempted) {
@@ -3068,6 +3195,10 @@ function Show-OptionsSummary {
     if ($Settings.IsWeb) {
         Write-Log ('统计 Web 目录（statsWebPath）：{0}' -f $Settings.TargetPath)
         Write-Log ('保护：目录 [{0}]；文件 [{1}]' -f (($Settings.ProtectedDirs) -join ', '), (($Settings.ProtectedFiles) -join ', '))
+    } elseif ($Settings.IsAssets) {
+        Write-Log ('服务器资源目录（serverAssetsPath）：{0}' -f $Settings.TargetPath)
+        Write-Log ('保护：目录 [{0}]；文件 [{1}]' -f (($Settings.ProtectedDirs) -join ', '), (($Settings.ProtectedFiles) -join ', '))
+        Write-Log ('严格镜像（删除本地多余资源）：{0}（false = 只新增/更新，保留服务器本地额外资源，默认）' -f $(if ([bool]$Settings.PruneDeleted) { 'true' } else { 'false' }))
     } elseif ($Settings.IsEmail) {
         Write-Log ('邮件服务目录（emailServicePath）：{0}' -f $Settings.TargetPath)
         Write-Log ('保护：目录 [{0}]；文件 [{1}]' -f (($Settings.ProtectedDirs) -join ', '), (($Settings.ProtectedFiles) -join ', '))
@@ -3092,7 +3223,7 @@ function Show-OptionsSummary {
     if ($Settings.ClearCache) {
         Write-Log ('缓存目录（cachePath）：{0}' -f (Resolve-CachePath -Config $Config -Settings $Settings))
     }
-    if (-not $Settings.IsWeb -and -not $Settings.IsEmail -and [int]$Config.WebPort -gt 0) { Write-Log ('Web 端口（webPort）：{0}' -f $Config.WebPort) }
+    if (-not $Settings.IsWeb -and -not $Settings.IsEmail -and -not $Settings.IsAssets -and [int]$Config.WebPort -gt 0) { Write-Log ('Web 端口（webPort）：{0}' -f $Config.WebPort) }
     $flags = New-Object System.Collections.Generic.List[string]
     foreach ($name in @('DryRun', 'Force', 'NoBackup', 'Rollback', 'KeepTemp', 'NoHotReload')) {
         if ($Cli.ContainsKey($name) -and [bool]$Cli[$name]) { $flags.Add($name) | Out-Null }
@@ -3232,12 +3363,23 @@ function Invoke-MdtUpdater {
             $hint = 'serverScriptsPath'
             if ($settings.IsWeb) { $hint = 'statsWebPath' }
             if ($settings.IsEmail) { $hint = 'emailServicePath' }
+            if ($settings.IsAssets) { $hint = 'serverAssetsPath（或 serverScriptsPath）' }
             throw ('REFUSED: 尚未配置 {0}，请编辑 config.json 填写绝对路径。' -f $hint)
         }
         if (-not (Test-Path -LiteralPath $settings.TargetPath -PathType Container)) {
-            throw ('REFUSED: 目标目录不存在：{0}。请检查 config.json（本工具不会自动创建生产目录）。' -f $settings.TargetPath)
+            if ($null -ne $settings.AutoCreateTargetDir -and [bool]$settings.AutoCreateTargetDir) {
+                if ([bool]$Cli.DryRun) {
+                    Write-Log ('目标资源目录尚不存在：{0}（DryRun 不创建；正式执行时将自动创建）' -f $settings.TargetPath) 'WARN'
+                } else {
+                    New-Directory -Path $settings.TargetPath
+                    Write-Log ('已自动创建目标资源目录：{0}' -f $settings.TargetPath) 'OK'
+                }
+            } else {
+                throw ('REFUSED: 目标目录不存在：{0}。请检查 config.json（本工具不会自动创建生产目录）。' -f $settings.TargetPath)
+            }
+        } else {
+            Write-Log ('目标目录存在：{0}' -f $settings.TargetPath) 'OK'
         }
-        Write-Log ('目标目录存在：{0}' -f $settings.TargetPath) 'OK'
         if (-not (Test-Path -LiteralPath ([string]$config.BackupPath))) {
             New-Directory -Path ([string]$config.BackupPath)
         }
@@ -3246,7 +3388,7 @@ function Invoke-MdtUpdater {
         # 优先级：服务器未运行 → 普通停服流程；运行中且热重载可用 → 镜像后热重载；
         #         热重载不可用/关闭 → 回退 requireServerStopped（true=拒绝2 / false=旧行为强制更新）。
         $isRollback = ([bool]$Cli.Rollback -or ($Cli.ContainsKey('RollbackTo') -and -not [string]::IsNullOrWhiteSpace([string]$Cli.RollbackTo)))
-        if (-not $settings.IsWeb -and -not $settings.IsEmail) {
+        if (-not $settings.IsWeb -and -not $settings.IsEmail -and -not $settings.IsAssets) {
             $script:HotReloadContext = Initialize-HotReloadContext -Config $config -Settings $settings -Cli $Cli -IsRollback $isRollback
         } else {
             $script:HotReloadContext = $null

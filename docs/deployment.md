@@ -10,9 +10,10 @@
 
 | 目标服 | 跟踪分支 | 推荐一键脚本 | 更新范围 |
 |---|---|---|---|
-| **主服 MDT DO** | `main` | `updater\update-mainserver.bat` | 插件 `scripts/**` + 邮件服务 `email-service/**`（自动重启邮件计划任务） |
-| **主服 MDT DO（仅插件）** | `main` | `updater\update-mainserver-scripts.bat` | 仅更新插件 `scripts/**`（不触碰邮件服务） |
-| **分服 MDC DO** | `mdc-do` | `updater\update-subserver.bat` | 仅更新插件 `scripts/**`（不含邮件服务与邮箱绑定） |
+| **主服 MDT DO** | `main` | `updater\update-mainserver.bat` | 插件 `scripts/**` + 资源 `assets/**` + 邮件服务 `email-service/**`（自动重启邮件计划任务） |
+| **主服 MDT DO（仅插件+资源）** | `main` | `updater\update-mainserver-scripts.bat` | 更新插件 `scripts/**` + 资源 `assets/**`（不触碰邮件服务） |
+| **分服 MDC DO** | `mdc-do` | `updater\update-subserver.bat` | 更新插件 `scripts/**` + 资源 `assets/**`（不含邮件服务与邮箱绑定） |
+| **仅服务器资源** | `main` / `mdc-do` | `updater\update-assets.bat` | 仅更新 `assets/**` → `config\assets\`（默认只增改不删，保护服内手动放置资源） |
 | **门户 Web** | `main` / `mdc-do` | `updater\update-web.bat` | `stats-web/**`（无需停游戏服，更新后重启 Web 进程） |
 | **仅邮件服务（主服）** | `main` | `updater\update-email-service.bat` | `email-service/**`（默认只增改不删） |
 
@@ -72,7 +73,7 @@ socketInputAddress=localhost
 | 游戏数据库与脚本配置 | `config\scripts\data\` | 含 H2 数据库 `h2DB.db.mv.db`、KV 存储 `kvStore.mv`、`ip2region_v4.xdb`、`lang.ini`、`config.conf`（含各服邮箱 Token 与参数） |
 | 外部内容包 | `config\scripts\external-cp\` | 生产已上架 DP / CP 包 |
 | 编译缓存 | `config\scripts\cache\` | 运行中勿动；停服清缓存时清空内容让服务端重建 |
-| 游戏服运行数据 | `config\saves\`、`maps\`、`stats\`、`logs\`、`music-jukebox\`、`assetCache\`、`assets\`、`settings*.bin`、`rules.hjson` | 存档、地图、统计、日志与游戏设置 |
+| 游戏服运行数据 | `config\saves\`、`maps\`、`stats\`、`logs\`、`music-jukebox\`、`assetCache\`、`settings*.bin`、`rules.hjson` | 存档、地图、统计、日志与游戏设置（`config\assets\` 由仓库 `assets/` 以只增改不删策略同步） |
 | 服务端配置 | `mdtserver\server.properties` | 仅按需合并单个键（如切换 `jar=`），不要整文件覆盖 |
 | 门户 Web 配置与数据 | `stats-web\web-config.json`、`web-config.ps1`、`stats-web\web-data\` | 含生产管理员密码哈希、监听配置、待审投稿与审计日志 |
 | 邮件服务配置与日志 | `email-service\config.json`、`email-service\logs\` | 含阿里云 RAM AccessKey 与 `internalToken` |

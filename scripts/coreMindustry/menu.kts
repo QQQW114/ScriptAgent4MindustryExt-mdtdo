@@ -9,6 +9,7 @@ import coreLibrary.lib.Commands.Hidden
 import coreLibrary.lib.util.calPage
 import coreMindustry.lib.MenuNav
 import coreMindustry.lib.RootCommands
+import kotlin.time.Duration.Companion.seconds
 
 
 listen<EventType.MenuOptionChooseEvent> {
@@ -36,7 +37,13 @@ suspend fun <T : Any> sendMenuBuilder(
 }
 
 // .kts 脚本顶层会被编译到脚本类中，不能使用顶层 const val。
-private val HELP_PAGE_SIZE = 7
+private val HELP_PAGE_SIZE = 5
+private val HELP_TAB_PLAYER = 0
+private val HELP_TAB_VOTE = 1
+private val HELP_TAB_ADMIN = 2
+private val HELP_TAB_OTHER = 3
+private val HELP_TAB_ALL = 4
+private val HELP_TAB_SEARCH = 5
 private val HELP_COMMAND_PAGE_CACHE_TTL_MILLIS = 10_000L
 private val HELP_OPEN_THROTTLE_MILLIS = 500L
 private val helpTextInput = contextScript<coreMindustry.UtilTextInput>()
@@ -102,9 +109,8 @@ private val lastHelpOpenAt = mutableMapOf<String, Long>()
 
 private val playerHelpEntries = listOf(
     HelpEntryDef("account", "[cyan]账号系统", "注册/登录/修改密码"),
-    HelpEntryDef("captcha", "[cyan]注册验证码", "注册前获取4位验证码；登录不需要验证码"),
-    HelpEntryDef("register", "[cyan]注册账号", "注册MDT DO账号"),
-    HelpEntryDef("login", "[cyan]登录账号", "登录MDT DO账号"),
+    HelpEntryDef("register", "[cyan]注册账号", "注册 MDT 账号（注册后解锁等级/技能/经济等完整功能）"),
+    HelpEntryDef("login", "[cyan]登录账号", "登录 MDT 账号"),
     HelpEntryDef("changepassword", "[cyan]修改密码", "修改当前登录账号密码"),
     HelpEntryDef("deleteownaccount", "[red]注销账号", "注销当前登录账号"),
     HelpEntryDef("logout", "[cyan]退出登录", "退出当前登录账号并解除本机自动登录"),
@@ -135,17 +141,17 @@ private val playerHelpEntries = listOf(
     HelpEntryDef("t", "[pink]PVP全体聊天", "PVP中向全体玩家发言"),
     HelpEntryDef("ob", "[green]观察者", "切换为观察者"),
     HelpEntryDef("go", "[green]跨服传送", "查看/前往其他服务器"),
-    HelpEntryDef("board", "[light_gray]积分板开关", "显示/隐藏左上角积分板"),
-    HelpEntryDef("lang", "[light_gray]语言设置", "查看/设置玩家语言"),
+    HelpEntryDef("board", "[lightgray]积分板开关", "显示/隐藏左上角积分板"),
+    HelpEntryDef("lang", "[lightgray]语言设置", "查看/设置玩家语言"),
     HelpEntryDef("history", "[green]历史查询", "开关建筑历史查询模式"),
     HelpEntryDef("slots", "[green]自动存档槽", "查看自动保存的存档槽"),
-    HelpEntryDef("showColor", "[light_gray]颜色列表", "查看可用颜色名"),
-    HelpEntryDef("showEffect", "[light_gray]粒子效果预览", "预览指定粒子效果"),
+    HelpEntryDef("showColor", "[lightgray]颜色列表", "查看可用颜色名"),
+    HelpEntryDef("showEffect", "[lightgray]粒子效果预览", "预览指定粒子效果"),
     HelpEntryDef("pixel", "[pink]像素画", "按图片URL绘制像素画"),
     HelpEntryDef("status", "[green]服务器状态", "查看当前服务器信息"),
     HelpEntryDef("traffic", "[green]估算上行", "查看服务器上行需求"),
     HelpEntryDef("pressure", "[green]服务器压力", "查看TPS/上行压力"),
-    HelpEntryDef("team", "[yellow]队伍管理(3++)", "3++级/4级可调整自己的队伍；3+级可用 /pvpteam 在PVP图切换自己；指定他人需管理员权限", "/team"),
+    HelpEntryDef("team", "[yellow]队伍管理(3++)", "3++自换队；管理可 /team <队伍> [选择器]", "/team"),
     HelpEntryDef("pvpteam", "[yellow]PVP换队(3+)", "3+级/4级仅PVP模式切换自己队伍（活跃且有核心、未被@banTeam禁用）", "/pvpteam"),
     HelpEntryDef("punishreport", "[red]检举惩罚", "被禁言/强制观战/禁建，或被投票限制成功后可发起检举投票自救（投票限制类需先选理由；弹窗关闭后可用本命令重开）。仅已绑定玩家可发起/参与投票、需 75% 赞成；被成功检举≥3次永久禁直接限制、≥6次永久禁发起限制类投票", "/punishreport"),
 )
@@ -154,8 +160,8 @@ private val voteHelpEntries = listOf(
     HelpEntryDef("vote", "投票入口", "打开投票指令列表；多数投票需50%同意，特殊投票会单独标注", "/vote"),
     HelpEntryDef("votetutorial", "新手投票教程", "游客必读：介绍 /vote ob·quitob、/punishreport 检举、输入 1/0/.、/votednd 免打扰；完成教程后才能参与投票", "/votetutorial"),
     HelpEntryDef("vote", "投降/结束", "投票投降或结束当前局", "/vote gameOver"),
-    HelpEntryDef("vote", "投票换图", "发起换图投票，需51%同意", "/vote map"),
-    HelpEntryDef("vote", "下次自动轮换", "投票通过后在下一次自动轮换时换到指定地图，需51%同意", "/vote nextmap"),
+    HelpEntryDef("vote", "投票换图", "换图投票（默认51%，带 @map[...] 80%）", "/vote map"),
+    HelpEntryDef("vote", "下次自动轮换", "下轮换图（默认51%，带 @map[...] 80%）", "/vote nextmap"),
     HelpEntryDef("vote", "投票回档", "回滚到指定存档槽", "/vote rollback"),
     HelpEntryDef("vote", "投票踢出", "发起踢出玩家投票", "/vote kick"),
     HelpEntryDef("votekick", "原版投票踢出兼容", "兼容旧 /votekick；实际转为强制观战投票", "/votekick"),
@@ -199,7 +205,7 @@ private val adminHelpEntries = listOf(
     HelpEntryDef("databasefeatures", "[cyan]数据库业务功能", "统一暂停玩家可操作或高频数据库业务"),
     HelpEntryDef("mdcmultiplier", "[yellow]结算MDC倍率", "查看/修改玩家结算MDC倍率"),
     HelpEntryDef("forumtoggle", "[pink]帖子系统开关", "开启或关闭/post帖子功能"),
-    HelpEntryDef("registerrequirement", "[yellow]注册时长要求", "开关注册前一小时在线要求"),
+    HelpEntryDef("registerrequirement", "[yellow]注册在线时长要求", "设置注册前需本次启动累计在线的小时数（0=关闭，支持0~72小时）"),
     HelpEntryDef("socialactions", "[yellow]赞踩认可开关", "开启或关闭点赞、点踩与认可"),
     HelpEntryDef("defaultboundlevel", "[yellow]已绑定默认等级", "同时调整已绑定玩家的默认信任/资历下限"),
     HelpEntryDef("achat", "[cyan]管理员频道", "发送仅4级/admin可见的消息"),
@@ -212,10 +218,10 @@ private val adminHelpEntries = listOf(
     HelpEntryDef("setFloor", "[green]设置脚下地板", "按地板ID设置管理员脚下地板"),
     HelpEntryDef("fill", "[green]区域填充", "批量填充建筑层/地板层，支持覆盖或保留"),
     HelpEntryDef("suffixmark", "[yellow]名字后缀标记", "自定义/隐藏管理后缀标记"),
-    HelpEntryDef("kill", "[red]击杀单位", "击杀玩家或选择器单位：@e[team=2,unit=mono]/@a/@s，也可玩家UUID"),
-    HelpEntryDef("tp", "[red]传送单位", "传送自己/玩家/选择器单位到鼠标、地图坐标或目标单位"),
-    HelpEntryDef("effect", "[purple]单位效果", "给选择器/玩家UUID单位添加可叠加状态效果"),
-    HelpEntryDef("host", "[green]强制换图", "管理换图"),
+    HelpEntryDef("kill", "[red]击杀单位", "按选择器(@e/@a/@p/@r/@s)或玩家击杀单位"),
+    HelpEntryDef("tp", "[red]传送单位", "按坐标/选择器(@e/@a/@p/@r/@s)传送单位"),
+    HelpEntryDef("effect", "[purple]单位效果", "按选择器(@e/@a/@p/@r/@s)叠加或清除状态"),
+    HelpEntryDef("host", "[green]强制换图", "管理换图，可选 @map[...] 参数"),
     HelpEntryDef("load", "[green]加载存档", "管理加载自动存档"),
     HelpEntryDef("gameover", "[red]结束游戏", "管理结束当前局"),
     HelpEntryDef("forceOB", "[cyan]强制观战", "强制/解除玩家观战"),
@@ -226,12 +232,14 @@ private val adminHelpEntries = listOf(
     HelpEntryDef("buildunban", "[red]解除禁建", "解除在线玩家建造/拆除限制"),
     HelpEntryDef("banX", "[red]禁封账号", "禁封玩家账号/主体"),
     HelpEntryDef("unbanX", "[red]解除禁封", "按3位ID/UUID/账号UID解除玩家账号/主体禁封"),
-    HelpEntryDef("banip", "[red]封禁玩家IP", "按在线玩家三位UID/#ID/名字封禁IP"),
+    HelpEntryDef("banip", "[red]按IP封禁", "直接按IP封禁；IP能关联到最近玩家时沿用目标等级边界"),
+    HelpEntryDef("banipuid", "[red]封禁玩家IP", "按玩家3位ID/UUID/账号UID/名字封禁其最近IP，离线玩家也支持"),
     HelpEntryDef("unbanip", "[red]解除IP封禁", "解除安全风控IP封禁"),
     HelpEntryDef("banips", "[cyan]IP封禁列表", "查看当前被封禁IP、UUID与玩家名"),
     HelpEntryDef("banlist", "[cyan]统一封禁管理", "分页查看玩家/账号与IP封禁、原因、剩余时长并快速解封"),
     HelpEntryDef("doswhitelist", "[cyan]DOS白名单", "管理 DOS 反作弊误拉黑白名单：大NAT出口被内核标记为潜在DOS攻击时自动解除（支持单IP与/8-/32 CIDR）", "/doswhitelist"),
-    HelpEntryDef("recentplayers", "[cyan]最近玩家", "查看最近80名玩家并打开离线管理面板"),
+    HelpEntryDef("ipaccess", "[cyan]IP准入", "拒绝机房/数据中心/VPN/Tor 出口入服：命中即拒绝连接，支持白名单与数据更新（/ipaccess）", "/ipaccess"),
+    HelpEntryDef("recentplayers", "[cyan]最近玩家", "查看最近1000名玩家（每页25条、支持搜索）并打开离线管理面板"),
     HelpEntryDef("votestartban", "[red]禁止发起投票", "3++/4级：禁止指定玩家发起投票（玩家信息菜单也可快速操作）"),
     HelpEntryDef("voteunban", "[red]解除禁止投票", "解除指定玩家的禁止发起投票状态"),
     HelpEntryDef("votelist", "[cyan]禁止投票名单", "查看当前被禁止发起投票的玩家与理由"),
@@ -244,8 +252,8 @@ private val adminHelpEntries = listOf(
     HelpEntryDef("unbanmap", "[green]解除地图封禁", "解除地图ID封禁"),
     HelpEntryDef("banmaps", "[green]地图封禁列表", "查看已封禁地图ID"),
     HelpEntryDef("resourceproxy", "[green]资源站代理", "开关/设置地图站本机代理"),
-    HelpEntryDef("loadmapscript", "[green]加载地图脚本", "手动加载 scripts/mapScript/<id>.kts", "/loadmapscript"),
-    HelpEntryDef("unloadmapscript", "[green]关闭地图脚本", "手动关闭指定地图脚本/模式", "/unloadmapscript"),
+    HelpEntryDef("loadmapscript", "[green]加载地图脚本", "加载 mapScript/<id> 或 @标签", "/loadmapscript"),
+    HelpEntryDef("unloadmapscript", "[green]关闭地图脚本", "关闭地图脚本/模式或 @标签", "/unloadmapscript"),
     HelpEntryDef("mapscripts", "[green]地图脚本列表", "列出当前启用的地图脚本", "/mapscripts"),
     HelpEntryDef("todaypvp", "[green]今日PVP", "查看/设置今日PVP开关"),
     HelpEntryDef("logicdraw", "[green]逻辑绘图开关", "开关画布/逻辑显示器绘图方块，支持本局临时禁止"),
@@ -286,22 +294,22 @@ private val adminHelpEntries = listOf(
     HelpEntryDef("wikiadmin", "[pink]Wiki保护锁", "进Wiki管理页设置/解除保护锁", "/wikiadmin"),
     HelpEntryDef("logicSaveCheck", "[green]逻辑存档检查", "检查并清理异常逻辑变量"),
     HelpEntryDef("restart", "[red]计划重启", "计划服务器重启"),
-    HelpEntryDef("ScriptAgent", "[light_gray]ScriptAgent入口", "高级：脚本控制总入口", "/ScriptAgent"),
-    HelpEntryDef("ScriptAgent", "[light_gray]扫描脚本", "高级：重新扫描脚本", "/ScriptAgent scan"),
-    HelpEntryDef("ScriptAgent", "[light_gray]脚本列表", "高级：列出模块或脚本", "/ScriptAgent list"),
-    HelpEntryDef("ScriptAgent", "[light_gray]加载脚本", "高级：加载ScriptAgent脚本/模块", "/ScriptAgent load"),
-    HelpEntryDef("ScriptAgent", "[light_gray]热重载脚本", "高级：热重载脚本", "/ScriptAgent hotReload"),
-    HelpEntryDef("ScriptAgent", "[light_gray]启用脚本", "高级：启用ScriptAgent脚本", "/ScriptAgent enable"),
-    HelpEntryDef("ScriptAgent", "[light_gray]停用脚本", "高级：停用ScriptAgent脚本", "/ScriptAgent disable"),
-    HelpEntryDef("ScriptAgent", "[light_gray]卸载脚本", "高级：卸载ScriptAgent脚本", "/ScriptAgent unload"),
-    HelpEntryDef("ScriptAgent", "[light_gray]配置管理", "高级：查看/修改脚本配置", "/ScriptAgent config"),
+    HelpEntryDef("ScriptAgent", "[lightgray]ScriptAgent入口", "高级：脚本控制总入口", "/ScriptAgent"),
+    HelpEntryDef("ScriptAgent", "[lightgray]扫描脚本", "高级：重新扫描脚本", "/ScriptAgent scan"),
+    HelpEntryDef("ScriptAgent", "[lightgray]脚本列表", "高级：列出模块或脚本", "/ScriptAgent list"),
+    HelpEntryDef("ScriptAgent", "[lightgray]加载脚本", "高级：加载ScriptAgent脚本/模块", "/ScriptAgent load"),
+    HelpEntryDef("ScriptAgent", "[lightgray]热重载脚本", "高级：热重载脚本", "/ScriptAgent hotReload"),
+    HelpEntryDef("ScriptAgent", "[lightgray]启用脚本", "高级：启用ScriptAgent脚本", "/ScriptAgent enable"),
+    HelpEntryDef("ScriptAgent", "[lightgray]停用脚本", "高级：停用ScriptAgent脚本", "/ScriptAgent disable"),
+    HelpEntryDef("ScriptAgent", "[lightgray]卸载脚本", "高级：卸载ScriptAgent脚本", "/ScriptAgent unload"),
+    HelpEntryDef("ScriptAgent", "[lightgray]配置管理", "高级：查看/修改脚本配置", "/ScriptAgent config"),
     HelpEntryDef("ScriptAgent", "[red]权限管理", "高级：查看/修改权限", "/ScriptAgent permission"),
-    HelpEntryDef("ScriptAgent", "[light_gray]变量查询", "高级：查看变量/占位符", "/ScriptAgent vars"),
+    HelpEntryDef("ScriptAgent", "[lightgray]变量查询", "高级：查看变量/占位符", "/ScriptAgent vars"),
     HelpEntryDef("saveSnap", "[green]保存地图截图", "保存当前服务器地图截图"),
     HelpEntryDef("clearUnit", "[red]清除单位", "清除所有单位"),
-    HelpEntryDef("spawn", "[green]召唤单位", "管理召唤单位"),
+    HelpEntryDef("spawn", "[green]召唤单位", "按单位名/队伍/选择器位置召唤单位"),
     HelpEntryDef("profiler", "[green]性能采样", "服务器性能采样"),
-    HelpEntryDef("debugLogicPacket", "[light_gray]逻辑发包调试", "查看逻辑发包速率"),
+    HelpEntryDef("debugLogicPacket", "[lightgray]逻辑发包调试", "查看逻辑发包速率"),
     HelpEntryDef("dosBanClear", "[red]清理dosBan", "清理dosBan列表"),
     HelpEntryDef("forceUpdate", "[red]强制更新", "强制更新服务器版本"),
     HelpEntryDef("js", "[red]JS执行", "危险：在服务器运行JS"),
@@ -630,51 +638,10 @@ private suspend fun CommandContext.searchHelpEntries(
     return result.values.toList()
 }
 
-private suspend fun openHelpEntryList(
-    player: Player,
-    titleText: String,
-    messageText: String,
-    items: List<HelpMenuEntry>,
-    openRoot: suspend () -> Unit,
-    initialPage: Int = 1,
-) {
-    if (items.isEmpty()) {
-        player.sendMessage("[yellow]该分类当前没有可用条目")
-        openRoot()
-        return
-    }
-    var selectedPage = initialPage
-    object : MenuBuilder<Unit>(false) {
-        override suspend fun build() {
-            title = titleText
-            msg = messageText
-            val (page, totalPage) = calPage(selectedPage, HELP_PAGE_SIZE, items.size)
-            selectedPage = page
-            items.subList((page - 1) * HELP_PAGE_SIZE, (page * HELP_PAGE_SIZE).coerceAtMost(items.size))
-                .forEach { item ->
-                    option(optionText(item.title, item.description)) {
-                        // 统一记录返回目标（回到本列表当前页），再执行条目；
-                        // 无论走 action 还是 runCommand，都必须让本回调立刻返回（原因见 runHelpCommand）
-                        MenuNav.push(player, "返回$titleText") {
-                            openHelpEntryList(player, titleText, messageText, items, openRoot, selectedPage)
-                        }
-                        item.action?.invoke() ?: item.runCommand?.let { runHelpCommand(player, it) }
-                    }
-                    newRow()
-                }
-            option("<-") { selectedPage = page - 1; refresh() }
-            option("$page/$totalPage") { refresh() }
-            option("->") { selectedPage = page + 1; refresh() }
-            newRow()
-            option("返回上一菜单") {
-                // 2026-09-19：有"上一页"记录时优先回上一页（如玩家面板 → /help → 本列表）；
-                // 没有记录时维持旧口径：回到帮助首页。
-                val navTarget = MenuNav.take(player)
-                if (navTarget != null) navTarget.action() else openRoot()
-            }
-            option("关闭") {}
-        }
-    }.sendTo(player, 60_000)
+private fun formatHelpV3Option(title: String, description: String): String {
+    if (description.isBlank()) return title
+    val firstLine = compactText(description, 26)
+    return "$title\n[lightgray]$firstLine"
 }
 
 private suspend fun openPagedHelpEntryList(
@@ -682,46 +649,75 @@ private suspend fun openPagedHelpEntryList(
     titleText: String,
     messageText: String,
     loadPage: suspend (Int, Int) -> HelpEntryPage,
-    openRoot: suspend () -> Unit,
+    openRoot: (suspend () -> Unit)? = null,
     initialPage: Int = 1,
 ) {
-    var selectedPage = initialPage
-    object : MenuBuilder<Unit>(false) {
-        override suspend fun build() {
-            val pageData = loadPage(selectedPage, HELP_PAGE_SIZE)
-            selectedPage = pageData.page
-            title = titleText
-            msg = if (pageData.total == 0) {
+    MenuV3(player) {
+        fillScreen = false
+        wrapInPane = false
+        rootWidth = 620f
+        optionHeight = 52f
+        cellPad = 4f
+
+        var page by stateKey(initialPage.coerceAtLeast(1), keyPrefix = "helpPagedListPage")
+        val pageData = loadPage(page, HELP_PAGE_SIZE)
+        page = pageData.page
+
+        title = titleText
+        panel("helpPagedTip", background = "pane-solid", margin = 6f) {
+            val tip = if (pageData.total == 0) {
                 "[yellow]该分类当前没有可用条目"
             } else {
-                "$messageText\n[gray]仅构建当前页 ${pageData.items.size} 条 / 共 ${pageData.total} 条。"
+                "[cyan]$messageText  [gray]|  [lightgray]第 ${pageData.page}/${pageData.totalPage} 页（共 ${pageData.total} 条）"
             }
-            pageData.items.forEach { item ->
-                option(optionText(item.title, item.description)) {
-                    MenuNav.push(player, "返回$titleText") {
-                        openPagedHelpEntryList(player, titleText, messageText, loadPage, openRoot, selectedPage)
-                    }
-                    item.action?.invoke() ?: item.runCommand?.let { runHelpCommand(player, it) }
-                }
-                newRow()
-            }
-            repeat(HELP_PAGE_SIZE - pageData.items.size) {
-                option("") { refresh() }
-                newRow()
-            }
-            option("<-") { selectedPage = (selectedPage - 1).coerceAtLeast(1); refresh() }
-            option("${pageData.page}/${pageData.totalPage}") { refresh() }
-            option("->") { selectedPage = (selectedPage + 1).coerceAtMost(pageData.totalPage); refresh() }
-            newRow()
-            option("返回上一菜单") {
-                // 2026-09-19：有"上一页"记录时优先回上一页（如玩家面板 → /help → 本列表）；
-                // 没有记录时维持旧口径：回到帮助首页。
-                val navTarget = MenuNav.take(player)
-                if (navTarget != null) navTarget.action() else openRoot()
-            }
-            option("关闭") {}
+            label(tip, align = "center", wrap = true)
         }
-    }.sendTo(player, 60_000)
+        accentBar("#5ce1e6", 3f)
+
+        pageData.items.forEach { item ->
+            option(formatHelpV3Option(item.title, item.description)) {
+                MenuNav.push(player, "返回$titleText") {
+                    launch(Dispatchers.game) {
+                        openPagedHelpEntryList(player, titleText, messageText, loadPage, openRoot, page)
+                    }
+                }
+                close()
+                item.action?.invoke() ?: item.runCommand?.let { runHelpCommand(player, it) }
+            }
+        }
+        repeat((HELP_PAGE_SIZE - pageData.items.size).coerceAtLeast(0)) { space() }
+
+        column(3) {
+            option(if (pageData.page > 1) "[cyan]◀ 上一页" else "[gray]上一页") {
+                if (pageData.page > 1) {
+                    page = pageData.page - 1
+                    refresh()
+                }
+            }
+            option("[white]${pageData.page} / ${pageData.totalPage}") { refresh() }
+            option(if (pageData.page < pageData.totalPage) "[cyan]下一页 ▶" else "[gray]下一页") {
+                if (pageData.page < pageData.totalPage) {
+                    page = pageData.page + 1
+                    refresh()
+                }
+            }
+        }
+
+        if (MenuNav.peek(player) != null) {
+            option("返回上一页", icon = "left") {
+                val navTarget = MenuNav.take(player)
+                close()
+                if (navTarget != null) {
+                    launch(Dispatchers.game) { runCatching { navTarget.action() } }
+                }
+            }
+        } else if (openRoot != null) {
+            option("返回帮助中心", icon = "left") {
+                close()
+                launch(Dispatchers.game) { openRoot() }
+            }
+        }
+    }.send().awaitWithTimeout(180.seconds)
 }
 
 private suspend fun openRawHelpMenu(
@@ -734,11 +730,10 @@ private suspend fun openRawHelpMenu(
     openRoot: (suspend () -> Unit)? = null,
     commandContext: CommandContext,
 ) {
-    val backAction: suspend () -> Unit = openRoot ?: { noopHelpBack() }
     openPagedHelpEntryList(
         player,
         if (prefix.isEmpty() || prefix == "/") "完整指令列表" else "指令列表：$prefix",
-        "点击指令可直接快捷输入；这是完整列表，日常建议优先使用 /help 的分区入口。",
+        if (isVoteHelpPrefix(prefix)) "投票子指令列表；点击条目可快捷输入。" else "点击条目可直接快捷输入或执行对应指令。",
         { requestPage, pageSize ->
             val commandPage = commandContext.visibleHelpCommandPageCached(
                 player,
@@ -756,45 +751,8 @@ private suspend fun openRawHelpMenu(
                 commandPage.total,
             )
         },
-        backAction,
-        initialPage
-    )
-}
-
-private suspend fun openOtherHelpMenu(
-    player: Player,
-    sortedCommands: List<CommandInfo>,
-    commandSignature: Int,
-    commandContext: CommandContext,
-    usedCommandNames: Set<String>,
-    openRoot: suspend () -> Unit,
-    initialPage: Int = 1,
-) {
-    openPagedHelpEntryList(
-        player,
-        "其他指令",
-        "尚未纳入固定分区的可用指令。",
-        { requestPage, pageSize ->
-            val commandPage = commandContext.visibleHelpCommandPageCached(
-                player,
-                commandSignature,
-                sortedCommands,
-                false,
-                requestPage,
-                pageSize,
-                "other:${usedCommandNames.hashCode()}",
-            ) {
-                it.name.lowercase() !in usedCommandNames && it.name.lowercase() != "help"
-            }
-            HelpEntryPage(
-                commandPage.items.map { rawCommandEntry(player, "/", it, false) },
-                commandPage.page,
-                commandPage.totalPage,
-                commandPage.total,
-            )
-        },
         openRoot,
-        initialPage,
+        initialPage
     )
 }
 
@@ -806,6 +764,9 @@ private suspend fun openHelpRoot(
     showAll: Boolean,
     canSeeAdminHelp: Boolean,
     commandContext: CommandContext,
+    initialTab: Int = HELP_TAB_PLAYER,
+    initialPage: Int = 1,
+    initialKeyword: String = "",
 ) {
     val usedNames = (playerHelpEntries + voteHelpEntries + adminHelpEntries)
         .mapNotNull { it.commandName?.lowercase() }
@@ -815,106 +776,262 @@ private suspend fun openHelpRoot(
     val voteEntries = commandContext.buildConfiguredEntries(voteHelpEntries, commandByName, player)
     val adminEntries = if (canSeeAdminHelp) commandContext.buildConfiguredEntries(adminHelpEntries, commandByName, player) else emptyList()
 
-    suspend fun reopenRoot() {
-        openHelpRoot(player, sortedCommands, commandSignature, commandByName, showAll, canSeeAdminHelp, commandContext)
-    }
+    MenuV3(player) {
+        fillScreen = false
+        wrapInPane = false
+        rootWidth = 640f
+        optionHeight = 50f
+        cellPad = 4f
 
-    MenuBuilder<Unit>("MDT帮助") {
-        msg = """
-            |[cyan]请选择帮助分区。
-        """.trimMargin()
+        var tab by stateKey(initialTab, keyPrefix = "helpCenterTab")
+        var page by stateKey(initialPage.coerceAtLeast(1), keyPrefix = "helpCenterPage")
+        var searchKeyword by stateKey(initialKeyword, keyPrefix = "helpCenterKeyword")
+        var cachedSearchKeyword by stateKey("", keyPrefix = "helpCenterCachedKw")
+        var cachedSearchResults by stateKey(emptyList<HelpMenuEntry>(), keyPrefix = "helpCenterCachedRes")
 
-        var column = 0
-        fun rootOption(text: String, action: suspend () -> Unit) {
-            option(text, action)
-            column += 1
-            if (column >= 2) {
-                newRow()
-                column = 0
+        if (tab == HELP_TAB_ADMIN && !canSeeAdminHelp) tab = HELP_TAB_PLAYER
+
+        val pageData: HelpEntryPage = when (tab) {
+            HELP_TAB_PLAYER -> {
+                val (p, tp) = calPage(page, HELP_PAGE_SIZE, playerEntries.size)
+                HelpEntryPage(playerEntries.drop((p - 1) * HELP_PAGE_SIZE).take(HELP_PAGE_SIZE), p, tp, playerEntries.size)
             }
-        }
-
-        if (playerEntries.isNotEmpty()) {
-            rootOption("玩家指令\n[gray]账号/信息/成就等") {
-                openHelpEntryList(player, "玩家指令", "普通玩家常用功能。", playerEntries, { reopenRoot() })
+            HELP_TAB_VOTE -> {
+                val (p, tp) = calPage(page, HELP_PAGE_SIZE, voteEntries.size)
+                HelpEntryPage(voteEntries.drop((p - 1) * HELP_PAGE_SIZE).take(HELP_PAGE_SIZE), p, tp, voteEntries.size)
             }
-        }
-        if (voteEntries.isNotEmpty()) {
-            rootOption("投票指令\n[gray]/vote投票入口") {
-                openHelpEntryList(player, "投票指令", "投票相关功能；点击条目会快捷输入对应指令。", voteEntries, { reopenRoot() })
+            HELP_TAB_ADMIN -> {
+                val (p, tp) = calPage(page, HELP_PAGE_SIZE, adminEntries.size)
+                HelpEntryPage(adminEntries.drop((p - 1) * HELP_PAGE_SIZE).take(HELP_PAGE_SIZE), p, tp, adminEntries.size)
             }
-        }
-
-        rootOption("帖子列表\n[gray]玩家交流/评论") {
-            runHelpCommandWithReturn(player, "返回帮助菜单", { reopenRoot() }, "/posts")
-        }
-
-        if ("shop" in commandByName) {
-            rootOption("商店列表\n[gray]打开 /shop") {
-                runHelpCommandWithReturn(player, "返回帮助菜单", { reopenRoot() }, "/shop")
-            }
-        }
-        if ("skill" in commandByName) {
-            rootOption("技能指令\n[gray]打开 /skill") {
-                runHelpCommandWithReturn(player, "返回帮助菜单", { reopenRoot() }, "/skill")
-            }
-        }
-
-        if (adminEntries.isNotEmpty()) {
-            rootOption("管理指令\n[gray]仅显示你可使用的项") {
-                openHelpEntryList(player, "管理指令", "管理/高信任权限功能。", adminEntries, { reopenRoot() })
-            }
-        }
-        rootOption("其他指令\n[gray]未归类的指令") {
-            openOtherHelpMenu(player, sortedCommands, commandSignature, commandContext, usedNames, { reopenRoot() })
-        }
-
-        rootOption("Wiki列表\n[gray]文档/wiki入口") {
-            if ("wiki" in commandByName) {
-                runHelpCommandWithReturn(player, "返回帮助菜单", { reopenRoot() }, "/wiki")
-            } else player.sendMessage("[yellow]Wiki列表暂未开放，后续会接入 /wiki")
-        }
-        rootOption("搜索指令\n[gray]名称/别名/说明") {
-            val keyword = with(helpTextInput) {
-                textInput(
+            HELP_TAB_OTHER -> {
+                val commandPage = commandContext.visibleHelpCommandPageCached(
                     player,
-                    "搜索指令",
-                    "请输入指令名、中文说明或别名关键字。\n只会列出你当前有权查看和使用的指令。",
-                    lengthLimit = 32,
-                    timeoutMillis = 60_000,
-                )
-            }?.trim().orEmpty()
-            if (keyword.isBlank()) {
-                player.sendMessage("[yellow]已取消指令搜索")
-                reopenRoot()
-            } else {
-                val entries = commandContext.searchHelpEntries(
-                    player,
-                    keyword,
+                    commandSignature,
                     sortedCommands,
-                    commandByName,
-                    canSeeAdminHelp,
+                    false,
+                    page,
+                    HELP_PAGE_SIZE,
+                    "other:${usedNames.hashCode()}",
+                ) {
+                    it.name.lowercase() !in usedNames && it.name.lowercase() != "help"
+                }
+                HelpEntryPage(
+                    commandPage.items.map { rawCommandEntry(player, "/", it, false) },
+                    commandPage.page,
+                    commandPage.totalPage,
+                    commandPage.total,
                 )
-                if (entries.isEmpty()) {
-                    player.sendMessage("[yellow]没有找到你当前可用且匹配“$keyword”的指令")
-                    reopenRoot()
-                } else {
-                    openHelpEntryList(
+            }
+            HELP_TAB_ALL -> {
+                val commandPage = commandContext.visibleHelpCommandPageCached(
+                    player,
+                    commandSignature,
+                    sortedCommands,
+                    showAll,
+                    page,
+                    HELP_PAGE_SIZE,
+                    "raw:/",
+                )
+                HelpEntryPage(
+                    commandPage.items.map { rawCommandEntry(player, "/", it, showAll) },
+                    commandPage.page,
+                    commandPage.totalPage,
+                    commandPage.total,
+                )
+            }
+            HELP_TAB_SEARCH -> {
+                if (searchKeyword.isNotBlank() && searchKeyword != cachedSearchKeyword) {
+                    cachedSearchResults = commandContext.searchHelpEntries(
                         player,
-                        "搜索：${compactText(keyword, 24)}",
-                        "[cyan]找到 ${entries.size} 项；点击可快捷输入或执行对应指令。",
-                        entries,
-                        { reopenRoot() },
+                        searchKeyword,
+                        sortedCommands,
+                        commandByName,
+                        canSeeAdminHelp,
+                    )
+                    cachedSearchKeyword = searchKeyword
+                }
+                val list = if (searchKeyword.isBlank()) emptyList() else cachedSearchResults
+                val (p, tp) = calPage(page, HELP_PAGE_SIZE, list.size)
+                HelpEntryPage(list.drop((p - 1) * HELP_PAGE_SIZE).take(HELP_PAGE_SIZE), p, tp, list.size)
+            }
+            else -> {
+                val (p, tp) = calPage(page, HELP_PAGE_SIZE, playerEntries.size)
+                HelpEntryPage(playerEntries.drop((p - 1) * HELP_PAGE_SIZE).take(HELP_PAGE_SIZE), p, tp, playerEntries.size)
+            }
+        }
+        page = pageData.page
+
+        fun jumpToCommand(command: String) {
+            val curTab = tab
+            val curPage = page
+            val curKw = searchKeyword
+            MenuNav.push(player, "返回帮助中心") {
+                launch(Dispatchers.game) {
+                    openHelpRoot(
+                        player, sortedCommands, commandSignature, commandByName,
+                        showAll, canSeeAdminHelp, commandContext, curTab, curPage, curKw
                     )
                 }
             }
+            close()
+            launch(Dispatchers.game) { runHelpCommand(player, command) }
         }
-        rootOption("完整指令列表\n[gray]分页显示全部指令") {
-            openRawHelpMenu(player, sortedCommands, commandSignature, "/", showAll, 1, { reopenRoot() }, commandContext)
+
+        title = "MDT 帮助中心"
+
+        // 顶部内置搜索框
+        field("helpSearch", hint = "输入指令名、别名或中文说明关键字搜索...", maxLength = 32)
+
+        // 快捷操作行：搜索 + 4 个核心系统直达
+        column(5) {
+            option("[cyan]搜索", icon = "zoom") { res ->
+                val kw = res.stringOrNull("helpSearch")?.trim().orEmpty()
+                if (kw.isBlank()) {
+                    if (tab == HELP_TAB_SEARCH) {
+                        searchKeyword = ""
+                        tab = HELP_TAB_PLAYER
+                        page = 1
+                    } else {
+                        player.sendMessage("[yellow]请先在上方搜索框输入关键字，再点击搜索。")
+                    }
+                    refresh()
+                } else {
+                    searchKeyword = kw
+                    tab = HELP_TAB_SEARCH
+                    page = 1
+                    refresh()
+                }
+            }
+            option("[gold]技能", icon = "play") {
+                if ("skill" in commandByName) jumpToCommand("/skill")
+                else player.sendMessage("[yellow]技能系统暂未开放")
+            }
+            option("[cyan]商店", icon = "box") {
+                if ("shop" in commandByName) jumpToCommand("/shop")
+                else player.sendMessage("[yellow]商店系统暂未开放")
+            }
+            option("[pink]帖子", icon = "chat") {
+                if ("posts" in commandByName) jumpToCommand("/posts")
+                else player.sendMessage("[yellow]帖子系统暂未开放")
+            }
+            option("[cyan]Wiki", icon = "book") {
+                if ("wiki" in commandByName) jumpToCommand("/wiki")
+                else player.sendMessage("[yellow]Wiki列表暂未开放")
+            }
         }
-        if (column != 0) newRow()
-        option("关闭") {}
-    }.sendTo(player, 60_000)
+
+        // 分区 Tab 行
+        val tabCols = if (canSeeAdminHelp) 5 else 4
+        column(tabCols) {
+            option(if (tab == HELP_TAB_PLAYER) "[cyan]▶ 玩家[]" else "[lightgray]玩家") {
+                tab = HELP_TAB_PLAYER
+                page = 1
+                refresh()
+            }
+            option(if (tab == HELP_TAB_VOTE) "[green]▶ 投票[]" else "[lightgray]投票") {
+                tab = HELP_TAB_VOTE
+                page = 1
+                refresh()
+            }
+            if (canSeeAdminHelp) {
+                option(if (tab == HELP_TAB_ADMIN) "[red]▶ 管理[]" else "[lightgray]管理") {
+                    tab = HELP_TAB_ADMIN
+                    page = 1
+                    refresh()
+                }
+            }
+            option(if (tab == HELP_TAB_OTHER) "[yellow]▶ 其他[]" else "[lightgray]其他") {
+                tab = HELP_TAB_OTHER
+                page = 1
+                refresh()
+            }
+            option(if (tab == HELP_TAB_ALL) "[white]▶ 全部[]" else "[lightgray]全部") {
+                tab = HELP_TAB_ALL
+                page = 1
+                refresh()
+            }
+        }
+
+        val barColor = when (tab) {
+            HELP_TAB_VOTE -> "#84f491"
+            HELP_TAB_ADMIN -> "#ff6b6b"
+            HELP_TAB_OTHER -> "#ffd37f"
+            HELP_TAB_SEARCH -> "#ff9ff3"
+            else -> "#5ce1e6"
+        }
+        accentBar(barColor, 3f)
+
+        panel("helpCenterTip", background = "pane-solid", margin = 6f) {
+            val tip = when (tab) {
+                HELP_TAB_PLAYER -> "[cyan]玩家常用功能  [gray]|  [lightgray]点击条目直接执行（共 ${pageData.total} 项）"
+                HELP_TAB_VOTE -> "[green]投票指令入口  [gray]|  [lightgray]点击条目发起或查看（共 ${pageData.total} 项）"
+                HELP_TAB_ADMIN -> "[red]管理/高信任指令  [gray]|  [lightgray]仅显示你可使用的项（共 ${pageData.total} 项）"
+                HELP_TAB_OTHER -> "[yellow]未归类可用指令  [gray]|  [lightgray]懒加载当前页（共 ${pageData.total} 项）"
+                HELP_TAB_ALL -> "[white]完整指令列表  [gray]|  [lightgray]共 ${pageData.total} 条可用指令"
+                HELP_TAB_SEARCH -> "[pink]搜索“${compactText(searchKeyword, 18)}”  [gray]|  [lightgray]找到 ${pageData.total} 项（清空搜索框点搜索返回）"
+                else -> ""
+            }
+            label(tip, align = "center", wrap = true)
+        }
+
+        if (pageData.items.isEmpty()) {
+            panel("helpCenterEmpty", background = "pane-solid", margin = 10f) {
+                val emptyText = if (tab == HELP_TAB_SEARCH) {
+                    "[yellow]没有找到匹配“${compactText(searchKeyword, 24)}”且你当前可用的指令。"
+                } else {
+                    "[yellow]该分类当前没有可用条目。"
+                }
+                label(emptyText, align = "center", wrap = true)
+            }
+            repeat((HELP_PAGE_SIZE - 2).coerceAtLeast(0)) { space() }
+        } else {
+            pageData.items.forEach { item ->
+                option(formatHelpV3Option(item.title, item.description)) {
+                    val curTab = tab
+                    val curPage = page
+                    val curKw = searchKeyword
+                    MenuNav.push(player, "返回帮助中心") {
+                        launch(Dispatchers.game) {
+                            openHelpRoot(
+                                player, sortedCommands, commandSignature, commandByName,
+                                showAll, canSeeAdminHelp, commandContext, curTab, curPage, curKw
+                            )
+                        }
+                    }
+                    close()
+                    item.action?.invoke() ?: item.runCommand?.let { runHelpCommand(player, it) }
+                }
+            }
+            repeat((HELP_PAGE_SIZE - pageData.items.size).coerceAtLeast(0)) { space() }
+        }
+
+        column(3) {
+            option(if (pageData.page > 1) "[cyan]◀ 上一页" else "[gray]上一页") {
+                if (pageData.page > 1) {
+                    page = pageData.page - 1
+                    refresh()
+                }
+            }
+            option("[white]第 ${pageData.page} / ${pageData.totalPage} 页") { refresh() }
+            option(if (pageData.page < pageData.totalPage) "[cyan]下一页 ▶" else "[gray]下一页") {
+                if (pageData.page < pageData.totalPage) {
+                    page = pageData.page + 1
+                    refresh()
+                }
+            }
+        }
+
+        if (MenuNav.peek(player) != null) {
+            option("返回上一页", icon = "left") {
+                val navTarget = MenuNav.take(player)
+                close()
+                if (navTarget != null) {
+                    launch(Dispatchers.game) { runCatching { navTarget.action() } }
+                }
+            }
+        }
+    }.send().awaitWithTimeout(180.seconds)
 }
 
 onEnable {

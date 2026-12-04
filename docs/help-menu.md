@@ -39,6 +39,10 @@
 
 ## 维护方式
 
+> **AI Agent 视觉自检**：修改 `/help` 分区文案、颜色标记或旧式 `MenuBuilder` / `MenuV2` 菜单后，请运行
+> `pwsh -NoProfile -File tools\mdt-dev.ps1 menu-preview -Command "/help" -Clicks "text:玩家指令,next" -DebugOverlay -AutoStart`（或 `-Suite v2`），
+> 直接查看 `.scratch/menu-preview/` 生成的多视口 PNG 拼图与 `lint.json`，核对 400×50 按钮是否折行裁切、颜色标记是否生效（如 `[lightgray]` 而非 `[light_gray]`）。详见 [../tools/menu-preview/README.md](../tools/menu-preview/README.md)。
+
 分区表在：
 
 ```text
@@ -60,11 +64,11 @@ mdtserver/config/scripts/coreMindustry/menu.kts
 - `/playerinfo`、`/pinfo`：打开玩家信息/交互面板。直接强制未登录游客观战由信任2级提高到3级；非管理员成功操作后默认120秒冷却，且只能解除自己通过面板施加的记录。
 - `/music`、`/点歌`、`/bgm`：服务器点歌菜单；`/music vote <网易云歌曲/DJ ID或分享链接>` 或直接输入ID/链接会发起60秒点歌投票，点歌投票期间会阻止其他普通投票发起；玩家像标准投票一样直接在聊天发送单个 `1` / `.` / `0` 表示同意/中立/拒绝（也兼容 `/music yes|neutral|no`）。只有同意者进入排队同步队列，同步完成后才播放。点歌冷却的同意率只按已经明确表态的玩家计算，未表态玩家单独显示但不进入分母。`/music stop` 停止自己的当前音乐；3++可使用 `/music stopall|cancel` 停止全服音乐/取消投票，仅4级/admin可 `/music limit size|duration|cache <值>` 修改限制。
 - `/tipadmin`：管理 Tips 内容。
-- `/vote nextmap <地图ID>`：需51%同意；投票通过后在下一次自动轮换地图时换到指定地图；期间手动换图不会清空该计划。
+- `/vote nextmap <地图ID> [@map[...]]`：无参需51%同意，带 DP/标签参数需80%同意；投票通过后在下一次自动轮换地图时换到指定地图并应用所选启动参数；期间手动换图不会清空该计划。
 - `/vote perf`、`/vote xperf`：投票开启/关闭保守/实验性性能优化。
 - `/vote pause`、`/vote resume`：投票暂停/继续当前游戏。
 - `/vote gameOver`、`/vote rollback`、`/vote skipWave`、`/vote clear`、`/vote text`：常用基础投票入口。
-- `/vote map <地图ID>`：需51%同意；发起立即换图投票，5赞/5反不再通过，需6赞/5反这类超过半数的赞成票。
+- `/vote map <地图ID> [@map[dp=...,unlimited=true,pure=false]]`：无参/空块需51%同意（5赞/5反不通过，需超过半数），带 DP 或标签参数需80%同意；采用 Minecraft 风格 `@map[...]`（别名 `@opt[...]`）指定本局外部 DP（编号/文件名，含空格可加引号）与地图标签开关（`pure`/`unlimited`/`flood`/`hybrid`/`noSkills` 等，支持 `!标签` 取反，详见 `docs/map-dp-tags.md`）。
 - `/vote pauseWave [秒数]`、`/vote setWave <波次>`、`/vote resumeWave`：投票暂停波次（70%同意）、调整当前波次或取消暂停波次；PVP 模式禁用波次控制。
 - `/vote cp load <文件名|编号>`、`/vote cp unload <文件名|编号|all>`：投票加载/热重载或卸载 `scripts/external-cp/` 下的外部 JSON/HJSON/JSON5 CP 或 v159 Data Assets ZIP，加载/卸载均需 70% 同意；超过慢同步阈值的大文件会拉长分批同步间隔而非直接拒绝。
 - `/vote reactor <on|off|status>`：投票开启/关闭反应堆爆炸或查看当前状态。
@@ -103,6 +107,9 @@ mdtserver/config/scripts/coreMindustry/menu.kts
 - `/doswhitelist`（别名 `dos白名单`/`ip白名单`/`doswl`）：**4级/admin**维护「DOS 反DOS误拉黑」受信任 IP 白名单——大NAT出口被内核标记为潜在DOS攻击时自动解除；
   子命令 `list`｜`add <ip或CIDR> [备注]`｜`remove <序号或ip>`｜`clear confirm`｜`status`｜`check <ip>`；支持单 IPv4 与 `/8`~/32 CIDR（IPv6 精确匹配）；
   **只解除 DOS 黑名单**，不解 ban/不影响其它风控；白名单 IP 会绕过内核反 DOS，请只对可信大NAT/机房出口配置（详见 `dos-ip-whitelist.md`）。
+- `/ipaccess`（别名 `ip准入`/`机房拦截`/`ipaccessguard`）：**4级/admin**的 IP 准入风控——连接来源 IP 命中机房/数据中心/云厂商/VPN 服务商/Tor 出口段时**直接拒绝入服**；
+  子命令 `status`｜`check <ip>`｜`reload`｜`update [类别]`｜`mode log|reject`｜`on|off`｜`allow <ip或CIDR> [备注]`｜`deny`｜`whitelist`；
+  数据四类（机房/VPN/Tor/Cloudflare）默认自动下载并缓存到 `config/scripts/data/ipaccess/`；白名单优先于判定（详见 `ip-access-guard.md`）。
 - `/serverfeatures`、`/features`、`/serverconfig`：仅4级/admin或控制台可查看服务器功能总览/打开菜单；菜单内已加入数据库业务功能子菜单，旧子指令仍兼容。
 - `/mdcmultiplier`、`/forumtoggle`、`/registerrequirement`、`/socialactions`、`/defaultboundlevel`：拆分后的五个服务器功能管理根指令；分别管理结算MDC倍率、帖子、注册一小时要求、赞踩认可和已绑定玩家默认信任/资历下限。它们会自动被“搜索指令”索引。
 - `/databasefeatures`：查看、打开菜单或统一暂停数据库业务功能；只覆盖可选玩家业务，不关闭数据库连接，也不影响账号、权限、封禁、禁言、IP风控与性能保护。
@@ -121,18 +128,19 @@ mdtserver/config/scripts/coreMindustry/menu.kts
 - `/setFloor <地板ID>`：管理员设置脚下地板，例如 `/setFloor sand`。
 - `/fill <block|floor> <x1> <y1> <x2> <y2> <目标方块/地形> [-cover|-keep]`：管理员批量填充建筑层或地板层；坐标可用 `~` 表示自己当前单位所在格；`/fill block ... air` 可清理建筑层；多格建筑会按 Mindustry 锚点映射分格铺设，`-keep` 会保留已有建筑。
 - `/suffixmark hide|clear|set <标记>`：仅4级/admin可隐藏/恢复/自定义名字后缀；3++会显示相同管理图标，但不能使用该指令。
-- `/kill <玩家UUID/三位UID/#游戏ID/名字|选择器>`：管理员击杀指定玩家当前单位或选择器匹配单位；主推 Minecraft 风格选择器：`@e` 全部单位、`@e[unit=mono]` 所有 mono、`@e[team=2]` 2队所有单位、`@e[team=2,unit=mono]` 2队所有 mono、`@a` 所有玩家附身单位、`@s` 自己；兼容旧写法 `@t[2]`、`@u[mono]`、`@t[2,mono]`。
-- `/tp`：管理员传送指令。无参数传送自己到鼠标；`/tp <x> <y>`、`/tp <x,y>` 或 `/tp ~ ~` 传送自己当前单位到地图格坐标；`~` 表示自己当前单位所在轴；`/tp <玩家UUID/短ID/名字>` 传送自己到该玩家；`/tp <玩家1|选择器> <玩家2|选择器>` 传送玩家/选择器单位到目标玩家/选择器位置；`/tp <玩家|选择器> <x> <y>` 可批量传送到地图格坐标；选择器同 `/kill`，目标选择器取第一个有效单位作为坐标。
-- `/effect [选择器|玩家UUID] <效果ID> [叠加数] [秒数]`：管理员为选择器或指定玩家当前单位添加可叠加状态效果；无选择器时默认自己，默认持续120秒，例如 `/effect @e[team=2,unit=mono] fast 3`；`/effect [目标] clear [效果ID]` 可清除指定效果，不写效果ID则清除全部状态效果。
+- `/kill <玩家UUID/三位UID/#游戏ID/名字|选择器>`：管理员击杀指定玩家当前单位或目标选择器匹配单位；支持标准 Minecraft 风格选择器 `@e`（全部有效单位）、`@a`（所有玩家）、`@p`（最近玩家）、`@r`（随机玩家/单位）、`@s`（自己）及方括号条件 `team=`、`type=`/`unit=`、`name=`、`distance=`（格，支持 `..20`/`5..20`/`10..`/`15`，别名 `r=`/`rm=`）、`limit=`/`c=`、`sort=nearest|furthest|random|arbitrary`、`player=true|false`、`ob=true|false`、`guest=true|false`（均支持 `!` 取反、逗号后空格与引号含空格名字，如 `/kill @e[type=!mono,type=!poly,team=!1,distance=..20,limit=5,sort=nearest]`）；兼容旧写法 `@t[2]`、`@u[mono]`、`@t[2,mono]`。
+- `/tp`：管理员传送指令（与 `/kill` 共用同一套引号/空格感知选择器解析）。无参数传送自己到鼠标；`/tp <x> <y>`、`/tp <x,y>` 或 `/tp ~ ~` 传送自己到地图格坐标；`/tp <玩家UUID/三位ID/名字>` 传送自己到该玩家；`/tp <来源玩家|选择器> <目标玩家|选择器|x y>` 批量传送匹配单位到目标位置（目标选择器取第一个有效单位）。
+- `/effect [选择器|玩家UUID] <效果ID> [叠加数] [秒数]`：管理员为选择器或指定玩家当前单位添加可叠加状态效果；无选择器时默认自己，默认持续120秒，支持引号与逗号后空格（例如 `/effect @e[team=!1, unit=mono, distance=..30] fast 3`）；`/effect [目标] clear [效果ID]` 清除指定或全部状态效果。
 - `/mapcmd <地图脚本指令>`：打开当前地图脚本提供的特定指令，例如地图脚本 `/shop` 与服务器商店冲突时可用 `/mapcmd shop`。
-- `/team [队伍ID] [玩家ID]`：3++级/4级可调整自己的队伍，指定他人仍需管理员权限；自换队也会全服广播，列队伍/切队伍不再受地图 `@banTeam` 标签限制。
+- `/team [队伍ID|队伍名] [玩家|选择器]`：3++级/4级可调整自己的队伍，指定他人或选择器（如 `/team 2 @a[team=1]`、`/team crux @a[ob=false]`）需管理员权限；支持选中无单位玩家（如观察者 `@a[ob=true]`），列队伍/切队伍不再受地图 `@banTeam` 标签限制。
 - `/pvpteam [队伍ID]`（别名 `换队`/`pvp换队`）：3+级及以上仅PVP模式切换自己的队伍；队伍取活跃且有核心、且未被 `@banTeam` 禁用的队伍（参考原版 SA betterTeam 换队指令）。
-- `/host [地图ID]`、`/gameover [队伍]`：3++/4级/admin强制换图或结束对局；3++需在15秒内重复输入确认，成功后共享5分钟冷却。
-- `/banX <3位ID> <分钟> <原因>`、`/unbanX <玩家3位ID/UUID/账号UID|封禁ID>`：3++/4级封禁/解封玩家账号主体；3++只能处理低于3++的玩家（目标分层边界），可解除任意操作人的封禁，封禁时长不受限。
-- `/banip <在线玩家3位ID/#游戏ID/名字> [分钟] [原因]`：3++/4级按在线玩家封禁其当前 IP；3++目标边界与 `/banX` 相同，时长不受限。
-- `/banips`、`/unbanip <ip>`：查看当前 IP 封禁列表（含 UUID/玩家名）并解除 IP 封禁；3++可解除任意操作人的IP封禁。
+- `/host [地图ID] [@map[...]]`、`/gameover [队伍]`：3++/4级/admin强制换图（可选附加 `@map[...]` 启动参数）或结束对局；3++需在15秒内重复输入确认，成功后共享5分钟冷却。
+- `/banX <3位ID> <分钟> <原因>`、`/unbanX <玩家3位ID/UUID/账号UID|封禁ID>`：3++/4级封禁/解封玩家账号主体；3++只能处理低于3++的玩家（目标分层边界），可解除任意操作人的封禁，封禁时长不受限（惩罚/封禁/账户指令禁止使用 `@a`/`@e` 等群体选择器）。
+- `/banipuid <玩家3位ID/UUID/账号UID/名字> [分钟] [原因]`：3++/4级按玩家封禁其**最近一次 IP**，**离线玩家也支持**（在线优先，离线用最近玩家记录或账号最近登录 IP 解析）；3++目标边界与 `/banX` 相同（只能处理低于3++的目标），时长不受限。
+- `/banip <IP> [分钟] [原因]`：3++/4级直接按 IP 封禁；IP 能关联到在线/最近玩家时沿用同样的目标等级边界检查，并把关联玩家名/UUID 写入封禁记录；解析不到按纯 IP 封禁。
+- `/banips`、`/unbanip <ip>`：查看当前 IP 封禁列表（含 UUID/玩家名，能解析到关联玩家时显示玩家名/UUID）并解除 IP 封禁；3++可解除任意操作人的IP封禁。
 - `/banlist`、`/bans`、`/封禁列表`：统一分页查看未到期的玩家/账号封禁与 IP 封禁，显示原因、剩余时长、关联ID/UUID与操作人；点开条目可立即解封。
-- `/recentplayers`：3++/4级/admin 查看最近80名玩家，离线玩家也可打开面板并在自身层级边界内封禁账号或最近 IP。
+- `/recentplayers`：3++/4级/admin 查看最近 **1000** 名玩家（每页 25 条、支持按玩家名/短ID/UUID/IP 搜索），离线玩家也可打开面板并在自身层级边界内封禁账号或最近 IP。
 - `/buildban <玩家id/3位id/#游戏id> [理由]`、`/buildunban <玩家id/3位id/#游戏id>`：禁止/解除在线玩家建造与拆除；玩家信息面板执行时可输入分钟数作为临时禁建，留空为永久。
 - `/setseniority`、`/lockseniority`、`/setplaytime`、`/addplaytime`：管理玩家资历等级（手动设置会锁定）、资历锁与累计在线时长。
 - `/cp`、`/externalcp`、`/worldprocessor <status|on|off|edit on|edit off|cp>`、`/wpq <status|on|off|edit on|edit off>`：`/cp dp` 查看v159完整Data Assets，`/cp files` 查看服务器CP，`/cp load <文件名|编号>` 可不经投票快速加载；属性Patch卸载仍用独立Patch编号。`/externalcp` 管理同一外部CP运行态；`/wpq` 为静默世界处理器控制。
@@ -140,10 +148,11 @@ mdtserver/config/scripts/coreMindustry/menu.kts
 - `/adaptiveplayerlimit`：查看/管理自适应人数上限；默认从服务端启动时人数上限开始，接近满员且上行压力低时每轮扩容，回收带缓冲防止抖动，原生管理员也不再超员插队。
 - `/diskwarmup [status|on|off|now|interval <分钟>]`：管理H2云服磁盘预热/保活，减少磁盘或块存储休眠后首次数据库读写卡顿；不是TPS优化器。
 - `/ScriptAgent` 及 `/ScriptAgent scan|list|load|hotReload|enable|disable|unload|config|permission|vars`：已归入管理指令高级区；此前这些控制项不是根指令，菜单快捷入口已改为正确的 `/ScriptAgent ...` 子指令形式。
-- `/loadmapscript`：管理员手动尝试加载 `scripts/mapScript/<id>.kts`，例如 `/loadmapscript 14668`。
-- `/unloadmapscript`、`/mapscripts`：管理员手动关闭指定地图脚本/模式，或列出当前启用的地图脚本。关闭时会显式创建 ScriptAgent 事务、检查最终状态，且不额外扫描磁盘；已实测 `tags/flood` 与 `14668` 可加载后再正常停用。
+- `/loadmapscript <ID|路径|@标签>`：管理员手动尝试加载 `scripts/mapScript/<id>.kts` 或标签脚本（例如 `/loadmapscript 14668`、`/loadmapscript @Unlimited`）。
+- `/unloadmapscript <ID|路径|@标签>`、`/mapscripts`：管理员手动关闭指定地图脚本/模式（同样支持 `@标签`），或列出当前启用的地图脚本。关闭时会显式创建 ScriptAgent 事务、检查最终状态，且不额外扫描磁盘；已实测 `tags/flood` 与 `14668` 可加载后再正常停用。
 - `/posts`、`/posts trash`：帖子管理/回收站快捷入口；保护锁在帖子详情页内设置或解除。
 - `/wikiadmin`、`/wikiadmin trash`：Wiki 管理/回收站快捷入口；保护锁在 Wiki 页面或管理页内设置或解除。
+- `/clearUnit`、`/spawn [类型ID|名称] [队伍ID|名称] [数量] [armor] [@s|选择器坐标]`：清理全部单位，或按单位名/队伍名及 `@s`/选择器坐标召唤单位（单次最多 200 只）。
 - `/serverstats [status|on|off]`：服务器状态统计；`status` 所有人可查看；`on`/`off`（别名 `统计`/`状态统计`）仅4级/admin或控制台。统计 Web 见 `docs/server-status-stats.md`。
 
 没有加入固定分区但当前玩家可见的指令，会在玩家点击“其他指令”后动态出现在该列表中。

@@ -490,11 +490,15 @@ command("examtime", "管理员技能：考试时间！".with(), commands = Skill
             }
             val top = participants.sortedByDescending { it.score }.take(3)
             top.forEach { result ->
-                with(trustPoint) { addTrustPoints(result.uid, result.reward, "Skill:examtime") }
+                if (result.uid.startsWith("account:")) {
+                    with(trustPoint) { addTrustPoints(result.uid, result.reward, "Skill:examtime") }
+                }
             }
             val champion = top.first()
             val topNames = top.joinToString(",") { it.name }
-            val rewards = top.joinToString("，") { "${it.reward}MDC" }
+            val rewards = top.joinToString("，") {
+                if (it.uid.startsWith("account:")) "${it.reward}MDC" else "0MDC(未登录)"
+            }
             broadcast(
                 "[gold]考试完毕，[white]${champion.name}[gold]是高考状元！前三：[white]$topNames[gold]，他们的奖励分别为：[white]$rewards[gold]！".with(),
                 quite = true

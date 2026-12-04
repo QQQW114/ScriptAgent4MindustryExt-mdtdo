@@ -389,6 +389,9 @@ command("forceOB", "管理指令：使某人强制观战") {
     usage = "<玩家名/id>"
     permission = "wayzer.admin.forceOb"
     body {
+        if (arg.firstOrNull()?.let(SelectorSyntax::isSelectorToken) == true) {
+            returnReply("[red]强制观战指令禁止使用群体/目标选择器（{token}），请指定单个玩家。".with("token" to arg[0]))
+        }
         val target = with(voteKick) { getTarget() }
         player?.let { operator ->
             if (!with(trustLevel) { canDirectRestrictTrustTarget(operator, target) }) {

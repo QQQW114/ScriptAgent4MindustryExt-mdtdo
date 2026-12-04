@@ -403,7 +403,7 @@ private fun emitAchievementCompleted(uid: String, achievement: AchievementDefini
 }
 
 private fun giveRewards(uid: String, achievement: AchievementDefinition) {
-    if (achievement.rewardPoints > 0) {
+    if (achievement.rewardPoints > 0 && uid.startsWith("account:")) {
         with(trustPoint) { addTrustPoints(uid, achievement.rewardPoints, "Achievement:${achievement.code}") }
     }
     achievement.titleRewards.forEach { reward ->
@@ -420,7 +420,12 @@ private fun completeAchievement(uid: String, achievement: AchievementDefinition,
     giveRewards(uid, achievement)
     emitAchievementCompleted(uid, achievement)
 
-    player?.sendMessage("[green]你完成了[gold]${achievement.name}[green]！奖励:${rewardText(achievement)}")
+    val grantedRewardText = if (achievement.rewardPoints > 0 && !uid.startsWith("account:")) {
+        "${rewardText(achievement)} [gray](未登录不发放MDC)"
+    } else {
+        rewardText(achievement)
+    }
+    player?.sendMessage("[green]你完成了[gold]${achievement.name}[green]！奖励:$grantedRewardText")
     if (achievement.hidden) {
         broadcast("[gold]${displayName(uid, player)}[yellow]完成了隐藏成就：[gold]${achievement.name}[yellow]！".with())
     }
