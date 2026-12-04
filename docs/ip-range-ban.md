@@ -51,7 +51,7 @@ SA 配置键全名 = `wayzer.security.ipRangeBan.<键名>`（`sa config get/set`
 
 ## 4. 指令
 
-**`/iprange`**（别名 `封段`、`段封`、`ip段封禁`；权限 `wayzer.admin.ipRangeBan`，默认仅 `@admin`，即 4级/admin；**3++ 协管没有该权限**；控制台拥有全部权限）：
+**`/iprange`**（别名 `封段`、`段封`、`ip段封禁`；权限 `wayzer.admin.ipRangeBan`，**仅信任等级 4（4级/原生 admin）或控制台可用；3++ 协管与其他等级一律拒绝**）：
 
 | 子命令 | 说明 |
 | --- | --- |

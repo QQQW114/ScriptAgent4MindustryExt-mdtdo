@@ -1,4 +1,5 @@
 @file:Depends("wayzer/mdtDatabase", "MDT数据库持久化（MdtSettings 键值存储）")
+@file:Depends("wayzer/user/trustLevel", "MDT信任等级（限制为 4 级可用）")
 
 package wayzer.security
 
@@ -19,6 +20,7 @@ import kotlinx.coroutines.withContext
 import mindustry.gen.Groups
 import wayzer.lib.ConnectAsyncEvent
 import wayzer.lib.MdtStorage
+import wayzer.user.TrustLevel
 
 /*
  * IP 段封禁（独立插件，不依赖 securityGuard、不写它的 /banips 记录）
@@ -108,6 +110,8 @@ private sealed interface DurationParse {
 private data class DecodeResult(val rules: List<PrefixBan>, val expired: Int, val invalid: Int, val duplicate: Int)
 
 private data class LoadResult(val count: Int, val expired: Int, val invalid: Int, val duplicate: Int)
+
+private val trustLevel = contextScript<TrustLevel>()
 
 // ---------- 运行状态 ----------
 
@@ -693,6 +697,10 @@ command("iprange", "管理指令：IP 网段封禁（CIDR，连接阶段拒绝�
     aliases = listOf("封段", "段封", "ip段封禁")
     requirePermission(PERMISSION)
     body {
+        val operator = player
+        if (operator != null && !with(trustLevel) { isTrustAdmin(operator) }) {
+            returnReply("[red]权限不足：只有 4 级（信任等级 4）或控制台可以使用 /iprange。".asPlaceHoldString())
+        }
         when (arg.getOrNull(0)?.trim()?.lowercase()) {
             null, "", "list", "列表" -> {
                 val pageArg = arg.getOrNull(1)?.trim().orEmpty()
