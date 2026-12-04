@@ -299,8 +299,8 @@
     CH.line(el.dailyChart, {
       labels: daily.map(function (d) { return d && d.date != null ? String(d.date) : ''; }),
       series: [
-        { name: '每日游玩人数', color: '#4da3ff', area: true, values: daily.map(function (d) { return Number(d && d.players) || 0; }) },
-        { name: '每日人流量', color: '#3ddc84', values: daily.map(function (d) { return Number(d && d.flow) || 0; }) }
+        { name: '每日游玩人数', color: '#5ccfe6', area: true, values: daily.map(function (d) { return Number(d && d.players) || 0; }) },
+        { name: '每日人流量', color: '#4ad68d', values: daily.map(function (d) { return Number(d && d.flow) || 0; }) }
       ],
       height: 250,
       emptyText: '暂无近 14 天趋势数据（统计启用后逐步填充）',
@@ -314,8 +314,8 @@
         return String(h.hour).padStart(2, '0') + ':00';
       }),
       series: [
-        { name: '每小时人流量', color: '#ffd257', area: true, values: hourly.map(function (h) { return Number(h && h.flow) || 0; }) },
-        { name: '每小时峰值在线', color: '#ff7bc8', values: hourly.map(function (h) { return Number(h && h.peakOnline) || 0; }) }
+        { name: '每小时人流量', color: '#ffd37f', area: true, values: hourly.map(function (h) { return Number(h && h.flow) || 0; }) },
+        { name: '每小时峰值在线', color: '#ff9c54', values: hourly.map(function (h) { return Number(h && h.peakOnline) || 0; }) }
       ],
       height: 250,
       emptyText: '暂无今日 24 小时趋势数据',

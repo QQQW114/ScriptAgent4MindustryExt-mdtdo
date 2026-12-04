@@ -74,7 +74,7 @@ cd stats-web
   `wayzer/ext/serverStats.kts` 输出的 `mdtserver\config\stats\server-status.json`（口径见
   [`../docs/server-status-stats.md`](../docs/server-status-stats.md)）。
 - **DP 语义**：外部 CP/数据资产包格式与热重载机制见 [`../docs/v159-data-assets-hot-reload.md`](../docs/v159-data-assets-hot-reload.md)。
-- 前端资源版本 **`20261101a`**（改 `assets/**` 后需手工 bump `?v=`）。
+- 前端资源版本 **`20261204a`**（改 `assets/**` 后需手工 bump `?v=`）。
 
 ## 文件说明
 
