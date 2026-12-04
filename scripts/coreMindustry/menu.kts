@@ -237,6 +237,7 @@ private val adminHelpEntries = listOf(
     HelpEntryDef("banipuid", "[red]封禁玩家IP", "按玩家3位ID/UUID/账号UID/名字封禁其最近IP，离线玩家也支持"),
     HelpEntryDef("unbanip", "[red]解除IP封禁", "解除安全风控IP封禁"),
     HelpEntryDef("banips", "[cyan]IP封禁列表", "查看当前被封禁IP、UUID与玩家名"),
+    HelpEntryDef("iprange", "[red]IP段封禁", "按CIDR网段封禁（/8~/32），连接阶段直接拒绝；内置默认5个175.167网段，支持时长/原因/列表", "/iprange"),
     HelpEntryDef("banlist", "[cyan]统一封禁管理", "分页查看玩家/账号与IP封禁、原因、剩余时长并快速解封"),
     HelpEntryDef("doswhitelist", "[cyan]DOS白名单", "管理 DOS 反作弊误拉黑白名单：大NAT出口被内核标记为潜在DOS攻击时自动解除（支持单IP与/8-/32 CIDR）", "/doswhitelist"),
     HelpEntryDef("ipaccess", "[cyan]IP准入", "拒绝机房/数据中心/VPN/Tor 出口入服：命中即拒绝连接，支持白名单与数据更新（/ipaccess）", "/ipaccess"),

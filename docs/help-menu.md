@@ -139,6 +139,9 @@ mdtserver/config/scripts/coreMindustry/menu.kts
 - `/banipuid <玩家3位ID/UUID/账号UID/名字> [分钟] [原因]`：3++/4级按玩家封禁其**最近一次 IP**，**离线玩家也支持**（在线优先，离线用最近玩家记录或账号最近登录 IP 解析）；3++目标边界与 `/banX` 相同（只能处理低于3++的目标），时长不受限。
 - `/banip <IP> [分钟] [原因]`：3++/4级直接按 IP 封禁；IP 能关联到在线/最近玩家时沿用同样的目标等级边界检查，并把关联玩家名/UUID 写入封禁记录；解析不到按纯 IP 封禁。
 - `/banips`、`/unbanip <ip>`：查看当前 IP 封禁列表（含 UUID/玩家名，能解析到关联玩家时显示玩家名/UUID）并解除 IP 封禁；3++可解除任意操作人的IP封禁。
+- `/iprange`（别名 `封段`/`段封`/`ip段封禁`）：**4级/admin**的 CIDR 网段封禁——连接握手阶段命中即**拒绝入服**（不进服、不占在线位；玩家侧只提示“此IP已被封禁”，不显示网段/CIDR）；
+  内置默认封禁 `175.167.129/131/139/145/155.0/24` 五个 /24（开箱生效、不可被 `/iprange remove` 删除；管理侧原因默认显示 `14400000`，放行需改配置 `presetCidrs` 后 reload）；
+  子命令 `list`｜`add <ip或CIDR> [分钟] [原因]`｜`remove <ip或CIDR>`｜`check <ip>`｜`reload`｜`on|off`；手动规则存 `MdtSettings.security.ipRangeBan.list`（详见 `ip-range-ban.md`）。
 - `/banlist`、`/bans`、`/封禁列表`：统一分页查看未到期的玩家/账号封禁与 IP 封禁，显示原因、剩余时长、关联ID/UUID与操作人；点开条目可立即解封。
 - `/recentplayers`：3++/4级/admin 查看最近 **1000** 名玩家（每页 25 条、支持按玩家名/短ID/UUID/IP 搜索），离线玩家也可打开面板并在自身层级边界内封禁账号或最近 IP。
 - `/buildban <玩家id/3位id/#游戏id> [理由]`、`/buildunban <玩家id/3位id/#游戏id>`：禁止/解除在线玩家建造与拆除；玩家信息面板执行时可输入分钟数作为临时禁建，留空为永久。
