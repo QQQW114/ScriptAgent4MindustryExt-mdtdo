@@ -44,7 +44,7 @@ command("banipuid", "管理指令：按玩家UID封禁其最近IP（支持离线
         val online = try {
             with(securityGuard) { resolveOnlineBanIpTarget(input) }
         } catch (e: Exception) {
-            returnReply("[red]目标格式不正确：${e.message ?: "无法解析"}".with())
+            returnReply("[red]目标格式不正确：{msg}".with("msg" to (e.message ?: "无法解析")))
         }
         val target: OfflinePlayerIpTarget = if (online != null) {
             OfflinePlayerIpTarget(
@@ -83,7 +83,10 @@ command("banipuid", "管理指令：按玩家UID封禁其最近IP（支持离线
             "account" -> "账号最近登录IP"
             else -> target.source
         }
-        reply("[green]已封禁 [white]${target.name}[green] 的IP：[white]$bannedIp [gray]（目标来源：$sourceText）原因：$reason".with())
+        reply(
+            "[green]已封禁 [white]{name}[green] 的IP：[white]{ip} [gray]（目标来源：{source}）原因：{reason}"
+                .with("name" to target.name, "ip" to bannedIp, "source" to sourceText, "reason" to reason)
+        )
     }
 }
 
@@ -110,7 +113,16 @@ command("banip", "管理指令：按IP封禁（也支持封禁最近玩家记录
             manualBanIp(ipInput, minutes, reason, operator, target?.uuid?.takeIf { it.isNotBlank() }, target?.name)
         } ?: returnReply("[red]无法封禁该IP（可能是本地/内网IP，或安全风控已关闭）。".with())
 
-        val suffix = target?.let { " [gray]（关联玩家：${it.name}）" }.orEmpty()
-        reply("[green]已封禁IP：[white]$bannedIp$suffix [gray]原因：$reason".with())
+        if (target != null) {
+            reply(
+                "[green]已封禁IP：[white]{ip} [gray]（关联玩家：{name}） 原因：{reason}"
+                    .with("ip" to bannedIp, "name" to target.name, "reason" to reason)
+            )
+        } else {
+            reply(
+                "[green]已封禁IP：[white]{ip} [gray]原因：{reason}"
+                    .with("ip" to bannedIp, "reason" to reason)
+            )
+        }
     }
 }
