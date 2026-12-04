@@ -63,7 +63,17 @@ private val PRESET_DEFAULT_REASON = "14400000"
 private val PRESET_DEFAULT_CIDRS =
     "175.167.129.0/24,175.167.131.0/24,175.167.139.0/24,175.167.145.0/24,175.167.155.0/24"
 private val MANUAL_DEFAULT_REASON = "管理员手动封禁网段"
+private val PRESET_DEFAULT_PLAYER_MESSAGE = "此IP已被封禁"
 private val MULTI_SPACE_REGEX = Regex("""\s{2,}""")
+
+// 连续加载失败达到该次数后不再显示“加载中”，改为“未加载（数据库不可用）”
+private val LOAD_ATTEMPT_LOADING_LIMIT = 3
+
+// 前缀长度小于该值的网段视为“宽网段”，add 回执高亮覆盖地址数
+private val WIDE_BAN_MASK_THRESHOLD = 16
+
+// /iprange remove <cidr> temp 的临时放行标记词
+private val TEMP_ALLOW_FLAGS = setOf("temp", "临时")
 
 // ---------- 数据 ----------
 
@@ -78,11 +88,14 @@ private data class PrefixBan(
     fun matches(ip: Long): Boolean = (ip and maskOf(maskBits)) == (base and maskOf(maskBits))
 }
 
-private data class ParsedCidr(val cidr: String, val base: Long, val maskBits: Int)
+private data class ParsedCidr(val cidr: String, val base: Long, val maskBits: Int) {
+    fun matches(ip: Long): Boolean = (ip and maskOf(maskBits)) == (base and maskOf(maskBits))
+}
 
 // 规则变更结果：数据库写成功才发布内存快照，失败保持上一次成功快照
 private sealed interface RuleChange {
-    data class Applied(val snapshot: List<PrefixBan>) : RuleChange
+    // changed=false：候选与当前快照一致（remove 未命中），不写库、不踢人
+    data class Applied(val snapshot: List<PrefixBan>, val changed: Boolean) : RuleChange
     object LoadGateClosed : RuleChange
     data class PersistFailed(val message: String) : RuleChange
 }
@@ -112,11 +125,18 @@ private var loadedOnce = false
 private var loading = true
 
 @Volatile
+private var loadAttempt = 0
+
+@Volatile
 private var lastLoadError: String? = null
 
 // 上次加载时被跳过的无法解析行数（写入时会一并清理，需在写入前告警）
 @Volatile
 private var invalidLineCount = 0
+
+// /iprange remove <cidr> temp 的进程内临时放行：不落库，重启或 /iprange reload 后失效
+@Volatile
+private var tempAllowRules: List<ParsedCidr> = emptyList()
 
 // 内置段配置异常（写了配置但全部/部分无法解析）
 @Volatile
@@ -185,6 +205,15 @@ private fun isLocalOrPrivate(ip: Long): Boolean {
 
 // 连接期与在线重判共用同一豁免判断，避免“在线被踢、重连又放行”
 private fun shouldIgnore(ip: Long): Boolean = ignoreLocalIp && isLocalOrPrivate(ip)
+
+// 玩家侧文案兜底：去换行/制表符/多余空白，空值回默认（配置误编辑不影响“统一短文案”承诺）
+private fun playerKickText(): String =
+    playerMessage.replace('\r', ' ')
+        .replace('\n', ' ')
+        .replace('\t', ' ')
+        .replace(MULTI_SPACE_REGEX, " ")
+        .trim()
+        .ifBlank { PRESET_DEFAULT_PLAYER_MESSAGE }
 
 private fun coverageText(maskBits: Int): String {
     val count = 1L shl (32 - maskBits)
@@ -388,9 +417,11 @@ private suspend fun applyRuleChange(transform: (List<PrefixBan>) -> List<PrefixB
         val now = System.currentTimeMillis()
         val current = manualRules.filter { it.until > now }
         val candidate = sortRules(transform(current))
+        // 候选与当前一致（例如 remove 一个不存在的 cidr）：不写库、不踢人，避免无意义写入和误导回执
+        if (candidate == current) return@withLock RuleChange.Applied(current, false)
         try {
             persistManualRules(candidate)
-            RuleChange.Applied(candidate)
+            RuleChange.Applied(candidate, true)
         } catch (e: CancellationException) {
             throw e
         } catch (t: Throwable) {
@@ -409,17 +440,39 @@ private fun presetCovering(base: Long, maskBits: Int): PrefixBan? =
 
 private fun presetCovering(parsed: ParsedCidr): PrefixBan? = presetCovering(parsed.base, parsed.maskBits)
 
+// 两个 CIDR 范围是否相交：一方 base 落在另一方网段内即相交
+private fun rangesOverlap(aBase: Long, aBits: Int, bBase: Long, bBits: Int): Boolean =
+    (aBase and maskOf(aBits)) == (bBase and maskOf(aBits)) ||
+            (aBase and maskOf(bBits)) == (bBase and maskOf(bBits))
+
+// 内置段与请求范围是否“部分相交”（完全覆盖由 presetCovering 处理）——用于提示部分地址仍被内置拦截
+private fun presetIntersecting(base: Long, maskBits: Int): PrefixBan? =
+    presetRules.firstOrNull { rangesOverlap(it.base, it.maskBits, base, maskBits) }
+
+private fun presetIntersecting(parsed: ParsedCidr): PrefixBan? = presetIntersecting(parsed.base, parsed.maskBits)
+
+// /iprange remove <cidr> temp 的临时放行命中（优先于所有规则）
+private fun tempAllowHit(ip: Long): ParsedCidr? = tempAllowRules.firstOrNull { it.matches(ip) }
+
+// 在 stateMutex 内调用：只改内存，不写库（DB 不可写时的解封逃生口）
+private suspend fun addTempAllow(parsed: ParsedCidr): Boolean = stateMutex.withLock {
+    if (tempAllowRules.any { it.cidr == parsed.cidr }) return@withLock false
+    tempAllowRules = tempAllowRules + parsed
+    true
+}
+
 private fun activeRule(ip: Long, now: Long = System.currentTimeMillis()): PrefixBan? {
     presetHit(ip)?.let { return it }
     return manualRules.firstOrNull { it.until > now && it.matches(ip) }
 }
 
-// 连接期与在线重判共用：地址提取 → 豁免判断 → 当前有效规则判定（避免两处判定链分叉）
+// 连接期与在线重判共用：地址提取 → 豁免判断 → 临时放行 → 当前有效规则判定（避免两处判定链分叉）
 private data class RangeHit(val ip: Long, val rule: PrefixBan)
 
 private fun findHit(address: String?, now: Long = System.currentTimeMillis()): RangeHit? {
     val ip = extractIpv4(address) ?: return null
     if (shouldIgnore(ip)) return null
+    if (tempAllowHit(ip) != null) return null
     val rule = activeRule(ip, now) ?: return null
     return RangeHit(ip, rule)
 }
@@ -433,7 +486,7 @@ private suspend fun rejudgeOnlinePlayers() {
             val hit = findHit(player.con?.address, now) ?: return@forEach
             if (logHits) logger.info("[IP段封禁] 踢出在线玩家 ${player.name}（命中 ${hit.rule.cidr}，原因：${hit.rule.reason}）")
             // 玩家侧只给统一短文案，不暴露网段/CIDR/剩余时间
-            player.kick(playerMessage, 0)
+            player.kick(playerKickText(), 0)
         }
     }
 }
@@ -454,8 +507,8 @@ private fun loadErrorText(): String =
     lastLoadError.orEmpty().replace('[', '(').replace(']', ')').take(80)
 
 private fun loadStatusPlain(): String = when (loadPhase()) {
-    LoadPhase.Loading -> "手动规则加载中（数据库可能未就绪）"
-    LoadPhase.NotLoaded -> "手动规则未加载（数据库不可用）"
+    LoadPhase.Loading -> "手动规则加载中（第 ${loadAttempt + 1} 次尝试，数据库可能未就绪；此期间仅内置段生效）"
+    LoadPhase.NotLoaded -> "手动规则未加载（数据库不可用，后台重试中：${loadErrorText()}；此期间仅内置段生效）"
     LoadPhase.Degraded -> "手动规则沿用上一次成功快照（最近刷新失败：${loadErrorText()}，后台重试中）"
     LoadPhase.Ready -> if (presetConfigError != null) "规则库正常（${presetConfigError}）" else "规则库正常"
 }
@@ -470,14 +523,23 @@ private fun loadStatusText(): String = when (loadPhase()) {
 private fun ruleLines(now: Long): List<String> {
     val presets = presetRules
     val manual = manualRules.filter { it.until > now }
-    val lines = ArrayList<String>(presets.size + manual.size)
+    val tempAllow = tempAllowRules
+    val lines = ArrayList<String>(presets.size + manual.size + tempAllow.size)
     presets.forEach { rule ->
         lines += "[white]${rule.cidr} [cyan]内置默认[gray] 原因：${rule.reason}[gray]（永久，不可用指令解除）"
     }
     manual.forEach { rule ->
-        val shadow = presetCovering(rule.base, rule.maskBits)
-        val suffix = if (shadow != null) "[gray]（被内置默认 ${shadow.cidr} 覆盖，不生效）" else ""
+        val covering = presetCovering(rule.base, rule.maskBits)
+        val intersecting = if (covering == null) presetIntersecting(rule.base, rule.maskBits) else null
+        val suffix = when {
+            covering != null -> "[gray]（被内置默认 ${covering.cidr} 覆盖，不生效）"
+            intersecting != null -> "[yellow]（部分地址被内置默认 ${intersecting.cidr} 优先拦截）"
+            else -> ""
+        }
         lines += "[white]${rule.cidr} [gray]剩余 ${formatLeft(rule.until)}[]，原因：${rule.reason}$suffix"
+    }
+    tempAllow.forEach { cidr ->
+        lines += "[yellow]${cidr.cidr} [red]临时放行[gray]（未持久化，重启或 /iprange reload 后失效）"
     }
     return lines
 }
@@ -513,8 +575,10 @@ private fun rulesText(page: Int): String {
         return "[yellow]页码超出范围：当前共 ${pages.size} 页，请用 /iprange list 1~${pages.size} 查看。[gray]运行：$runState [gray]加载：$status"
     val presets = presetRules.size
     val manual = manualRules.count { it.until > now }
+    val tempCount = tempAllowRules.size
+    val tempPart = if (tempCount > 0) " + 临时放行 $tempCount 条" else ""
     val header =
-        "[cyan]网段封禁规则（共 ${lines.size} 条：内置默认 $presets 条 + 手动 $manual 条）[white]运行：$runState [gray]加载：$status"
+        "[cyan]网段封禁规则（共 ${lines.size} 条：内置默认 $presets 条 + 手动 $manual 条$tempPart）[white]运行：$runState [gray]加载：$status"
     val footer = if (pages.size > 1) "\n[gray]第 $page/${pages.size} 页，用 /iprange list <页码> 翻页" else ""
     return header + "\n" + pages[page - 1].joinToString("\n") + footer
 }
@@ -569,6 +633,7 @@ private suspend fun loadSeries(initialDelayMs: Long) {
         try {
             val result = stateMutex.withLock { loadManualRules() }
             loading = false
+            loadAttempt = 0
             lastLoadError = null
             logger.info(
                 "[IP段封禁] 数据库规则已加载：${result.count} 条（跳过过期 ${result.expired}、非法 ${result.invalid}、重复 ${result.duplicate}）"
@@ -577,8 +642,10 @@ private suspend fun loadSeries(initialDelayMs: Long) {
         } catch (e: CancellationException) {
             throw e
         } catch (t: Throwable) {
-            loading = true
+            loadAttempt = attempt
             lastLoadError = t.message ?: t.javaClass.simpleName
+            // 连续失败达到阈值后不再显示“加载中”，改为“未加载（数据库不可用）”，避免把 DB 故障误判成只是慢
+            loading = attempt < LOAD_ATTEMPT_LOADING_LIMIT
             if (attempt == 1 || attempt % 10 == 0)
                 logger.warning("[IP段封禁] 数据库规则加载失败（第 $attempt 次，将退避重试）：$lastLoadError")
             waitMs = backoffMs(attempt)
@@ -593,8 +660,10 @@ onEnable {
     runtimeEnabled = enabled
     loadedOnce = false
     loading = true
+    loadAttempt = 0
     lastLoadError = null
     manualRules = emptyList()
+    tempAllowRules = emptyList()
     loadJob?.cancel()
     loadJob = launch(Dispatchers.IO) { loadSeries(0L) }
 }
@@ -612,7 +681,7 @@ listenTo<ConnectAsyncEvent>(Event.Priority.Intercept) {
     if (logHits) logger.info("[IP段封禁] 拒绝连接 ${longToIpv4(hit.ip)}（命中 ${hit.rule.cidr}，原因：${hit.rule.reason}）")
     // 玩家侧只显示统一短文案（默认“此IP已被封禁”），不显示网段/CIDR/剩余时间；
     // 最终 kick 文案由 module.kts 统一加“拒绝入服: ”前缀
-    reject(playerMessage)
+    reject(playerKickText())
 }
 
 // ---------- 指令 ----------
@@ -620,7 +689,7 @@ listenTo<ConnectAsyncEvent>(Event.Priority.Intercept) {
 PermissionApi.registerDefault(PERMISSION, group = "@admin")
 
 command("iprange", "管理指令：IP 网段封禁（CIDR，连接阶段拒绝）") {
-    usage = "[list [页码]] | add <ip或CIDR> [分钟] [原因] | remove <ip或CIDR> | check <ip> | reload | on|off"
+    usage = "[list [页码]] | add <ip或CIDR> [分钟] [原因] | remove <ip或CIDR> [temp] | check <ip> | reload | on|off"
     aliases = listOf("封段", "段封", "ip段封禁")
     requirePermission(PERMISSION)
     body {
@@ -682,11 +751,17 @@ command("iprange", "管理指令：IP 网段封禁（CIDR，连接阶段拒绝�
                     is RuleChange.Applied -> {
                         rejudgeOnlinePlayers()
                         val action = if (replaced) "已更新" else "已封禁"
+                        val wide = parsed.maskBits < WIDE_BAN_MASK_THRESHOLD
+                        if (wide)
+                            logger.warning("[IP段封禁] 添加宽网段 ${parsed.cidr}（覆盖 ${coverageText(parsed.maskBits)}），误封请用 /iprange remove ${parsed.cidr} 或改配置修正")
+                        val wideNote = if (wide)
+                            "\n[yellow]⚠ 宽网段：本次覆盖 ${coverageText(parsed.maskBits)}，误封请立即 /iprange remove ${parsed.cidr}（含在线踢出）"
+                        else ""
                         val disabledNote = if (runtimeEnabled) ""
-                        else "[yellow]（当前已停用：规则已保存但暂不拦截，/iprange on 启用）"
+                        else "\n[yellow]（当前已停用：规则已保存但暂不拦截，/iprange on 启用）"
                         reply(
                             ("[green]${action}网段：[white]${parsed.cidr}[green]（${formatLeft(until)}，" +
-                                    "${coverageText(parsed.maskBits)}）[gray]原因：$reason$disabledNote").asPlaceHoldString()
+                                    "${coverageText(parsed.maskBits)}）[gray]原因：$reason" + wideNote + disabledNote).asPlaceHoldString()
                         )
                     }
                 }
@@ -694,47 +769,65 @@ command("iprange", "管理指令：IP 网段封禁（CIDR，连接阶段拒绝�
 
             "remove", "删除", "解封" -> {
                 val raw = arg.getOrNull(1)
-                    ?: returnReply("[red]用法：/iprange remove <ip或CIDR>".asPlaceHoldString())
+                    ?: returnReply("[red]用法：/iprange remove <ip或CIDR> [temp]".asPlaceHoldString())
                 val parsed = parseCidr(raw)
                     ?: returnReply("[red]不是合法的 IPv4 或 CIDR：$raw".asPlaceHoldString())
-                if (!loadedOnce) returnReply(
-                    "[yellow]手动规则库尚未加载完成（数据库可能未就绪，后台重试中），本次未删除。".asPlaceHoldString()
-                )
-                var removed = false
-                val change = applyRuleChange { list ->
-                    val next = list.filterNot { it.cidr == parsed.cidr }
-                    removed = next.size != list.size
-                    next
-                }
-                when (change) {
-                    RuleChange.LoadGateClosed -> returnReply(
-                        "[yellow]手动规则库尚未加载完成（数据库可能未就绪，后台重试中），本次未删除。".asPlaceHoldString()
-                    )
-
-                    is RuleChange.PersistFailed -> returnReply(
-                        "[red]删除失败，规则仍然生效：${change.message}（内存已保持上一次成功快照，请稍后重试）"
+                val tempOnly = arg.drop(2).any { it.trim().lowercase() in TEMP_ALLOW_FLAGS }
+                if (tempOnly) {
+                    // 临时放行：数据库不可写时的解封逃生口，只改内存、不落库
+                    val added = addTempAllow(parsed)
+                    val covering = presetCovering(parsed)
+                    val tempHint =
+                        if (added) "[yellow]已临时放行 ${parsed.cidr}（未持久化：不写数据库，重启或 /iprange reload 后失效）；数据库恢复后请用 /iprange remove ${parsed.cidr} 落库解除。"
+                        else "[yellow]${parsed.cidr} 已在临时放行列表中（未持久化，重启或 /iprange reload 后失效）。"
+                    val coveringHint = if (covering != null)
+                        "\n[gray]该范围同时命中内置默认段 ${covering.cidr}，临时放行会一并覆盖内置判定（仅内存生效）。"
+                    else ""
+                    reply((tempHint + coveringHint).asPlaceHoldString())
+                } else {
+                    if (!loadedOnce) returnReply(
+                        "[yellow]手动规则库尚未加载完成（数据库可能未就绪，后台重试中），本次未删除；数据库不可用时可用 /iprange remove ${parsed.cidr} temp 临时放行。"
                             .asPlaceHoldString()
                     )
+                    val change = applyRuleChange { list -> list.filterNot { it.cidr == parsed.cidr } }
+                    when (change) {
+                        RuleChange.LoadGateClosed -> returnReply(
+                            "[yellow]手动规则库尚未加载完成（数据库可能未就绪，后台重试中），本次未删除。".asPlaceHoldString()
+                        )
 
-                    is RuleChange.Applied -> {
-                        if (!removed) {
-                            val covered = presetCovering(parsed)
-                            if (covered != null) returnReply(
-                                ("[yellow]没有存储的手动规则 ${parsed.cidr}；该范围由内置默认段 ${covered.cidr} 拦截，" +
-                                        "不能用指令删除，放行请改配置 wayzer.security.ipRangeBan.presetCidrs 后 /iprange reload。")
-                                    .asPlaceHoldString()
-                            )
-                            returnReply(
-                                "[yellow]没有找到该网段的手动规则：${parsed.cidr}（过期规则会在下一次写入时自动清理）"
-                                    .asPlaceHoldString()
-                            )
+                        is RuleChange.PersistFailed -> returnReply(
+                            ("[red]删除失败，规则仍然生效：${change.message}（内存已保持上一次成功快照）；" +
+                                    "数据库不可写时可先用 /iprange remove ${parsed.cidr} temp 临时放行。").asPlaceHoldString()
+                        )
+
+                        is RuleChange.Applied -> {
+                            val tempHint = "\n[gray]如需临时放行，可用 /iprange remove ${parsed.cidr} temp（不落库）。"
+                            if (!change.changed) {
+                                // 不存在的 cidr 不写库、不踢人，回执区分“未找到”与内置段拦截
+                                val covering = presetCovering(parsed)
+                                if (covering != null) returnReply(
+                                    ("[yellow]没有存储的手动规则 ${parsed.cidr}；该范围由内置默认段 ${covering.cidr} 拦截，" +
+                                            "不能用指令删除，放行请改配置 wayzer.security.ipRangeBan.presetCidrs 后 /iprange reload。" +
+                                            tempHint).asPlaceHoldString()
+                                )
+                                returnReply(
+                                    ("[yellow]没有找到该网段的手动规则：${parsed.cidr}（过期规则会在下一次写入时自动清理）" +
+                                            tempHint).asPlaceHoldString()
+                                )
+                            }
+                            val covering = presetCovering(parsed)
+                            val intersecting = if (covering == null) presetIntersecting(parsed) else null
+                            val note = when {
+                                covering != null ->
+                                    "\n[yellow]注意：该范围仍被内置默认段 ${covering.cidr} 拦截（本次只删除了手动规则），放行请改配置 presetCidrs 后 /iprange reload。"
+
+                                intersecting != null ->
+                                    "\n[yellow]注意：该范围有部分地址仍被内置默认段 ${intersecting.cidr} 优先拦截（本次只删除了手动规则）。"
+
+                                else -> ""
+                            }
+                            reply(("[green]已解除网段封禁：[white]${parsed.cidr}" + note).asPlaceHoldString())
                         }
-                        val stillCovered = presetCovering(parsed)
-                        val message = if (stillCovered != null)
-                            "[green]已解除网段封禁：[white]${parsed.cidr}[yellow]注意：该范围仍被内置默认段 ${stillCovered.cidr} 拦截（本次只删除了手动规则），放行请改配置 presetCidrs 后 /iprange reload。"
-                        else
-                            "[green]已解除网段封禁：[white]${parsed.cidr}"
-                        reply(message.asPlaceHoldString())
                     }
                 }
             }
@@ -749,23 +842,43 @@ command("iprange", "管理指令：IP 网段封禁（CIDR，连接阶段拒绝�
                     )
                 val ipText = longToIpv4(ip)
                 val hit = activeRule(ip)
+                val tempAllowed = tempAllowHit(ip)
                 val gate = if (loadPhase() == LoadPhase.Ready && presetConfigError == null) ""
-                else "[gray]（${loadStatusPlain()}）"
-                val text = if (hit == null) {
-                    "[white]IP [yellow]$ipText[]：[green]未命中任何网段封禁$gate"
-                } else {
-                    val kind = if (hit.preset) "内置默认" else "手动规则"
-                    "[white]IP [yellow]$ipText[]：[red]命中 ${hit.cidr}[gray]（$kind，剩余 ${formatLeft(hit.until)}，原因：${hit.reason}）$gate"
+                else "\n[gray]${loadStatusPlain()}"
+                val tempNote = if (tempAllowed != null)
+                    "[yellow]该范围已临时放行（未持久化，重启或 /iprange reload 后失效）"
+                else ""
+                val text = when {
+                    hit == null && tempAllowed == null ->
+                        "[white]IP [yellow]$ipText[]：[green]未命中任何网段封禁$gate"
+
+                    hit == null ->
+                        "[white]IP [yellow]$ipText[]：[green]未命中规则；$tempNote$gate"
+
+                    else -> {
+                        val kind = if (hit.preset) "内置默认" else "手动规则"
+                        val allowedNote = if (tempAllowed != null)
+                            "[yellow]；但已临时放行（未持久化，重启或 /iprange reload 后失效）"
+                        else ""
+                        "[white]IP [yellow]$ipText[]：[red]命中 ${hit.cidr}[gray]（$kind，剩余 ${formatLeft(hit.until)}，原因：${hit.reason}）$allowedNote$gate"
+                    }
                 }
                 reply(text.asPlaceHoldString())
             }
 
             "reload", "重载" -> {
-                ConfigBuilder.reloadFile()
+                val configError = runCatching { ConfigBuilder.reloadFile() }.exceptionOrNull()
+                if (configError != null) returnReply(
+                    ("[red]配置文件解析失败，已保留原配置、本次未重载：${configError.message}").asPlaceHoldString()
+                )
                 runtimeEnabled = runtimeOverride ?: enabled
+                val clearedTemp = tempAllowRules.size
+                if (clearedTemp > 0) logger.info("[IP段封禁] reload 清理临时放行 $clearedTemp 条（重启/reload 后失效是临时放行的既定语义）")
+                tempAllowRules = emptyList()
                 loadJob?.cancel()
                 loadJob = null
                 loading = true
+                loadAttempt = 0
                 var loaded: LoadResult? = null
                 var failure: String? = null
                 for (attempt in 1..3) {
@@ -781,23 +894,26 @@ command("iprange", "管理指令：IP 网段封禁（CIDR，连接阶段拒绝�
                 }
                 if (loaded == null) {
                     lastLoadError = failure
-                    loading = true
+                    loading = false
+                    loadAttempt = LOAD_ATTEMPT_LOADING_LIMIT
                     // 失败时保留上一次成功快照（不清空手动规则），并启动单一退避重试任务
                     loadJob = launch(Dispatchers.IO) { loadSeries(2000L) }
                 } else {
                     lastLoadError = null
                     loading = false
+                    loadAttempt = 0
                 }
                 // 重载后统一按当前有效状态重判在线玩家（内置段 + 手动段、开关与内网豁免一致）
                 rejudgeOnlinePlayers()
+                val tempNote = if (clearedTemp > 0) "已清理 $clearedTemp 条临时放行；" else ""
                 if (loaded == null) {
                     reply(
-                        ("[yellow]配置已重载：内置默认 ${presetRules.size} 条，启用=$runtimeEnabled；" +
+                        ("[yellow]配置已重载：内置默认 ${presetRules.size} 条，启用=$runtimeEnabled；$tempNote" +
                                 "手动规则加载失败（${failure ?: "未知错误"}），仍沿用上一次成功快照，后台重试中。").asPlaceHoldString()
                     )
                 } else {
                     reply(
-                        ("[green]配置已重载：内置默认 ${presetRules.size} 条，手动 ${loaded.count} 条，启用=$runtimeEnabled。")
+                        ("[green]配置已重载：内置默认 ${presetRules.size} 条，手动 ${loaded.count} 条，启用=$runtimeEnabled；$tempNote")
                             .asPlaceHoldString()
                     )
                 }
@@ -817,7 +933,8 @@ command("iprange", "管理指令：IP 网段封禁（CIDR，连接阶段拒绝�
                 runtimeEnabled = false
                 reply(
                     ("[yellow]IP 段封禁已停用（运行期，重启后回到配置值 $enabled）；" +
-                            "已在线玩家不受影响，规则保留但不拦截。").asPlaceHoldString()
+                            "内置默认段与手动段会一起停止拦截（已在线玩家不受影响）；" +
+                            "只想放行单个网段时优先用 /iprange remove <cidr> temp，避免连内置反刷段一起停。").asPlaceHoldString()
                 )
             }
 
