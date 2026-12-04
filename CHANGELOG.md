@@ -5,6 +5,8 @@
 
 ## Unreleased
 
+- **安全/经济/门户综合加固**：修复账号/游客封禁绕过与 `/unbanX` 通配符误删、删号与 `/emailbind reset` 邮箱/QQ 索引残留、全仓 `.with()` 占位符注入、MDC/红包并发原子锁与 `/rank` SQL 过滤、`@e[guest=false]`/`/tp NaN`/方括号解析、登录与改密 PBKDF2 异步化，以及 `stats-web` 防慢包/静态白名单/去 URL token 与 `email-service` POST 发信/降权。
+- **全服菜单 MenuV3 升级与资源同步更新器**：整合 `/help`、`/maps`、`/vote tutorial`、玩家信息、账号、技能、排行榜、称号与商店菜单至 MenuV3，新增 `updater/update-assets.ps1` / `.bat` 支持同步 `assets/` 贴图与音效资源。
 - **IP 准入风控**：新增 `wayzer/security/ipAccessGuard.kts` 与 `/ipaccess`，连接握手期按机房/数据中心、VPN、Tor、Cloudflare 四类 CIDR 名单拒绝入服；名单异步加载为内存区间表（握手零 IO），支持白名单、`log` 观察模式与运行时下载更新。
 - **IP 封禁支持离线+按 IP 直达**：原 `/banip <玩家>` 改名为 `/banipuid`，在线优先、离线用最近玩家记录（≤1000 条）/账号最近登录 IP 解析后封其最近一次 IP；新 `/banip <IP>` 直接按 IP 封禁，能关联到玩家时沿用目标等级边界并记录关联玩家名/UUID。
 - **最近玩家查询升级 MenuV3**：记录上限 80→1000，`/recentplayers` 每页 25 条分页，新增按玩家名/短ID/UUID/IP 搜索（结果按 uid/uuid 去重、命中片段高亮、完成后弹结果页），搜索为内存扫描并限制 8 秒预算，不查库。
