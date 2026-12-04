@@ -102,6 +102,7 @@ private fun mdcChangeReason(desc: String, amount: Int): String {
         fixed.startsWith("RewardBatch") -> "奖励"
         fixed.startsWith("Achievement:") -> "成就奖励"
         fixed.startsWith("Skill:") -> if (amount >= 0) "技能奖励" else "技能消耗"
+        fixed == "Lottery:redpacket" -> "全服共振红包"
         fixed.startsWith("Lottery:") -> if (amount >= 0) "抽奖奖励" else "抽奖消耗"
         fixed.startsWith("Shop:") -> "商店购买"
         fixed.startsWith("RedPacket:send") -> "红包发送"
@@ -414,23 +415,64 @@ command("redpacket", "发MDC红包") {
     }
 }
 
+fun isLotterySystemRedPacket(packet: MdtStorage.RedPacketRecord): Boolean =
+    packet.senderUid.startsWith("system:lottery")
+
+/** 供抽奖全服共享保底触发：发放系统出资、手气更平均的 MDC 红包，所有已登录账号可通过 /grab 领取。 */
+fun createLotterySystemRedPacket(
+    totalAmount: Int,
+    totalShares: Int,
+    message: String,
+    waveLabel: String = "",
+    expireMillis: Long = RED_PACKET_EXPIRE_MILLIS,
+): MdtStorage.RedPacketRecord? {
+    val safeTotal = totalAmount.coerceIn(1, MAX_RED_PACKET_TOTAL)
+    val safeShares = totalShares.coerceIn(1, safeTotal.coerceAtMost(MAX_RED_PACKET_SHARES))
+    val expireAt = Instant.now().plusMillis(expireMillis.coerceAtLeast(60_000L))
+    val packet = MdtStorage.createSystemRedPacket(
+        senderTag = "system:lottery",
+        senderName = "全服共振红包",
+        totalAmount = safeTotal,
+        totalShares = safeShares,
+        message = message.ifBlank { "全服抽奖共振保底回馈，手气更平均！" },
+        expireAt = expireAt,
+    ) ?: return null
+    val wavePrefix = if (waveLabel.isNotBlank()) "[gold][$waveLabel] " else ""
+    broadcast(
+        """
+            |$wavePrefix[gold]★ 系统发放了全服共振 MDC 红包！（手气更平均）
+            |[cyan]编号：[white]#${packet.id}  [cyan]总额：[white]${credit(safeTotal)}  [cyan]份数：[white]$safeShares
+            |[gray]寄语：${packet.message}
+            |[green]所有已登录玩家输入 [white]/grab ${packet.id}[green] 即可领取！
+        """.trimMargin().with()
+    )
+    return packet
+}
+
 command("grab", "抢MDC红包") {
     usage = "<红包ID>"
     aliases = listOf("抢红包", "开红包", "抢", "grabredpacket")
     attr(ClientOnly)
     body {
-        if (!mdcTransferEnabled()) returnReply(mdcTransferDisabledMessage().with())
         expireRedPacketsAndNotify()
+        val transferOn = mdcTransferEnabled()
         if (arg.isEmpty()) {
-            val packets = MdtStorage.listRedPackets(8, includeClosed = false)
-            if (packets.isEmpty()) returnReply("[yellow]当前没有可抢的红包".with())
+            val allPackets = MdtStorage.listRedPackets(8, includeClosed = false)
+            val visible = if (transferOn) allPackets else allPackets.filter(::isLotterySystemRedPacket)
+            if (visible.isEmpty()) {
+                returnReply((if (transferOn) "[yellow]当前没有可抢的红包" else mdcTransferDisabledMessage()).with())
+            }
             returnReply(
-                packets.joinToString("\n", prefix = "[cyan]当前可抢红包：\n") {
+                visible.joinToString("\n", prefix = "[cyan]当前可抢红包：\n") {
                     "[white]${redPacketBrief(it)} [gray]/grab ${it.id}"
                 }.with()
             )
         }
         val id = arg[0].removePrefix("#").toIntOrNull() ?: returnReply("[red]红包ID必须是数字".with())
+        val targetPacket = MdtStorage.getRedPacket(id)
+        if (!transferOn && (targetPacket == null || !isLotterySystemRedPacket(targetPacket))) {
+            returnReply(mdcTransferDisabledMessage().with())
+        }
         val p = player!!
         val data = PlayerData[p]
         if (!isMdcAuthed(p)) {
@@ -443,7 +485,8 @@ command("grab", "抢MDC红包") {
             result.success && claim != null && packet != null -> {
                 val newPoints = getTrustPoints(data.id)
                 setCachedTrustPoints(data.id, newPoints)
-                notifyMdcChanged(data.id, claim.amount, "RedPacket:grab", newPoints)
+                val reason = if (isLotterySystemRedPacket(packet)) "Lottery:redpacket" else "RedPacket:grab"
+                notifyMdcChanged(data.id, claim.amount, reason, newPoints)
                 emitTrustPointChanged(data.id)
                 p.sendMessage("[green]你抢到了红包 #[white]$id[green]：[yellow]${credit(claim.amount)}")
                 if (packet.status == "finished") {
@@ -464,10 +507,12 @@ command("grab", "抢MDC红包") {
 command("redpackets", "查看MDC红包列表") {
     aliases = listOf("红包列表", "hblist")
     body {
-        if (!mdcTransferEnabled()) returnReply(mdcTransferDisabledMessage().with())
         expireRedPacketsAndNotify()
+        val transferOn = mdcTransferEnabled()
         val includeClosed = arg.firstOrNull()?.lowercase() in setOf("all", "全部")
-        val packets = MdtStorage.listRedPackets(12, includeClosed = includeClosed)
+        val allPackets = MdtStorage.listRedPackets(12, includeClosed = includeClosed)
+        val packets = if (transferOn) allPackets else allPackets.filter(::isLotterySystemRedPacket)
+        if (!transferOn && packets.isEmpty()) returnReply(mdcTransferDisabledMessage().with())
         if (packets.isEmpty()) returnReply("[yellow]当前没有红包记录".with())
         reply(
             packets.joinToString("\n", prefix = "[cyan]红包列表：\n") {

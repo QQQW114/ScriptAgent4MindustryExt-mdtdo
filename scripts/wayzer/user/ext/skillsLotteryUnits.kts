@@ -5,6 +5,7 @@ package wayzer.user.ext
 import arc.graphics.Color
 import arc.math.Mathf
 import arc.math.geom.Vec2
+import coreMindustry.lib.game
 import kotlinx.coroutines.*
 import mindustry.Vars
 import mindustry.ai.types.HugAI
@@ -25,12 +26,16 @@ import mindustry.entities.bullet.PointLaserBulletType
 import mindustry.entities.bullet.SapBulletType
 import mindustry.entities.bullet.ShrapnelBulletType
 import mindustry.game.EventType
+import mindustry.game.MapObjectives
 import mindustry.game.Team
 import mindustry.gen.Call
 import mindustry.gen.Groups
 import mindustry.gen.Player
 import mindustry.gen.Sounds
 import mindustry.gen.Unit as MindustryUnit
+import mindustry.graphics.Layer
+import mindustry.logic.LMarkerControl
+import mindustry.net.NetConnection
 import mindustry.type.Item
 import mindustry.type.Liquid
 import mindustry.type.UnitType
@@ -38,6 +43,8 @@ import mindustry.world.Block
 import mindustry.world.blocks.defense.turrets.ItemTurret
 import mindustry.world.blocks.defense.turrets.LiquidTurret
 import mindustry.world.blocks.defense.turrets.PowerTurret
+import java.io.File
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.ceil
@@ -103,6 +110,20 @@ data class UnitSpawnOutcome(
 data class InstantEffectOutcome(
     val applied: Boolean,
     val displayName: String,
+    val detailText: String,
+)
+
+data class UnitPlanPreview(
+    val token: String,
+    val unitId: String,
+    val tier: Int,
+    val displayName: String,
+    val unitCnName: String,
+    val isSignature: Boolean,
+    val moduleNames: List<String>,
+    val abilityNames: List<String>,
+    val weaponNames: List<String>,
+    val timedSeconds: Int,
     val detailText: String,
 )
 
@@ -193,9 +214,39 @@ private data class PlannedBuild(
     val displayName: String,
     val shortLabel: String,
     val isSignature: Boolean,
+    val signatureId: String?,
     val timedSeconds: Int,
     val b29ExtraThick: Boolean,
     val capFallback: Boolean,
+)
+
+private data class UnitVisualRig(
+    val themeColor: Color,
+    val outerRingId: Int,
+    val innerRingId: Int = -1,
+    val textureAuraId: Int = -1,
+    val arcMarkerId: Int = -1,
+    val lightId: Int = -1,
+    val minimapId: Int = -1,
+    var shieldFlashId: Int = -1,
+    var shieldFlashExpireAt: Long = 0L,
+    var outerAngle: Float = 0f,
+    var innerAngle: Float = 0f,
+    var textureAngle: Float = 0f,
+    var lastMarkerX: Float = Float.NaN,
+    var lastMarkerY: Float = Float.NaN,
+    var lastLightX: Float = Float.NaN,
+    var lastLightY: Float = Float.NaN,
+    var lastMinimapX: Float = Float.NaN,
+    var lastMinimapY: Float = Float.NaN,
+    var lastRotAt: Long = 0L,
+    var lastArcAt: Long = 0L,
+    var lastArcPulseAt: Long = 0L,
+    var lastArcProgress: Float = -1f,
+    var lastArcStartDeg: Float = 90f,
+    var lastArcEndDeg: Float = 450f,
+    var lastArcPulseToggle: Boolean = false,
+    val syncedViewers: MutableSet<Int> = HashSet(),
 )
 
 private data class TrackedScriptUnit(
@@ -207,11 +258,13 @@ private data class TrackedScriptUnit(
     val displayName: String,
     val shortLabel: String,
     val isSignature: Boolean,
+    val signatureId: String?,
     val activeModules: List<ModuleDef>,
     val moduleIds: Set<String>,
     val labelId: Int,
     val timedSeconds: Int,
     val expireAtMillis: Long,
+    val visualRig: UnitVisualRig,
     val moduleCooldowns: MutableMap<String, Long> = HashMap(),
     var lastCountdownAnnounced: Int,
     var nextLabelRefreshAt: Long = 0L,
@@ -226,6 +279,15 @@ private data class TrackedScriptUnit(
     var nextNukeReadyAt: Long = 0L,
     var nextNukeAuraAt: Long = 0L,
     var lastNukeWarnAt: Long = 0L,
+    var lastFinalVortexAt: Long = 0L,
+)
+
+private data class StoredUnitPreview(
+    val token: String,
+    val ownerUid: String,
+    val tier: Int,
+    val plan: PlannedBuild,
+    val expireAtMillis: Long,
 )
 
 private data class SpawnedChildState(
@@ -327,8 +389,768 @@ private val unitPoolById = unitPool.associateBy { it.id }
 private val activeScriptUnits = ConcurrentHashMap<Int, TrackedScriptUnit>()
 private val spawnedBroodChildren = ConcurrentHashMap<Int, SpawnedChildState>()
 private val chaosGunPlayers = ConcurrentHashMap<String, ChaosGunState>()
+private val pendingUnitPreviews = ConcurrentHashMap<String, StoredUnitPreview>()
+private val activeWorldMarkerIds = ConcurrentHashMap.newKeySet<Int>()
 private val nextLabelIdCounter = AtomicInteger(810_000)
+private val nextMarkerIdCounter = AtomicInteger(820_000)
 private var runtimeTickJob: Job? = null
+private var visualFrameTick: Long = 0L
+private val visualOnlinePlayersBuf = ArrayList<Player>(32)
+private val visualExistingViewersBuf = ArrayList<NetConnection>(32)
+private val visualNewViewersBuf = ArrayList<NetConnection>(32)
+private val visualCurrentViewerIdsBuf = HashSet<Int>(32)
+
+private val AURA_TEXTURE_KEYS = listOf("royal", "nuke", "storm", "naval", "bio", "summon")
+private val AURA_MAX_BYTES = 48 * 1024
+private val auraTextureBytes = ConcurrentHashMap<String, ByteArray>()
+private val auraSentGen = ConcurrentHashMap<NetConnection, Int>()
+private val auraStreamedAt = ConcurrentHashMap<NetConnection, Long>()
+private val auraGenCounter = AtomicInteger(0)
+private var lastVisualErrLogAt = 0L
+
+private val targetFieldCache = ConcurrentHashMap<Class<*>, Pair<java.lang.reflect.Field?, java.lang.reflect.Field?>>()
+
+private fun readSyncTargetCoords(u: MindustryUnit, out: Vec2) {
+    if (!u.isPlayer) {
+        out.set(u.x, u.y)
+        return
+    }
+    val pair = targetFieldCache.computeIfAbsent(u.javaClass) { cls ->
+        fun findField(name: String): java.lang.reflect.Field? {
+            var cur: Class<*>? = cls
+            while (cur != null && cur != Any::class.java) {
+                runCatching { cur.getDeclaredField(name).apply { isAccessible = true } }.getOrNull()?.let { return it }
+                cur = cur.superclass
+            }
+            return null
+        }
+        findField("x_TARGET_") to findField("y_TARGET_")
+    }
+    val fx = pair.first
+    val fy = pair.second
+    if (fx != null && fy != null) {
+        val tx = runCatching { fx.getFloat(u) }.getOrElse { u.x }
+        val ty = runCatching { fy.getFloat(u) }.getOrElse { u.y }
+        if (tx.isFinite() && ty.isFinite() && Mathf.dst(u.x, u.y, tx, ty) <= 240f) {
+            out.set(tx, ty)
+            return
+        }
+    }
+    out.set(u.x, u.y)
+}
+
+private val visualTargetPosBuf = Vec2()
+
+fun allocMarkerId(): Int {
+    val id = nextMarkerIdCounter.getAndIncrement()
+    if (id > 858_000) {
+        nextMarkerIdCounter.compareAndSet(id + 1, 820_000)
+    }
+    return id
+}
+
+fun auraTextureNetName(key: String): String = "lottery_aura_$key"
+fun auraTextureRegionName(key: String): String = "net-lottery_aura_$key"
+fun hasAuraTexture(key: String): Boolean = auraTextureBytes.containsKey(key)
+
+private fun locateAuraPng(key: String): File? {
+    val fileName = "lottery-aura-$key.png"
+    val candidates = buildList {
+        runCatching { Vars.dataDirectory?.file() }.getOrNull()?.let { dataDir ->
+            add(File(dataDir, "scripts/wayzer/user/ext/$fileName"))
+        }
+        add(File("config/scripts/wayzer/user/ext/$fileName"))
+        add(File("scripts/wayzer/user/ext/$fileName"))
+        add(File("mdtserver/config/scripts/wayzer/user/ext/$fileName"))
+    }
+    return candidates.firstOrNull { it.isFile && it.canRead() }
+}
+
+fun reloadAuraTextures(): String {
+    var loaded = 0
+    var totalBytes = 0
+    val loadedMap = HashMap<String, ByteArray>()
+    for (key in AURA_TEXTURE_KEYS) {
+        val file = locateAuraPng(key) ?: continue
+        val size = file.length()
+        if (size <= 0L || size > AURA_MAX_BYTES) continue
+        runCatching {
+            val bytes = file.readBytes()
+            loadedMap[key] = bytes
+            loaded++
+            totalBytes += bytes.size
+        }
+    }
+    auraTextureBytes.clear()
+    auraTextureBytes.putAll(loadedMap)
+    auraGenCounter.incrementAndGet()
+    return "已加载 $loaded/${AURA_TEXTURE_KEYS.size} 张法阵贴图 (${totalBytes / 1024}KB)"
+}
+
+fun ensureAuraTexturesStreamed(player: Player): Boolean {
+    if (auraTextureBytes.isEmpty()) return false
+    val con = player.con ?: return false
+    if (!con.isConnected) return false
+    val gen = auraGenCounter.get()
+    if (auraSentGen[con] == gen) return true
+    var okCount = 0
+    for ((key, bytes) in auraTextureBytes) {
+        runCatching {
+            Vars.netServer.sendTexture(con, auraTextureNetName(key), bytes)
+            okCount++
+        }
+    }
+    if (okCount > 0) {
+        auraSentGen[con] = gen
+        auraStreamedAt[con] = System.currentTimeMillis()
+        return true
+    }
+    return false
+}
+
+private fun hasRecentlyStreamedTextures(): Boolean {
+    val now = System.currentTimeMillis()
+    var recent = false
+    Groups.player.each { p ->
+        val con = p.con ?: return@each
+        if (!con.isConnected) return@each
+        val sentAt = auraStreamedAt[con] ?: 0L
+        if (sentAt == 0L || now - sentAt < 1_800L) {
+            ensureAuraTexturesStreamed(p)
+            recent = true
+        }
+    }
+    return recent
+}
+
+fun createWorldShapeMarker(
+    id: Int,
+    x: Float,
+    y: Float,
+    radius: Float,
+    sides: Int,
+    stroke: Float,
+    color: Color,
+    drawLayer: Float = Layer.effect - 1f,
+    fill: Boolean = false,
+    outline: Boolean = false,
+    rotation: Float = 0f,
+    startAngle: Float = 0f,
+    endAngle: Float = 360f,
+) {
+    val marker = MapObjectives.ShapeMarker(x, y, radius, rotation).apply {
+        this.sides = sides
+        this.stroke = stroke
+        this.color = color.cpy()
+        this.fill = fill
+        this.outline = outline
+        this.startAngle = startAngle
+        this.endAngle = endAngle
+        this.world = 1
+        this.minimap = -1
+        this.light = -1
+        this.autoscale = false
+        control(LMarkerControl.drawLayer, drawLayer.toDouble(), Double.NaN, Double.NaN)
+    }
+    activeWorldMarkerIds.add(id)
+    Call.createMarker(id, marker)
+}
+
+fun createWorldTextureMarker(
+    id: Int,
+    regionName: String,
+    x: Float,
+    y: Float,
+    size: Float,
+    color: Color,
+    drawLayer: Float = Layer.bullet + 1f,
+    rotation: Float = 0f,
+) {
+    val marker = MapObjectives.TextureMarker(regionName, x, y, size, size).apply {
+        this.color = color.cpy()
+        this.rotation = rotation
+        this.world = 1
+        this.minimap = -1
+        this.light = -1
+        this.autoscale = false
+        control(LMarkerControl.drawLayer, drawLayer.toDouble(), Double.NaN, Double.NaN)
+    }
+    activeWorldMarkerIds.add(id)
+    Call.createMarker(id, marker)
+    // TextureMarker 不监听客户端 TextureStreamEvent；若贴图刚下发仍在异步解码，延迟补发 refresh 强制重查图集
+    if (regionName.startsWith("net-") && hasRecentlyStreamedTextures()) {
+        launch(Dispatchers.game) {
+            delay(400L)
+            if (id in activeWorldMarkerIds) Call.updateMarkerTexture(id, regionName)
+            delay(650L)
+            if (id in activeWorldMarkerIds) Call.updateMarkerTexture(id, regionName)
+        }
+    }
+}
+
+fun createWorldLightMarker(id: Int, x: Float, y: Float, tileRadius: Float, color: Color) {
+    val marker = MapObjectives.LightMarker(x.toInt(), y.toInt(), tileRadius, color.cpy()).apply {
+        this.pos.set(x, y)
+        this.world = -1
+        this.minimap = -1
+        this.light = 1
+        this.autoscale = false
+    }
+    activeWorldMarkerIds.add(id)
+    Call.createMarker(id, marker)
+}
+
+fun createWorldLineMarker(
+    id: Int,
+    x1: Float,
+    y1: Float,
+    x2: Float,
+    y2: Float,
+    stroke: Float,
+    color1: Color,
+    color2: Color = color1,
+    drawLayer: Float = Layer.effect,
+    withLight: Boolean = true,
+) {
+    val marker = MapObjectives.LineMarker(x1, y1, x2, y2, stroke).apply {
+        this.color1 = color1.cpy()
+        this.color2 = color2.cpy()
+        this.outline = false
+        this.world = 1
+        this.minimap = -1
+        this.light = if (withLight) 1 else -1
+        this.autoscale = false
+        control(LMarkerControl.drawLayer, drawLayer.toDouble(), Double.NaN, Double.NaN)
+    }
+    activeWorldMarkerIds.add(id)
+    Call.createMarker(id, marker)
+}
+
+fun createMinimapPulseMarker(id: Int, x: Float, y: Float, tileRadius: Float, stroke: Float, color: Color) {
+    val marker = MapObjectives.PointMarker(x.toInt(), y.toInt(), tileRadius, stroke, color.cpy()).apply {
+        this.pos.set(x, y)
+        this.world = -1
+        this.minimap = 1
+        this.light = -1
+        this.autoscale = false
+    }
+    activeWorldMarkerIds.add(id)
+    Call.createMarker(id, marker)
+}
+
+private fun updateServerMarkerState(
+    id: Int,
+    control: LMarkerControl,
+    p1: Double,
+    p2: Double = Double.NaN,
+    p3: Double = Double.NaN,
+) {
+    if (id < 0) return
+    Vars.state.markers.get(id)?.control(control, p1, p2, p3)
+}
+
+private fun isPointInPlayerView(con: NetConnection, worldX: Float, worldY: Float, pad: Float = 260f): Boolean {
+    if (!con.isConnected || !con.hasConnected) return false
+    if (con.viewWidth <= 1f || con.viewHeight <= 1f) return true
+    val halfW = con.viewWidth * 0.5f + pad
+    val halfH = con.viewHeight * 0.5f + pad
+    return kotlin.math.abs(worldX - con.viewX) <= halfW && kotlin.math.abs(worldY - con.viewY) <= halfH
+}
+
+private fun moveWorldMarkerToViewers(id: Int, worldX: Float, worldY: Float, viewers: List<NetConnection>, syncServer: Boolean = true) {
+    if (id < 0) return
+    val tx = worldX / 8.0
+    val ty = worldY / 8.0
+    if (syncServer) updateServerMarkerState(id, LMarkerControl.pos, tx, ty)
+    for (i in viewers.indices) {
+        Call.updateMarker(viewers[i], id, LMarkerControl.pos, tx, ty, Double.NaN)
+    }
+}
+
+private fun rotateWorldMarkerToViewers(id: Int, deg: Float, viewers: List<NetConnection>, syncServer: Boolean = true) {
+    if (id < 0) return
+    val d = deg.toDouble()
+    if (syncServer) updateServerMarkerState(id, LMarkerControl.rotation, d)
+    for (i in viewers.indices) {
+        Call.updateMarker(viewers[i], id, LMarkerControl.rotation, d, Double.NaN, Double.NaN)
+    }
+}
+
+private fun updateWorldMarkerArcToViewers(id: Int, startDeg: Float, endDeg: Float, viewers: List<NetConnection>, syncServer: Boolean = true) {
+    if (id < 0) return
+    val s = startDeg.toDouble()
+    val e = endDeg.toDouble()
+    if (syncServer) updateServerMarkerState(id, LMarkerControl.arc, s, e)
+    for (i in viewers.indices) {
+        Call.updateMarker(viewers[i], id, LMarkerControl.arc, s, e, Double.NaN)
+    }
+}
+
+fun moveWorldMarker(id: Int, worldX: Float, worldY: Float) {
+    if (id < 0) return
+    Call.updateMarker(id, LMarkerControl.pos, worldX / 8.0, worldY / 8.0, Double.NaN)
+}
+
+fun rotateWorldMarker(id: Int, deg: Float) {
+    if (id < 0) return
+    Call.updateMarker(id, LMarkerControl.rotation, deg.toDouble(), Double.NaN, Double.NaN)
+}
+
+fun updateWorldMarkerArc(id: Int, startDeg: Float, endDeg: Float) {
+    if (id < 0) return
+    Call.updateMarker(id, LMarkerControl.arc, startDeg.toDouble(), endDeg.toDouble(), Double.NaN)
+}
+
+fun updateWorldMarkerColor(id: Int, color: Color) {
+    if (id < 0) return
+    Call.updateMarker(id, LMarkerControl.color, color.toDoubleBits(), Double.NaN, Double.NaN)
+}
+
+fun updateWorldMarkerRadius(id: Int, radius: Float) {
+    if (id < 0) return
+    Call.updateMarker(id, LMarkerControl.radius, radius.toDouble(), Double.NaN, Double.NaN)
+}
+
+fun updateWorldLineEnd(id: Int, endWorldX: Float, endWorldY: Float) {
+    if (id < 0) return
+    Call.updateMarker(id, LMarkerControl.endPos, endWorldX / 8.0, endWorldY / 8.0, Double.NaN)
+}
+
+fun removeWorldMarker(id: Int) {
+    if (id < 0) return
+    activeWorldMarkerIds.remove(id)
+    Call.removeMarker(id)
+}
+
+private fun flashUnitShieldHex(state: TrackedScriptUnit, now: Long, color: Color, durationMs: Long = 1_800L) {
+    val rig = state.visualRig
+    val u = state.unit
+    val rad = (u.type.hitSize * 0.72f + 8f).coerceAtLeast(18f)
+    if (rig.shieldFlashId < 0) {
+        val fid = allocMarkerId()
+        createWorldShapeMarker(
+            id = fid,
+            x = u.x,
+            y = u.y,
+            radius = rad,
+            sides = 6,
+            stroke = 1.5f,
+            color = color.cpy().a(0.65f),
+            drawLayer = Layer.shields,
+            fill = true,
+            outline = false,
+            rotation = rig.outerAngle,
+        )
+        rig.shieldFlashId = fid
+    } else {
+        moveWorldMarker(rig.shieldFlashId, u.x, u.y)
+        updateWorldMarkerColor(rig.shieldFlashId, color.cpy().a(0.65f))
+    }
+    rig.shieldFlashExpireAt = now + durationMs
+}
+
+private fun selectAuraThemeKey(spec: PoolUnitSpec, signatureId: String?, moduleIds: Set<String>): String? = when {
+    "wpn_b29_nuke" in moduleIds || signatureId == "b29_quad" -> "nuke"
+    signatureId == "industrial_miracle" -> "summon"
+    RolePool.NEOPLASM_BIO in spec.roles || RolePool.SAP_ARACHNID in spec.roles -> "bio"
+    signatureId == "storm_navanax" || signatureId == "arc_spiroct" || signatureId == "sky_aegires" ||
+        "energy_arc_field" in moduleIds || "wpn_navanax_emp" in moduleIds -> "storm"
+    spec.isNaval -> "naval"
+    spec.tier >= 5 || signatureId != null -> "royal"
+    else -> null
+}
+
+private fun selectUnitThemeColor(spec: PoolUnitSpec, tier: Int, signatureId: String?, moduleIds: Set<String>): Color = when {
+    "wpn_b29_nuke" in moduleIds || signatureId == "b29_quad" -> colorNukeReadyOrange
+    RolePool.NEOPLASM_BIO in spec.roles || RolePool.SAP_ARACHNID in spec.roles -> colorNeoplasm
+    signatureId == "storm_navanax" || signatureId == "arc_spiroct" -> colorStormBlue
+    signatureId == "industrial_miracle" -> colorHealGreen
+    spec.isNaval && tier >= 5 -> colorNavalGold
+    else -> tierColor(tier)
+}
+
+private fun createUnitVisualRig(unit: MindustryUnit, plan: PlannedBuild): UnitVisualRig {
+    val tier = plan.unitSpec.tier
+    val modIds = plan.modules.map { it.id }.toSet()
+    val themeColor = selectUnitThemeColor(plan.unitSpec, tier, plan.signatureId, modIds)
+    val baseRadius = (unit.type.hitSize * 0.68f + 9f).coerceAtLeast(18f)
+
+    val outerId = allocMarkerId()
+    val outerSides = if (tier >= 5 || plan.isSignature) 8 else 6
+    val outerStroke = if (tier >= 5) 2.2f else if (tier == 4) 1.8f else 1.4f
+    createWorldShapeMarker(
+        id = outerId,
+        x = unit.x,
+        y = unit.y,
+        radius = baseRadius,
+        sides = outerSides,
+        stroke = outerStroke,
+        color = themeColor,
+        drawLayer = Layer.effect - 1f,
+        fill = false,
+        outline = false,
+        rotation = 0f,
+    )
+
+    var innerId = -1
+    if (tier >= 4 || plan.isSignature) {
+        innerId = allocMarkerId()
+        createWorldShapeMarker(
+            id = innerId,
+            x = unit.x,
+            y = unit.y,
+            radius = (baseRadius * 0.72f).coerceAtLeast(12f),
+            sides = if (tier >= 5) 4 else 3,
+            stroke = 1.4f,
+            color = Color.white.cpy().lerp(themeColor, 0.45f),
+            drawLayer = Layer.effect - 1.5f,
+            fill = false,
+            outline = false,
+            rotation = 45f,
+        )
+    }
+
+    var texId = -1
+    val auraKey = selectAuraThemeKey(plan.unitSpec, plan.signatureId, modIds)
+    if (auraKey != null && (plan.isSignature || tier >= 5) && hasAuraTexture(auraKey)) {
+        texId = allocMarkerId()
+        val texSize = (baseRadius * 2.45f).coerceIn(44f, 110f)
+        createWorldTextureMarker(
+            id = texId,
+            regionName = auraTextureRegionName(auraKey),
+            x = unit.x,
+            y = unit.y,
+            size = texSize,
+            color = themeColor.cpy().a(0.85f),
+            drawLayer = Layer.bullet + 1f,
+            rotation = 0f,
+        )
+    }
+
+    var arcId = -1
+    val hasB29 = "wpn_b29_nuke" in modIds
+    val hasTimer = plan.timedSeconds > 0
+    if (hasB29 || hasTimer) {
+        arcId = allocMarkerId()
+        createWorldShapeMarker(
+            id = arcId,
+            x = unit.x,
+            y = unit.y,
+            radius = baseRadius + 5.5f,
+            sides = 36,
+            stroke = 2.4f,
+            color = if (hasB29) colorNukeReadyOrange else colorT5Gold,
+            drawLayer = Layer.effect - 0.5f,
+            fill = false,
+            outline = false,
+            rotation = 0f,
+            startAngle = 90f,
+            endAngle = 450f,
+        )
+    }
+
+    var lightId = -1
+    if (tier >= 4 || plan.isSignature) {
+        lightId = allocMarkerId()
+        val lightTileRad = (baseRadius / 8f * 2.2f).coerceIn(5f, 14f)
+        createWorldLightMarker(lightId, unit.x, unit.y, lightTileRad, themeColor.cpy().a(0.65f))
+    }
+
+    var minimapId = -1
+    if (tier >= 5 || plan.isSignature) {
+        minimapId = allocMarkerId()
+        createMinimapPulseMarker(
+            id = minimapId,
+            x = unit.x,
+            y = unit.y,
+            tileRadius = if (tier >= 5) 9f else 6f,
+            stroke = if (tier >= 5) 4.5f else 3f,
+            color = themeColor,
+        )
+    }
+
+    val nowMs = System.currentTimeMillis()
+    return UnitVisualRig(
+        themeColor = themeColor,
+        outerRingId = outerId,
+        innerRingId = innerId,
+        textureAuraId = texId,
+        arcMarkerId = arcId,
+        lightId = lightId,
+        minimapId = minimapId,
+        lastMarkerX = unit.x,
+        lastMarkerY = unit.y,
+        lastLightX = unit.x,
+        lastLightY = unit.y,
+        lastMinimapX = unit.x,
+        lastMinimapY = unit.y,
+        lastRotAt = nowMs,
+        lastArcAt = nowMs,
+        lastArcPulseAt = nowMs,
+    )
+}
+
+private fun destroyUnitVisualRig(rig: UnitVisualRig) {
+    removeWorldMarker(rig.outerRingId)
+    removeWorldMarker(rig.innerRingId)
+    removeWorldMarker(rig.textureAuraId)
+    removeWorldMarker(rig.arcMarkerId)
+    removeWorldMarker(rig.lightId)
+    removeWorldMarker(rig.minimapId)
+    removeWorldMarker(rig.shieldFlashId)
+    rig.shieldFlashId = -1
+    rig.syncedViewers.clear()
+}
+
+private fun tickVisualRigsFrame() {
+    if (!Vars.state.isPlaying || activeScriptUnits.isEmpty()) return
+    visualFrameTick++
+
+    visualOnlinePlayersBuf.clear()
+    Groups.player.each { p ->
+        val con = p.con
+        if (con != null && con.isConnected && con.hasConnected) {
+            visualOnlinePlayersBuf.add(p)
+        }
+    }
+    if (visualOnlinePlayersBuf.isEmpty()) return
+
+    val now = System.currentTimeMillis()
+    val frame = visualFrameTick
+    val units = activeScriptUnits.values
+
+    // 预估全服同屏 (单位 × 观看玩家) 扇出量，严格限制 UDP 峰值带宽
+    var totalFanout = 0
+    for (state in units) {
+        val u = state.unit
+        if (!u.isValid || u.dead) continue
+        for (i in visualOnlinePlayersBuf.indices) {
+            val con = visualOnlinePlayersBuf[i].con ?: continue
+            if (isPointInPlayerView(con, u.x, u.y)) {
+                totalFanout++
+            }
+        }
+    }
+
+    // 帧锁定自适应刷新步长（基准 60Hz 游戏帧）：
+    // 常规对局全层 60 FPS 无错位贴死跟随；多人同屏自动平滑降档，UDP 上行始终封顶
+    val posStride: Long
+    val rotStride: Long
+    val lightStride: Long
+    val labelStride: Long
+    when {
+        totalFanout <= 20 -> {
+            posStride = 1L   // 60 FPS
+            rotStride = 1L   // 60 FPS
+            lightStride = 1L // 60 FPS
+            labelStride = 1L // 60 FPS
+        }
+        totalFanout <= 56 -> {
+            posStride = 2L   // 30 FPS
+            rotStride = 2L   // 30 FPS
+            lightStride = 2L // 30 FPS
+            labelStride = 2L // 30 FPS
+        }
+        totalFanout <= 120 -> {
+            posStride = 3L   // 20 FPS
+            rotStride = 3L   // 20 FPS
+            lightStride = 4L // 15 FPS
+            labelStride = 4L // 15 FPS
+        }
+        else -> {
+            posStride = 4L   // 15 FPS
+            rotStride = 5L   // 12 FPS
+            lightStride = 6L // 10 FPS
+            labelStride = 6L // 10 FPS
+        }
+    }
+
+    val posDue = (frame % posStride) == 0L
+    val rotDue = (frame % rotStride) == 0L
+    val lightDue = (frame % lightStride) == 0L
+    val labelDue = (frame % labelStride) == 0L
+    val minimapDue = (frame % 20L) == 0L // 小地图点 3Hz 足够
+
+    for (state in units) {
+        val u = state.unit
+        if (!u.isValid || u.dead) continue
+        val rig = state.visualRig
+
+        if (rig.shieldFlashId >= 0 && now >= rig.shieldFlashExpireAt) {
+            removeWorldMarker(rig.shieldFlashId)
+            rig.shieldFlashId = -1
+        }
+
+        // 计算当前在视口内的观看者，并区分「刚拖入视口的新观看者」与「已在视口内的老观看者」
+        visualExistingViewersBuf.clear()
+        visualNewViewersBuf.clear()
+        visualCurrentViewerIdsBuf.clear()
+        for (i in visualOnlinePlayersBuf.indices) {
+            val p = visualOnlinePlayersBuf[i]
+            val con = p.con ?: continue
+            if (isPointInPlayerView(con, u.x, u.y)) {
+                visualCurrentViewerIdsBuf.add(p.id)
+                if (rig.syncedViewers.contains(p.id)) {
+                    visualExistingViewersBuf.add(con)
+                } else {
+                    visualNewViewersBuf.add(con)
+                }
+            }
+        }
+        rig.syncedViewers.retainAll(visualCurrentViewerIdsBuf)
+        if (visualNewViewersBuf.isNotEmpty()) {
+            rig.syncedViewers.addAll(visualCurrentViewerIdsBuf)
+        }
+
+        // 读取真实位置：玩家附身单位直接取客户端最新目标坐标 + 轻度速度前瞻，跳过服务端 interpolate 拖尾
+        readSyncTargetCoords(u, visualTargetPosBuf)
+        val leadTicks = if (u.isPlayer) 3.5f else 1.2f
+        val maxLead = (u.speed() * 5.5f).coerceAtLeast(0f)
+        val leadDx = (u.vel.x * leadTicks).coerceIn(-maxLead, maxLead)
+        val leadDy = (u.vel.y * leadTicks).coerceIn(-maxLead, maxLead)
+        val ux = visualTargetPosBuf.x + leadDx
+        val uy = visualTargetPosBuf.y + leadDy
+        val lx = ux
+        val ly = uy + u.type.hitSize * 0.65f + 10f
+
+        // 1. 刚进入视口的玩家：立即推送当前完整坐标/朝向/弧度与标签，杜绝静止单位法阵滞留原位
+        if (visualNewViewersBuf.isNotEmpty()) {
+            moveWorldMarkerToViewers(rig.outerRingId, ux, uy, visualNewViewersBuf, syncServer = false)
+            moveWorldMarkerToViewers(rig.innerRingId, ux, uy, visualNewViewersBuf, syncServer = false)
+            moveWorldMarkerToViewers(rig.textureAuraId, ux, uy, visualNewViewersBuf, syncServer = false)
+            moveWorldMarkerToViewers(rig.arcMarkerId, ux, uy, visualNewViewersBuf, syncServer = false)
+            moveWorldMarkerToViewers(rig.lightId, ux, uy, visualNewViewersBuf, syncServer = false)
+            if (rig.shieldFlashId >= 0) {
+                moveWorldMarkerToViewers(rig.shieldFlashId, ux, uy, visualNewViewersBuf, syncServer = false)
+            }
+            rotateWorldMarkerToViewers(rig.outerRingId, rig.outerAngle, visualNewViewersBuf, syncServer = false)
+            rotateWorldMarkerToViewers(rig.innerRingId, rig.innerAngle, visualNewViewersBuf, syncServer = false)
+            rotateWorldMarkerToViewers(rig.textureAuraId, rig.textureAngle, visualNewViewersBuf, syncServer = false)
+            if (rig.arcMarkerId >= 0) {
+                updateWorldMarkerArcToViewers(rig.arcMarkerId, rig.lastArcStartDeg, rig.lastArcEndDeg, visualNewViewersBuf, syncServer = false)
+            }
+            val entryTag = buildOverheadTag(state, now)
+            for (i in visualNewViewersBuf.indices) {
+                Call.label(visualNewViewersBuf[i], entryTag, state.labelId, 1.4f, lx, ly)
+            }
+        }
+
+        // 2. 高频位置跟随（仅移动 >= 0.25px 时发送，静止单位 0 位置包）
+        if (posDue) {
+            val moved = rig.lastMarkerX.isNaN() || Mathf.dst(rig.lastMarkerX, rig.lastMarkerY, ux, uy) >= 0.25f
+            if (moved) {
+                rig.lastMarkerX = ux
+                rig.lastMarkerY = uy
+                moveWorldMarkerToViewers(rig.outerRingId, ux, uy, visualExistingViewersBuf, syncServer = true)
+                moveWorldMarkerToViewers(rig.innerRingId, ux, uy, visualExistingViewersBuf, syncServer = true)
+                moveWorldMarkerToViewers(rig.textureAuraId, ux, uy, visualExistingViewersBuf, syncServer = true)
+                moveWorldMarkerToViewers(rig.arcMarkerId, ux, uy, visualExistingViewersBuf, syncServer = true)
+                if (rig.shieldFlashId >= 0) {
+                    moveWorldMarkerToViewers(rig.shieldFlashId, ux, uy, visualExistingViewersBuf, syncServer = true)
+                }
+            }
+        }
+
+        // 3. 软泛光跟随（中频，视觉无损省包）
+        if (lightDue && rig.lightId >= 0) {
+            val lightMoved = rig.lastLightX.isNaN() || Mathf.dst(rig.lastLightX, rig.lastLightY, ux, uy) >= 1.5f
+            if (lightMoved) {
+                rig.lastLightX = ux
+                rig.lastLightY = uy
+                moveWorldMarkerToViewers(rig.lightId, ux, uy, visualExistingViewersBuf, syncServer = true)
+            }
+        }
+
+        // 4. 顺滑旋转跟随（仅对屏幕内观看者发送）
+        if (rotDue) {
+            val dtSec = ((now - rig.lastRotAt).coerceIn(16L, 250L)) / 1000f
+            rig.lastRotAt = now
+            val spinSpeed = if (state.tier >= 5) 48f else if (state.tier == 4) 36f else 28f
+            rig.outerAngle = (rig.outerAngle + spinSpeed * dtSec) % 360f
+            rotateWorldMarkerToViewers(rig.outerRingId, rig.outerAngle, visualExistingViewersBuf, syncServer = true)
+            if (rig.innerRingId >= 0) {
+                rig.innerAngle = (rig.innerAngle - spinSpeed * 1.45f * dtSec + 360f) % 360f
+                rotateWorldMarkerToViewers(rig.innerRingId, rig.innerAngle, visualExistingViewersBuf, syncServer = true)
+            }
+            if (rig.textureAuraId >= 0) {
+                rig.textureAngle = (rig.textureAngle + 22f * dtSec) % 360f
+                rotateWorldMarkerToViewers(rig.textureAuraId, rig.textureAngle, visualExistingViewersBuf, syncServer = true)
+            }
+        }
+
+        // 5. 小地图雷达点（3Hz 全服同步，位移 >= 6px 才发）
+        if (minimapDue && rig.minimapId >= 0) {
+            if (rig.lastMinimapX.isNaN() || Mathf.dst(rig.lastMinimapX, rig.lastMinimapY, ux, uy) >= 6f) {
+                rig.lastMinimapX = ux
+                rig.lastMinimapY = uy
+                moveWorldMarker(rig.minimapId, ux, uy)
+            }
+        }
+
+        // 6. B29 装填弧 / T5 倒计时弧（~5Hz 更新，警报闪烁维持 ~4Hz 节奏）
+        if (rig.arcMarkerId >= 0 && now - rig.lastArcAt >= 180L) {
+            rig.lastArcAt = now
+            val hasB29 = "wpn_b29_nuke" in state.moduleIds
+            if (hasB29) {
+                val cdRemain = (state.nextNukeReadyAt - now).coerceAtLeast(0L)
+                val progress = (1f - (cdRemain / 14_000f)).coerceIn(0f, 1f)
+                if (kotlin.math.abs(progress - rig.lastArcProgress) >= 0.02f || (cdRemain == 0L && rig.lastArcProgress < 1f)) {
+                    rig.lastArcProgress = progress
+                    val sweep = (progress * 360f).coerceIn(6f, 360f)
+                    rig.lastArcStartDeg = 90f
+                    rig.lastArcEndDeg = 90f + sweep
+                    updateWorldMarkerArcToViewers(rig.arcMarkerId, rig.lastArcStartDeg, rig.lastArcEndDeg, visualExistingViewersBuf, syncServer = true)
+                }
+                if (cdRemain == 0L && now - rig.lastArcPulseAt >= 240L) {
+                    rig.lastArcPulseAt = now
+                    rig.lastArcPulseToggle = !rig.lastArcPulseToggle
+                    val c = if (rig.lastArcPulseToggle) colorFlameRed else colorT5Gold
+                    updateServerMarkerState(rig.arcMarkerId, LMarkerControl.color, c.toDoubleBits())
+                    for (i in visualExistingViewersBuf.indices) {
+                        Call.updateMarker(visualExistingViewersBuf[i], rig.arcMarkerId, LMarkerControl.color, c.toDoubleBits(), Double.NaN, Double.NaN)
+                    }
+                }
+            } else if (state.timedSeconds > 0 && state.expireAtMillis > 0L) {
+                val remainMs = (state.expireAtMillis - now).coerceAtLeast(0L)
+                val ratio = (remainMs.toFloat() / (state.timedSeconds * 1000f)).coerceIn(0f, 1f)
+                if (kotlin.math.abs(ratio - rig.lastArcProgress) >= 0.01f) {
+                    rig.lastArcProgress = ratio
+                    val sweep = (ratio * 360f).coerceIn(4f, 360f)
+                    rig.lastArcStartDeg = 90f
+                    rig.lastArcEndDeg = 90f + sweep
+                    updateWorldMarkerArcToViewers(rig.arcMarkerId, rig.lastArcStartDeg, rig.lastArcEndDeg, visualExistingViewersBuf, syncServer = true)
+                }
+                if (remainMs <= 10_000L && now - rig.lastArcPulseAt >= 240L) {
+                    rig.lastArcPulseAt = now
+                    rig.lastArcPulseToggle = !rig.lastArcPulseToggle
+                    val c = if (rig.lastArcPulseToggle) colorFlameRed else colorT5Gold
+                    updateServerMarkerState(rig.arcMarkerId, LMarkerControl.color, c.toDoubleBits())
+                    for (i in visualExistingViewersBuf.indices) {
+                        Call.updateMarker(visualExistingViewersBuf[i], rig.arcMarkerId, LMarkerControl.color, c.toDoubleBits(), Double.NaN, Double.NaN)
+                    }
+                }
+            }
+        }
+
+        // 7. 头顶名牌同步跟随（与脚下法阵节奏对齐，按视口定向推送）
+        if (labelDue && visualExistingViewersBuf.isNotEmpty()) {
+            val tag = buildOverheadTag(state, now)
+            val labelMoved = state.lastLabelX.isNaN() || Mathf.dst(state.lastLabelX, state.lastLabelY, lx, ly) >= 0.5f
+            val textChanged = tag != state.lastLabelText
+            val heartbeatDue = now - state.lastLabelSentAt >= 700L
+            if (labelMoved || textChanged || heartbeatDue || now >= state.nextLabelRefreshAt) {
+                state.lastLabelX = lx
+                state.lastLabelY = ly
+                state.lastLabelText = tag
+                state.lastLabelSentAt = now
+                state.nextLabelRefreshAt = now + 700L
+                for (i in visualExistingViewersBuf.indices) {
+                    Call.label(visualExistingViewersBuf[i], tag, state.labelId, 1.4f, lx, ly)
+                }
+            }
+        }
+    }
+}
 
 private val t5CountdownMilestones = listOf(60, 30, 10, 5, 4, 3, 2, 1)
 
@@ -619,16 +1441,25 @@ private fun isNearFriendlyCore(unit: MindustryUnit, tilesRadius: Float): Boolean
 
 private fun triggerFieldRepair(unit: MindustryUnit, radius: Float, unitRatio: Float, buildRatio: Float) {
     var healedAny = false
+    var tetherCount = 0
     Units.nearby(unit.team, unit.x, unit.y, radius) { ally ->
         if (ally.isValid && !ally.dead && ally.damaged()) {
             ally.heal(ally.maxHealth() * unitRatio)
             healedAny = true
+            if (ally.id != unit.id && tetherCount < 4) {
+                tetherCount++
+                Call.effect(Fx.pointBeam, unit.x, unit.y, 0f, colorHealGreen, Vec2(ally.x, ally.y))
+            }
         }
     }
     Units.nearbyBuildings(unit.x, unit.y, radius) { b ->
         if (b.team == unit.team && b.damaged()) {
             b.heal(b.maxHealth() * buildRatio)
             healedAny = true
+            if (tetherCount < 4) {
+                tetherCount++
+                Call.effect(Fx.pointBeam, unit.x, unit.y, 0f, colorHealGreen, Vec2(b.x, b.y))
+            }
         }
     }
     Call.effect(Fx.healWave, unit.x, unit.y, 0f, colorHealGreen)
@@ -705,7 +1536,8 @@ private val moduleDefs: List<ModuleDef> = listOf(
                     val cap = u.type.health * 0.18f
                     if (u.shield < cap) {
                         u.shield = (u.shield + u.type.health * gainRatio).coerceAtMost(cap)
-                        Call.effect(Fx.shieldApply, u.x, u.y, 0f, colorShieldCyan)
+                        Call.effect(Fx.forceShrink, u.x, u.y, u.type.hitSize * 0.8f + 8f, colorShieldCyan)
+                        flashUnitShieldHex(ctx.state, ctx.now, colorShieldCyan, 1_500L)
                     }
                 }
             }
@@ -743,13 +1575,18 @@ private val moduleDefs: List<ModuleDef> = listOf(
             if (ctx.state.unitSpec.isNaval) {
                 if (u.elevation < 1f) u.elevation = 1f
                 if (ctx.now >= ctx.state.nextNavalTrailAt) {
-                    ctx.state.nextNavalTrailAt = ctx.now + 600L
+                    ctx.state.nextNavalTrailAt = ctx.now + 240L
                     ctx.state.navalTrailToggle = !ctx.state.navalTrailToggle
-                    val offset = u.type.hitSize * 0.45f + 4f
-                    val tx = u.x - Mathf.cosDeg(u.rotation) * offset
-                    val ty = u.y - Mathf.sinDeg(u.rotation) * offset
+                    val back = u.type.hitSize * 0.45f + 4f
+                    val wing = u.type.hitSize * 0.34f + 3f
                     val trailColor = if (ctx.state.navalTrailToggle) colorShieldCyan else colorNavalGold
-                    Call.effect(Fx.vaporSmall, tx, ty, u.rotation + 180f, trailColor)
+                    val bx = u.x - Mathf.cosDeg(u.rotation) * back
+                    val by = u.y - Mathf.sinDeg(u.rotation) * back
+                    val wx = Mathf.cosDeg(u.rotation + 90f) * wing
+                    val wy = Mathf.sinDeg(u.rotation + 90f) * wing
+                    val trailRad = if (ctx.state.tier >= 5) 3.4f else 2.5f
+                    Call.effect(Fx.colorTrail, bx + wx, by + wy, trailRad, trailColor)
+                    Call.effect(Fx.colorTrail, bx - wx, by - wy, trailRad, trailColor)
                 }
             }
         },
@@ -790,8 +1627,8 @@ private val moduleDefs: List<ModuleDef> = listOf(
                             target.damage(dmg)
                             target.apply(StatusEffects.electrified, 90f)
                             val angle = u.angleTo(target.x, target.y)
-                            Call.effect(Fx.chainLightning, u.x, u.y, 0f, colorStormBlue, Vec2(target.x, target.y))
-                            Call.effect(Fx.lightningShoot, u.x, u.y, angle, colorStormBlue)
+                            Call.effect(Fx.chainEmp, u.x, u.y, 0f, colorStormBlue, Vec2(target.x, target.y))
+                            Call.effect(Fx.hitEmpSpark, target.x, target.y, angle, colorStormBlue)
                         }
                     }
                 }
@@ -861,8 +1698,9 @@ private val moduleDefs: List<ModuleDef> = listOf(
                 if (u.shield < cap) {
                     val gain = u.type.health * tierScale(tier, 0.03f, 0.04f, 0.05f)
                     u.shield = (u.shield + gain).coerceAtMost(cap)
-                    Call.effect(Fx.absorb, u.x, u.y, 0f, colorShieldCyan)
-                    Call.effect(Fx.shieldWave, u.x, u.y, 0f, colorShieldCyan)
+                    Call.effect(Fx.forceShrink, u.x, u.y, u.type.hitSize * 0.85f + 10f, colorShieldCyan)
+                    Call.effect(Fx.dynamicWave, u.x, u.y, u.type.hitSize + 14f, colorShieldCyan)
+                    flashUnitShieldHex(ctx.state, ctx.now, colorShieldCyan, 1_600L)
                 }
             }
         },
@@ -901,7 +1739,8 @@ private val moduleDefs: List<ModuleDef> = listOf(
                     }
                 }
                 Call.effect(Fx.dynamicWave, u.x, u.y, radius, colorShieldCyan)
-                Call.effect(Fx.shieldApply, u.x, u.y, 0f, colorShieldCyan)
+                Call.effect(Fx.forceShrink, u.x, u.y, u.type.hitSize + 14f, colorShieldCyan)
+                flashUnitShieldHex(ctx.state, ctx.now, colorShieldCyan, 1_800L)
             }
         },
     ),
@@ -1016,7 +1855,8 @@ private val moduleDefs: List<ModuleDef> = listOf(
                     }
                 }
                 Call.effect(Fx.overdriveWave, u.x, u.y, 240f, colorT5Gold)
-                Call.effect(Fx.shieldWave, u.x, u.y, 0f, colorT5Gold)
+                Call.effect(Fx.dynamicSpikes, u.x, u.y, 58f, colorT5Gold)
+                flashUnitShieldHex(ctx.state, ctx.now, colorT5Gold, 2_000L)
             }
         },
     ),
@@ -1118,14 +1958,16 @@ private val moduleDefs: List<ModuleDef> = listOf(
                             target.damage(dmg)
                             target.apply(StatusEffects.electrified, 150f)
                             target.apply(StatusEffects.slow, 120f)
-                            Call.effect(Fx.chainLightning, u.x, u.y, 0f, colorStormBlue, Vec2(target.x, target.y))
+                            Call.effect(Fx.chainEmp, u.x, u.y, 0f, colorStormBlue, Vec2(target.x, target.y))
+                            Call.effect(Fx.hitEmpSpark, target.x, target.y, 0f, colorStormBlue)
                         }
                     } else {
                         val aimAngle = if (Mathf.dst(u.x, u.y, u.aimX, u.aimY) > 4f) u.angleTo(u.aimX, u.aimY) else u.rotation
                         val ex = u.x + Mathf.cosDeg(aimAngle) * 150f
                         val ey = u.y + Mathf.sinDeg(aimAngle) * 150f
-                        Call.effect(Fx.chainLightning, u.x, u.y, 0f, colorStormBlue, Vec2(ex, ey))
+                        Call.effect(Fx.chainEmp, u.x, u.y, 0f, colorStormBlue, Vec2(ex, ey))
                     }
+                    Call.effect(Fx.lightningCharge, u.x, u.y, 0f, colorStormBlue)
                     Call.soundAt(Sounds.shootArc, u.x, u.y, 0.9f, 0.7f)
                 }
             }
@@ -1792,11 +2634,13 @@ private val moduleDefs: List<ModuleDef> = listOf(
                         val sy = u.y + Mathf.sinDeg(angle) * startDist
                         val beforeHp = enemy.health + enemy.shield
                         Call.createBullet(bullet, u.team, sx, sy, angle, dmg, 1f, 1f)
+                        Call.effect(Fx.pointBeam, enemy.x, enemy.y, 0f, colorSapPurple, Vec2(u.x, u.y))
                         enemy.apply(StatusEffects.sapped, 180f)
                         val afterHp = enemy.health + enemy.shield
                         totalDealt += max(dmg * 0.6f, beforeHp - afterHp)
                     }
                     u.heal(totalDealt * 0.5f)
+                    Call.effect(Fx.neoplasmHeal, u.x, u.y, 0f, colorNeoplasm)
                     Call.soundAt(Sounds.shootSap, u.x, u.y, 0.85f, 1.0f)
                 }
             }
@@ -1908,7 +2752,8 @@ private val moduleDefs: List<ModuleDef> = listOf(
                 val railDmg = if (ctx.state.tier >= 5) 950f else 750f
                 fireTurretBurst(u, bullet, aim, shots, 3.5f, fixedDmg = railDmg)
                 Call.effect(Fx.instShoot, u.x, u.y, aim.angle, colorT5Gold)
-                Call.effect(Fx.shockwave, u.x, u.y, 0f, colorT5Gold)
+                Call.effect(Fx.scatheSlash, u.x, u.y, aim.angle, colorT5Gold)
+                Call.effect(Fx.pointBeam, u.x, u.y, 0f, colorT5Gold, Vec2(aim.tx, aim.ty))
                 Call.soundAt(Sounds.shootForeshadow, u.x, u.y, 1f, 0.85f)
             }
         },
@@ -1932,9 +2777,9 @@ private val moduleDefs: List<ModuleDef> = listOf(
             val ready = ctx.now >= s.nextNukeReadyAt
             if (ready) {
                 if (ctx.now >= s.nextNukeAuraAt) {
-                    s.nextNukeAuraAt = ctx.now + 800L
-                    Call.effect(Fx.dynamicWave, u.x, u.y, 26f, colorNukeReadyOrange)
-                    Call.effect(Fx.absorb, u.x, u.y, 0f, colorNukeReadyPurple)
+                    s.nextNukeAuraAt = ctx.now + 950L
+                    Call.effect(Fx.dynamicSpikes, u.x, u.y, 26f, colorNukeReadyOrange)
+                    Call.effect(Fx.circleColorSpark, u.x, u.y, 0f, colorNukeReadyPurple)
                 }
                 if (u.isShooting) {
                     if (isNearFriendlyCore(u, 12f)) {
@@ -1951,7 +2796,9 @@ private val moduleDefs: List<ModuleDef> = listOf(
                     } else {
                         val nx = u.x
                         val ny = u.y
-                        Call.effect(Fx.reactorExplosion, nx, ny, 0f, colorNukeExplosion)
+                        Call.effect(Fx.impactReactorExplosion, nx, ny, 0f, colorNukeExplosion)
+                        Call.effect(Fx.scatheExplosion, nx, ny, 0f, colorNukeReadyOrange)
+                        Call.effect(Fx.scatheLight, nx, ny, 0f, colorT5Gold)
                         Call.effect(Fx.dynamicWave, nx, ny, 140f, colorNukeReadyPurple)
                         Call.soundAt(Sounds.explosionReactor, nx, ny, 1f, 1f)
                         Damage.damage(nx, ny, 140f, 3400f)
@@ -1960,8 +2807,8 @@ private val moduleDefs: List<ModuleDef> = listOf(
                     }
                 }
             } else if (ctx.now >= s.nextNukeAuraAt) {
-                s.nextNukeAuraAt = ctx.now + 800L
-                Call.effect(Fx.vaporSmall, u.x, u.y, 0f, colorNukeReadyPurple)
+                s.nextNukeAuraAt = ctx.now + 950L
+                Call.effect(Fx.colorTrail, u.x, u.y, 3.2f, colorNukeReadyPurple)
             }
         },
     ),
@@ -2305,6 +3152,16 @@ private fun pruneDeadScriptUnits() {
         if (!u.isValid || u.dead) {
             iter.remove()
             clearUnitLabel(entry.value.labelId)
+            destroyUnitVisualRig(entry.value.visualRig)
+        }
+    }
+}
+
+private fun pruneExpiredPreviews(now: Long = System.currentTimeMillis()) {
+    val iter = pendingUnitPreviews.entries.iterator()
+    while (iter.hasNext()) {
+        if (now >= iter.next().value.expireAtMillis) {
+            iter.remove()
         }
     }
 }
@@ -2321,9 +3178,16 @@ private fun pruneExpiredChaosPlayers(now: Long = System.currentTimeMillis()) {
 private fun clearAllRuntimeState() {
     val snapshot = activeScriptUnits.values.toList()
     activeScriptUnits.clear()
-    snapshot.forEach { clearUnitLabel(it.labelId) }
+    snapshot.forEach {
+        clearUnitLabel(it.labelId)
+        destroyUnitVisualRig(it.visualRig)
+    }
+    val leftoverMarkers = activeWorldMarkerIds.toList()
+    activeWorldMarkerIds.clear()
+    leftoverMarkers.forEach { runCatching { Call.removeMarker(it) } }
     spawnedBroodChildren.clear()
     chaosGunPlayers.clear()
+    pendingUnitPreviews.clear()
 }
 
 private fun buildOverheadTag(state: TrackedScriptUnit, now: Long): String {
@@ -2590,8 +3454,8 @@ private fun buildRandomModules(spec: PoolUnitSpec, unitType: UnitType, tier: Int
     return pickedAbilities + pickedWeapons
 }
 
-private fun planSignatureBuild(tier: Int, team: Team? = null): PlannedBuild? {
-    val candidates = signaturePresetsByTier[tier].orEmpty().mapNotNull { preset ->
+private fun planSignatureBuild(tier: Int, team: Team? = null, excludeUnitIds: Set<String> = emptySet()): PlannedBuild? {
+    val allCandidates = signaturePresetsByTier[tier].orEmpty().mapNotNull { preset ->
         val spec = unitPoolById[preset.unitId] ?: return@mapNotNull null
         val type = resolveUnitType(spec.id) ?: return@mapNotNull null
         if (team != null && !isUnitAvailableInCurrentMap(team, type)) return@mapNotNull null
@@ -2599,7 +3463,8 @@ private fun planSignatureBuild(tier: Int, team: Team? = null): PlannedBuild? {
         if (mods.size != preset.moduleIds.size) return@mapNotNull null
         Triple(preset, spec, type to mods)
     }
-    val chosen = candidates.randomOrNull() ?: return null
+    val preferred = if (excludeUnitIds.isEmpty()) allCandidates else allCandidates.filter { it.second.id !in excludeUnitIds }
+    val chosen = (preferred.ifEmpty { allCandidates }).randomOrNull() ?: return null
     val (preset, spec, pair) = chosen
     val (type, modDefs) = pair
     return PlannedBuild(
@@ -2609,19 +3474,21 @@ private fun planSignatureBuild(tier: Int, team: Team? = null): PlannedBuild? {
         displayName = preset.name,
         shortLabel = preset.shortLabel,
         isSignature = true,
+        signatureId = preset.id,
         timedSeconds = preset.timedSeconds,
         b29ExtraThick = preset.b29ExtraThick,
         capFallback = false,
     )
 }
 
-private fun planRandomBuild(tier: Int, statOnly: Boolean, team: Team? = null): PlannedBuild? {
-    val pool = unitPoolByTier[tier].orEmpty().filter { spec ->
+private fun planRandomBuild(tier: Int, statOnly: Boolean, team: Team? = null, excludeUnitIds: Set<String> = emptySet()): PlannedBuild? {
+    val allPool = unitPoolByTier[tier].orEmpty().filter { spec ->
         if (statOnly && (spec.isNaval || spec.isUnarmed)) return@filter false
         val type = resolveUnitType(spec.id) ?: return@filter false
         team == null || isUnitAvailableInCurrentMap(team, type)
     }
-    val spec = pool.randomOrNull() ?: return null
+    val preferred = if (excludeUnitIds.isEmpty()) allPool else allPool.filter { it.id !in excludeUnitIds }
+    val spec = (preferred.ifEmpty { allPool }).randomOrNull() ?: return null
     val type = resolveUnitType(spec.id) ?: return null
     val mods = buildRandomModules(spec, type, tier, statOnly).map { it.info }
     val timed = if (tier >= 5) 180 else 0
@@ -2634,6 +3501,7 @@ private fun planRandomBuild(tier: Int, statOnly: Boolean, team: Team? = null): P
         displayName = display,
         shortLabel = shortLabel,
         isSignature = false,
+        signatureId = null,
         timedSeconds = timed,
         b29ExtraThick = spec.id == "quad" && mods.any { it.id == "wpn_b29_nuke" } && mods.any { it.id == "heavy_bastion" },
         capFallback = statOnly,
@@ -2741,38 +3609,87 @@ private fun applyStatModules(unit: MindustryUnit, build: PlannedBuild) {
     }
 }
 
-private fun emitSpawnVisuals(unit: MindustryUnit, build: PlannedBuild) {
-    val tier = build.unitSpec.tier
-    val color = tierColor(tier)
+private fun launchOrbitalPillarFx(sx: Float, sy: Float, color: Color, stroke: Float, durationMs: Long = 520L) {
+    val beamId = allocMarkerId()
+    val lightId = allocMarkerId()
+    val topY = (sy + 380f).coerceAtMost(Vars.world.unitHeight().toFloat() + 120f)
+    createWorldLineMarker(
+        id = beamId,
+        x1 = sx,
+        y1 = topY,
+        x2 = sx,
+        y2 = sy,
+        stroke = stroke,
+        color1 = Color.white,
+        color2 = color,
+        drawLayer = Layer.effect,
+        withLight = true,
+    )
+    createWorldLightMarker(lightId, sx, sy, 14f, color.cpy().a(0.85f))
+    launch(Dispatchers.game) {
+        try {
+            val steps = 5
+            val stepDelay = (durationMs / steps).coerceAtLeast(60L)
+            for (i in 1..steps) {
+                delay(stepDelay)
+                val fade = (1f - i.toFloat() / steps.toFloat()).coerceAtLeast(0.05f)
+                Call.updateMarker(beamId, LMarkerControl.stroke, (stroke * fade).toDouble(), Double.NaN, Double.NaN)
+            }
+        } finally {
+            removeWorldMarker(beamId)
+            removeWorldMarker(lightId)
+        }
+    }
+}
+
+private fun emitSpawnVisuals(unit: MindustryUnit, plan: PlannedBuild) {
+    val tier = plan.unitSpec.tier
+    val modIds = plan.modules.map { it.id }.toSet()
+    val color = selectUnitThemeColor(plan.unitSpec, tier, plan.signatureId, modIds)
     val colorTag = tierColorTag(tier)
-    val icon = if (build.isSignature) "★" else "◆"
+    val icon = if (plan.isSignature) "★" else "◆"
     val sx = unit.x
     val sy = unit.y
 
     Call.spawnEffect(sx, sy, unit.rotation, unit.type)
     when (tier) {
         3 -> {
-            Call.effect(Fx.pointShockwave, sx, sy, 44f, color)
+            Call.effect(Fx.dynamicSpikes, sx, sy, 42f, color)
+            Call.effect(Fx.pointShockwave, sx, sy, 48f, color)
+            Call.effect(Fx.teleportActivate, sx, sy, 0f, color)
+            if (plan.isSignature) {
+                launchOrbitalPillarFx(sx, sy, color, stroke = 4.5f, durationMs = 420L)
+                Call.soundAt(Sounds.unitCreateBig, sx, sy, 0.75f, 1.15f)
+            }
         }
         4 -> {
-            Call.effect(Fx.pointShockwave, sx, sy, 64f, color)
-            Call.effect(Fx.shieldWave, sx, sy, 0f, color)
+            launchOrbitalPillarFx(sx, sy, color, stroke = 6.5f, durationMs = 520L)
+            Call.effect(Fx.scatheLight, sx, sy, 0f, color)
+            Call.effect(Fx.dynamicSpikes, sx, sy, 62f, color)
+            Call.effect(Fx.forceShrink, sx, sy, unit.type.hitSize + 24f, color)
+            Call.effect(Fx.coreLandDust, sx, sy, 0f, color)
+            Call.soundAt(Sounds.unitCreateBig, sx, sy, 0.9f, 1.05f)
         }
         else -> {
-            Call.effect(Fx.upgradeCore, sx, sy, 0f, color)
-            Call.effect(Fx.pointShockwave, sx, sy, 88f, color)
-            Call.soundAt(Sounds.unitCreateBig, sx, sy, 1f, 0.9f)
+            launchOrbitalPillarFx(sx, sy, color, stroke = 10f, durationMs = 680L)
+            Call.effect(Fx.scatheExplosion, sx, sy, 0f, color)
+            Call.effect(Fx.scatheLight, sx, sy, 0f, color)
+            Call.effect(Fx.dynamicSpikes, sx, sy, 86f, color)
+            Call.effect(Fx.forceShrink, sx, sy, unit.type.hitSize + 36f, color)
+            Call.effect(Fx.coreLandDust, sx, sy, 0f, color)
+            Call.soundAt(Sounds.unitCreateBig, sx, sy, 1.0f, 0.9f)
+            Call.soundAt(Sounds.explosionArtilleryShockBig, sx, sy, 0.75f, 1.15f)
         }
     }
-    if (build.unitSpec.id == "latum") {
+    if (plan.unitSpec.id == "latum" || RolePool.NEOPLASM_BIO in plan.unitSpec.roles) {
         Call.effect(Fx.neoplasmSplat, sx, sy, 0f, colorNeoplasm)
     }
 
     val badgeText = buildString {
-        append("${colorTag}T$tier $icon ${build.displayName}[]")
-        append("\n[lightgray]${build.modules.joinToString(" · ") { it.name }}[]")
-        if (build.timedSeconds > 0) {
-            append("\n[gold]限时降临 ${build.timedSeconds}s[]")
+        append("${colorTag}T$tier $icon ${plan.displayName}[]")
+        append("\n[lightgray]${plan.modules.joinToString(" · ") { it.name }}[]")
+        if (plan.timedSeconds > 0) {
+            append("\n[gold]限时降临 ${plan.timedSeconds}s[]")
         }
     }
     Call.label(badgeText, 5.0f, sx, sy + unit.type.hitSize * 0.65f + 16f)
@@ -2788,12 +3705,18 @@ private fun tickScriptUnit(state: TrackedScriptUnit, now: Long, totalActiveUnits
         if (remainMs <= 0L) {
             val sx = unit.x
             val sy = unit.y
-            Call.effect(Fx.upgradeCore, sx, sy, 0f, colorT5Gold)
-            Call.effect(Fx.pointShockwave, sx, sy, 96f, colorT5Gold)
-            Call.soundAt(Sounds.waveSpawn, sx, sy, 1.1f, 0.8f)
+            launchOrbitalPillarFx(sx, sy, colorT5Gold, stroke = 8.5f, durationMs = 550L)
+            Call.effect(Fx.unitDespawn, sx, sy, unit.rotation, colorT5Gold, unit)
+            Call.effect(Fx.scatheExplosion, sx, sy, 0f, colorT5Gold)
+            Call.effect(Fx.dynamicSpikes, sx, sy, 82f, colorT5Gold)
+            Call.soundAt(Sounds.waveSpawn, sx, sy, 1.05f, 0.85f)
             Call.label("[gold]★ ${state.shortLabel} 限时结束，化星消散", 2.8f, sx, sy + 18f)
             Call.unitDespawn(unit)
             return false
+        }
+        if (remainMs <= 3_200L && now - state.lastFinalVortexAt >= 480L) {
+            state.lastFinalVortexAt = now
+            Call.effect(Fx.teleport, unit.x, unit.y, 0f, colorT5Gold)
         }
         val remainSec = ceil(remainMs / 1000.0).toInt()
         for (milestone in t5CountdownMilestones) {
@@ -2817,32 +3740,21 @@ private fun tickScriptUnit(state: TrackedScriptUnit, now: Long, totalActiveUnits
         if (!unit.isValid || unit.dead) return false
     }
 
-    // 3. 轻量常驻粒子光环与头顶名称动态限频追踪（>24 台降频至 140ms）
+    // 3. 主题轻粒子点缀（法阵与头顶标签已解耦至 60Hz 帧锁定自适应视口跟踪）
     if (now >= state.nextAuraAt) {
-        state.nextAuraAt = now + 1_200L
-        val auraColor = if (RolePool.NEOPLASM_BIO in state.unitSpec.roles || RolePool.SAP_ARACHNID in state.unitSpec.roles) {
-            colorNeoplasm
-        } else {
-            tierColor(state.tier)
+        state.nextAuraAt = now + if (state.tier >= 5) 1_100L else 1_600L
+        val themeColor = state.visualRig.themeColor
+        when {
+            RolePool.NEOPLASM_BIO in state.unitSpec.roles || RolePool.SAP_ARACHNID in state.unitSpec.roles -> {
+                Call.effect(Fx.neoplasiaSmoke, unit.x, unit.y, 0f, colorNeoplasm)
+            }
+            state.tier >= 5 || state.isSignature -> {
+                Call.effect(Fx.circleColorSpark, unit.x, unit.y, 0f, themeColor)
+            }
+            else -> {
+                Call.effect(Fx.colorTrail, unit.x, unit.y, 2.2f, themeColor)
+            }
         }
-        Call.effect(Fx.absorb, unit.x, unit.y, 0f, auraColor)
-    }
-
-    val lx = unit.x
-    val ly = unit.y + unit.type.hitSize * 0.65f + 10f
-    val tag = buildOverheadTag(state, now)
-    val moved = state.lastLabelX.isNaN() || Mathf.dst(state.lastLabelX, state.lastLabelY, lx, ly) >= 1.5f
-    val labelMinIntervalMs = if (totalActiveUnits > 24) 140L else 0L
-    val movedDue = moved && (now - state.lastLabelSentAt >= labelMinIntervalMs)
-    val textChanged = tag != state.lastLabelText
-    val heartbeatDue = now - state.lastLabelSentAt >= 700L
-    if (movedDue || textChanged || heartbeatDue || now >= state.nextLabelRefreshAt) {
-        state.lastLabelX = lx
-        state.lastLabelY = ly
-        state.lastLabelText = tag
-        state.lastLabelSentAt = now
-        state.nextLabelRefreshAt = now + 700L
-        Call.label(tag, state.labelId, 1.4f, lx, ly)
     }
 
     return true
@@ -2862,10 +3774,10 @@ private fun tickChaosGunPlayers(now: Long) {
         val player = Groups.player.find { it.uuid() == state.playerUuid } ?: continue
         val unit = player.unit()?.takeIf { it.isValid && !it.dead } ?: continue
 
-        if (now >= state.lastAuraAt + 800L) {
+        if (now >= state.lastAuraAt + 650L) {
             state.lastAuraAt = now
             state.auraToggle = !state.auraToggle
-            Call.effect(Fx.absorb, unit.x, unit.y, 0f, if (state.auraToggle) colorChaosPurple else colorT5Gold)
+            Call.effect(Fx.circleColorSpark, unit.x, unit.y, 0f, if (state.auraToggle) colorChaosPurple else colorT5Gold)
         }
 
         if (unit.isShooting && pool.isNotEmpty() && now >= state.nextShotAt) {
@@ -2900,11 +3812,13 @@ private fun tickRuntime() {
             if (!alive) {
                 iter.remove()
                 clearUnitLabel(entry.value.labelId)
+                destroyUnitVisualRig(entry.value.visualRig)
             }
         }
     }
     tickSpawnedBroodChildren(now)
     tickChaosGunPlayers(now)
+    if (pendingUnitPreviews.isNotEmpty()) pruneExpiredPreviews(now)
 }
 
 // ===== 公共契约 API =====
@@ -2962,21 +3876,34 @@ fun activeChaosGunCount(): Int {
     return chaosGunPlayers.size
 }
 
-fun rollAndSpawnTierUnit(player: Player, ownerUid: String, tier: Int): UnitSpawnOutcome {
-    val safeTier = tier.coerceIn(3, 5)
+private fun formatPlanDetail(plan: PlannedBuild): String {
+    val abilNames = plan.modules.filter { it.kind == ModuleKind.ABILITY }.map { it.name }
+    val wpnNames = plan.modules.filter { it.kind == ModuleKind.WEAPON }.map { it.name }
+    return buildString {
+        if (abilNames.isNotEmpty()) append("能力：${abilNames.joinToString(" · ")}")
+        if (wpnNames.isNotEmpty()) {
+            if (isNotEmpty()) append(" | ")
+            append("武器：${wpnNames.joinToString(" · ")}")
+        }
+        if (plan.timedSeconds > 0) append(" | 限时 ${plan.timedSeconds}s")
+        if (plan.capFallback) append(" | 当前特化单位已达上限，已转为常规强化形态")
+    }
+}
+
+private fun spawnPlannedUnitInternal(player: Player, ownerUid: String, safeTier: Int, initialPlan: PlannedBuild): UnitSpawnOutcome {
     val anchor = player.unit()?.takeIf { it.isValid && !it.dead }
         ?: return UnitSpawnOutcome(
             spawned = false,
             capFallback = false,
-            displayName = "T$safeTier 单位",
-            unitId = "",
-            unitCnName = "",
+            displayName = initialPlan.displayName,
+            unitId = initialPlan.unitSpec.id,
+            unitCnName = initialPlan.unitSpec.cnName,
             tier = safeTier,
-            isSignature = false,
-            moduleNames = emptyList(),
-            abilityNames = emptyList(),
-            weaponNames = emptyList(),
-            timedSeconds = 0,
+            isSignature = initialPlan.isSignature,
+            moduleNames = initialPlan.modules.map { it.name },
+            abilityNames = initialPlan.modules.filter { it.kind == ModuleKind.ABILITY }.map { it.name },
+            weaponNames = initialPlan.modules.filter { it.kind == ModuleKind.WEAPON }.map { it.name },
+            timedSeconds = initialPlan.timedSeconds,
             detailText = "当前没有存活的附身单位，无法在其附近投放单位",
         )
 
@@ -2988,28 +3915,7 @@ fun rollAndSpawnTierUnit(player: Player, ownerUid: String, tier: Int): UnitSpawn
     val capReached = globalCount >= globalLimit || playerCount >= playerLimit
     val team = player.team()
 
-    // 双轨抽取：35% 招牌预设 / 65% 随机模块化
-    val initialPlan = if (Random.nextFloat() < 0.35f) {
-        planSignatureBuild(safeTier, team) ?: planRandomBuild(safeTier, statOnly = false, team = team)
-    } else {
-        planRandomBuild(safeTier, statOnly = false, team = team)
-    } ?: return UnitSpawnOutcome(
-        spawned = false,
-        capFallback = false,
-        displayName = "T$safeTier 单位",
-        unitId = "",
-        unitCnName = "",
-        tier = safeTier,
-        isSignature = false,
-        moduleNames = emptyList(),
-        abilityNames = emptyList(),
-        weaponNames = emptyList(),
-        timedSeconds = 0,
-        detailText = "当前地图或阵容上限下无可用 T$safeTier 单位",
-    )
-
     val initialNeedsTracking = initialPlan.timedSeconds > 0 || initialPlan.modules.any { it.needsScript }
-
     val finalPlan = if (initialNeedsTracking && capReached) {
         if (safeTier >= 5) {
             val abilNames = initialPlan.modules.filter { it.kind == ModuleKind.ABILITY }.map { it.name }
@@ -3061,6 +3967,7 @@ fun rollAndSpawnTierUnit(player: Player, ownerUid: String, tier: Int): UnitSpawn
         add()
     }
 
+    ensureAuraTexturesStreamed(player)
     emitSpawnVisuals(spawnedUnit, finalPlan)
 
     val needsTracking = finalPlan.timedSeconds > 0 || finalPlan.modules.any { it.needsScript }
@@ -3081,6 +3988,7 @@ fun rollAndSpawnTierUnit(player: Player, ownerUid: String, tier: Int): UnitSpawn
                 else -> cooldownMap[mod.info.id] = now + 1_200L
             }
         }
+        val rig = createUnitVisualRig(spawnedUnit, finalPlan)
         val tracked = TrackedScriptUnit(
             unitId = spawnedUnit.id,
             unit = spawnedUnit,
@@ -3090,16 +3998,18 @@ fun rollAndSpawnTierUnit(player: Player, ownerUid: String, tier: Int): UnitSpawn
             displayName = finalPlan.displayName,
             shortLabel = finalPlan.shortLabel,
             isSignature = finalPlan.isSignature,
+            signatureId = finalPlan.signatureId,
             activeModules = activeModDefs,
             moduleIds = finalPlan.modules.map { it.id }.toSet(),
             labelId = labelId,
             timedSeconds = finalPlan.timedSeconds,
             expireAtMillis = expireAt,
+            visualRig = rig,
             moduleCooldowns = cooldownMap,
             lastCountdownAnnounced = finalPlan.timedSeconds,
             nextLabelRefreshAt = now + 1_200L,
             nextAuraAt = now + 1_200L,
-            nextNavalTrailAt = now + 600L,
+            nextNavalTrailAt = now + 300L,
             nextBioTeamHealAt = now + 2_500L,
             nextNukeReadyAt = now,
             nextNukeAuraAt = now,
@@ -3119,15 +4029,6 @@ fun rollAndSpawnTierUnit(player: Player, ownerUid: String, tier: Int): UnitSpawn
     val modNames = finalPlan.modules.map { it.name }
     val abilNames = finalPlan.modules.filter { it.kind == ModuleKind.ABILITY }.map { it.name }
     val wpnNames = finalPlan.modules.filter { it.kind == ModuleKind.WEAPON }.map { it.name }
-    val detail = buildString {
-        if (abilNames.isNotEmpty()) append("能力：${abilNames.joinToString(" · ")}")
-        if (wpnNames.isNotEmpty()) {
-            if (isNotEmpty()) append(" | ")
-            append("武器：${wpnNames.joinToString(" · ")}")
-        }
-        if (finalPlan.timedSeconds > 0) append(" | 限时 ${finalPlan.timedSeconds}s")
-        if (finalPlan.capFallback) append(" | 当前特化单位已达上限，已转为常规强化形态")
-    }
 
     return UnitSpawnOutcome(
         spawned = true,
@@ -3141,8 +4042,84 @@ fun rollAndSpawnTierUnit(player: Player, ownerUid: String, tier: Int): UnitSpawn
         abilityNames = abilNames,
         weaponNames = wpnNames,
         timedSeconds = finalPlan.timedSeconds,
-        detailText = detail,
+        detailText = formatPlanDetail(finalPlan),
     )
+}
+
+fun previewTierUnit(
+    player: Player,
+    ownerUid: String,
+    tier: Int,
+    excludeUnitIds: Set<String> = emptySet(),
+): UnitPlanPreview? {
+    val safeTier = tier.coerceIn(3, 5)
+    val team = player.team()
+    val plan = if (Random.nextFloat() < 0.35f) {
+        planSignatureBuild(safeTier, team, excludeUnitIds)
+            ?: planRandomBuild(safeTier, statOnly = false, team = team, excludeUnitIds = excludeUnitIds)
+    } else {
+        planRandomBuild(safeTier, statOnly = false, team = team, excludeUnitIds = excludeUnitIds)
+    } ?: return null
+
+    val token = UUID.randomUUID().toString()
+    pendingUnitPreviews[token] = StoredUnitPreview(
+        token = token,
+        ownerUid = ownerUid,
+        tier = safeTier,
+        plan = plan,
+        expireAtMillis = System.currentTimeMillis() + 90_000L,
+    )
+    return UnitPlanPreview(
+        token = token,
+        unitId = plan.unitSpec.id,
+        tier = safeTier,
+        displayName = plan.displayName,
+        unitCnName = plan.unitSpec.cnName,
+        isSignature = plan.isSignature,
+        moduleNames = plan.modules.map { it.name },
+        abilityNames = plan.modules.filter { it.kind == ModuleKind.ABILITY }.map { it.name },
+        weaponNames = plan.modules.filter { it.kind == ModuleKind.WEAPON }.map { it.name },
+        timedSeconds = plan.timedSeconds,
+        detailText = formatPlanDetail(plan),
+    )
+}
+
+fun spawnPreviewedUnit(player: Player, ownerUid: String, token: String): UnitSpawnOutcome {
+    val stored = pendingUnitPreviews.remove(token)
+    if (stored == null || stored.ownerUid != ownerUid) {
+        return rollAndSpawnTierUnit(player, ownerUid, 3)
+    }
+    return spawnPlannedUnitInternal(player, ownerUid, stored.tier, stored.plan)
+}
+
+fun discardPreview(token: String) {
+    pendingUnitPreviews.remove(token)
+}
+
+fun rollAndSpawnTierUnit(player: Player, ownerUid: String, tier: Int): UnitSpawnOutcome {
+    val safeTier = tier.coerceIn(3, 5)
+    val team = player.team()
+
+    val initialPlan = if (Random.nextFloat() < 0.35f) {
+        planSignatureBuild(safeTier, team) ?: planRandomBuild(safeTier, statOnly = false, team = team)
+    } else {
+        planRandomBuild(safeTier, statOnly = false, team = team)
+    } ?: return UnitSpawnOutcome(
+        spawned = false,
+        capFallback = false,
+        displayName = "T$safeTier 单位",
+        unitId = "",
+        unitCnName = "",
+        tier = safeTier,
+        isSignature = false,
+        moduleNames = emptyList(),
+        abilityNames = emptyList(),
+        weaponNames = emptyList(),
+        timedSeconds = 0,
+        detailText = "当前地图或阵容上限下无可用 T$safeTier 单位",
+    )
+
+    return spawnPlannedUnitInternal(player, ownerUid, safeTier, initialPlan)
 }
 
 fun applyInstantOverclockShield(player: Player): InstantEffectOutcome {
@@ -3235,7 +4212,7 @@ fun runtimeStatusLine(): String {
     val wpnCount = weaponModuleInfos().size
     return "[cyan]特化单位 [white]$active/$limit [gray](单人上限 $perPlayer) [white]| " +
         "[purple]混沌枪膛 [white]$chaos [white]| " +
-        "[gold]能力 $abilCount + 武器 $wpnCount / 招牌 ${signaturePresetDefs.size}[]"
+        "[gold]能力 $abilCount + 武器 $wpnCount / 招牌 ${signaturePresetDefs.size} [white]| [cyan]法阵 ${auraTextureBytes.size}/${AURA_TEXTURE_KEYS.size}[]"
 }
 
 // ===== 控制台自检与随机规划压测辅助 =====
@@ -3307,11 +4284,62 @@ fun verifyBulletAndUnitBindings(): List<String> {
     return errors
 }
 
+listen(EventType.Trigger.update) {
+    runCatching { tickVisualRigsFrame() }.onFailure { err ->
+        val now = System.currentTimeMillis()
+        if (now - lastVisualErrLogAt >= 10_000L) {
+            lastVisualErrLogAt = now
+            logger.warning("[LotteryUnits] 视觉帧同步异常: ${err.message}")
+        }
+    }
+}
+
 listen<EventType.ResetEvent> {
+    visualFrameTick = 0L
+    auraSentGen.clear()
+    auraStreamedAt.clear()
     clearAllRuntimeState()
 }
 
+listen<EventType.WorldLoadEvent> {
+    // 客户端换图时 DataImagePacker.unload() 会清空全部 net-* 动态贴图，延迟 1.5s 自动全员补推
+    auraSentGen.clear()
+    auraStreamedAt.clear()
+    launch(Dispatchers.game) {
+        delay(1_500L)
+        if (!Vars.state.isGame) return@launch
+        Groups.player.each { p ->
+            if (p.con?.isConnected == true) {
+                ensureAuraTexturesStreamed(p)
+            }
+        }
+    }
+}
+
+listen<EventType.PlayerJoin> { event ->
+    val p = event.player
+    launch(Dispatchers.game) {
+        delay(2_200L)
+        if (p.con?.isConnected == true) {
+            ensureAuraTexturesStreamed(p)
+        }
+    }
+}
+
+listen<EventType.PlayerLeave> { event ->
+    event.player.con?.let {
+        auraSentGen.remove(it)
+        auraStreamedAt.remove(it)
+    }
+}
+
 onEnable {
+    launch(Dispatchers.IO) {
+        reloadAuraTextures()
+        withContext(Dispatchers.game) {
+            Groups.player.forEach { p -> ensureAuraTexturesStreamed(p) }
+        }
+    }
     runtimeTickJob?.cancel()
     runtimeTickJob = launch(Dispatchers.game) {
         while (isActive) {
@@ -3324,5 +4352,7 @@ onEnable {
 onDisable {
     runtimeTickJob?.cancel()
     runtimeTickJob = null
+    auraSentGen.clear()
+    auraStreamedAt.clear()
     clearAllRuntimeState()
 }
