@@ -522,7 +522,7 @@ function Handle-PortalApiLogin {
             -Extra ([ordered]@{ retryAfter = $ra })
         return
     }
-    $body = Read-PortalRequestJson -Context $Context -MaxBytes 65536 -Config $Config -Config $Config
+    $body = Read-PortalRequestJson -Context $Context -MaxBytes 65536 -Config $Config
     if (-not $body.ok) {
         if ([bool]$body.timeout) {
             Send-PortalApiError -Context $Context -StatusCode 408 -Code "REQUEST_TIMEOUT" -Message "请求读取超时"

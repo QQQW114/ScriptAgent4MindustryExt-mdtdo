@@ -12,7 +12,7 @@
   var COLOR_RE = /^(#[0-9a-fA-F]{3,8}|rgba?\([0-9.,\s]+\))$/;
 
   function safeColor(color, fallback) {
-    return typeof color === 'string' && COLOR_RE.test(color) ? color : (fallback || '#4da3ff');
+    return typeof color === 'string' && COLOR_RE.test(color) ? color : (fallback || '#ffd37f');
   }
 
   function niceStep(max) {

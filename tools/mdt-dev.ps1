@@ -970,13 +970,14 @@ function Invoke-SmokeWeb {
     [System.IO.File]::WriteAllText($emptyStats, '{"schema":2,"online":0,"maxPlayers":16}', $Utf8NoBom)
     [System.IO.File]::WriteAllText($emptyEvents, "", $Utf8NoBom)
 
+    $smokePass = "Smoke_" + [Guid]::NewGuid().ToString("N").Substring(0, 12)
     $cfgObj = [ordered]@{
         bind        = "127.0.0.1"
         port        = $testPort
         statsJson   = $emptyStats
         eventsJsonl = $emptyEvents
         dataDir     = $dataDir
-        admin       = @{ username = "smoke"; password = ("Smoke_" + [Guid]::NewGuid().ToString("N").Substring(0, 12)) }
+        admin       = @{ username = "smoke"; password = $smokePass }
         console     = @{ enabled = $false; host = "127.0.0.1"; port = 6859 }
         logs        = @{ enabled = $true; dir = $dummyLogs; requireLogin = $true }
         bandwidth   = @{ enabled = $false }
@@ -1013,7 +1014,17 @@ function Invoke-SmokeWeb {
             $r = Invoke-WebRequest -Uri "$baseUrl$page" -UseBasicParsing -TimeoutSec 5
             if ($r.StatusCode -ne 200) { throw "页面 $page 返回 HTTP $($r.StatusCode)" }
         }
-        Write-Host "[Smoke-Web] PASS：/api/health、/api/status、/api/events 及三页面均返回 200 OK。" -ForegroundColor Green
+        $loginBody = (@{ username = "smoke"; password = $smokePass } | ConvertTo-Json -Compress)
+        $login = Invoke-RestMethod -Method Post -Uri "$baseUrl/api/login" -ContentType "application/json" -Body $loginBody -TimeoutSec 5
+        if (-not $login.ok -or [string]::IsNullOrWhiteSpace([string]$login.data.token)) { throw "/api/login 未返回有效 token" }
+        $authHdr = @{ Authorization = "Bearer $($login.data.token)" }
+        $review = Invoke-RestMethod -Uri "$baseUrl/api/review/list?kind=dp" -Headers $authHdr -TimeoutSec 5
+        if (-not $review.ok) { throw "/api/review/list 返回 ok=false" }
+        $logsRes = Invoke-RestMethod -Uri "$baseUrl/api/logs" -Headers $authHdr -TimeoutSec 5
+        if (-not $logsRes.ok) { throw "/api/logs 返回 ok=false" }
+        $logout = Invoke-RestMethod -Method Post -Uri "$baseUrl/api/logout" -Headers $authHdr -TimeoutSec 5
+        if (-not $logout.ok) { throw "/api/logout 返回 ok=false" }
+        Write-Host "[Smoke-Web] PASS：公开接口、三页面及管理员登录/审核列表/日志/登出链路均正常。" -ForegroundColor Green
         return $true
     } finally {
         if ($null -ne $proc -and -not $proc.HasExited) { try { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue } catch { } }
