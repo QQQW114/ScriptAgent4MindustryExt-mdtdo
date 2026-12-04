@@ -133,10 +133,11 @@ mdtserver/config/scripts/coreMindustry/menu.kts
 - `/pvpteam [队伍ID]`（别名 `换队`/`pvp换队`）：3+级及以上仅PVP模式切换自己的队伍；队伍取活跃且有核心、且未被 `@banTeam` 禁用的队伍（参考原版 SA betterTeam 换队指令）。
 - `/host [地图ID] [@map[...]]`、`/gameover [队伍]`：3++/4级/admin强制换图（可选附加 `@map[...]` 启动参数）或结束对局；3++需在15秒内重复输入确认，成功后共享5分钟冷却。
 - `/banX <3位ID> <分钟> <原因>`、`/unbanX <玩家3位ID/UUID/账号UID|封禁ID>`：3++/4级封禁/解封玩家账号主体；3++只能处理低于3++的玩家（目标分层边界），可解除任意操作人的封禁，封禁时长不受限（惩罚/封禁/账户指令禁止使用 `@a`/`@e` 等群体选择器）。
-- `/banip <在线玩家3位ID/#游戏ID/名字> [分钟] [原因]`：3++/4级按在线玩家封禁其当前 IP；3++目标边界与 `/banX` 相同，时长不受限。
-- `/banips`、`/unbanip <ip>`：查看当前 IP 封禁列表（含 UUID/玩家名）并解除 IP 封禁；3++可解除任意操作人的IP封禁。
+- `/banipuid <玩家3位ID/UUID/账号UID/名字> [分钟] [原因]`：3++/4级按玩家封禁其**最近一次 IP**，**离线玩家也支持**（在线优先，离线用最近玩家记录或账号最近登录 IP 解析）；3++目标边界与 `/banX` 相同（只能处理低于3++的目标），时长不受限。
+- `/banip <IP> [分钟] [原因]`：3++/4级直接按 IP 封禁；IP 能关联到在线/最近玩家时沿用同样的目标等级边界检查，并把关联玩家名/UUID 写入封禁记录；解析不到按纯 IP 封禁。
+- `/banips`、`/unbanip <ip>`：查看当前 IP 封禁列表（含 UUID/玩家名，能解析到关联玩家时显示玩家名/UUID）并解除 IP 封禁；3++可解除任意操作人的IP封禁。
 - `/banlist`、`/bans`、`/封禁列表`：统一分页查看未到期的玩家/账号封禁与 IP 封禁，显示原因、剩余时长、关联ID/UUID与操作人；点开条目可立即解封。
-- `/recentplayers`：3++/4级/admin 查看最近80名玩家，离线玩家也可打开面板并在自身层级边界内封禁账号或最近 IP。
+- `/recentplayers`：3++/4级/admin 查看最近 **1000** 名玩家（每页 25 条、支持按玩家名/短ID/UUID/IP 搜索），离线玩家也可打开面板并在自身层级边界内封禁账号或最近 IP。
 - `/buildban <玩家id/3位id/#游戏id> [理由]`、`/buildunban <玩家id/3位id/#游戏id>`：禁止/解除在线玩家建造与拆除；玩家信息面板执行时可输入分钟数作为临时禁建，留空为永久。
 - `/setseniority`、`/lockseniority`、`/setplaytime`、`/addplaytime`：管理玩家资历等级（手动设置会锁定）、资历锁与累计在线时长。
 - `/cp`、`/externalcp`、`/worldprocessor <status|on|off|edit on|edit off|cp>`、`/wpq <status|on|off|edit on|edit off>`：`/cp dp` 查看v159完整Data Assets，`/cp files` 查看服务器CP，`/cp load <文件名|编号>` 可不经投票快速加载；属性Patch卸载仍用独立Patch编号。`/externalcp` 管理同一外部CP运行态；`/wpq` 为静默世界处理器控制。

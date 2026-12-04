@@ -52,7 +52,7 @@
 >    2026-09-19 实测中招的是 `wiki.kts` 阅读页的"最近修改"；论坛各入口此前已写 `close()` 所以没露出。
 
 
-> **现行状态**：`MenuV3`（`coreMindustry/lib/menuV3.kt`）与跨菜单导航 `MenuNav`（`coreMindustry/lib/menuNav.kt`）已稳定投入使用，当前已接入成就页、Wiki 阅读/列表页与帖子系统（详见下方「已接入的页面」）。本文档记录设计要点、原版协议约束与踩坑经验。
+> **现行状态**：`MenuV3`（`coreMindustry/lib/menuV3.kt`）与跨菜单导航 `MenuNav`（`coreMindustry/lib/menuNav.kt`）已稳定投入使用，当前已接入成就页、Wiki 阅读/列表页、帖子系统与最近玩家面板（详见下方「已接入的页面」）。本文档记录设计要点、原版协议约束与踩坑经验。
 
 ## 结论（2026-09-13 更新）
 
@@ -184,6 +184,7 @@
 | 成就页 | `wayzer/user/achievement.kts`（`showAchievementPage`） | 小页：`fillScreen=false` 居中、**无滚动**（整页一次渲染 + 翻页）、`rootWidth=440`、超时 300 秒 |
 | Wiki 列表 / 阅读页 / 最近修改 / 格式帮助 | `wayzer/user/wiki.kts` | 阅读风：`fillScreen=false` + 内容限宽 `780`（正文滚动区高 `400`）；**只有正文进滚动区**（滚动条不再挤压按钮）、正文左对齐 + 自动换行；按钮按行分组；超时 30 分钟 |
 | 帖子分区 / 列表 / 阅读页 / 评论 | `wayzer/user/forumPosts.kts` | 内容限宽 `860`（正文滚动区 `340`、评论滚动区 `380`）；正文/评论进滚动区；点赞·评论·管理按钮分行分组、按钮变小；超时 30 分钟 |
+| 最近玩家列表 / 搜索结果 / 离线详情 | `wayzer/ext/playerInfoTripleTap.kts` | `fillScreen=false`、`rootWidth=540`；列表与搜索结果都用显式 `pane(260f)` 滚动、列表每页 25 条（搜索上限 30 条，避免超 32KB 发包上限）；`field` 输入关键字搜索（玩家名/短ID/UUID/IP），结果页按 uid/uuid 去重并高亮命中片段；跳转前先 `close()`；列表超时 300 秒、详情 120 秒 |
 
 ### 客户端缩放与移动端（2026-09-13 第三次补充）
 
