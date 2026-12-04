@@ -75,8 +75,8 @@ private fun ensureDynamicLimit(): Int {
 private fun pendingCount(): Int = pendingPlayers.size
 
 private fun nativeTargetLimit(): Int {
-    // 不再保留管理插队槽：服务器列表显示的原生上限就是当前动态上限。
-    // Mindustry 原生 admin 即使绕过原版 playerLimit 进入 PlayerConnect，也会被下方逻辑按同一动态上限检查。
+    // 服务器列表显示的原生上限保持为当前动态上限；
+    // Mindustry 原生 admin（OP）会绕过原版 playerLimit 进入 PlayerConnect，并在下方获得满员放行。
     return ensureDynamicLimit()
 }
 
@@ -230,7 +230,7 @@ private fun statusText(): String {
         |[cyan]平均上行：[white]${formatMbps(s.averageTrafficMbps)} Mbps[]，扩容阈值 [white]${formatMbps(expandTrafficMbps)} Mbps
         |[cyan]上行压力：[white]等级 ${s.trafficLevel}[] / 同步限制 ${s.throttleLevel} / 连续安静 [white]${formatMillis(quietFor)}[]，还需 [white]${formatMillis(quietLeft)}
         |[cyan]下次调整：[white]${formatMillis(nextAdjust)}
-        |[gray]说明：服务器列表显示的原生上限会同步为动态上限；超过动态上限的玩家会被踢出，原生管理员也不再插队。
+        |[gray]说明：服务器列表显示的原生上限会同步为动态上限；超过动态上限的普通玩家会被踢出，原生管理员（OP）满员时可绕过上限进服。
     """.trimMargin()
 }
 
@@ -241,10 +241,13 @@ listen<EventType.PlayerConnect> { event ->
     val key = playerPendingKey(target)
     val projected = Groups.player.size() + pendingCount() + 1
     val limit = ensureDynamicLimit()
-    if (projected > limit) {
+    if (projected > limit && !target.admin) {
         refreshNativePlayerLimit()
         target.kick("$kickFullMessage 当前动态上限：${limit}人。", 0L)
         return@listen
+    }
+    if (projected > limit && target.admin) {
+        logger.info("[自适应人数] 放行原生管理员 ${target.plainName()} 满员进服 (projected=$projected, limit=$limit)")
     }
 
     pendingPlayers += key

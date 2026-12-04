@@ -4,6 +4,7 @@
 @file:Depends("wayzer/user/seniorityLevel", "资历等级")
 @file:Depends("coreMindustry/menu", "服务器功能设置菜单")
 @file:Depends("coreMindustry/utilTextInput", "服务器功能设置输入框")
+@file:Depends("wayzer/security/ipAccessGuard", "IP准入风控开关")
 
 package wayzer.user
 
@@ -47,6 +48,7 @@ private fun registrationHoursText(hours: Int): String =
 private val trustLevel = contextScript<TrustLevel>()
 private val seniorityLevel = contextScript<SeniorityLevel>()
 private val textInput = contextScript<coreMindustry.UtilTextInput>()
+private val ipAccessGuard = contextScript<wayzer.security.IpAccessGuard>()
 
 private data class FeatureSettingsLoadResult(
     val legacyTestModeWasEnabled: Boolean,
@@ -276,7 +278,10 @@ private suspend fun openServerFeatureMenu(player: Player) {
         return
     }
     MenuBuilder<Unit>("服务器功能设置") {
+        val ipAccessOn = with(ipAccessGuard) { isIpAccessGuardEnabled() }
+        val ipAccessMode = with(ipAccessGuard) { currentIpAccessGuardMode() }
         msg = featureSettings.statusText() +
+                "\n[cyan]IP准入风控：[white]${if (ipAccessOn) "[green]开启" else "[red]关闭"} [gray](策略：$ipAccessMode)" +
                 "\n[cyan]数据库业务总开关：[white]${if (databaseFeatures().masterEnabled()) "[green]开启" else "[red]关闭"}" +
                 "\n[gray]子开关持久化到 MdtSettings；数据库业务总开关单独保存到 ScriptAgent 配置。"
         option("结算MDC倍率\n[gray]当前×${multiplierText(featureSettings.mdcSettlementMultiplier())}") {
@@ -349,6 +354,17 @@ private suspend fun openServerFeatureMenu(player: Player) {
         }
         option("数据库业务功能\n${if (databaseFeatures().masterEnabled()) "[green]总开关开启" else "[red]总开关关闭"}") {
             openDatabaseFeatureMenu(player)
+        }
+        newRow()
+        option("IP准入风控\n${if (ipAccessOn) "[green]开启" else "[red]关闭"}") {
+            val next = with(ipAccessGuard) { setIpAccessGuardEnabled(!ipAccessOn, player.name) }
+            broadcast("[yellow]IP准入风控（机房/VPN/Tor拦截）已由 [white]${player.name}[yellow] ${if (next) "[green]开启" else "[red]关闭"}".with())
+            openServerFeatureMenu(player)
+        }
+        option("IP准入策略\n${if (ipAccessMode == "reject") "[green]拒绝入服" else "[yellow]仅记录(log)"}") {
+            val next = with(ipAccessGuard) { setIpAccessGuardMode(if (ipAccessMode == "reject") "log" else "reject", player.name) }
+            broadcast("[yellow]IP准入风控策略已由 [white]${player.name}[yellow] 切换为 [white]${if (next == "reject") "reject(拒绝入服)" else "log(仅记录)"}".with())
+            openServerFeatureMenu(player)
         }
         newRow()
         option("刷新") { openServerFeatureMenu(player) }

@@ -7,6 +7,7 @@
 @file:Depends("wayzer/user/trustLevel", "信任等级权限")
 @file:Depends("wayzer/reGrief/trafficMonitor", "上行流量估算")
 @file:Depends("wayzer/cmds/unitSelector", "统一单玩家查找与选择器护栏")
+@file:Depends("wayzer/security/ipAccessGuard", "IP准入风控开关")
 
 package wayzer.security
 
@@ -948,6 +949,8 @@ private fun MenuBuilder<Unit>.securityMenuRow() {
     newRow()
 }
 
+private val ipAccessGuard = contextScript<IpAccessGuard>()
+
 private suspend fun openSecurityMenu(player: Player) {
     val mode = activeMode()
     MenuBuilder<Unit>("MDT安全风控") {
@@ -1012,6 +1015,16 @@ private suspend fun openSecurityMenu(player: Player) {
                 player.sendMessage("[green]已开启今日游客观战。")
                 openSecurityMenu(player)
             }
+        }
+        val ipAccessEnabled = with(ipAccessGuard) { isIpAccessGuardEnabled() }
+        val ipAccessMode = with(ipAccessGuard) { currentIpAccessGuardMode() }
+        option("IP准入风控\n${if (ipAccessEnabled) "[green]开启($ipAccessMode)" else "[red]关闭"}") {
+            val next = with(ipAccessGuard) { setIpAccessGuardEnabled(!ipAccessEnabled, player.name) }
+            player.sendMessage(
+                if (next) "[green]已开启 IP 准入风控（当前策略：$ipAccessMode）。"
+                else "[yellow]已关闭 IP 准入风控。"
+            )
+            openSecurityMenu(player)
         }
         securityMenuRow()
         option("查看封禁IP") {
