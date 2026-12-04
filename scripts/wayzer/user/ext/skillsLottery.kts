@@ -82,14 +82,11 @@ private val GUIDE_WIDTH = 640f
 private val RESULT_WIDTH = 560f
 private val CHOICE_WIDTH = 580f
 
-private val FALLBACK_MDC_T3 = 40
-private val FALLBACK_MDC_T4 = 120
-private val FALLBACK_MDC_T5 = 350
-private val FALLBACK_MDC_SHIELD = 15
-private val FALLBACK_MDC_HEAL = 15
-private val FALLBACK_MDC_CHAOS = 45
-private val PROTOCOL_OWNED_MDC_LEGENDARY = 1000
-private val PROTOCOL_OWNED_MDC_TRANSCENDENT = 2500
+private val FALLBACK_MDC_T3 = 15
+private val FALLBACK_MDC_CHAOS = 15
+private val FALLBACK_TICKETS_T5 = 2
+private val LEGENDARY_REWARD_TICKETS = 8
+private val TRANSCENDENT_REWARD_TICKETS = 18
 
 private val GLOBAL_RESONANCE_KEY = "global_resonance_v3"
 private val globalResonanceLock = Any()
@@ -135,12 +132,14 @@ private object MdtLotteryPity : Table("MdtLotteryPity") {
     override val primaryKey = PrimaryKey(uid)
 }
 
-private object MdtLotteryExtraState : Table("MdtLotteryExtraState") {
+private object MdtLotteryExtraState : Table("MdtLotteryExtraState"), DBApi.WithUpgrade {
+    override val version: Int = 2
     val uid = varchar("uid", 64)
     val pity300 = integer("pity300").default(0)
     val lastFreeDrawDate = varchar("lastFreeDrawDate", 16).default("")
     val roundDraws = integer("roundDraws").default(0)
     val lastPlayerName = varchar("lastPlayerName", 64).default("")
+    val freeTickets = integer("freeTickets").default(0)
     val updatedAt = long("updatedAt").default(0L)
     override val primaryKey = PrimaryKey(uid)
 }
@@ -174,18 +173,16 @@ private enum class LotteryQuality(
 }
 
 private enum class RewardKind(val quality: LotteryQuality, val displayLabel: String) {
-    COMMON_MDC_10(LotteryQuality.COMMON, "+10 MDC（含冷笑话）"),
-    COMMON_MDC_20(LotteryQuality.COMMON, "+20 MDC（含冷笑话）"),
+    COMMON_JOKE(LotteryQuality.COMMON, "幸运冷笑话"),
     COMMON_SHIELD(LotteryQuality.COMMON, "瞬态超频护盾(25s)"),
     COMMON_HEAL(LotteryQuality.COMMON, "战地群体修复"),
     RARE_UNIT_T3(LotteryQuality.RARE, "3 模块特色 T3 单位"),
     RARE_CHAOS_GUN(LotteryQuality.RARE, "混沌枪膛(12s)"),
     RARE_MDC_50(LotteryQuality.RARE, "+50 MDC"),
     EPIC_UNIT_T4(LotteryQuality.EPIC, "3 模块招牌/随机 T4 单位"),
-    EPIC_MDC_150(LotteryQuality.EPIC, "+150 MDC"),
     LEGENDARY_UNIT_T5(LotteryQuality.LEGENDARY, "5 模块限时 180s T5 单位"),
     LEGENDARY_PROTOCOL(LotteryQuality.LEGENDARY, "传说协议技能（优先未拥有）"),
-    LEGENDARY_MDC_1000(LotteryQuality.LEGENDARY, "+1000 MDC"),
+    LEGENDARY_TICKETS(LotteryQuality.LEGENDARY, "+8 次免费抽奖"),
     TRANSCENDENT_PROTOCOL(LotteryQuality.TRANSCENDENT, "超越协议技能三选一"),
 }
 
@@ -194,6 +191,7 @@ private data class PlayerLotteryState(
     val pity300: Int,
     val lastFreeDrawDate: String,
     val roundDraws: Int,
+    val freeTickets: Int,
 )
 
 private data class GlobalResonanceSnapshot(
@@ -225,6 +223,7 @@ private enum class ChoiceEntryType {
     PROTOCOL_SKILL,
     CHAOS_GUN,
     MDC_DIRECT,
+    FREE_TICKETS,
 }
 
 private data class ChoiceOption(
@@ -235,6 +234,7 @@ private data class ChoiceOption(
     val unitPreview: SkillsLotteryUnits.UnitPlanPreview? = null,
     val protocol: SkillShop.ProtocolSkillInfo? = null,
     val mdcAmount: Int = 0,
+    val ticketAmount: Int = 0,
     val chaosSeconds: Int = 15,
 )
 
@@ -246,6 +246,7 @@ private data class ResolvedDraw(
     val detail: String,
     val joke: String?,
     val mdcGained: Int,
+    val ticketsGained: Int = 0,
     val isFallback: Boolean,
     val broadcastPrizeName: String,
     val chosenFromBox: Boolean = false,
@@ -254,11 +255,14 @@ private data class ResolvedDraw(
 private data class DrawBatchSummary(
     val count: Int,
     val cost: Int,
+    val ticketsUsed: Int,
     val isFreeDraw: Boolean,
     val totalMdcGained: Int,
+    val totalTicketsGained: Int,
     val newPity80: Int,
     val newPity300: Int,
     val balanceAfter: Int,
+    val freeTicketsAfter: Int,
     val globalSnapshot: GlobalResonanceSnapshot,
     val results: List<ResolvedDraw>,
 )
@@ -345,11 +349,12 @@ private suspend fun loadPlayerState(uid: String): PlayerLotteryState = runCatchi
             pity300 = extraRow?.get(MdtLotteryExtraState.pity300)?.coerceAtLeast(0) ?: 0,
             lastFreeDrawDate = extraRow?.get(MdtLotteryExtraState.lastFreeDrawDate).orEmpty(),
             roundDraws = extraRow?.get(MdtLotteryExtraState.roundDraws)?.coerceAtLeast(0) ?: 0,
+            freeTickets = extraRow?.get(MdtLotteryExtraState.freeTickets)?.coerceAtLeast(0) ?: 0,
         )
     }
 }.onFailure {
     logger.warning("[Lottery] 读取玩家保底状态失败 uid=$uid: ${it.message}")
-}.getOrDefault(PlayerLotteryState(0, 0, "", 0))
+}.getOrDefault(PlayerLotteryState(0, 0, "", 0, 0))
 
 private suspend fun savePlayerState(
     uid: String,
@@ -357,9 +362,11 @@ private suspend fun savePlayerState(
     newPity80: Int,
     newPity300: Int,
     markFreeDrawDate: String? = null,
+    newFreeTickets: Int? = null,
 ) {
     val safe80 = newPity80.coerceAtLeast(0)
     val safe300 = newPity300.coerceAtLeast(0)
+    val safeTickets = newFreeTickets?.coerceAtLeast(0)
     val now = System.currentTimeMillis()
     val safeName = playerName.take(64)
     runCatching {
@@ -385,6 +392,7 @@ private suspend fun savePlayerState(
                     it[lastFreeDrawDate] = markFreeDrawDate.orEmpty()
                     it[roundDraws] = 0
                     it[lastPlayerName] = safeName
+                    it[freeTickets] = safeTickets ?: 0
                     it[updatedAt] = now
                 }
             } else {
@@ -392,6 +400,9 @@ private suspend fun savePlayerState(
                     it[pity300] = safe300
                     if (markFreeDrawDate != null) {
                         it[lastFreeDrawDate] = markFreeDrawDate
+                    }
+                    if (safeTickets != null) {
+                        it[freeTickets] = safeTickets
                     }
                     it[lastPlayerName] = safeName
                     it[updatedAt] = now
@@ -401,6 +412,41 @@ private suspend fun savePlayerState(
     }.onFailure {
         logger.warning("[Lottery] 保存玩家状态失败 uid=$uid: ${it.message}")
     }
+}
+
+private suspend fun addFreeTickets(uid: String, playerName: String, delta: Int): Int {
+    if (delta <= 0) return loadPlayerState(uid).freeTickets
+    val now = System.currentTimeMillis()
+    val safeName = playerName.take(64)
+    return runCatching {
+        lotteryDb {
+            val existing = MdtLotteryExtraState.selectAll()
+                .where { MdtLotteryExtraState.uid eq uid }
+                .firstOrNull()
+            if (existing == null) {
+                MdtLotteryExtraState.insert {
+                    it[MdtLotteryExtraState.uid] = uid
+                    it[pity300] = 0
+                    it[lastFreeDrawDate] = ""
+                    it[roundDraws] = 0
+                    it[lastPlayerName] = safeName
+                    it[freeTickets] = delta
+                    it[updatedAt] = now
+                }
+                delta
+            } else {
+                val next = (existing[MdtLotteryExtraState.freeTickets].coerceAtLeast(0) + delta).coerceAtLeast(0)
+                MdtLotteryExtraState.update({ MdtLotteryExtraState.uid eq uid }) {
+                    it[freeTickets] = next
+                    it[lastPlayerName] = safeName
+                    it[updatedAt] = now
+                }
+                next
+            }
+        }
+    }.onFailure {
+        logger.warning("[Lottery] 发放免费抽奖次数失败 uid=$uid delta=$delta: ${it.message}")
+    }.getOrDefault(0)
 }
 
 private suspend fun loadGlobalResonance(): GlobalResonanceSnapshot = runCatching {
@@ -528,7 +574,8 @@ private suspend fun spendMdc(uid: String, amount: Int, reason: String): Boolean 
 
 private suspend fun rewardMdc(uid: String, amount: Int, reason: String): Int = withContext(Dispatchers.IO) {
     if (amount <= 0) return@withContext runCatching { trustPoint.getTrustPoints(uid) }.getOrDefault(0)
-    runCatching { trustPoint.addTrustPoints(uid, amount, reason) }.getOrDefault(0)
+    // 抽奖获得的 MDC 仅计入当前余额，不增加累计 MDC
+    runCatching { trustPoint.addCurrentTrustPoints(uid, amount, reason) }.getOrDefault(0)
 }
 
 // ---------------------------------------------------------------------------
@@ -640,29 +687,27 @@ private fun rollLegendaryReward(): RewardKind {
     return when {
         r < 50 -> RewardKind.LEGENDARY_UNIT_T5
         r < 85 -> RewardKind.LEGENDARY_PROTOCOL
-        else -> RewardKind.LEGENDARY_MDC_1000
+        else -> RewardKind.LEGENDARY_TICKETS
     }
 }
 
-private fun rollEpicReward(): RewardKind =
-    if (Random.nextInt(920) < 780) RewardKind.EPIC_UNIT_T4 else RewardKind.EPIC_MDC_150
+private fun rollEpicReward(): RewardKind = RewardKind.EPIC_UNIT_T4
 
 private fun rollNormalReward(): RewardKind {
     // 总权重 10000：普通 5500 (55.0%) / 稀有 3200 (32.0%) / 史诗 920 (9.2%) / 传说 300 (3.0%) / 超越 80 (0.8%)
+    // 仅稀有档产出 MDC；传说/超越非单位与协议集齐折算均发放免费抽奖次数
     val r = Random.nextInt(10_000)
     return when {
-        r < 2200 -> RewardKind.COMMON_MDC_10        // 22.00%
-        r < 3500 -> RewardKind.COMMON_MDC_20        // 13.00%
+        r < 3500 -> RewardKind.COMMON_JOKE          // 35.00%
         r < 4600 -> RewardKind.COMMON_SHIELD        // 11.00%
         r < 5500 -> RewardKind.COMMON_HEAL          //  9.00%
-        r < 7600 -> RewardKind.RARE_UNIT_T3         // 21.00%
-        r < 8300 -> RewardKind.RARE_CHAOS_GUN       //  7.00%
-        r < 8700 -> RewardKind.RARE_MDC_50          //  4.00%
-        r < 9480 -> RewardKind.EPIC_UNIT_T4         //  7.80%
-        r < 9620 -> RewardKind.EPIC_MDC_150         //  1.40%
+        r < 7200 -> RewardKind.RARE_UNIT_T3         // 17.00%
+        r < 7900 -> RewardKind.RARE_CHAOS_GUN       //  7.00%
+        r < 8700 -> RewardKind.RARE_MDC_50          //  8.00%
+        r < 9620 -> RewardKind.EPIC_UNIT_T4         //  9.20%
         r < 9770 -> RewardKind.LEGENDARY_UNIT_T5    //  1.50%
         r < 9875 -> RewardKind.LEGENDARY_PROTOCOL   //  1.05%
-        r < 9920 -> RewardKind.LEGENDARY_MDC_1000   //  0.45%
+        r < 9920 -> RewardKind.LEGENDARY_TICKETS    //  0.45%
         else -> RewardKind.TRANSCENDENT_PROTOCOL    //  0.80%
     }
 }
@@ -672,18 +717,16 @@ private fun rollFreeDrawReward(): RewardKind {
     // 普通 6066 (60.66%) / 稀有 3500 (35.00%) / 史诗 307 (3.07%) / 传说 100 (1.00%) / 超越 27 (0.27%)
     val r = Random.nextInt(10_000)
     return when {
-        r < 2426 -> RewardKind.COMMON_MDC_10
-        r < 3860 -> RewardKind.COMMON_MDC_20
+        r < 3860 -> RewardKind.COMMON_JOKE
         r < 5073 -> RewardKind.COMMON_SHIELD
         r < 6066 -> RewardKind.COMMON_HEAL
-        r < 8363 -> RewardKind.RARE_UNIT_T3
-        r < 9129 -> RewardKind.RARE_CHAOS_GUN
+        r < 7926 -> RewardKind.RARE_UNIT_T3
+        r < 8692 -> RewardKind.RARE_CHAOS_GUN
         r < 9566 -> RewardKind.RARE_MDC_50
-        r < 9826 -> RewardKind.EPIC_UNIT_T4
-        r < 9873 -> RewardKind.EPIC_MDC_150
+        r < 9873 -> RewardKind.EPIC_UNIT_T4
         r < 9923 -> RewardKind.LEGENDARY_UNIT_T5
         r < 9958 -> RewardKind.LEGENDARY_PROTOCOL
-        r < 9973 -> RewardKind.LEGENDARY_MDC_1000
+        r < 9973 -> RewardKind.LEGENDARY_TICKETS
         else -> RewardKind.TRANSCENDENT_PROTOCOL
     }
 }
@@ -777,6 +820,7 @@ private fun buildUnitResolvedDraw(
     roll: PlannedRoll,
     tier: Int,
     fallbackMdc: Int,
+    fallbackTickets: Int,
     online: Boolean,
     outcome: SkillsLotteryUnits.UnitSpawnOutcome?,
     chosenFromBox: Boolean = false,
@@ -819,6 +863,7 @@ private fun buildUnitResolvedDraw(
             detail = detail,
             joke = null,
             mdcGained = 0,
+            ticketsGained = 0,
             isFallback = outcome.capFallback,
             broadcastPrizeName = broadcastName,
             chosenFromBox = chosenFromBox,
@@ -826,20 +871,51 @@ private fun buildUnitResolvedDraw(
     }
 
     val reasonNote = when {
-        !online -> "玩家离线，已自动折算"
+        !online -> "玩家离线，无法投放单位"
         outcome != null && outcome.detailText.isNotBlank() -> outcome.detailText
         else -> "本局或个人特化单位已达上限"
+    }
+    if (fallbackTickets > 0) {
+        return ResolvedDraw(
+            roll = roll,
+            quality = roll.reward.quality,
+            title = "T${tier} 单位折算 +${fallbackTickets} 次免费抽",
+            floatingTitle = "+${fallbackTickets} 次免费抽(上限补偿)",
+            detail = "$reasonNote，已自动折算 +${fallbackTickets} 次免费抽奖",
+            joke = null,
+            mdcGained = 0,
+            ticketsGained = fallbackTickets,
+            isFallback = true,
+            broadcastPrizeName = "${roll.reward.quality.label} T${tier} 单位折算 ${fallbackTickets} 次免费抽",
+            chosenFromBox = chosenFromBox,
+        )
+    }
+    if (fallbackMdc > 0) {
+        return ResolvedDraw(
+            roll = roll,
+            quality = roll.reward.quality,
+            title = "T${tier} 单位折算 +${fallbackMdc} MDC",
+            floatingTitle = "+${fallbackMdc} MDC(折算)",
+            detail = "$reasonNote，已自动补偿 +$fallbackMdc MDC（仅计入当前，不计入累计）",
+            joke = null,
+            mdcGained = fallbackMdc,
+            ticketsGained = 0,
+            isFallback = true,
+            broadcastPrizeName = "${roll.reward.quality.label} T${tier} 单位折算 ${fallbackMdc} MDC",
+            chosenFromBox = chosenFromBox,
+        )
     }
     return ResolvedDraw(
         roll = roll,
         quality = roll.reward.quality,
-        title = "T${tier} 单位折算 +${fallbackMdc} MDC",
-        floatingTitle = "+${fallbackMdc} MDC(上限补偿)",
-        detail = "$reasonNote，已自动补偿 +$fallbackMdc MDC",
+        title = "T${tier} 单位未能投放",
+        floatingTitle = "T${tier} 未能投放",
+        detail = "$reasonNote（当前档位不折算 MDC，请确保附身存活单位后再抽）",
         joke = null,
-        mdcGained = fallbackMdc,
+        mdcGained = 0,
+        ticketsGained = 0,
         isFallback = true,
-        broadcastPrizeName = "${roll.reward.quality.label} T${tier} 单位上限折算 ${fallbackMdc} MDC",
+        broadcastPrizeName = "T${tier} 单位（未投放）",
         chosenFromBox = chosenFromBox,
     )
 }
@@ -850,6 +926,7 @@ private fun resolveUnitRewardOnGameThread(
     roll: PlannedRoll,
     tier: Int,
     fallbackMdc: Int,
+    fallbackTickets: Int,
     online: Boolean,
 ): ResolvedDraw {
     val outcome = if (online) {
@@ -859,7 +936,7 @@ private fun resolveUnitRewardOnGameThread(
     } else {
         null
     }
-    return buildUnitResolvedDraw(roll, tier, fallbackMdc, online, outcome)
+    return buildUnitResolvedDraw(roll, tier, fallbackMdc, fallbackTickets, online, outcome)
 }
 
 private fun resolveInstantBuffOnGameThread(
@@ -893,16 +970,30 @@ private fun resolveInstantBuffOnGameThread(
         )
     }
 
+    if (fallbackMdc > 0) {
+        return ResolvedDraw(
+            roll = roll,
+            quality = roll.reward.quality,
+            title = "${roll.reward.displayLabel} -> +${fallbackMdc} MDC",
+            floatingTitle = "+${fallbackMdc} MDC(补偿)",
+            detail = "当前无存活受术单位，已自动折算补偿 +$fallbackMdc MDC（仅计入当前，不计入累计）",
+            joke = null,
+            mdcGained = fallbackMdc,
+            isFallback = true,
+            broadcastPrizeName = "+${fallbackMdc} MDC",
+            chosenFromBox = chosenFromBox,
+        )
+    }
     return ResolvedDraw(
         roll = roll,
         quality = roll.reward.quality,
-        title = "${roll.reward.displayLabel} -> +${fallbackMdc} MDC",
-        floatingTitle = "+${fallbackMdc} MDC(补偿)",
-        detail = "当前无存活受术单位，已自动折算补偿 +$fallbackMdc MDC",
+        title = "${roll.reward.displayLabel}（未生效）",
+        floatingTitle = "${roll.reward.displayLabel}(未生效)",
+        detail = "当前无存活受术单位，该即时增益未能生效",
         joke = null,
-        mdcGained = fallbackMdc,
+        mdcGained = 0,
         isFallback = true,
-        broadcastPrizeName = "+${fallbackMdc} MDC",
+        broadcastPrizeName = roll.reward.displayLabel,
         chosenFromBox = chosenFromBox,
     )
 }
@@ -911,7 +1002,7 @@ private suspend fun resolveProtocolSkillReward(
     uid: String,
     roll: PlannedRoll,
     tierCode: String,
-    fullOwnedMdc: Int,
+    fullOwnedTickets: Int,
     specificProtocol: SkillShop.ProtocolSkillInfo? = null,
     chosenFromBox: Boolean = false,
 ): ResolvedDraw {
@@ -923,13 +1014,14 @@ private suspend fun resolveProtocolSkillReward(
         return ResolvedDraw(
             roll = roll,
             quality = quality,
-            title = "${quality.label}协议集齐折算 +$fullOwnedMdc MDC",
-            floatingTitle = "+$fullOwnedMdc MDC(协议集齐)",
-            detail = "你已解锁全部${quality.label}协议技能，自动折算为 +$fullOwnedMdc MDC（计入当前与累计）",
+            title = "${quality.label}协议集齐折算 +$fullOwnedTickets 次免费抽",
+            floatingTitle = "+$fullOwnedTickets 次免费抽(协议集齐)",
+            detail = "你已解锁全部${quality.label}协议技能，自动折算为 +$fullOwnedTickets 次免费抽奖",
             joke = null,
-            mdcGained = fullOwnedMdc,
+            mdcGained = 0,
+            ticketsGained = fullOwnedTickets,
             isFallback = true,
-            broadcastPrizeName = "${quality.label}协议集齐折算 $fullOwnedMdc MDC",
+            broadcastPrizeName = "${quality.label}协议集齐折算 $fullOwnedTickets 次免费抽",
             chosenFromBox = chosenFromBox,
         )
     }
@@ -940,13 +1032,14 @@ private suspend fun resolveProtocolSkillReward(
         return ResolvedDraw(
             roll = roll,
             quality = quality,
-            title = "${chosen.plainName}（已拥有折算 +$fullOwnedMdc MDC）",
-            floatingTitle = "+$fullOwnedMdc MDC(重复折算)",
-            detail = "你已拥有 ${chosen.plainName}，自动折算为 +$fullOwnedMdc MDC",
+            title = "${chosen.plainName}（已拥有折算 +$fullOwnedTickets 次免费抽）",
+            floatingTitle = "+$fullOwnedTickets 次免费抽(重复折算)",
+            detail = "你已拥有 ${chosen.plainName}，自动折算为 +$fullOwnedTickets 次免费抽奖",
             joke = null,
-            mdcGained = fullOwnedMdc,
+            mdcGained = 0,
+            ticketsGained = fullOwnedTickets,
             isFallback = true,
-            broadcastPrizeName = "${chosen.plainName}重复折算 $fullOwnedMdc MDC",
+            broadcastPrizeName = "${chosen.plainName}重复折算 $fullOwnedTickets 次免费抽",
             chosenFromBox = chosenFromBox,
         )
     }
@@ -958,6 +1051,7 @@ private suspend fun resolveProtocolSkillReward(
         detail = "${chosen.description}（已永久解锁，可在 /skill shop 协议分区使用）",
         joke = null,
         mdcGained = 0,
+        ticketsGained = 0,
         isFallback = false,
         broadcastPrizeName = "${quality.label}协议【${chosen.plainName}】",
         chosenFromBox = chosenFromBox,
@@ -971,84 +1065,63 @@ private suspend fun executeSingleRoll(
     usedJokes: MutableSet<Int>,
     online: Boolean,
 ): ResolvedDraw = when (roll.reward) {
-    RewardKind.COMMON_MDC_10 -> ResolvedDraw(
+    RewardKind.COMMON_JOKE -> ResolvedDraw(
         roll = roll,
         quality = LotteryQuality.COMMON,
-        title = "+10 MDC",
-        floatingTitle = "+10 MDC",
-        detail = "返还 10 MDC（计入当前与累计）",
+        title = "幸运冷笑话",
+        floatingTitle = "幸运冷笑话",
+        detail = "保底进度 +1，祝你下一发欧气爆发！",
         joke = pickBatchJoke(usedJokes),
-        mdcGained = 10,
+        mdcGained = 0,
         isFallback = false,
-        broadcastPrizeName = "10 MDC",
-    )
-    RewardKind.COMMON_MDC_20 -> ResolvedDraw(
-        roll = roll,
-        quality = LotteryQuality.COMMON,
-        title = "+20 MDC",
-        floatingTitle = "+20 MDC",
-        detail = "返还 20 MDC（计入当前与累计）",
-        joke = pickBatchJoke(usedJokes),
-        mdcGained = 20,
-        isFallback = false,
-        broadcastPrizeName = "20 MDC",
+        broadcastPrizeName = "幸运冷笑话",
     )
     RewardKind.COMMON_SHIELD -> resolveInstantBuffOnGameThread(
-        player, roll, FALLBACK_MDC_SHIELD, online
+        player, roll, fallbackMdc = 0, online = online
     ) { unitEngine.applyInstantOverclockShield(player) }
     RewardKind.COMMON_HEAL -> resolveInstantBuffOnGameThread(
-        player, roll, FALLBACK_MDC_HEAL, online
+        player, roll, fallbackMdc = 0, online = online
     ) { unitEngine.applyInstantFieldHeal(player) }
     RewardKind.RARE_UNIT_T3 -> resolveUnitRewardOnGameThread(
-        player, uid, roll, tier = 3, fallbackMdc = FALLBACK_MDC_T3, online = online
+        player, uid, roll, tier = 3, fallbackMdc = FALLBACK_MDC_T3, fallbackTickets = 0, online = online
     )
     RewardKind.RARE_CHAOS_GUN -> resolveInstantBuffOnGameThread(
-        player, roll, FALLBACK_MDC_CHAOS, online
+        player, roll, fallbackMdc = FALLBACK_MDC_CHAOS, online = online
     ) { unitEngine.applyChaosGun(player, 12) }
     RewardKind.RARE_MDC_50 -> ResolvedDraw(
         roll = roll,
         quality = LotteryQuality.RARE,
         title = "+50 MDC",
         floatingTitle = "+50 MDC",
-        detail = "稀有资金补给 +50 MDC（计入当前与累计）",
+        detail = "稀有资金补给 +50 MDC（仅计入当前，不计入累计）",
         joke = null,
         mdcGained = 50,
         isFallback = false,
         broadcastPrizeName = "50 MDC",
     )
     RewardKind.EPIC_UNIT_T4 -> resolveUnitRewardOnGameThread(
-        player, uid, roll, tier = 4, fallbackMdc = FALLBACK_MDC_T4, online = online
-    )
-    RewardKind.EPIC_MDC_150 -> ResolvedDraw(
-        roll = roll,
-        quality = LotteryQuality.EPIC,
-        title = "+150 MDC",
-        floatingTitle = "+150 MDC",
-        detail = "史诗资金补给 +150 MDC（计入当前与累计）",
-        joke = null,
-        mdcGained = 150,
-        isFallback = false,
-        broadcastPrizeName = "150 MDC",
+        player, uid, roll, tier = 4, fallbackMdc = 0, fallbackTickets = 0, online = online
     )
     RewardKind.LEGENDARY_UNIT_T5 -> resolveUnitRewardOnGameThread(
-        player, uid, roll, tier = 5, fallbackMdc = FALLBACK_MDC_T5, online = online
+        player, uid, roll, tier = 5, fallbackMdc = 0, fallbackTickets = FALLBACK_TICKETS_T5, online = online
     )
     RewardKind.LEGENDARY_PROTOCOL -> resolveProtocolSkillReward(
-        uid, roll, tierCode = "legendary", fullOwnedMdc = PROTOCOL_OWNED_MDC_LEGENDARY
+        uid, roll, tierCode = "legendary", fullOwnedTickets = LEGENDARY_REWARD_TICKETS
     )
-    RewardKind.LEGENDARY_MDC_1000 -> ResolvedDraw(
+    RewardKind.LEGENDARY_TICKETS -> ResolvedDraw(
         roll = roll,
         quality = LotteryQuality.LEGENDARY,
-        title = "+1000 MDC",
-        floatingTitle = "★ +1000 MDC",
-        detail = "传说巨额大奖 +1000 MDC（计入当前与累计）",
+        title = "+$LEGENDARY_REWARD_TICKETS 次免费抽奖",
+        floatingTitle = "★ +$LEGENDARY_REWARD_TICKETS 次免费抽",
+        detail = "传说幸运补给 +$LEGENDARY_REWARD_TICKETS 次免费抽奖（下次抽奖优先抵扣）",
         joke = null,
-        mdcGained = 1000,
+        mdcGained = 0,
+        ticketsGained = LEGENDARY_REWARD_TICKETS,
         isFallback = false,
-        broadcastPrizeName = "1000 MDC",
+        broadcastPrizeName = "$LEGENDARY_REWARD_TICKETS 次免费抽奖",
     )
     RewardKind.TRANSCENDENT_PROTOCOL -> resolveProtocolSkillReward(
-        uid, roll, tierCode = "transcendent", fullOwnedMdc = PROTOCOL_OWNED_MDC_TRANSCENDENT
+        uid, roll, tierCode = "transcendent", fullOwnedTickets = TRANSCENDENT_REWARD_TICKETS
     )
 }
 
@@ -1100,7 +1173,7 @@ private suspend fun buildChoiceOptionsForRoll(
             )
             list += ChoiceOption(
                 title = "[cyan]+60 MDC 补给[]",
-                subtitle = "直接入账 60 MDC（计入当前与累计）",
+                subtitle = "直接入账 60 MDC（仅计入当前，不计入累计）",
                 type = ChoiceEntryType.MDC_DIRECT,
                 quality = q,
                 mdcAmount = 60,
@@ -1108,7 +1181,7 @@ private suspend fun buildChoiceOptionsForRoll(
             if (list.size < 3) {
                 list += ChoiceOption(
                     title = "[cyan]+50 MDC 备选补给[]",
-                    subtitle = "直接入账 50 MDC（计入当前与累计）",
+                    subtitle = "直接入账 50 MDC（仅计入当前，不计入累计）",
                     type = ChoiceEntryType.MDC_DIRECT,
                     quality = q,
                     mdcAmount = 50,
@@ -1116,26 +1189,13 @@ private suspend fun buildChoiceOptionsForRoll(
             }
         }
         LotteryQuality.EPIC -> {
-            val u1 = unitPreviewOption(4, emptySet())
-            if (u1 != null) list += u1
-            val ex = u1?.unitPreview?.unitId?.let { setOf(it) } ?: emptySet()
-            val u2 = unitPreviewOption(4, ex)
-            if (u2 != null) list += u2
-            list += ChoiceOption(
-                title = "[purple]+150 MDC 史诗补给[]",
-                subtitle = "直接入账 150 MDC（计入当前与累计）",
-                type = ChoiceEntryType.MDC_DIRECT,
-                quality = q,
-                mdcAmount = 150,
-            )
-            while (list.size < 3) {
-                list += ChoiceOption(
-                    title = "[purple]+160 MDC 备选补给[]",
-                    subtitle = "直接入账 160 MDC（计入当前与累计）",
-                    type = ChoiceEntryType.MDC_DIRECT,
-                    quality = q,
-                    mdcAmount = 160,
-                )
+            val usedIds = mutableSetOf<String>()
+            repeat(3) {
+                val u = unitPreviewOption(4, usedIds) ?: unitPreviewOption(4, emptySet())
+                if (u != null) {
+                    list += u
+                    u.unitPreview?.unitId?.let { usedIds += it }
+                }
             }
         }
         LotteryQuality.LEGENDARY -> {
@@ -1155,11 +1215,11 @@ private suspend fun buildChoiceOptionsForRoll(
                 )
             } else {
                 list += ChoiceOption(
-                    title = "[gold]+1000 MDC（传说协议已集齐）[]",
-                    subtitle = "已解锁全部传说协议，自动折算 1000 MDC",
-                    type = ChoiceEntryType.MDC_DIRECT,
+                    title = "[gold]+$LEGENDARY_REWARD_TICKETS 次免费抽（传说协议已集齐）[]",
+                    subtitle = "已解锁全部传说协议，自动折算 $LEGENDARY_REWARD_TICKETS 次免费抽奖",
+                    type = ChoiceEntryType.FREE_TICKETS,
                     quality = q,
-                    mdcAmount = PROTOCOL_OWNED_MDC_LEGENDARY,
+                    ticketAmount = LEGENDARY_REWARD_TICKETS,
                 )
             }
             if (list.size < 3 && unownedLeg.size >= 2 && u1 == null) {
@@ -1173,11 +1233,11 @@ private suspend fun buildChoiceOptionsForRoll(
                 )
             }
             list += ChoiceOption(
-                title = "[gold]★ +1000 MDC 巨额大奖[]",
-                subtitle = "直接入账 1000 MDC（计入当前与累计）",
-                type = ChoiceEntryType.MDC_DIRECT,
+                title = "[gold]★ +$LEGENDARY_REWARD_TICKETS 次免费抽奖[]",
+                subtitle = "直接获赠 $LEGENDARY_REWARD_TICKETS 次免费抽奖（下次抽奖优先抵扣）",
+                type = ChoiceEntryType.FREE_TICKETS,
                 quality = q,
-                mdcAmount = 1000,
+                ticketAmount = LEGENDARY_REWARD_TICKETS,
             )
         }
         LotteryQuality.TRANSCENDENT -> {
@@ -1185,7 +1245,7 @@ private suspend fun buildChoiceOptionsForRoll(
                 skillShop.unownedProtocolSkills(uid, "transcendent").shuffled()
             }
             if (unownedTrans.isEmpty()) {
-                // 全部 6 项超越协议均已拥有：跳过冗余三选一，直接折算 2500 MDC
+                // 全部 6 项超越协议均已拥有：跳过冗余三选一，直接折算免费抽奖次数
                 return emptyList()
             }
             unownedTrans.take(3).forEach { p ->
@@ -1200,11 +1260,11 @@ private suspend fun buildChoiceOptionsForRoll(
             var fillIdx = 1
             while (list.size < 3) {
                 list += ChoiceOption(
-                    title = "[red]✦ 超越基金 +$PROTOCOL_OWNED_MDC_TRANSCENDENT MDC" + (if (fillIdx > 1) " ($fillIdx)" else "") + "[]",
-                    subtitle = "放弃协议槽位，直接领取 $PROTOCOL_OWNED_MDC_TRANSCENDENT MDC",
-                    type = ChoiceEntryType.MDC_DIRECT,
+                    title = "[red]✦ 超越赠礼 +$TRANSCENDENT_REWARD_TICKETS 次免费抽" + (if (fillIdx > 1) " ($fillIdx)" else "") + "[]",
+                    subtitle = "放弃协议槽位，直接领取 $TRANSCENDENT_REWARD_TICKETS 次免费抽奖",
+                    type = ChoiceEntryType.FREE_TICKETS,
                     quality = q,
-                    mdcAmount = PROTOCOL_OWNED_MDC_TRANSCENDENT,
+                    ticketAmount = TRANSCENDENT_REWARD_TICKETS,
                 )
                 fillIdx++
             }
@@ -1222,11 +1282,16 @@ private suspend fun resolveChoiceBox(
 ): ResolvedDraw {
     val options = buildChoiceOptionsForRoll(player, uid, roll, allowWorld)
     if (options.isEmpty()) {
+        if (roll.reward.quality == LotteryQuality.EPIC) {
+            return resolveUnitRewardOnGameThread(
+                player, uid, roll, tier = 4, fallbackMdc = 0, fallbackTickets = 0, online = allowWorld
+            )
+        }
         return resolveProtocolSkillReward(
             uid = uid,
             roll = roll,
             tierCode = if (roll.reward.quality == LotteryQuality.TRANSCENDENT) "transcendent" else "legendary",
-            fullOwnedMdc = if (roll.reward.quality == LotteryQuality.TRANSCENDENT) PROTOCOL_OWNED_MDC_TRANSCENDENT else PROTOCOL_OWNED_MDC_LEGENDARY,
+            fullOwnedTickets = if (roll.reward.quality == LotteryQuality.TRANSCENDENT) TRANSCENDENT_REWARD_TICKETS else LEGENDARY_REWARD_TICKETS,
         )
     }
 
@@ -1283,11 +1348,8 @@ private suspend fun resolveChoiceBox(
     return when (chosen.type) {
         ChoiceEntryType.UNIT_PREVIEW -> {
             val preview = chosen.unitPreview!!
-            val fallback = when (preview.tier) {
-                5 -> FALLBACK_MDC_T5
-                4 -> FALLBACK_MDC_T4
-                else -> FALLBACK_MDC_T3
-            }
+            val fallbackMdc = if (preview.tier <= 3) FALLBACK_MDC_T3 else 0
+            val fallbackTickets = if (preview.tier >= 5) FALLBACK_TICKETS_T5 else 0
             val outcome = if (liveOnline) {
                 runCatching { unitEngine.spawnPreviewedUnit(player, uid, preview.token) }
                     .onFailure { logger.warning("[Lottery] 投放三选一单位异常: ${it.message}") }
@@ -1296,7 +1358,7 @@ private suspend fun resolveChoiceBox(
                 unitEngine.discardPreview(preview.token)
                 null
             }
-            buildUnitResolvedDraw(roll, preview.tier, fallback, liveOnline, outcome, chosenFromBox = true)
+            buildUnitResolvedDraw(roll, preview.tier, fallbackMdc, fallbackTickets, liveOnline, outcome, chosenFromBox = true)
         }
         ChoiceEntryType.PROTOCOL_SKILL -> {
             val p = chosen.protocol!!
@@ -1305,7 +1367,7 @@ private suspend fun resolveChoiceBox(
                 uid = uid,
                 roll = roll,
                 tierCode = if (isTrans) "transcendent" else "legendary",
-                fullOwnedMdc = if (isTrans) PROTOCOL_OWNED_MDC_TRANSCENDENT else PROTOCOL_OWNED_MDC_LEGENDARY,
+                fullOwnedTickets = if (isTrans) TRANSCENDENT_REWARD_TICKETS else LEGENDARY_REWARD_TICKETS,
                 specificProtocol = p,
                 chosenFromBox = true,
             )
@@ -1318,11 +1380,25 @@ private suspend fun resolveChoiceBox(
             quality = roll.reward.quality,
             title = "+${chosen.mdcAmount} MDC（三选一）",
             floatingTitle = "${roll.reward.quality.badge} +${chosen.mdcAmount} MDC",
-            detail = "三选一自选资金补给 +${chosen.mdcAmount} MDC（计入当前与累计）",
+            detail = "三选一自选资金补给 +${chosen.mdcAmount} MDC（仅计入当前，不计入累计）",
             joke = null,
             mdcGained = chosen.mdcAmount,
+            ticketsGained = 0,
             isFallback = false,
             broadcastPrizeName = "${chosen.mdcAmount} MDC",
+            chosenFromBox = true,
+        )
+        ChoiceEntryType.FREE_TICKETS -> ResolvedDraw(
+            roll = roll,
+            quality = roll.reward.quality,
+            title = "+${chosen.ticketAmount} 次免费抽奖（三选一）",
+            floatingTitle = "${roll.reward.quality.badge} +${chosen.ticketAmount} 次免费抽",
+            detail = "三选一自选 +${chosen.ticketAmount} 次免费抽奖（下次抽奖优先抵扣）",
+            joke = null,
+            mdcGained = 0,
+            ticketsGained = chosen.ticketAmount,
+            isFallback = false,
+            broadcastPrizeName = "${chosen.ticketAmount} 次免费抽奖",
             chosenFromBox = true,
         )
     }
@@ -1567,11 +1643,6 @@ private suspend fun performDraw(player: Player, count: Int, isFreeDraw: Boolean 
     }
     val uid = PlayerData[player].id
     val actualCount = if (isFreeDraw) 1 else count
-    val cost = when {
-        isFreeDraw -> 0
-        actualCount >= 10 -> effectiveTenCost()
-        else -> effectiveSingleCost()
-    }
     if (!drawingPlayers.add(uid)) {
         player.sendMessage("[yellow]你当前正在抽奖中，请稍候本轮开奖完成。")
         return
@@ -1580,17 +1651,34 @@ private suspend fun performDraw(player: Player, count: Int, isFreeDraw: Boolean 
     try {
         val pState = loadPlayerState(uid)
         val today = todayDateKey()
+        val ticketsUsed: Int
+        val cost: Int
         if (isFreeDraw) {
             if (pState.lastFreeDrawDate == today) {
                 player.sendMessage("[yellow]你今天的每日免费抽已经使用过了，请明天 00:00 后再来！")
                 return
             }
+            ticketsUsed = 0
+            cost = 0
         } else {
-            val paid = spendMdc(uid, cost, "Lottery:draw")
-            if (!paid) {
-                val currentBal = readMdcBalance(uid)
-                player.sendMessage("[red]MDC 余额不足：本次需要 [white]$cost MDC[red]，当前余额 [white]$currentBal MDC[red]。")
-                return
+            ticketsUsed = pState.freeTickets.coerceAtMost(actualCount).coerceAtLeast(0)
+            val paidDrawsNeeded = (actualCount - ticketsUsed).coerceAtLeast(0)
+            cost = when {
+                paidDrawsNeeded <= 0 -> 0
+                actualCount >= 10 -> {
+                    val unitCost = (effectiveTenCost() / 10).coerceAtLeast(1)
+                    if (ticketsUsed == 0) effectiveTenCost() else paidDrawsNeeded * unitCost
+                }
+                else -> paidDrawsNeeded * effectiveSingleCost()
+            }
+            if (cost > 0) {
+                val paid = spendMdc(uid, cost, "Lottery:draw")
+                if (!paid) {
+                    val currentBal = readMdcBalance(uid)
+                    val ticketNote = if (ticketsUsed > 0) "（已抵扣 $ticketsUsed 次免费抽）" else ""
+                    player.sendMessage("[red]MDC 余额不足：本次仍需 [white]$cost MDC[red]$ticketNote，当前余额 [white]$currentBal MDC[red]。")
+                    return
+                }
             }
         }
 
@@ -1605,12 +1693,14 @@ private suspend fun performDraw(player: Player, count: Int, isFreeDraw: Boolean 
             isFreeDraw = isFreeDraw,
         )
         val playerName = player.plainName()
+        val remainingTicketsBeforeRewards = (pState.freeTickets - ticketsUsed).coerceAtLeast(0)
         savePlayerState(
             uid = uid,
             playerName = playerName,
             newPity80 = newPity80,
             newPity300 = newPity300,
             markFreeDrawDate = if (isFreeDraw) today else null,
+            newFreeTickets = if (ticketsUsed > 0) remainingTicketsBeforeRewards else null,
         )
 
         if (isFreeDraw) {
@@ -1621,9 +1711,14 @@ private suspend fun performDraw(player: Player, count: Int, isFreeDraw: Boolean 
             )
         } else {
             val modeLabel = if (actualCount >= 10) "十连抽" else "单抽"
+            val spendLabel = when {
+                ticketsUsed > 0 && cost > 0 -> "$ticketsUsed 次免费抽 + $cost MDC"
+                ticketsUsed > 0 -> "$ticketsUsed 次免费抽"
+                else -> "$cost MDC"
+            }
             broadcast(
-                "[gold][抽奖] [white]{name}[gold] 消耗 [white]{cost} MDC[gold] 开启了{mode}！"
-                    .with("name" to playerName, "cost" to cost, "mode" to modeLabel),
+                "[gold][抽奖] [white]{name}[gold] 消耗 [white]{spend}[gold] 开启了{mode}！"
+                    .with("name" to playerName, "spend" to spendLabel, "mode" to modeLabel),
                 quite = true
             )
         }
@@ -1634,6 +1729,7 @@ private suspend fun performDraw(player: Player, count: Int, isFreeDraw: Boolean 
         val resolvedList = ArrayList<ResolvedDraw>(planned.size)
         val pendingChoiceRolls = ArrayList<PlannedRoll>()
         var totalMdc = 0
+        var totalTicketsGained = 0
 
         if (skipAnim) {
             val online = isPlayerOnline(player)
@@ -1646,6 +1742,7 @@ private suspend fun performDraw(player: Player, count: Int, isFreeDraw: Boolean 
                     val res = executeSingleRoll(player, uid, roll, usedJokes, allowWorld)
                     resolvedList += res
                     totalMdc += res.mdcGained
+                    totalTicketsGained += res.ticketsGained
                     if (res.quality.rank >= LotteryQuality.LEGENDARY.rank) {
                         broadcastHighTierPrize(playerName, res)
                     }
@@ -1653,6 +1750,9 @@ private suspend fun performDraw(player: Player, count: Int, isFreeDraw: Boolean 
             }
             if (totalMdc > 0) {
                 rewardMdc(uid, totalMdc, "Lottery:reward")
+            }
+            if (totalTicketsGained > 0) {
+                addFreeTickets(uid, playerName, totalTicketsGained)
             }
             if (allowWorld) {
                 Call.effect(Fx.dynamicSpikes, ax, ay, if (bestPlannedQuality.rank >= LotteryQuality.LEGENDARY.rank) 90f else 56f, bestPlannedQuality.fxColor)
@@ -1787,6 +1887,10 @@ private suspend fun performDraw(player: Player, count: Int, isFreeDraw: Boolean 
                             totalMdc += res.mdcGained
                             rewardMdc(uid, res.mdcGained, "Lottery:reward")
                         }
+                        if (res.ticketsGained > 0) {
+                            totalTicketsGained += res.ticketsGained
+                            addFreeTickets(uid, playerName, res.ticketsGained)
+                        }
                         if (res.quality.rank >= LotteryQuality.LEGENDARY.rank) {
                             broadcastHighTierPrize(playerName, res)
                         }
@@ -1850,19 +1954,25 @@ private suspend fun performDraw(player: Player, count: Int, isFreeDraw: Boolean 
                     totalMdc += chosenRes.mdcGained
                     rewardMdc(uid, chosenRes.mdcGained, "Lottery:reward")
                 }
+                if (chosenRes.ticketsGained > 0) {
+                    totalTicketsGained += chosenRes.ticketsGained
+                    addFreeTickets(uid, playerName, chosenRes.ticketsGained)
+                }
                 if (chosenRes.quality.rank >= LotteryQuality.LEGENDARY.rank) {
                     broadcastHighTierPrize(playerName, chosenRes)
                 }
             }
         }
 
-        // 仅付费抽计入全服 300 抽共享保底池（每日免费抽不计入全服池）
-        if (!isFreeDraw) {
+        // 仅实际花费 MDC 的付费抽计入全服 300 抽共享保底池（每日免费抽与免费抽奖次数均不计入）
+        val paidDrawsCount = if (isFreeDraw) 0 else (actualCount - ticketsUsed).coerceAtLeast(0)
+        if (paidDrawsCount > 0) {
             val transcendentHits = resolvedList.count { it.quality == LotteryQuality.TRANSCENDENT }
-            handleGlobalResonanceUpdate(uid, playerName, actualCount, transcendentHits)
+            handleGlobalResonanceUpdate(uid, playerName, paidDrawsCount, transcendentHits)
         }
 
         val balanceAfter = readMdcBalance(uid)
+        val freeTicketsAfter = loadPlayerState(uid).freeTickets
         val globalSnap = loadGlobalResonance()
         if (isPlayerOnline(player)) {
             delay(260L)
@@ -1873,11 +1983,14 @@ private suspend fun performDraw(player: Player, count: Int, isFreeDraw: Boolean 
                 DrawBatchSummary(
                     count = actualCount,
                     cost = cost,
+                    ticketsUsed = ticketsUsed,
                     isFreeDraw = isFreeDraw,
                     totalMdcGained = totalMdc,
+                    totalTicketsGained = totalTicketsGained,
                     newPity80 = newPity80,
                     newPity300 = newPity300,
                     balanceAfter = balanceAfter,
+                    freeTicketsAfter = freeTicketsAfter,
                     globalSnapshot = globalSnap,
                     results = resolvedList,
                 )
@@ -1945,18 +2058,29 @@ private suspend fun openLotteryLobby(player: Player) {
             accentBar("#ffd37f", 3f)
         }
 
+        val freeTickets = pState.freeTickets
+        val singleBtnLabel = if (freeTickets >= 1) "[green]单抽 · 免费(余${freeTickets})[]" else "[cyan]单抽 · $sCost MDC"
+        val tenBtnLabel = when {
+            freeTickets >= 10 -> "[green]十连 · 免费(余${freeTickets})[]"
+            freeTickets > 0 -> {
+                val remCost = (10 - freeTickets) * (tCost / 10).coerceAtLeast(1)
+                "[gold]十连 · ${freeTickets}免+${remCost}MDC[]"
+            }
+            else -> "[gold]十连 · $tCost MDC"
+        }
+
         panel("lotteryStats", background = "pane-solid", margin = 8f) {
             val isMobile = player.con?.mobile == true
             val summaryText = if (isMobile) {
                 """
-                |[gold]余额：[white]$balance MDC  [gray]|  [lightgray]单位 [white]$globalUnits/$globalUnitLimit [gray](我 $myUnits/$myUnitLimit)
+                |[gold]余额：[white]$balance MDC [gray]| [green]免费抽 [white]$freeTickets [gray]| [lightgray]单位 [white]$globalUnits/$globalUnitLimit
                 |[gold]传说：${buildProgressBar(pState.pity80, limit80, "[gold]", 6)}  [red]超越：${buildProgressBar(pState.pity300, limit300, "[red]", 6)}
                 |[red]全服池：${buildProgressBar(globalSnap.count, globalLimit, "[red]", 6)} [gold](满发3波红包)
                 |[red]✦超越0.8% [gold]★传说3% [purple]◆史诗9.2% [cyan]●稀有32%
                 """.trimMargin()
             } else {
                 """
-                |[gold]余额：[white]$balance MDC  [gray]|  [lightgray]特化单位 [white]$globalUnits/$globalUnitLimit [gray](我 $myUnits/$myUnitLimit)
+                |[gold]余额：[white]$balance MDC [gray]| [green]免费抽奖：[white]$freeTickets 次 [gray]| [lightgray]特化单位 [white]$globalUnits/$globalUnitLimit [gray](我 $myUnits/$myUnitLimit)
                 |[gold]传说保底：${buildProgressBar(pState.pity80, limit80, "[gold]", 8)}  [red]超越大保底：${buildProgressBar(pState.pity300, limit300, "[red]", 8)}
                 |[red]全服共享池：${buildProgressBar(globalSnap.count, globalLimit, "[red]", 10)} [gold](满发3波300-500红包)
                 |[red]✦超越0.8%(必3选1) [gold]★传说3% [purple]◆史诗9.2% [cyan]●稀有32%
@@ -1968,11 +2092,11 @@ private suspend fun openLotteryLobby(player: Player) {
         accentBar("#ffd37f", 3f)
 
         column(2) {
-            option("[cyan]单抽 · $sCost MDC", icon = "play") {
+            option(singleBtnLabel, icon = "play") {
                 close()
                 launch(Dispatchers.game) { performDraw(player, 1, isFreeDraw = false) }
             }
-            option("[gold]十连 · $tCost MDC", icon = "effect") {
+            option(tenBtnLabel, icon = "effect") {
                 close()
                 launch(Dispatchers.game) { performDraw(player, 10, isFreeDraw = false) }
             }
@@ -2035,23 +2159,24 @@ private fun formatGuideRulesText(): String {
     val perPlayerLimit = unitEngine.playerScriptUnitLimit()
     return """
         |[gold]=== 基础规则与每日免费抽 ===
-        |[white]• 消耗：[cyan]单抽 $sCost MDC[white] / [gold]十连 $tCost MDC[white]（十连 9 折）
+        |[white]• 消耗：[cyan]单抽 $sCost MDC[white] / [gold]十连 $tCost MDC[white]（十连 9 折；持有[green]免费抽奖次数[white]时优先抵扣）
         |[white]• [green]每日免费抽[white]：已登录且资历 ≥ 2 级每日免费 1 抽，史诗/传说/超越概率降至正常池 1/3（史诗 3.07% / 传说 1.00% / 超越 0.27%）；计入个人 80/300 保底，[orange]不计入全服 300 抽共享池[white]。
+        |[white]• [cyan]MDC 产出规则[white]：仅[cyan]稀有[white]档位产出 MDC，且抽奖获得的 MDC [orange]仅计入当前余额，不增加累计 MDC[white]。
         |[white]• 地图限制：PVP、@noSkills、@pure、@pureNoLevel3Skills 禁用；沙盒/编辑正常开放。
         |
         |[gold]=== 五档公示概率（严格独立随机）===
-        |[red]✦ 超越（0.8%）：[white]100% 必触发超越协议技能 3 选 1（6 项超越协议优先未拥有，集齐折算 $PROTOCOL_OWNED_MDC_TRANSCENDENT MDC）
-        |[gold]★ 传说（3.0%）：[lightgray]5 模块限时 180s T5 单位（1.50%） · 传说协议技能（1.05%） · +1000 MDC（0.45%）
-        |[purple]◆ 史诗（9.2%）：[lightgray]3 模块招牌/随机 T4 单位（7.80%） · +150 MDC（1.40%）
-        |[cyan]● 稀有（32.0%）：[lightgray]3 模块特色 T3 单位（21.0%） · 混沌枪膛 12s（7.0%） · +50 MDC（4.0%）
-        |[white]○ 普通（55.0%）：[lightgray]+10 MDC（22%） · +20 MDC（13%） · 超频护盾 25s（11%） · 战地急救（9%）
+        |[red]✦ 超越（0.8%）：[white]100% 必触发超越协议技能 3 选 1（6 项超越协议优先未拥有，集齐折算 +$TRANSCENDENT_REWARD_TICKETS 次免费抽）
+        |[gold]★ 传说（3.0%）：[lightgray]5 模块限时 180s T5 单位（1.50%） · 传说协议技能（1.05%，集齐折算 +$LEGENDARY_REWARD_TICKETS 次免费抽） · +$LEGENDARY_REWARD_TICKETS 次免费抽（0.45%）
+        |[purple]◆ 史诗（9.2%）：[lightgray]3 模块招牌/随机 T4 单位（9.20%）
+        |[cyan]● 稀有（32.0%）：[lightgray]3 模块特色 T3 单位（17.0%） · 混沌枪膛 12s（7.0%） · +50 MDC（8.0%）
+        |[white]○ 普通（55.0%）：[lightgray]幸运冷笑话（35%） · 超频护盾 25s（11%） · 战地急救（9%）
         |
         |[gold]=== 3 选 1 弹窗与三层保底 ===
         |[white]• [cyan]战术 3 选 1[white]：稀有 15% / 史诗 20% / 传说 25% / 超越 100% 触发；20 秒内自选 1 项，超时自动随机发 1 项。
         |[white]• [gold]80 抽个人传说保底[white]：第 [gold]$limit80[white] 抽必出传说及以上（出金重置 80，不重置 300）。
         |[white]• [red]300 抽个人超越大保底[white]：第 [red]$limit300[white] 抽必出超越协议 3 选 1（提前出红同时重置 300 与 80）。
-        |[white]• [red]全服共享 $globalLimit 抽保底[white]：全服付费抽共同累积（出超越额外 [gold]+$transBonus 抽[white]），满 $globalLimit 抽独立分 3 波发放 [gold]300~500 MDC[white] 均匀手气系统红包，所有已登录玩家 [cyan]/grab <ID>[white] 即可领！
-        |[white]• [orange]容量与折算[white]：全场特化上限 [white]$globalUnitLimit[white]（单人 [white]$perPlayerLimit[white]）；T3/T4 满员降级常规强化，无法投放自动折算 MDC；传说协议集齐折算 $PROTOCOL_OWNED_MDC_LEGENDARY MDC，超越协议集齐折算 $PROTOCOL_OWNED_MDC_TRANSCENDENT MDC。
+        |[white]• [red]全服共享 $globalLimit 抽保底[white]：仅实际消耗 MDC 的付费抽共同累积（付费出超越额外 [gold]+$transBonus 抽[white]），满 $globalLimit 抽分 3 波发放 [gold]300~500 MDC[white] 系统红包，所有已登录玩家 [cyan]/grab <ID>[white] 即可领！
+        |[white]• [orange]容量与折算[white]：全场特化上限 [white]$globalUnitLimit[white]（单人 [white]$perPlayerLimit[white]）；T3/混沌无法生效折算 +$FALLBACK_MDC_T3 MDC，T4 满员降级常规强化，T5 满员/无法投放折算 +$FALLBACK_TICKETS_T5 次免费抽。
     """.trimMargin()
 }
 
@@ -2254,11 +2379,20 @@ private suspend fun openResultMenu(player: Player, summary: DrawBatchSummary) {
         title = if (summary.isFreeDraw) "每日免费抽结果" else "抽奖结果"
 
         panel("lotteryResultHeader", background = "pane-solid", margin = 8f) {
-            val costText = if (summary.isFreeDraw) "[green]每日免费" else "[white]${summary.cost} MDC"
-            val mdcGainPart = if (summary.totalMdcGained > 0) "[green]获赠 +${summary.totalMdcGained} MDC" else "[gray]获赠 +0 MDC"
+            val costText = when {
+                summary.isFreeDraw -> "[green]每日免费"
+                summary.ticketsUsed > 0 && summary.cost > 0 -> "[green]${summary.ticketsUsed}免[white]+${summary.cost}MDC"
+                summary.ticketsUsed > 0 -> "[green]${summary.ticketsUsed}次免费抽"
+                else -> "[white]${summary.cost} MDC"
+            }
+            val gainParts = buildList {
+                if (summary.totalMdcGained > 0) add("[green]+${summary.totalMdcGained} MDC")
+                if (summary.totalTicketsGained > 0) add("[cyan]+${summary.totalTicketsGained} 免费抽")
+            }
+            val gainText = if (gainParts.isNotEmpty()) gainParts.joinToString(" ") else "[gray]无额外返还"
             val headerText = """
                 |${resultHeadline(best)}
-                |[gray]消耗 $costText  [gray]|  $mdcGainPart  [gray]|  [gold]余额 [white]${summary.balanceAfter}
+                |[gray]消耗 $costText [gray]| $gainText [gray]| [gold]余 [white]${summary.balanceAfter} [green](${summary.freeTicketsAfter}免)
                 |[gold]传说保底 [white]${summary.newPity80}/$limit80  [gray]|  [red]超越保底 [white]${summary.newPity300}/$limit300  [gray]|  [red]全服池 [white]${summary.globalSnapshot.count}/$globalLimit
             """.trimMargin()
             label(headerText, align = "center", wrap = true)
@@ -2270,12 +2404,22 @@ private suspend fun openResultMenu(player: Player, summary: DrawBatchSummary) {
             label(formatResultEntries(summary.results), align = "left", wrap = true)
         }
 
+        val freeTicketsNow = summary.freeTicketsAfter
+        val againSingleLabel = if (freeTicketsNow >= 1) "[green]再抽 · 免费(${freeTicketsNow})[]" else "[cyan]再抽一次 · $sCost"
+        val againTenLabel = when {
+            freeTicketsNow >= 10 -> "[green]十连 · 免费(${freeTicketsNow})[]"
+            freeTicketsNow > 0 -> {
+                val remCost = (10 - freeTicketsNow) * (tCost / 10).coerceAtLeast(1)
+                "[gold]十连 · ${freeTicketsNow}免+${remCost}[]"
+            }
+            else -> "[gold]再来十连 · $tCost"
+        }
         column(2) {
-            option("[cyan]再抽一次 · $sCost", icon = "play") {
+            option(againSingleLabel, icon = "play") {
                 close()
                 launch(Dispatchers.game) { performDraw(player, 1, isFreeDraw = false) }
             }
-            option("[gold]再来十连 · $tCost", icon = "effect") {
+            option(againTenLabel, icon = "effect") {
                 close()
                 launch(Dispatchers.game) { performDraw(player, 10, isFreeDraw = false) }
             }
