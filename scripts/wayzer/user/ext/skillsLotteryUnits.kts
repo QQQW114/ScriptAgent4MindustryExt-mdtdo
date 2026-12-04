@@ -391,6 +391,7 @@ private val spawnedBroodChildren = ConcurrentHashMap<Int, SpawnedChildState>()
 private val chaosGunPlayers = ConcurrentHashMap<String, ChaosGunState>()
 private val pendingUnitPreviews = ConcurrentHashMap<String, StoredUnitPreview>()
 private val activeWorldMarkerIds = ConcurrentHashMap.newKeySet<Int>()
+private val activeTextureMarkerRegions = ConcurrentHashMap<Int, String>()
 private val nextLabelIdCounter = AtomicInteger(810_000)
 private val nextMarkerIdCounter = AtomicInteger(820_000)
 private var runtimeTickJob: Job? = null
@@ -405,6 +406,7 @@ private val AURA_MAX_BYTES = 48 * 1024
 private val auraTextureBytes = ConcurrentHashMap<String, ByteArray>()
 private val auraSentGen = ConcurrentHashMap<NetConnection, Int>()
 private val auraStreamedAt = ConcurrentHashMap<NetConnection, Long>()
+private val auraSyncJobs = ConcurrentHashMap<NetConnection, Job>()
 private val auraGenCounter = AtomicInteger(0)
 private var lastVisualErrLogAt = 0L
 
@@ -487,12 +489,12 @@ fun reloadAuraTextures(): String {
     return "已加载 $loaded/${AURA_TEXTURE_KEYS.size} 张法阵贴图 (${totalBytes / 1024}KB)"
 }
 
-fun ensureAuraTexturesStreamed(player: Player): Boolean {
+fun ensureAuraTexturesStreamed(player: Player, force: Boolean = false): Boolean {
     if (auraTextureBytes.isEmpty()) return false
     val con = player.con ?: return false
     if (!con.isConnected) return false
     val gen = auraGenCounter.get()
-    if (auraSentGen[con] == gen) return true
+    if (!force && auraSentGen[con] == gen) return true
     var okCount = 0
     for ((key, bytes) in auraTextureBytes) {
         runCatching {
@@ -506,6 +508,50 @@ fun ensureAuraTexturesStreamed(player: Player): Boolean {
         return true
     }
     return false
+}
+
+private fun refreshActiveTextureMarkersFor(player: Player) {
+    val con = player.con ?: return
+    if (!con.isConnected) return
+    if (activeTextureMarkerRegions.isEmpty()) return
+    activeTextureMarkerRegions.forEach { (id, regionName) ->
+        if (id in activeWorldMarkerIds) {
+            runCatching { Call.updateMarkerTexture(con, id, regionName) }
+        }
+    }
+}
+
+private fun cancelAllAuraSyncJobs() {
+    auraSyncJobs.values.forEach { it.cancel() }
+    auraSyncJobs.clear()
+}
+
+private fun scheduleAuraSyncForPlayer(
+    player: Player,
+    forceResend: Boolean = true,
+    initialDelayMs: Long = 900L,
+) {
+    val con = player.con ?: return
+    if (!con.isConnected) return
+    auraSyncJobs.remove(con)?.cancel()
+    val job = launch(Dispatchers.game) {
+        try {
+            if (initialDelayMs > 0L) delay(initialDelayMs)
+            if (!Vars.state.isGame || player.con !== con || !con.isConnected) return@launch
+            ensureAuraTexturesStreamed(player, force = forceResend)
+            // TextureMarker 不监听客户端 TextureStreamEvent，且 updateMarkerTexture 为不可靠 UDP；
+            // 分三次补发，覆盖客户端异步解码延迟与单包丢失，避免中途加入或 /sync 后停留在 error 占位贴图。
+            val refreshDelays = longArrayOf(450L, 800L, 1_400L)
+            for (waitMs in refreshDelays) {
+                delay(waitMs)
+                if (!Vars.state.isGame || player.con !== con || !con.isConnected) return@launch
+                refreshActiveTextureMarkersFor(player)
+            }
+        } finally {
+            auraSyncJobs.remove(con)
+        }
+    }
+    auraSyncJobs[con] = job
 }
 
 private fun hasRecentlyStreamedTextures(): Boolean {
@@ -576,6 +622,9 @@ fun createWorldTextureMarker(
         control(LMarkerControl.drawLayer, drawLayer.toDouble(), Double.NaN, Double.NaN)
     }
     activeWorldMarkerIds.add(id)
+    if (regionName.startsWith("net-")) {
+        activeTextureMarkerRegions[id] = regionName
+    }
     Call.createMarker(id, marker)
     // TextureMarker 不监听客户端 TextureStreamEvent；若贴图刚下发仍在异步解码，延迟补发 refresh 强制重查图集
     if (regionName.startsWith("net-") && hasRecentlyStreamedTextures()) {
@@ -719,6 +768,7 @@ fun updateWorldLineEnd(id: Int, endWorldX: Float, endWorldY: Float) {
 fun removeWorldMarker(id: Int) {
     if (id < 0) return
     activeWorldMarkerIds.remove(id)
+    activeTextureMarkerRegions.remove(id)
     Call.removeMarker(id)
 }
 
@@ -1026,6 +1076,14 @@ private fun tickVisualRigsFrame() {
             rotateWorldMarkerToViewers(rig.outerRingId, rig.outerAngle, visualNewViewersBuf, syncServer = false)
             rotateWorldMarkerToViewers(rig.innerRingId, rig.innerAngle, visualNewViewersBuf, syncServer = false)
             rotateWorldMarkerToViewers(rig.textureAuraId, rig.textureAngle, visualNewViewersBuf, syncServer = false)
+            if (rig.textureAuraId >= 0) {
+                val texRegion = activeTextureMarkerRegions[rig.textureAuraId]
+                if (texRegion != null) {
+                    for (i in visualNewViewersBuf.indices) {
+                        runCatching { Call.updateMarkerTexture(visualNewViewersBuf[i], rig.textureAuraId, texRegion) }
+                    }
+                }
+            }
             if (rig.arcMarkerId >= 0) {
                 updateWorldMarkerArcToViewers(rig.arcMarkerId, rig.lastArcStartDeg, rig.lastArcEndDeg, visualNewViewersBuf, syncServer = false)
             }
@@ -3184,6 +3242,7 @@ private fun clearAllRuntimeState() {
     }
     val leftoverMarkers = activeWorldMarkerIds.toList()
     activeWorldMarkerIds.clear()
+    activeTextureMarkerRegions.clear()
     leftoverMarkers.forEach { runCatching { Call.removeMarker(it) } }
     spawnedBroodChildren.clear()
     chaosGunPlayers.clear()
@@ -4296,38 +4355,47 @@ listen(EventType.Trigger.update) {
 
 listen<EventType.ResetEvent> {
     visualFrameTick = 0L
+    cancelAllAuraSyncJobs()
     auraSentGen.clear()
     auraStreamedAt.clear()
     clearAllRuntimeState()
 }
 
 listen<EventType.WorldLoadEvent> {
-    // 客户端换图时 DataImagePacker.unload() 会清空全部 net-* 动态贴图，延迟 1.5s 自动全员补推
+    // 客户端换图时 DataImagePacker.unload() 会清空全部 net-* 动态贴图；
+    // 正常情况下每位玩家加载完地图会触发 PlayerConnectionConfirmed 自动补推，这里仅做兜底。
+    cancelAllAuraSyncJobs()
     auraSentGen.clear()
     auraStreamedAt.clear()
     launch(Dispatchers.game) {
-        delay(1_500L)
+        delay(1_800L)
         if (!Vars.state.isGame) return@launch
         Groups.player.each { p ->
-            if (p.con?.isConnected == true) {
-                ensureAuraTexturesStreamed(p)
+            val con = p.con ?: return@each
+            if (con.isConnected && !auraSentGen.containsKey(con) && !auraSyncJobs.containsKey(con)) {
+                scheduleAuraSyncForPlayer(p, forceResend = true, initialDelayMs = 0L)
             }
         }
     }
 }
 
-listen<EventType.PlayerJoin> { event ->
+listen<EventType.PlayerConnectionConfirmed> { event ->
+    // 覆盖中途加入、/sync 世界重同步、CP/音乐重同步以及换图后的连接确认：
+    // 客户端 worldDataBegin() 会清空全部 net-* 动态贴图，且已有 TextureMarker 会缓存成 error 占位图，
+    // 因此必须强制重推贴图并延迟向该连接补发 updateMarkerTexture。
     val p = event.player
-    launch(Dispatchers.game) {
-        delay(2_200L)
-        if (p.con?.isConnected == true) {
-            ensureAuraTexturesStreamed(p)
-        }
+    val con = p.con
+    if (con != null) {
+        auraSentGen.remove(con)
+        auraStreamedAt.remove(con)
     }
+    activeScriptUnits.values.forEach { it.visualRig?.syncedViewers?.remove(p.id) }
+    scheduleAuraSyncForPlayer(p, forceResend = true, initialDelayMs = 900L)
 }
 
 listen<EventType.PlayerLeave> { event ->
     event.player.con?.let {
+        auraSyncJobs.remove(it)?.cancel()
         auraSentGen.remove(it)
         auraStreamedAt.remove(it)
     }
@@ -4337,7 +4405,7 @@ onEnable {
     launch(Dispatchers.IO) {
         reloadAuraTextures()
         withContext(Dispatchers.game) {
-            Groups.player.forEach { p -> ensureAuraTexturesStreamed(p) }
+            Groups.player.forEach { p -> scheduleAuraSyncForPlayer(p, forceResend = true, initialDelayMs = 300L) }
         }
     }
     runtimeTickJob?.cancel()
@@ -4352,6 +4420,7 @@ onEnable {
 onDisable {
     runtimeTickJob?.cancel()
     runtimeTickJob = null
+    cancelAllAuraSyncJobs()
     auraSentGen.clear()
     auraStreamedAt.clear()
     clearAllRuntimeState()

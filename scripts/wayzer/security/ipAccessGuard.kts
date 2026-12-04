@@ -53,6 +53,8 @@ private val proxyType by config.key("HTTP", "下载数据用的代理类型：HT
 
 private val IPACCESS_PERMISSION = "wayzer.admin.ipAccessGuard"
 private val WHITELIST_KEY = "security.ipAccess.whitelist"
+private val ENABLED_KEY = "security.ipAccess.enabled"
+private val MODE_KEY = "security.ipAccess.mode"
 private val DATA_DIR_NAME = "ipaccess"
 private val FILE_DATACENTER = "datacenter-v4.txt"
 private val FILE_VPN = "vpn-v4.txt"
@@ -413,6 +415,50 @@ private fun formatTime(epochMillis: Long): String =
 
 private fun currentMode(): String = runtimeMode.trim().lowercase().let { if (it == "log") "log" else "reject" }
 
+fun isIpAccessGuardEnabled(): Boolean = runtimeEnabled
+
+fun currentIpAccessGuardMode(): String = currentMode()
+
+fun setIpAccessGuardEnabled(value: Boolean, operator: String? = null): Boolean {
+    runtimeEnabled = value
+    launch(Dispatchers.IO) {
+        runCatching { MdtStorage.setSetting(ENABLED_KEY, value.toString()) }
+            .onFailure { logger.warning("[IP准入] 持久化开关失败：${it.message}") }
+    }
+    val who = operator?.takeIf { it.isNotBlank() } ?: "系统"
+    logger.info("[IP准入] 开关已由 $who 设为 ${if (value) "开启" else "关闭"}（已持久化）")
+    return value
+}
+
+fun setIpAccessGuardMode(value: String, operator: String? = null): String {
+    val fixed = if (value.trim().lowercase() == "log") "log" else "reject"
+    runtimeMode = fixed
+    launch(Dispatchers.IO) {
+        runCatching { MdtStorage.setSetting(MODE_KEY, fixed) }
+            .onFailure { logger.warning("[IP准入] 持久化策略失败：${it.message}") }
+    }
+    val who = operator?.takeIf { it.isNotBlank() } ?: "系统"
+    logger.info("[IP准入] 策略已由 $who 切换为 $fixed（已持久化）")
+    return fixed
+}
+
+private fun loadPersistedFlags() {
+    runCatching {
+        MdtStorage.getSetting(ENABLED_KEY)?.trim()?.toBooleanStrictOrNull()?.let { runtimeEnabled = it }
+        MdtStorage.getSetting(MODE_KEY)?.trim()?.lowercase()?.let {
+            if (it == "log" || it == "reject") runtimeMode = it
+        }
+    }.onFailure {
+        logger.warning("[IP准入] 读取持久化开关失败：${it.message}")
+    }
+}
+
+private fun parseIpAccessToggle(text: String?): Boolean? = when (text?.trim()?.lowercase()) {
+    "on", "true", "1", "open", "enable", "开启", "开" -> true
+    "off", "false", "0", "close", "disable", "关闭", "关" -> false
+    else -> null
+}
+
 private fun recordHit(label: String, ip: String, rejected: Boolean) {
     synchronized(LOCK) {
         sessionHits[label] = (sessionHits[label] ?: 0) + 1
@@ -459,7 +505,7 @@ private fun statusText(): String {
 }
 
 private fun usageText(): String =
-    "[red]用法：/ipaccess <status|check <ip>|reload|update [类别]|mode log|reject|on|off|allow <ip/cidr> [备注]|deny <ip/cidr>|whitelist>"
+    "[red]用法：/ipaccess <status|check <ip>|reload|update [类别]|mode log|reject|on|off|toggle|allow <ip/cidr> [备注]|deny <ip/cidr>|whitelist>"
 
 // ---------- 握手拦截 ----------
 
@@ -483,7 +529,7 @@ listenTo<ConnectAsyncEvent>(Event.Priority.Intercept) {
 // ---------- 指令 ----------
 
 command("ipaccess", "管理指令：IP 准入风控（拒绝机房/数据中心/VPN/Tor 出口）") {
-    usage = "[status|check <ip>|reload|update [类别]|mode log|reject|on|off|allow <ip/cidr> [备注]|deny <ip/cidr>|whitelist]"
+    usage = "[status|check <ip>|reload|update [类别]|mode log|reject|on|off|toggle|allow <ip/cidr> [备注]|deny <ip/cidr>|whitelist]"
     aliases = listOf("ip准入", "机房拦截", "ipaccessguard")
     permission = IPACCESS_PERMISSION
     body {
@@ -558,22 +604,29 @@ command("ipaccess", "管理指令：IP 准入风控（拒绝机房/数据中心/
                 if (value != "log" && value != "reject") {
                     returnReply("[yellow]当前策略：${currentMode()}。用法：/ipaccess mode log|reject".with())
                 }
-                runtimeMode = value
+                setIpAccessGuardMode(value, player?.name ?: "控制台")
                 reply(
-                    (if (value == "log") "[yellow]已切换为 log：只记录命中，不拦截。"
-                    else "[green]已切换为 reject：命中即拒绝入服。").with()
+                    (if (value == "log") "[yellow]已切换为 log：只记录命中，不拦截（已持久化）。"
+                    else "[green]已切换为 reject：命中即拒绝入服（已持久化）。").with()
                 )
-                logger.info("[IP准入] 策略切换为 $value（运行期生效，重启后回到配置值 ${mode}）")
             }
 
             "on", "enable", "开启" -> {
-                runtimeEnabled = true
-                reply("[green]IP 准入已启用。".with())
+                setIpAccessGuardEnabled(true, player?.name ?: "控制台")
+                reply("[green]IP 准入风控已开启（已持久化，当前策略：${currentMode()}）。".with())
             }
 
             "off", "disable", "关闭" -> {
-                runtimeEnabled = false
-                reply("[yellow]IP 准入已关闭（运行期，重启后回到配置值 $enabled）。".with())
+                setIpAccessGuardEnabled(false, player?.name ?: "控制台")
+                reply("[yellow]IP 准入风控已关闭（已持久化）。".with())
+            }
+
+            "toggle", "切换" -> {
+                val next = setIpAccessGuardEnabled(!runtimeEnabled, player?.name ?: "控制台")
+                reply(
+                    (if (next) "[green]IP 准入风控已开启（已持久化，当前策略：${currentMode()}）。"
+                    else "[yellow]IP 准入风控已关闭（已持久化）。").with()
+                )
             }
 
             "allow", "add", "白名单添加" -> {
@@ -628,6 +681,38 @@ command("ipaccess", "管理指令：IP 准入风控（拒绝机房/数据中心/
     }
 }
 
+command("ipaccesstoggle", "管理指令：一键开关 IP 准入风控（机房/VPN/Tor 拦截）") {
+    usage = "[on|off|toggle|status]"
+    aliases = listOf("iptoggle", "ip准入开关", "机房拦截开关")
+    permission = IPACCESS_PERMISSION
+    body {
+        val raw = arg.firstOrNull()?.trim()?.lowercase()
+        when (raw) {
+            null, "", "toggle", "切换" -> {
+                val next = setIpAccessGuardEnabled(!runtimeEnabled, player?.name ?: "控制台")
+                reply(
+                    (if (next) "[green]IP 准入风控已开启（已持久化，当前策略：${currentMode()}）。"
+                    else "[yellow]IP 准入风控已关闭（已持久化）。").with()
+                )
+            }
+            "status", "状态" -> {
+                reply(
+                    "[cyan]IP 准入风控：${if (runtimeEnabled) "[green]开启" else "[red]关闭"}[white]  策略：[yellow]${currentMode()}[white]  数据：[yellow]$loadState".with()
+                )
+            }
+            else -> {
+                val parsed = parseIpAccessToggle(raw)
+                    ?: returnReply("[red]用法：/ipaccesstoggle [on|off|toggle|status]".with())
+                setIpAccessGuardEnabled(parsed, player?.name ?: "控制台")
+                reply(
+                    (if (parsed) "[green]IP 准入风控已开启（已持久化，当前策略：${currentMode()}）。"
+                    else "[yellow]IP 准入风控已关闭（已持久化）。").with()
+                )
+            }
+        }
+    }
+}
+
 PermissionApi.registerDefault(IPACCESS_PERMISSION, group = "@admin")
 
 // ---------- 生命周期 ----------
@@ -641,6 +726,7 @@ onEnable {
             var whitelistReady = false
             for (attempt in 1..30) {
                 if (loadWhitelist()) {
+                    loadPersistedFlags()
                     whitelistReady = true
                     break
                 }

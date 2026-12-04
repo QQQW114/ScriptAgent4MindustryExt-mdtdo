@@ -2310,6 +2310,11 @@ listen<EventType.WorldLoadEvent> {
     }
 }
 
+listen<EventType.PlayerConnectionConfirmed> { event ->
+    // /sync 或世界重同步后客户端会清空 net-lottery_banner，清除发送缓存以便下次打开抽奖大厅自动重推
+    event.player.con?.let { bannerSentGen.remove(it) }
+}
+
 listen<EventType.PlayerLeave> { event ->
     event.player.con?.let { bannerSentGen.remove(it) }
     skipAnimPrefs.remove(PlayerData[event.player].id)
