@@ -6,6 +6,7 @@ import mindustry.gen.Groups
 import mindustry.gen.Player
 import mindustry.net.Packets.ConnectPacket
 import java.time.Duration
+import java.util.concurrent.ConcurrentHashMap
 
 class PlayerData(val name: String, val uuid: String, val ids: Set<String> = mutableSetOf(uuid)) {
     var player: Player? = null
@@ -22,6 +23,13 @@ class PlayerData(val name: String, val uuid: String, val ids: Set<String> = muta
         if (id == uuid) return
         (ids as MutableSet).remove(id)
         if (this.id == id) this.id = uuid
+    }
+
+    fun resetToGuest() {
+        val mutableIds = ids as MutableSet
+        mutableIds.clear()
+        mutableIds.add(uuid)
+        this.id = uuid
     }
 
     val shortId: String get() = IGetUidByShortId.getOrNull()?.getShortId(this) ?: id
@@ -42,17 +50,32 @@ class PlayerData(val name: String, val uuid: String, val ids: Set<String> = muta
         val history = CacheBuilder.newBuilder()
             .expireAfterWrite(Duration.ofDays(1))
             .build<String, PlayerData>()!!
-        private val preOnline = mutableMapOf<String, PlayerData>()
-        private val online = mutableMapOf<Player, PlayerData>()
+        private val preOnline = CacheBuilder.newBuilder()
+            .expireAfterWrite(Duration.ofSeconds(60))
+            .build<String, PlayerData>()!!
+        private val online = ConcurrentHashMap<Player, PlayerData>()
 
-        fun forAuth(packet: ConnectPacket) = preOnline.getOrPut(packet.usid) {
-            PlayerData(packet.name, packet.uuid)
+        fun clearPreOnline(usid: String) {
+            preOnline.invalidate(usid)
+        }
+
+        fun findOnlineById(id: String): Player? =
+            online.entries.firstOrNull { it.value.id == id }?.key
+
+        fun forAuth(packet: ConnectPacket): PlayerData {
+            val map = preOnline.asMap()
+            return map.compute(packet.usid) { _, existing ->
+                if (existing != null && existing.uuid == packet.uuid) existing
+                else PlayerData(packet.name, packet.uuid)
+            }!!
         }
 
         operator fun get(player: Player): PlayerData = online.getOrPut(player) {
             if (player.con == null) error("player is not online")
-            (preOnline.remove(player.usid()) ?: PlayerData(player.plainName(), player.uuid()))
-                .also { it.player = player }
+            val cached = preOnline.asMap().remove(player.usid())
+            val data = if (cached != null && cached.uuid == player.uuid()) cached
+            else PlayerData(player.plainName(), player.uuid())
+            data.also { it.player = player }
         }
 
         fun onLeave(player: Player) {

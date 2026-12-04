@@ -37,7 +37,7 @@ MDT DO 是一套完整的 Mindustry 专服产品，统一维护游戏服务端�
 | 维度 | 主服 MDT DO（`main` 分支） | 分服 MDC DO（`mdc-do` 分支） |
 |---|---|---|
 | **产品定位** | 功能完整的主线正式服 | 客制化经济自由分服（高货币收入倍率、运营侧关闭部分帖子系统、账号宽松） |
-| **账号验证** | 注册与老号补绑要求 QQ 邮箱验证码（已移除 `/captcha`），配备 `email-service` | 不部署邮箱绑定脚本与 `email-service`，保留原有 `/captcha` |
+| **账号验证** | 注册与老号补绑要求 QQ 邮箱验证码（已移除 `/captcha`），配备 `email-service` | 不部署邮箱绑定脚本与 `email-service`，直接 QQ 号 + 密码注册（无 `/captcha`） |
 | **通用功能** | 所有玩法、安全、性能、Web、文档与修复均先合入 `main` | 随 `main` 同步通用功能与修复，排除邮箱专属路径（见 [docs/mdc-do-sync.md](mdc-do-sync.md)） |
 | **生产更新** | `updater/update-mainserver.bat`（或仅插件 `update-mainserver-scripts.bat`） | `updater/update-subserver.bat`（默认指向 `mdc-do`） |
 
