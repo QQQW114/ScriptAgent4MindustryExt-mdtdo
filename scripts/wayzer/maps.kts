@@ -235,7 +235,7 @@ command("host", "管理指令: 换图（可选 @map[...] 参数）") {
         val options = try {
             MapLaunchOptions.parse(optionRaw, requireVotable = false)
         } catch (e: SelectorSyntaxException) {
-            returnReply("[red]${e.message}".with())
+            returnReply("[red]{msg}".with("msg" to (e.message ?: "参数格式错误")))
         }
         if (options.dpTargets.isNotEmpty() && MapManager.mapForbidsDp(map)) {
             returnReply("[red]该地图自带 @nodp，不能通过换图参数附加 DP。".with())
@@ -245,7 +245,7 @@ command("host", "管理指令: 换图（可选 @map[...] 参数）") {
         if (!requirePluginAdminMapActionConfirmation(player, confirmKey, commandText)) return@body
         if (MapManager.loadMapSync(map, options)) {
             val optSuffix = if (options.isEmpty) "" else "[gray]（${options.compactSummary()}）"
-            broadcast("[green]强制换图为{info}$optSuffix".with("info" to map))
+            broadcast("[green]强制换图为{info}{opt}".with("info" to map, "opt" to optSuffix))
             markPluginAdminMapActionSuccess(player, commandText)
         }
     }

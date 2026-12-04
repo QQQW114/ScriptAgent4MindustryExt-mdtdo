@@ -37,7 +37,7 @@ private fun mdcTransferDisabledMessage(): String =
  * 未登录游客的游戏 UUID 不可读/写/消费/收款，阻断冒用他人 UUID 继承或转走 MDC。
  */
 fun isMdcAccountUid(uid: String): Boolean =
-    uid.startsWith("account:") && uid.substringAfter("account:").toIntOrNull() != null
+    uid.startsWith("account:") && (uid.substringAfter("account:").toIntOrNull()?.let { it > 0 } == true)
 
 fun isMdcAuthed(player: Player): Boolean {
     val data = PlayerData[player]
@@ -245,6 +245,11 @@ private fun resolveAdminPointTarget(text: String): AdminPointTarget {
         return AdminPointTarget(data.id, name, data.uuid)
     }
     if (isMdcAccountUid(fixed)) {
+        val accountId = fixed.substringAfter("account:").toIntOrNull()
+        val exists = accountId != null && MdtStorage.findAccountById(accountId) != null
+        if (!exists) {
+            return AdminPointTarget("missing:$fixed", fixed, fixed)
+        }
         return AdminPointTarget(fixed, MdtStorage.getSubjectName(fixed) ?: fixed, fixed)
     }
     MdtStorage.getAccountForGameUuid(fixed)?.let { account ->
@@ -276,9 +281,11 @@ private fun expireRedPacketsAndNotify() {
             setCachedTrustPoints(packet.senderUid, newPoints)
             notifyMdcChanged(packet.senderUid, packet.remainingAmount, "RedPacket:return", newPoints)
             emitTrustPointChanged(packet.senderUid)
-            onlinePlayerByUid(packet.senderUid)?.sendMessage(
-                "[yellow]红包 #[white]${packet.id}[yellow] 已过期，退回 [white]${credit(packet.remainingAmount)}"
-            )
+            launch(Dispatchers.game) {
+                onlinePlayerByUid(packet.senderUid)?.sendMessage(
+                    "[yellow]红包 #[white]${packet.id}[yellow] 已过期，退回 [white]${credit(packet.remainingAmount)}"
+                )
+            }
         }
     }
 }
@@ -308,10 +315,11 @@ private fun redPacketSettlementMessage(packetId: Int, claims: List<MdtStorage.Re
 }
 
 onEnable {
-    launch {
+    launch(Dispatchers.IO) {
         while (true) {
             delay(60_000)
-            expireRedPacketsAndNotify()
+            runCatching { expireRedPacketsAndNotify() }
+                .onFailure { logger.warning("[MDC] 定时结算过期红包失败: ${it.message}") }
         }
     }
 }
@@ -406,11 +414,17 @@ command("redpacket", "发MDC红包") {
         emitTrustPointChanged(senderUid)
         broadcast(
             """
-                |[gold]${sender.name}[yellow] 发了一个 MDC 红包！
-                |[cyan]编号：[white]#${packet.id}  [cyan]总额：[white]${credit(total)}  [cyan]份数：[white]$shares
-                |[gray]留言：${packet.message}
-                |[green]输入 [white]/grab ${packet.id}[green] 抢红包，10分钟后未抢完自动退回。
-            """.trimMargin().with()
+                |[gold]{sender}[yellow] 发了一个 MDC 红包！
+                |[cyan]编号：[white]#{id}  [cyan]总额：[white]{total}  [cyan]份数：[white]{shares}
+                |[gray]留言：{msg}
+                |[green]输入 [white]/grab {id}[green] 抢红包，10分钟后未抢完自动退回。
+            """.trimMargin().with(
+                "sender" to sender.name,
+                "id" to packet.id,
+                "total" to credit(total),
+                "shares" to shares,
+                "msg" to packet.message,
+            )
         )
     }
 }
@@ -463,9 +477,11 @@ command("grab", "抢MDC红包") {
                 returnReply((if (transferOn) "[yellow]当前没有可抢的红包" else mdcTransferDisabledMessage()).with())
             }
             returnReply(
-                visible.joinToString("\n", prefix = "[cyan]当前可抢红包：\n") {
-                    "[white]${redPacketBrief(it)} [gray]/grab ${it.id}"
-                }.with()
+                "{text}".with(
+                    "text" to visible.joinToString("\n", prefix = "[cyan]当前可抢红包：\n") {
+                        "[white]${redPacketBrief(it)} [gray]/grab ${it.id}"
+                    }
+                )
             )
         }
         val id = arg[0].removePrefix("#").toIntOrNull() ?: returnReply("[red]红包ID必须是数字".with())
@@ -491,7 +507,7 @@ command("grab", "抢MDC红包") {
                 p.sendMessage("[green]你抢到了红包 #[white]$id[green]：[yellow]${credit(claim.amount)}")
                 if (packet.status == "finished") {
                     val claims = MdtStorage.listRedPacketClaims(id)
-                    broadcast(redPacketSettlementMessage(id, claims).with())
+                    broadcast("{text}".with("text" to redPacketSettlementMessage(id, claims)))
                 }
             }
             result.reason == "self" -> p.sendMessage("[yellow]不能抢自己发的红包哦")
@@ -515,9 +531,11 @@ command("redpackets", "查看MDC红包列表") {
         if (!transferOn && packets.isEmpty()) returnReply(mdcTransferDisabledMessage().with())
         if (packets.isEmpty()) returnReply("[yellow]当前没有红包记录".with())
         reply(
-            packets.joinToString("\n", prefix = "[cyan]红包列表：\n") {
-                "[white]${redPacketBrief(it)}"
-            }.with()
+            "{text}".with(
+                "text" to packets.joinToString("\n", prefix = "[cyan]红包列表：\n") {
+                    "[white]${redPacketBrief(it)}"
+                }
+            )
         )
     }
 }
@@ -555,14 +573,21 @@ command("trustpoint", "管理指令：查看/修改玩家MDC") {
                 """.trimMargin().with()
             )
         }
+        if (targetUid.startsWith("missing:")) {
+            returnReply("[red]账号不存在：{uid}，请确认账号 ID 是否正确。".with("uid" to target.rawInputUid))
+        }
         if (!isMdcAccountUid(targetUid)) {
             returnReply(
-                "[red]目标未绑定账号（主体 $targetUid 非 account:<id>），游客无法持有或修改 MDC。请使用已绑定账号的 3位ID、QQ号 或 account:<id>。".with()
+                "[red]目标未绑定账号（主体 {uid} 非 account:<id>），游客无法持有或修改 MDC。请使用已绑定账号的 3位ID、QQ号 或 account:<id>。"
+                    .with("uid" to targetUid)
             )
         }
         if (arg.size < 3) replyUsage()
         val op = arg[1].lowercase()
         val value = arg[2].toIntOrNull() ?: replyUsage()
+        if (op in setOf("spend", "消费", "扣") && value <= 0) {
+            returnReply("[red]spend 扣减数量必须是正整数".with())
+        }
         val oldCurrent = getTrustPoints(targetUid)
         val oldTotal = getTotalTrustPoints(targetUid)
         when (op) {

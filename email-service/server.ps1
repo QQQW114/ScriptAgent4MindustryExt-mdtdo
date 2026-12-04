@@ -46,9 +46,8 @@ if (-not $script:MockSend -and ([string]$aliyun.accessKeyId).Contains('请填写
 $script:LogDir = if ($rawConfig.logDir) { [string]$rawConfig.logDir } else { Join-Path $script:Root 'logs' }
 if (-not [IO.Path]::IsPathRooted($script:LogDir)) { $script:LogDir = Join-Path $script:Root $script:LogDir }
 New-Item -ItemType Directory -Force -Path $script:LogDir | Out-Null
-$script:LogFile = Join-Path $script:LogDir ('email-service-' + (Get-Date -Format 'yyyyMMdd') + '.log')
 $script:LogEncoding = New-Object System.Text.UTF8Encoding($false)
-# 观测字段：用于判断玩家反馈的“邮件延迟”是服务处理慢还是阿里云/QQ 投递慢。
+# 观测字段：用于判断玩家反馈的「邮件延迟」是服务处理慢还是阿里云/QQ 投递慢。
 $script:StartedAt = Get-Date
 $script:TotalSends = 0
 $script:LastSendAt = $null
@@ -60,8 +59,9 @@ $script:LastSendRequestId = ''
 # ---------------------------- 日志 ----------------------------
 function Write-SvcLog {
     param([string]$Level, [string]$Message)
+    $logFile = Join-Path $script:LogDir ('email-service-' + (Get-Date -Format 'yyyyMMdd') + '.log')
     $line = '[{0}] [{1}] {2}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Level, $Message
-    try { [IO.File]::AppendAllText($script:LogFile, $line + "`r`n", $script:LogEncoding) } catch { }
+    try { [IO.File]::AppendAllText($logFile, $line + "`r`n", $script:LogEncoding) } catch { }
     Write-Host $line
 }
 
@@ -90,6 +90,12 @@ function Test-SendAllowed {
     if ($script:GlobalDay -ne $today) {
         $script:GlobalDay = $today
         $script:GlobalSent = 0
+        # 跨天清理旧邮箱限流状态，避免长驻进程内存无界增长。
+        foreach ($k in @($script:EmailState.Keys)) {
+            if ($k -ne $Email -and $script:EmailState[$k].Day -ne $today) {
+                $script:EmailState.Remove($k)
+            }
+        }
     }
 
     if ($state.LastSentAt) {
@@ -132,13 +138,22 @@ function Send-JsonResponse {
 
 function Read-JsonBody {
     param($Context)
+    $maxBytes = 16384
     $contentLength = $Context.Request.ContentLength64
-    if ($contentLength -gt 16384) { return $null }
-    $reader = New-Object System.IO.StreamReader($Context.Request.InputStream, [Text.Encoding]::UTF8)
+    if ($contentLength -gt $maxBytes) { return $null }
+    $stream = $Context.Request.InputStream
+    $ms = New-Object System.IO.MemoryStream
+    $buf = New-Object byte[] 4096
     try {
-        $text = $reader.ReadToEnd()
+        while ($true) {
+            $n = $stream.Read($buf, 0, $buf.Length)
+            if ($n -le 0) { break }
+            if (($ms.Length + $n) -gt $maxBytes) { return $null }
+            $ms.Write($buf, 0, $n)
+        }
+        $text = [Text.Encoding]::UTF8.GetString($ms.ToArray())
     } finally {
-        $reader.Dispose()
+        $ms.Dispose()
     }
     if ([string]::IsNullOrWhiteSpace($text)) { return $null }
     try { return ($text | ConvertFrom-Json) } catch { return $null }
@@ -146,9 +161,14 @@ function Read-JsonBody {
 
 function Test-Token {
     param($Context)
-    if ([string]::IsNullOrEmpty($script:InternalToken)) { return $true } # 未配置 token 时仅本机监听仍有风险，启动时已警告
-    $token = $Context.Request.Headers['X-Internal-Token']
-    return ($token -ceq $script:InternalToken)
+    if ([string]::IsNullOrWhiteSpace($script:InternalToken)) { return $false }
+    $token = [string]$Context.Request.Headers['X-Internal-Token']
+    $a = [Text.Encoding]::UTF8.GetBytes($token)
+    $b = [Text.Encoding]::UTF8.GetBytes($script:InternalToken)
+    if ($a.Length -ne $b.Length) { return $false }
+    $diff = 0
+    for ($i = 0; $i -lt $a.Length; $i++) { $diff = $diff -bor ($a[$i] -bxor $b[$i]) }
+    return ($diff -eq 0)
 }
 
 # ---------------------------- 业务 ----------------------------
@@ -181,7 +201,11 @@ function Invoke-SendRequest {
 
     $email = ([string]$body.email).Trim().ToLowerInvariant()
     $code = ([string]$body.code).Trim()
-    $expireMinutes = if ($body.expireMinutes) { [int]$body.expireMinutes } else { 10 }
+    $expireMinutes = 10
+    $parsedExpire = 0
+    if ($null -ne $body.expireMinutes -and [int]::TryParse([string]$body.expireMinutes, [ref]$parsedExpire)) {
+        $expireMinutes = $parsedExpire
+    }
     if ($expireMinutes -lt 1 -or $expireMinutes -gt 60) { $expireMinutes = 10 }
     $purpose = if ($body.purpose) { ([string]$body.purpose).Trim() } else { '' }
 

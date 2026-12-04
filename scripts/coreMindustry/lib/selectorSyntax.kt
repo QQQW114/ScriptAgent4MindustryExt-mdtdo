@@ -96,16 +96,19 @@ object SelectorSyntax {
                     canOpenQuote = false
                     i++
                 }
-                c == '[' -> {
+                c == '[' && (bracketDepth > 0 || (current.isNotEmpty() && current[0] == '@')) -> {
                     if (bracketDepth > 0) {
                         throw SelectorSyntaxException("方括号内不能嵌套 [")
+                    }
+                    if (current.indexOf(']') >= 0) {
+                        throw SelectorSyntaxException("选择器方括号后不能再出现 [")
                     }
                     bracketDepth = 1
                     current.append(c)
                     canOpenQuote = true
                     i++
                 }
-                c == ']' -> {
+                c == ']' && (bracketDepth > 0 || (current.isNotEmpty() && current[0] == '@')) -> {
                     if (bracketDepth == 0) {
                         throw SelectorSyntaxException("存在多余的 ]，方括号未配对")
                     }
@@ -281,6 +284,23 @@ object SelectorSyntax {
             throw SelectorSyntaxException("选择器方括号未正确闭合或尾部有多余内容：$text")
         }
         val body = text.substring(openIdx + 1, text.length - 1).trim()
+        // 校验方括号内引号外不存在提前闭合的 ]（防止 @e[a=1][b=2] 被误吞）。
+        run {
+            var q: Char? = null
+            var esc = false
+            for (ch in body) {
+                if (esc) { esc = false; continue }
+                if (q != null) {
+                    if (ch == '\\') esc = true
+                    else if (ch == q) q = null
+                } else {
+                    if (ch == '"' || ch == '\'') q = ch
+                    else if (ch == '[' || ch == ']') {
+                        throw SelectorSyntaxException("选择器方括号配对错误：$text")
+                    }
+                }
+            }
+        }
         if (body.isEmpty()) {
             return ParsedSelector(target, emptyList(), hasBrackets = true, raw = text)
         }

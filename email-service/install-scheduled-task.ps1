@@ -80,10 +80,10 @@ function Ensure-UrlAcl {
             Write-Host ('URLACL 已存在：{0}' -f $Url)
             return
         }
-        Write-Host ('添加 URLACL：{0}' -f $Url)
-        $out = netsh.exe http add urlacl url=$Url user=Everyone 2>&1
+        Write-Host ('添加 URLACL：{0} (NT AUTHORITY\LOCAL SERVICE)' -f $Url)
+        $out = netsh.exe http add urlacl url=$Url "user=NT AUTHORITY\LOCAL SERVICE" 2>&1
         if ($LASTEXITCODE -ne 0) {
-            Write-Host ('添加 URLACL 失败（任务可能仍能由 SYSTEM 绑定）：{0}' -f ($out -join ' ')) -ForegroundColor Yellow
+            Write-Host ('添加 URLACL 失败：{0}' -f ($out -join ' ')) -ForegroundColor Yellow
         }
     } catch {
         Write-Host ('URLACL 检查失败：{0}' -f $_.Exception.Message) -ForegroundColor Yellow
@@ -156,7 +156,7 @@ $powershellExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powe
 $arguments = '-NoProfile -ExecutionPolicy Bypass -File "{0}" -Config "{1}"' -f $serverPath, $configPath
 $action = New-ScheduledTaskAction -Execute $powershellExe -Argument $arguments -WorkingDirectory $dir
 $trigger = New-ScheduledTaskTrigger -AtStartup
-$principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+$principal = New-ScheduledTaskPrincipal -UserId 'NT AUTHORITY\LOCAL SERVICE' -LogonType ServiceAccount -RunLevel Limited
 $settings = New-ScheduledTaskSettingsSet `
     -AllowStartIfOnBatteries `
     -DontStopIfGoingOnBatteries `

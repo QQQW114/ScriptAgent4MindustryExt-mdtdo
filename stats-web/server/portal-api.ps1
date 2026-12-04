@@ -126,8 +126,11 @@ function Handle-PortalApiStatus {
 # GET /api/events
 # ---------------------------------------------------------------------------
 
+$script:PortalLiveEventsCacheKey = ""
+$script:PortalLiveEventsCacheSorted = $null
+
 function Get-PortalLiveEvents {
-    # 读取 live-events.jsonl；坏行/半行/文件缺失全部容错。
+    # 读取 live-events.jsonl；坏行/半行/文件缺失全部容错；按 (path|length|mtime) 缓存已解析结果。
     param([System.Collections.IDictionary]$Config, [long]$AfterTs, [int]$Limit)
     $result = @{ events = @(); lastTs = $AfterTs; available = $false; total = 0; mainFileAvailable = $false; historyAvailable = $false; hint = $null }
     $path = Get-PortalString $Config.eventsJsonlPath ""
@@ -145,40 +148,59 @@ function Get-PortalLiveEvents {
     }
     $result.mainFileAvailable = $true
     $result.historyAvailable = $true
-    $text = $null
-    for ($attempt = 0; $attempt -lt 3; $attempt++) {
-        try { $text = Read-PortalTextFile -Path $path; break } catch { Start-Sleep -Milliseconds 40 }
-    }
-    if ($null -eq $text) { return $result }
-    $result.available = $true
-    $events = New-Object System.Collections.ArrayList
-    foreach ($line in ($text -split "`n")) {
-        $t = $line.Trim()
-        if ($t -eq "") { continue }
-        try { $obj = ConvertFrom-Json -InputObject $t -ErrorAction Stop } catch { continue }
-        if ($null -eq $obj) { continue }
-        $tsValue = Get-PortalProp $obj "ts" $null
-        if ($null -eq $tsValue) { continue }
-        $ts = 0L
-        if (-not [long]::TryParse([string]$tsValue, [ref]$ts)) { continue }
-        if ($ts -le 0) { continue }
-        $eventType = Get-PortalString (Get-PortalProp $obj "type" "system") "system"
-        $eventText = Get-PortalString (Get-PortalProp $obj "text" "") ""
-        $player = Get-PortalString (Get-PortalProp $obj "player" "") ""
-        if (Test-PortalPublicEventHidden -Type $eventType -Text $eventText -Object $obj) { continue }
-        $item = [ordered]@{
-            ts    = $ts
-            type  = $eventType
-            text  = $eventText
-            player = $player
+    $cacheKey = ""
+    try {
+        $fi = Get-Item -LiteralPath $path -ErrorAction Stop
+        $cacheKey = "$path|$($fi.Length)|$($fi.LastWriteTimeUtc.Ticks)"
+    } catch { }
+    $sorted = $null
+    if ($cacheKey -ne "" -and $cacheKey -eq $script:PortalLiveEventsCacheKey -and $null -ne $script:PortalLiveEventsCacheSorted) {
+        $result.available = $true
+        $sorted = $script:PortalLiveEventsCacheSorted
+        $result.total = $sorted.Count
+    } else {
+        $text = $null
+        for ($attempt = 0; $attempt -lt 3; $attempt++) {
+            try { $text = Read-PortalTextFile -Path $path; break } catch { Start-Sleep -Milliseconds 40 }
         }
-        [void]$events.Add($item)
+        if ($null -eq $text) { return $result }
+        $result.available = $true
+        $events = New-Object System.Collections.ArrayList
+        foreach ($line in ($text -split "`n")) {
+            $t = $line.Trim()
+            if ($t -eq "") { continue }
+            try { $obj = ConvertFrom-Json -InputObject $t -ErrorAction Stop } catch { continue }
+            if ($null -eq $obj) { continue }
+            $tsValue = Get-PortalProp $obj "ts" $null
+            if ($null -eq $tsValue) { continue }
+            $ts = 0L
+            if (-not [long]::TryParse([string]$tsValue, [ref]$ts)) { continue }
+            if ($ts -le 0) { continue }
+            $eventType = Get-PortalString (Get-PortalProp $obj "type" "system") "system"
+            $eventText = Get-PortalString (Get-PortalProp $obj "text" "") ""
+            $player = Get-PortalString (Get-PortalProp $obj "player" "") ""
+            if (Test-PortalPublicEventHidden -Type $eventType -Text $eventText -Object $obj) { continue }
+            $item = [ordered]@{
+                ts    = $ts
+                type  = $eventType
+                text  = $eventText
+                player = $player
+            }
+            [void]$events.Add($item)
+        }
+        $result.total = $events.Count
+        if ($events.Count -eq 0) {
+            $script:PortalLiveEventsCacheKey = $cacheKey
+            $script:PortalLiveEventsCacheSorted = New-Object System.Collections.ArrayList
+            return $result
+        }
+        # 文件是 append-only 的，但为防止外部写入乱序，这里按 ts 升序稳定排序。
+        $sorted = New-Object System.Collections.ArrayList
+        foreach ($e in ($events | Sort-Object -Property @{ Expression = { [long]$_.ts } })) { [void]$sorted.Add($e) }
+        $script:PortalLiveEventsCacheKey = $cacheKey
+        $script:PortalLiveEventsCacheSorted = $sorted
     }
-    $result.total = $events.Count
-    if ($events.Count -eq 0) { return $result }
-    # 文件是 append-only 的，但为防止外部写入乱序，这里按 ts 升序稳定排序。
-    $sorted = New-Object System.Collections.ArrayList
-    foreach ($e in ($events | Sort-Object -Property @{ Expression = { [long]$_.ts } })) { [void]$sorted.Add($e) }
+    if ($sorted.Count -eq 0) { return $result }
     $selected = New-Object System.Collections.ArrayList
     if ($AfterTs -gt 0) {
         foreach ($e in $sorted) {
@@ -364,11 +386,7 @@ function Get-PortalLogsAccessContext {
     $token = Get-PortalBearerToken -Context $Context
     $via = "header"
     if ([string]::IsNullOrWhiteSpace($token)) {
-        $token = (Get-PortalString (Get-PortalQueryValue -Context $Context -Name "token" -Default "") "").Trim()
-        $via = "query"
-    }
-    if ([string]::IsNullOrWhiteSpace($token)) {
-        Send-PortalApiError -Context $Context -StatusCode 401 -Code "UNAUTHORIZED" -Message "需要管理员登录（Authorization Bearer 或 ?token=）"
+        Send-PortalApiError -Context $Context -StatusCode 401 -Code "UNAUTHORIZED" -Message "需要管理员登录（Authorization Bearer）"
         return $null
     }
     $session = Get-PortalSession -Config $Config -Token $token
@@ -504,7 +522,7 @@ function Handle-PortalApiLogin {
             -Extra ([ordered]@{ retryAfter = $ra })
         return
     }
-    $body = Read-PortalRequestJson -Context $Context -MaxBytes 65536 -Config $Config
+    $body = Read-PortalRequestJson -Context $Context -MaxBytes 65536 -Config $Config -Config $Config
     if (-not $body.ok) {
         if ([bool]$body.timeout) {
             Send-PortalApiError -Context $Context -StatusCode 408 -Code "REQUEST_TIMEOUT" -Message "请求读取超时"
@@ -529,16 +547,16 @@ function Handle-PortalApiLogin {
     # 否则攻击者只要持续错登，就能把 nextAllowedAt 永久推到未来，管理员自己也进不来。
     # PBKDF2 的 CPU 成本由上面的全局节奏闸门（120ms/次）兜底，而不是靠牺牲可登录性。
     if (-not $valid) {
+        Add-PortalGlobalLoginFailure -Config $Config -Now $now
         $backoff = Test-PortalLoginBackoff -Config $Config -UserName $username -Now $now
         if ([bool]$backoff.blocked) {
-            # 退避中：不累加失败次数（否则延迟会被无限维持），只告诉客户端还要等多久。
+            # 退避中：不累加个人退避延迟，但仍计入全局失败数以确保全局慢速模式生效。
             Send-PortalApiErrorRetry -Context $Context -StatusCode 429 -Code "RATE_LIMITED" `
                 -Message $throttleMessage -RetryAfterSeconds ([int]$backoff.retryAfter) `
                 -Extra ([ordered]@{ retryAfter = [int]$backoff.retryAfter })
             return
         }
         Add-PortalLoginBackoff -Config $Config -UserName $username -Now $now
-        Add-PortalGlobalLoginFailure -Config $Config -Now $now
         Add-PortalLoginFailure -Config $Config -ClientIp $ClientIp   # per-IP 仅计数（默认不拦截）
         # 日志注入防护：去掉控制字符并截断，避免伪造日志行。
         $safeUser = ($username -replace '[\r\n\t]', ' ')
@@ -585,7 +603,7 @@ function Handle-PortalApiApprove {
     param($Context, [System.Collections.IDictionary]$Config, [string]$ClientIp)
     $auth = Get-PortalAuthContext -Context $Context -Config $Config
     if ($null -eq $auth) { return }
-    $body = Read-PortalRequestJson -Context $Context -MaxBytes 65536
+    $body = Read-PortalRequestJson -Context $Context -MaxBytes 65536 -Config $Config
     if (-not $body.ok) {
         Send-PortalApiError -Context $Context -StatusCode 400 -Code "BAD_REQUEST" -Message "请求体格式错误"
         return
@@ -609,7 +627,7 @@ function Handle-PortalApiReject {
     param($Context, [System.Collections.IDictionary]$Config, [string]$ClientIp)
     $auth = Get-PortalAuthContext -Context $Context -Config $Config
     if ($null -eq $auth) { return }
-    $body = Read-PortalRequestJson -Context $Context -MaxBytes 65536
+    $body = Read-PortalRequestJson -Context $Context -MaxBytes 65536 -Config $Config
     if (-not $body.ok) {
         Send-PortalApiError -Context $Context -StatusCode 400 -Code "BAD_REQUEST" -Message "请求体格式错误"
         return
@@ -628,7 +646,7 @@ function Handle-PortalApiDeleteItem {
     param($Context, [System.Collections.IDictionary]$Config, [string]$ClientIp)
     $auth = Get-PortalAuthContext -Context $Context -Config $Config
     if ($null -eq $auth) { return }
-    $body = Read-PortalRequestJson -Context $Context -MaxBytes 65536
+    $body = Read-PortalRequestJson -Context $Context -MaxBytes 65536 -Config $Config
     if (-not $body.ok) {
         Send-PortalApiError -Context $Context -StatusCode 400 -Code "BAD_REQUEST" -Message "请求体格式错误"
         return

@@ -20,7 +20,7 @@ command("kill", "管理指令：击杀指定玩家/选择器单位") {
         val tokens = try {
             SelectorSyntax.tokenize(rawInput)
         } catch (e: SelectorSyntaxException) {
-            returnReply("[red]${e.message}".with())
+            returnReply("[red]{msg}".with("msg" to (e.message ?: "语法错误")))
         }
         if (tokens.isEmpty()) {
             returnReply("[red]请输入击杀目标。".with())
@@ -28,20 +28,20 @@ command("kill", "管理指令：击杀指定玩家/选择器单位") {
         val targetInput = when {
             tokens.size == 1 -> tokens[0]
             !SelectorSyntax.isSelectorToken(tokens[0]) && tokens.none { SelectorSyntax.isSelectorToken(it) } -> rawInput
-            else -> returnReply("[red]参数过多：多余参数 [white]${tokens.drop(1).joinToString(" ")}[red]（含空格的条件请放在 [...] 或引号内）".with())
+            else -> returnReply("[red]参数过多：多余参数 [white]{extra}[red]（含空格的条件请放在 [...] 或引号内）".with("extra" to tokens.drop(1).joinToString(" ")))
         }
         val selection = try {
             resolveUnitSelection(targetInput, player)
         } catch (e: SelectorSyntaxException) {
-            returnReply("[red]${e.message}".with())
-        } ?: returnReply("[red]找不到在线玩家：[white]$targetInput[red]。\n[gray]选择器：${unitSelectorHelpText()}".with())
+            returnReply("[red]{msg}".with("msg" to (e.message ?: "选择器错误")))
+        } ?: returnReply("[red]找不到在线玩家：[white]{target}[red]。\n[gray]选择器：{help}".with("target" to targetInput, "help" to unitSelectorHelpText()))
 
         val units = selection.units.filter { it.isValid && !it.dead }
         if (units.isEmpty()) {
-            returnReply("[yellow]目标 [white]${selection.label}[yellow] 当前没有可击杀的有效单位。".with())
+            returnReply("[yellow]目标 [white]{label}[yellow] 当前没有可击杀的有效单位。".with("label" to selection.label))
         }
         units.forEach { it.kill() }
-        reply("[green]已击杀 [white]${selection.label}[green]，共 [gold]${units.size}[green] 个单位。".with())
+        reply("[green]已击杀 [white]{label}[green]，共 [gold]{count}[green] 个单位。".with("label" to selection.label, "count" to units.size))
         selection.directPlayer?.sendMessage("[scarlet]你的当前单位已被管理员击杀。")
         logger.info("${player?.plainName() ?: "Console"} killed ${units.size} unit(s) by selector '$targetInput' (${selection.label})")
     }

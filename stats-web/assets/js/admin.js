@@ -772,21 +772,7 @@
       return;
     }
 
-    // 真实模式：优先直链下载（任务要求：不整读内存）。仅当配置关闭直链且文件较小时用 fetch→Blob 兜底。
-    if (direct || size > blobMax) {
-      var url = Api.logsDownloadUrl(item.name);
-      var a = document.createElement('a');
-      a.href = url;
-      a.download = item.name;
-      a.target = '_blank';
-      a.rel = 'noopener noreferrer';
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      UI.toast('已开始下载 ' + item.name + '（直链，不占页面内存；若提示未登录请刷新页面重新登录）', 'info');
-      return;
-    }
-
+    // 真实模式：统一通过 Authorization Bearer 头的 fetch->Blob 下载，避免 URL 查询参数暴露管理员 token。
     UI.setBusy(btn, true, '下载中…');
     Api.logsDownloadBlob(item.name).then(function (res) {
       UI.setBusy(btn, false);

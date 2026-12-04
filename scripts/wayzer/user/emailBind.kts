@@ -22,6 +22,7 @@ import wayzer.lib.PlayerData
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
+import java.security.SecureRandom
 import java.util.concurrent.ConcurrentHashMap
 
 private val trustLevel = contextScript<wayzer.user.TrustLevel>()
@@ -59,6 +60,8 @@ private data class PendingCode(
 )
 
 private val pending = ConcurrentHashMap<String, PendingCode>()
+private val sendingLocks = ConcurrentHashMap<String, Boolean>()
+private val secureRandom = SecureRandom()
 
 private fun sha256(value: String): String =
     MessageDigest.getInstance("SHA-256")
@@ -70,8 +73,13 @@ private fun normalizeEmail(email: String): String = email.trim().lowercase()
 private fun isQqEmail(email: String): Boolean =
     Regex("^[1-9][0-9]{4,11}@qq\\.com$").matches(email)
 
-private fun playerIp(player: Player): String =
-    (player.con?.address ?: player.ip()).substringBefore(':')
+private fun playerIp(player: Player): String {
+    val raw = (player.con?.address ?: player.ip()).trim().substringBefore('%')
+    if (raw.startsWith("[")) return raw.substringAfter('[').substringBefore(']')
+    val firstColon = raw.indexOf(':')
+    val lastColon = raw.lastIndexOf(':')
+    return if (firstColon > 0 && firstColon == lastColon) raw.substring(0, firstColon) else raw
+}
 
 private fun accountIdOf(player: Player): Int? =
     PlayerData[player].id.substringAfter("account:", "").toIntOrNull()
@@ -333,65 +341,80 @@ private fun recordHourlySend(keys: List<String>) {
 
 private suspend fun verifyEmailCode(player: Player, email: String, purpose: String): Boolean {
     val key = player.uuid()
-    val rateKeys = sendRateKeys(player)
-    checkSendRateLimit(rateKeys)?.let {
-        player.sendMessage("[red]$it".with())
+    if (sendingLocks.putIfAbsent(key, true) != null) {
+        player.sendMessage("[yellow]正在发送或等待邮箱验证码，请勿重复操作".with())
         return false
     }
-    checkHourlySendLimit(rateKeys)?.let {
-        player.sendMessage("[red]$it".with())
-        return false
-    }
-    if (purpose == "register" && !checkRegisterHourlyLimit()) {
-        player.sendMessage("[red]注册邮件发送过于频繁，请稍后再试".with())
-        return false
-    }
-    val code = (100000..999999).random().toString()
-    val sendStartedAt = System.currentTimeMillis()
-    val error = sendCode(email, code, purpose)
-    val sendElapsedMs = System.currentTimeMillis() - sendStartedAt
-    if (error != null) {
-        Log.info("[emailBind] 邮件服务发送失败 purpose=$purpose elapsedMs=$sendElapsedMs error=$error")
-        player.sendMessage("[red]$error".with())
-        return false
-    }
-    Log.info("[emailBind] 邮件服务发送成功 purpose=$purpose elapsedMs=$sendElapsedMs")
-    if (purpose == "register") {
-        runCatching { recordRegisterSend() }.onFailure {
-            Log.err("[emailBind] 记录新注册验证码发送窗口失败: ${it.message}")
+    try {
+        val rateKeys = sendRateKeys(player)
+        val checkErr = withContext(Dispatchers.IO) {
+            synchronized(sendHourWindowLock) {
+                checkSendRateLimit(rateKeys)
+                    ?: checkHourlySendLimit(rateKeys)
+                    ?: if (purpose == "register" && !checkRegisterHourlyLimit()) "注册邮件发送过于频繁，请稍后再试" else null
+            }?.also { return@withContext it }
+            // 在外发前先占额度，防止并发绕过限流。
+            markSendAttempt(rateKeys)
+            runCatching { recordHourlySend(rateKeys) }.onFailure {
+                Log.err("[emailBind] 记录账号/IP 每小时发送窗口失败: ${it.message}")
+            }
+            if (purpose == "register") {
+                runCatching { recordRegisterSend() }.onFailure {
+                    Log.err("[emailBind] 记录新注册验证码发送窗口失败: ${it.message}")
+                }
+            }
+            null
         }
+        if (checkErr != null) {
+            player.sendMessage("[red]{msg}".with("msg" to checkErr))
+            return false
+        }
+        val code = (100000 + secureRandom.nextInt(900000)).toString()
+        val sendStartedAt = System.currentTimeMillis()
+        val error = sendCode(email, code, purpose)
+        val sendElapsedMs = System.currentTimeMillis() - sendStartedAt
+        if (error != null) {
+            Log.info("[emailBind] 邮件服务发送失败 purpose=$purpose elapsedMs=$sendElapsedMs error=$error")
+            player.sendMessage("[red]{msg}".with("msg" to error))
+            return false
+        }
+        Log.info("[emailBind] 邮件服务发送成功 purpose=$purpose elapsedMs=$sendElapsedMs")
+        val expiresAt = System.currentTimeMillis() + effectiveEmailCodeTtlMinutes * 60_000L
+        val rec = PendingCode(email, sha256("$email|$code"), expiresAt)
+        pending[key] = rec
+        player.sendMessage(
+            "[green]验证码已发送到 {email}，请在 {min} 分钟内输入。"
+                .with("email" to email, "min" to effectiveEmailCodeTtlMinutes)
+        )
+        player.sendMessage("[gray]请打开 QQ，在消息列表等待验证码邮件；收到后回到游戏输入验证码即可。".with())
+        while (true) {
+            val input = askCode(player) ?: run {
+                pending.remove(key)
+                player.sendMessage("[yellow]已取消邮箱验证".with())
+                return false
+            }
+            val current = pending[key] ?: return false
+            if (System.currentTimeMillis() > current.expiresAt) {
+                pending.remove(key)
+                player.sendMessage("[red]验证码已过期，请重新发送".with())
+                return false
+            }
+            if (current.codeHash == sha256("$email|$input")) {
+                pending.remove(key)
+                return true
+            }
+            current.attempts++
+            val left = 5 - current.attempts
+            if (left <= 0) {
+                pending.remove(key)
+                player.sendMessage("[red]尝试次数过多，请重新发送".with())
+                return false
+            }
+            player.sendMessage("[red]验证码错误，还可重试 [white]{left}[red] 次".with("left" to left))
+        }
+    } finally {
+        sendingLocks.remove(key)
     }
-    markSendAttempt(rateKeys)
-    runCatching { recordHourlySend(rateKeys) }.onFailure {
-        Log.err("[emailBind] 记录账号/IP 每小时发送窗口失败: ${it.message}")
-    }
-    val expiresAt = System.currentTimeMillis() + effectiveEmailCodeTtlMinutes * 60_000L
-    pending[key] = PendingCode(email, sha256("$email|$code"), expiresAt)
-    player.sendMessage("[green]验证码已发送到 $email，请在 ${effectiveEmailCodeTtlMinutes} 分钟内输入。".with())
-    player.sendMessage("[gray]请打开 QQ，在消息列表等待验证码邮件；收到后回到游戏输入验证码即可。".with())
-    val input = askCode(player) ?: run {
-        pending.remove(key)
-        player.sendMessage("[yellow]已取消邮箱验证".with())
-        return false
-    }
-    val rec = pending[key] ?: return false
-    if (System.currentTimeMillis() > rec.expiresAt) {
-        pending.remove(key)
-        player.sendMessage("[red]验证码已过期，请重新发送".with())
-        return false
-    }
-    if (rec.attempts >= 5) {
-        pending.remove(key)
-        player.sendMessage("[red]尝试次数过多，请重新发送".with())
-        return false
-    }
-    if (rec.codeHash != sha256("$email|$input")) {
-        rec.attempts++
-        player.sendMessage("[red]验证码错误".with())
-        return false
-    }
-    pending.remove(key)
-    return true
 }
 
 /** 绑定邮箱；返回 null 表示成功，否则错误文案。 */
@@ -550,25 +573,42 @@ command("emailbind", "管理指令：查询/清除玩家邮箱绑定") {
         val email = MdtStorage.getSetting("email.bind.$id")
         if (email == null) returnReply("[yellow]account:$id 未绑定邮箱".with())
         if (arg.getOrNull(1) == "reset") {
-            MdtStorage.setSettings(
-                mapOf(
-                    "email.bind.$id" to null,
-                    "email.index.${sha256(email)}" to null,
-                )
+            val boundQq = email.substringBefore('@').trim()
+            val updates = linkedMapOf<String, String?>(
+                "email.bind.$id" to null,
+                "email.index.${sha256(email)}" to null,
             )
-            returnReply("[green]已清除 account:$id 的邮箱绑定".with())
+            if (boundQq.isNotEmpty()) {
+                updates["qq.index.$boundQq"] = null
+            }
+            MdtStorage.setSettings(updates)
+            returnReply("[green]已清除 account:{id} 的邮箱绑定".with("id" to id))
         }
-        returnReply("[cyan]account:$id 绑定邮箱：[white]$email".with())
+        returnReply("[cyan]account:{id} 绑定邮箱：[white]{email}".with("id" to id, "email" to email))
     }
+}
+
+listen<EventType.PlayerLeave> { event ->
+    val key = event.player.uuid()
+    pending.remove(key)
+    sendingLocks.remove(key)
+}
+
+onDisable {
+    pending.clear()
+    sendingLocks.clear()
 }
 
 listen<EventType.PlayerJoin> { event ->
     val p = event.player
-    launch(Dispatchers.game) {
+    launch(Dispatchers.IO) {
         delay(3_000L)
-        if (!Groups.player.contains(p) || !PlayerData[p].authed) return@launch
+        val subjectUid = withContext(Dispatchers.game) {
+            if (!Groups.player.contains(p) || !PlayerData[p].authed) null else PlayerData[p].id
+        } ?: return@launch
+        val id = subjectUid.substringAfter("account:", "").toIntOrNull() ?: return@launch
         runCatching {
-            accountIdOf(p)?.let { lockForUnbound(it, PlayerData[p].id) }
+            lockForUnbound(id, subjectUid)
         }.onFailure { Log.err("[emailBind] 离线/入服同步信任等级失败: ${it.message}") }
     }
 }

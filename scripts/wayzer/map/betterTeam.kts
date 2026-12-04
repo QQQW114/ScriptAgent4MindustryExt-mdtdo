@@ -205,13 +205,13 @@ command("team", "队伍管理：切换队伍") {
         val tokens = try {
             if (rawInput.isEmpty()) emptyList() else SelectorSyntax.tokenize(rawInput)
         } catch (e: SelectorSyntaxException) {
-            returnReply("[red]${e.message}".with())
+            returnReply("[red]{msg}".with("msg" to (e.message ?: "语法错误")))
         }
         val teamToken = tokens.getOrNull(0)
         val team = teamToken?.let(::parseTeamToken) ?: run {
             val teams = manualTeamOptions().map { t -> "{id}({team.colorizeName}[])".with("id" to t.id, "team" to t) }
             if (teamToken != null) {
-                returnReply("[red]未知队伍：[white]$teamToken[red]。[yellow]可用队伍: []{list}".with("list" to teams))
+                returnReply("[red]未知队伍：[white]{token}[red]。[yellow]可用队伍: []{list}".with("token" to teamToken, "list" to teams))
             }
             returnReply("[yellow]可用队伍: []{list}".with("list" to teams))
         }
@@ -237,16 +237,16 @@ command("team", "队伍管理：切换队伍") {
             targetTokens.size == 1 -> targetTokens[0]
             !SelectorSyntax.isSelectorToken(targetTokens[0]) && targetTokens.none { SelectorSyntax.isSelectorToken(it) } ->
                 targetTokens.joinToString(" ")
-            else -> returnReply("[red]参数过多：多余参数 [white]${targetTokens.drop(1).joinToString(" ")}[red]（含空格的条件请放在 [...] 或引号内）".with())
+            else -> returnReply("[red]参数过多：多余参数 [white]{extra}[red]（含空格的条件请放在 [...] 或引号内）".with("extra" to targetTokens.drop(1).joinToString(" ")))
         }
         val selection = try {
             resolvePlayerSelection(targetInput, player, allowMultiple = true, allowFuzzyPlayer = true)
         } catch (e: SelectorSyntaxException) {
-            returnReply("[red]${e.message}".with())
-        } ?: returnReply("[red]找不到玩家：[white]$targetInput[red]。可用三位ID/#游戏ID/UUID/名字或选择器。\n[gray]选择器：${playerSelectorHelpText()}".with())
+            returnReply("[red]{msg}".with("msg" to (e.message ?: "选择器错误")))
+        } ?: returnReply("[red]找不到玩家：[white]{target}[red]。可用三位ID/#游戏ID/UUID/名字或选择器。\n[gray]选择器：{help}".with("target" to targetInput, "help" to playerSelectorHelpText()))
 
         if (selection.players.isEmpty()) {
-            returnReply("[yellow]目标 [white]${selection.label}[yellow] 当前没有匹配的在线玩家。".with())
+            returnReply("[yellow]目标 [white]{label}[yellow] 当前没有匹配的在线玩家。".with("label" to selection.label))
         }
         val changes = selection.players.map { target ->
             val oldTeam = target.team()
@@ -263,7 +263,7 @@ command("team", "队伍管理：切换队伍") {
                 )
             )
             if (player == null) {
-                reply("[green]已更改 ${target.plainName()} 的队伍：${oldTeam.name} -> ${team.name}".with())
+                reply("[green]已更改 {name} 的队伍：{old} -> {new}".with("name" to target.plainName(), "old" to oldTeam.name, "new" to team.name))
             }
         } else {
             broadcast(
@@ -274,7 +274,7 @@ command("team", "队伍管理：切换队伍") {
                 )
             )
             if (player == null) {
-                reply("[green]已将 ${selection.label}（共 ${changes.size} 名玩家）的队伍调整为 ${team.name}".with())
+                reply("[green]已将 {label}（共 {count} 名玩家）的队伍调整为 {new}".with("label" to selection.label, "count" to changes.size, "new" to team.name))
             }
         }
         logger.info("${player?.plainName() ?: "Console"} changed team of ${changes.size} player(s) to ${team.id}(${team.name}) by '$targetInput'")

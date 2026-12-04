@@ -1063,7 +1063,7 @@ command("playermute", "管理指令：禁言玩家") {
         val target = try {
             resolveOnlineTarget(arg[0])
         } catch (e: SelectorSyntaxException) {
-            returnReply("[red]${e.message}".with())
+            returnReply("[red]{msg}".with("msg" to (e.message ?: "目标格式错误")))
         } ?: returnReply("[red]未找到在线玩家".with())
         if (player != null && !canManagePlayerMute(player!!, target)) {
             returnReply("[red]权限不足：3+只能处理0/1/2级玩家，3++可处理低于3++的玩家，4级保留全局管理。".with())
@@ -1083,7 +1083,7 @@ command("playerunmute", "管理指令：解除玩家禁言") {
         val target = try {
             resolveOnlineTarget(arg[0])
         } catch (e: SelectorSyntaxException) {
-            returnReply("[red]${e.message}".with())
+            returnReply("[red]{msg}".with("msg" to (e.message ?: "目标格式错误")))
         } ?: returnReply("[red]未找到在线玩家".with())
         if (player != null && !canManagePlayerMute(player!!, target)) {
             returnReply("[red]权限不足：3+只能处理0/1/2级玩家，3++可处理低于3++的玩家，4级保留全局管理。".with())

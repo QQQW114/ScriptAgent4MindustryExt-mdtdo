@@ -22,7 +22,7 @@ command("spawn", "召唤单位") {
         val tokens = try {
             if (rawInput.isEmpty()) emptyList() else SelectorSyntax.tokenize(rawInput)
         } catch (e: SelectorSyntaxException) {
-            returnReply("[red]${e.message}".with())
+            returnReply("[red]{msg}".with("msg" to (e.message ?: "语法错误")))
         }
         val typeToken = tokens.getOrNull(0)
         if (typeToken == null) {
@@ -34,7 +34,7 @@ command("spawn", "召唤单位") {
         val type = typeToken.toIntOrNull()?.let { list.getOrNull(it) }
             ?: findUnitTypeBySelector(typeToken)?.takeIf { !it.internal }
             ?: returnReply(
-                "[red]未知单位类型：[white]$typeToken[red]（支持序号、英文名或中文名；输入 /spawn 查看列表）".with()
+                "[red]未知单位类型：[white]{type}[red]（支持序号、英文名或中文名；输入 /spawn 查看列表）".with("type" to typeToken)
             )
 
         val trailing = tokens.drop(1)
@@ -50,27 +50,27 @@ command("spawn", "召唤单位") {
 
         val team = positional.getOrNull(0)?.let { s ->
             findTeamBySelector(s) ?: returnReply(
-                "[red]未知队伍：[white]$s[red]。可用队伍: {list}"
-                    .with("list" to Team.baseTeams.mapIndexed { i, t -> "[yellow]$i[green]($t)" }.joinToString())
+                "[red]未知队伍：[white]{team}[red]。可用队伍: {list}"
+                    .with("team" to s, "list" to Team.baseTeams.mapIndexed { i, t -> "[yellow]$i[green]($t)" }.joinToString())
             )
         } ?: Team.sharded
 
         val num = positional.getOrNull(1)?.let { s ->
             s.toIntOrNull()?.takeIf { it in 1..MAX_SPAWN_COUNT }
-                ?: returnReply("[red]召唤数量必须是 1~$MAX_SPAWN_COUNT 的整数：[white]$s".with())
+                ?: returnReply("[red]召唤数量必须是 1~$MAX_SPAWN_COUNT 的整数：[white]{val}".with("val" to s))
         } ?: 1
 
         val armor = positional.getOrNull(2)?.let { s ->
             s.toFloatOrNull()?.takeIf { it.isFinite() }
-                ?: returnReply("[red]护甲值必须是有效数字：[white]$s".with())
+                ?: returnReply("[red]护甲值必须是有效数字：[white]{val}".with("val" to s))
         }
 
         val (spawnX, spawnY, locLabel) = if (locationToken != null) {
             val resolved = try {
                 resolveSelectorWorldPoint(locationToken, player)
             } catch (e: SelectorSyntaxException) {
-                returnReply("[red]${e.message}".with())
-            } ?: returnReply("[yellow]位置选择器 [white]$locationToken[yellow] 当前没有有效坐标。".with())
+                returnReply("[red]{msg}".with("msg" to (e.message ?: "选择器错误")))
+            } ?: returnReply("[yellow]位置选择器 [white]{loc}[yellow] 当前没有有效坐标。".with("loc" to locationToken))
             Triple(resolved.first.first, resolved.first.second, resolved.second)
         } else {
             val selfUnit = player?.let { safePlayerUnit(it) }
@@ -90,6 +90,6 @@ command("spawn", "召唤单位") {
                 add()
             }
         }
-        reply("[green]成功在 [white]$locLabel [green]为 {team} 生成 {num} 只 {type}".with("team" to team, "num" to num, "type" to type.name))
+        reply("[green]成功在 [white]{loc} [green]为 {team} 生成 {num} 只 {type}".with("loc" to locLabel, "team" to team, "num" to num, "type" to type.name))
     }
 }

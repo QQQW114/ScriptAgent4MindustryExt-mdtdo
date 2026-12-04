@@ -466,12 +466,9 @@ private fun matchesUnitFilters(
     }
 
     spec.guestOnly?.let { wantGuest ->
-        val isGuest = if (controller != null) isPlayerGuest(controller) else false
-        if (wantGuest) {
-            if (controller == null || !isGuest) return false
-        } else {
-            if (controller != null && isGuest) return false
-        }
+        if (controller == null) return false
+        val isGuest = isPlayerGuest(controller)
+        if (isGuest != wantGuest) return false
     }
 
     spec.distanceTiles?.let { range ->

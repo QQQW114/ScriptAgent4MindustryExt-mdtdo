@@ -252,14 +252,14 @@ command("buildban", "管理指令：禁止玩家建造") {
         if (arg[0].equals("list", ignoreCase = true) || arg[0] == "列表") {
             val online = Groups.player.toList().filter { isBuildBanned(it) }
             if (online.isEmpty()) returnReply("[green]当前没有在线玩家被禁止建造/拆除。".with())
-            returnReply(online.joinToString("\n") { p ->
+            returnReply("{text}".with("text" to online.joinToString("\n") { p ->
                 "[yellow]${p.name}[gray](${PlayerData[p].shortId})[white]：${buildBanReason(p) ?: "未填写理由"}"
-            }.with())
+            }))
         }
         val target = try {
             resolveOnlineTarget(arg[0])
         } catch (e: SelectorSyntaxException) {
-            returnReply("[red]${e.message}".with())
+            returnReply("[red]{msg}".with("msg" to (e.message ?: "目标格式错误")))
         } ?: returnReply("[red]未找到在线玩家".with())
         if (!canCommandManage(player, target)) returnReply("[red]权限不足：3+只能处理0/1/2级玩家，3++可处理低于3++的玩家，4级保留全局管理。".with())
         val reason = arg.drop(1).joinToString(" ").ifBlank { "未填写理由" }
@@ -277,7 +277,7 @@ command("buildunban", "管理指令：解除玩家禁建") {
         val target = try {
             resolveOnlineTarget(arg[0])
         } catch (e: SelectorSyntaxException) {
-            returnReply("[red]${e.message}".with())
+            returnReply("[red]{msg}".with("msg" to (e.message ?: "目标格式错误")))
         } ?: returnReply("[red]未找到在线玩家".with())
         if (!canCommandManage(player, target)) returnReply("[red]权限不足：3+只能处理0/1/2级玩家，3++可处理低于3++的玩家，4级保留全局管理。".with())
         if (enableBuild(target, player)) {

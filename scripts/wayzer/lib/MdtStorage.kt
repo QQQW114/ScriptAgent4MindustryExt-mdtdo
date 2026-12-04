@@ -11,10 +11,12 @@ import org.jetbrains.exposed.dao.id.IntIdTable
 import org.jetbrains.exposed.sql.Column
 import org.jetbrains.exposed.sql.ResultRow
 import org.jetbrains.exposed.sql.SortOrder
+import org.jetbrains.exposed.sql.SqlExpressionBuilder
 import org.jetbrains.exposed.sql.SqlExpressionBuilder.eq
 import org.jetbrains.exposed.sql.SqlExpressionBuilder.greaterEq
 import org.jetbrains.exposed.sql.SqlExpressionBuilder.inList
 import org.jetbrains.exposed.sql.SqlExpressionBuilder.less
+import org.jetbrains.exposed.sql.SqlExpressionBuilder.like
 import org.jetbrains.exposed.sql.SqlExpressionBuilder.neq
 import org.jetbrains.exposed.sql.Table
 import org.jetbrains.exposed.sql.Transaction
@@ -54,6 +56,10 @@ object MdtStorage {
     private const val RECENT_REPUTATION_DAYS = 7L
     private const val KEEP_REPUTATION_DAILY_DAYS = 14L
     private val dbLogger = Logger.getLogger("wayzer.lib.MdtStorage")
+
+    /** 由 wayzer/user/ban 注册，供 accountAuth 登录前执行封禁拦截，避免 accountAuth -> ban -> securityGuard -> accountAuth 循环依赖。 */
+    @Volatile
+    var activeBanEnforcer: (suspend (mindustry.gen.Player, Collection<String>) -> Boolean)? = null
 
     data class ReputationCounts(
         val receivedLikes: Int = 0,
@@ -869,7 +875,12 @@ object MdtStorage {
             }
     }
 
-    private fun deleteAccountBusinessDataInTx(accountId: Int, accountEntity: EntityID<Int>) {
+    private fun sha256Hex(value: String): String =
+        java.security.MessageDigest.getInstance("SHA-256")
+            .digest(value.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+
+    private fun deleteAccountBusinessDataInTx(accountId: Int, accountEntity: EntityID<Int>, accountQq: String? = null) {
         val accountSubjectUid = accountSubjectUid(accountId)
         val boundGameUids = PlayerSubjects.selectAll().where { PlayerSubjects.account eq accountEntity }
             .map { it[PlayerSubjects.id].value }
@@ -878,6 +889,24 @@ object MdtStorage {
             .distinct()
             .forEach { deleteSubjectBusinessDataInTx(it) }
 
+        val boundEmail = Settings.selectAll().where { Settings.id eq "email.bind.$accountId" }
+            .firstOrNull()?.get(Settings.value)?.trim()?.lowercase()
+        val emailKeysToDelete = mutableListOf(
+            "email.bind.$accountId",
+            "email.lock.$accountId",
+            "email.reward.$accountId",
+            "email.prompt.bind.dismissed.$accountId",
+        )
+        if (!boundEmail.isNullOrBlank()) {
+            emailKeysToDelete += "email.index.${sha256Hex(boundEmail)}"
+            val emailQq = boundEmail.substringBefore('@').trim()
+            if (emailQq.isNotEmpty()) emailKeysToDelete += "qq.index.$emailQq"
+        }
+        if (!accountQq.isNullOrBlank()) {
+            emailKeysToDelete += "qq.index.${accountQq.trim()}"
+        }
+        Settings.deleteWhere { Settings.id inList emailKeysToDelete.distinct() }
+
         PlayerSubjects.deleteWhere { (PlayerSubjects.id eq accountSubjectUid) or (PlayerSubjects.account eq accountEntity) }
         IpAccountBindings.deleteWhere { IpAccountBindings.account eq accountEntity }
     }
@@ -885,7 +914,7 @@ object MdtStorage {
     fun deleteAccount(accountId: Int): Boolean = transaction {
         val accountRow = Accounts.selectAll().where { Accounts.id eq accountId }.firstOrNull() ?: return@transaction false
         val accountEntity = accountRow[Accounts.id]
-        deleteAccountBusinessDataInTx(accountId, accountEntity)
+        deleteAccountBusinessDataInTx(accountId, accountEntity, accountRow[Accounts.username])
         AccountBindings.deleteWhere { AccountBindings.account eq accountEntity }
         Accounts.deleteWhere { Accounts.id eq accountId } > 0
     }
@@ -895,7 +924,7 @@ object MdtStorage {
             ?: return@transaction null
         val account = accountRow.toAccountRecord()
         val accountEntity = accountRow[Accounts.id]
-        deleteAccountBusinessDataInTx(account.id, accountEntity)
+        deleteAccountBusinessDataInTx(account.id, accountEntity, account.qq)
         AccountBindings.deleteWhere { AccountBindings.account eq accountEntity }
         Accounts.deleteWhere { Accounts.id eq account.id }
         account
@@ -1978,14 +2007,39 @@ object MdtStorage {
         addCurrentTrustPointsInTx(uid, amount)
     }
 
+    private fun debitCurrentTrustPointsInTx(uid: String, amount: Int): Boolean {
+        if (amount <= 0) return true
+        ensureTrustProfile(uid)
+        val updated = TrustProfiles.update({
+            (TrustProfiles.id eq uid) and (TrustProfiles.currentPoints greaterEq amount)
+        }) {
+            with(SqlExpressionBuilder) {
+                it.update(currentPoints, currentPoints - amount)
+            }
+            it[updatedAt] = now()
+        }
+        return updated > 0
+    }
+
+    private fun creditCurrentTrustPointsInTx(uid: String, amount: Int): Int {
+        ensureTrustProfile(uid)
+        if (amount > 0) {
+            TrustProfiles.update({ TrustProfiles.id eq uid }) {
+                with(SqlExpressionBuilder) {
+                    it.update(currentPoints, currentPoints + amount)
+                }
+                it[updatedAt] = now()
+            }
+            return TrustProfiles.selectAll().where { TrustProfiles.id eq uid }.first()[TrustProfiles.currentPoints]
+        }
+        return addCurrentTrustPointsInTx(uid, amount)
+    }
+
     fun transferTrustPoints(fromUid: String, toUid: String, amount: Int): Boolean = transaction {
         if (amount <= 0 || fromUid == toUid) return@transaction false
-        ensureTrustProfile(fromUid)
         ensureTrustProfile(toUid)
-        val fromCurrent = TrustProfiles.selectAll().where { TrustProfiles.id eq fromUid }.first()[TrustProfiles.currentPoints]
-        if (fromCurrent < amount) return@transaction false
-        addCurrentTrustPointsInTx(fromUid, -amount)
-        addCurrentTrustPointsInTx(toUid, amount)
+        if (!debitCurrentTrustPointsInTx(fromUid, amount)) return@transaction false
+        creditCurrentTrustPointsInTx(toUid, amount)
         true
     }
 
@@ -2004,46 +2058,58 @@ object MdtStorage {
 
         val fromRow = TrustProfiles.selectAll().where { TrustProfiles.id eq fromUid }.firstOrNull()
             ?: return@transaction TrustPointMigrationResult()
-        val migratedCurrent = fromRow[TrustProfiles.currentPoints].coerceAtLeast(0)
-        val migratedTotal = fromRow[TrustProfiles.totalPoints].coerceAtLeast(0)
+        val rawCurrent = fromRow[TrustProfiles.currentPoints]
+        val rawTotal = fromRow[TrustProfiles.totalPoints]
+        val migratedCurrent = rawCurrent.coerceAtLeast(0)
+        val migratedTotal = rawTotal.coerceAtLeast(0)
         if (migratedCurrent == 0 && migratedTotal == 0) {
             return@transaction TrustPointMigrationResult()
         }
 
-        ensureTrustProfile(toUid)
-        val toRow = TrustProfiles.selectAll().where { TrustProfiles.id eq toUid }.first()
-        val targetCurrent = safeAddInt(toRow[TrustProfiles.currentPoints], migratedCurrent)
-        val targetTotal = safeAddInt(toRow[TrustProfiles.totalPoints], migratedTotal)
-        TrustProfiles.update({ TrustProfiles.id eq toUid }) {
-            it[currentPoints] = targetCurrent
-            it[totalPoints] = targetTotal
-            it[updatedAt] = now()
-        }
-
+        // 先按乐观条件原子清零/删除来源行，防止并发重复迁移同一份历史余额。
         val hasSourceMetadata = fromRow[TrustProfiles.manualLevelCode] != null || fromRow[TrustProfiles.levelLocked]
-        if (hasSourceMetadata) {
-            TrustProfiles.update({ TrustProfiles.id eq fromUid }) {
+        val claimed = if (hasSourceMetadata) {
+            TrustProfiles.update({
+                (TrustProfiles.id eq fromUid) and
+                        (TrustProfiles.currentPoints eq rawCurrent) and
+                        (TrustProfiles.totalPoints eq rawTotal)
+            }) {
                 it[currentPoints] = 0
                 it[totalPoints] = 0
                 it[updatedAt] = now()
             }
         } else {
-            TrustProfiles.deleteWhere { TrustProfiles.id eq fromUid }
+            TrustProfiles.deleteWhere {
+                (TrustProfiles.id eq fromUid) and
+                        (TrustProfiles.currentPoints eq rawCurrent) and
+                        (TrustProfiles.totalPoints eq rawTotal)
+            }
+        }
+        if (claimed <= 0) {
+            val target = TrustProfiles.selectAll().where { TrustProfiles.id eq toUid }.firstOrNull()?.toTrustPointCounts()
+                ?: TrustPointCounts()
+            return@transaction TrustPointMigrationResult(targetCurrent = target.current, targetTotal = target.total)
         }
 
-        TrustPointMigrationResult(migratedCurrent, migratedTotal, targetCurrent, targetTotal)
+        ensureTrustProfile(toUid)
+        TrustProfiles.update({ TrustProfiles.id eq toUid }) {
+            with(SqlExpressionBuilder) {
+                it.update(currentPoints, currentPoints + migratedCurrent)
+                it.update(totalPoints, totalPoints + migratedTotal)
+            }
+            it[updatedAt] = now()
+        }
+        val toRow = TrustProfiles.selectAll().where { TrustProfiles.id eq toUid }.first()
+        TrustPointMigrationResult(
+            migratedCurrent,
+            migratedTotal,
+            toRow[TrustProfiles.currentPoints],
+            toRow[TrustProfiles.totalPoints],
+        )
     }
 
     fun spendTrustPoints(uid: String, amount: Int): Boolean = transaction {
-        if (amount <= 0) return@transaction true
-        ensureTrustProfile(uid)
-        val current = TrustProfiles.selectAll().where { TrustProfiles.id eq uid }.first()[TrustProfiles.currentPoints]
-        if (current < amount) return@transaction false
-        TrustProfiles.update({ TrustProfiles.id eq uid }) {
-            it[currentPoints] = current - amount
-            it[updatedAt] = now()
-        }
-        true
+        debitCurrentTrustPointsInTx(uid, amount)
     }
 
     fun setTrustPoints(uid: String, value: Int): Int = transaction {
@@ -3097,6 +3163,7 @@ object MdtStorage {
 
     fun topCurrentTrustPoints(limit: Int = 10): List<LeaderboardEntry> = transaction {
         TrustProfiles.selectAll()
+            .where { (TrustProfiles.id like "account:%") and (TrustProfiles.id neq "account:0") }
             .orderBy(TrustProfiles.currentPoints to SortOrder.DESC)
             .limit(limit.coerceAtLeast(1))
             .map { leaderboardEntryInTx(it[TrustProfiles.id].value, it[TrustProfiles.currentPoints]) }
@@ -3104,6 +3171,7 @@ object MdtStorage {
 
     fun topTotalTrustPoints(limit: Int = 10): List<LeaderboardEntry> = transaction {
         TrustProfiles.selectAll()
+            .where { (TrustProfiles.id like "account:%") and (TrustProfiles.id neq "account:0") }
             .orderBy(TrustProfiles.totalPoints to SortOrder.DESC)
             .limit(limit.coerceAtLeast(1))
             .map { leaderboardEntryInTx(it[TrustProfiles.id].value, it[TrustProfiles.totalPoints]) }
@@ -3355,19 +3423,27 @@ object MdtStorage {
     }
 
     private fun expireRedPacketsInTx(now: Instant = now()): List<RedPacketRecord> {
-        val expired = RedPackets.selectAll().where { RedPackets.status eq "active" }
+        val candidates = RedPackets.selectAll().where { RedPackets.status eq "active" }
             .map { it.toRedPacketRecord() }
             .filter { !it.expireAt.isAfter(now) }
-        expired.forEach { packet ->
-            if (packet.remainingAmount > 0 && !isSystemRedPacketSender(packet.senderUid)) {
-                addCurrentTrustPointsInTx(packet.senderUid, packet.remainingAmount)
-            }
-            RedPackets.update({ RedPackets.id eq packet.id }) {
+        val actuallyExpired = mutableListOf<RedPacketRecord>()
+        candidates.forEach { packet ->
+            val updated = RedPackets.update({
+                (RedPackets.id eq packet.id) and
+                        (RedPackets.status eq "active") and
+                        (RedPackets.remainingAmount eq packet.remainingAmount)
+            }) {
                 it[RedPackets.status] = "expired"
                 it[updatedAt] = now
             }
+            if (updated > 0) {
+                if (packet.remainingAmount > 0 && !isSystemRedPacketSender(packet.senderUid)) {
+                    creditCurrentTrustPointsInTx(packet.senderUid, packet.remainingAmount)
+                }
+                actuallyExpired += packet
+            }
         }
-        return expired
+        return actuallyExpired
     }
 
     fun expireRedPackets(): List<RedPacketRecord> = transaction {
@@ -3385,10 +3461,7 @@ object MdtStorage {
         val amount = totalAmount.coerceAtLeast(0)
         val shares = totalShares.coerceAtLeast(0)
         if (amount <= 0 || shares <= 0 || amount < shares) return@transaction null
-        ensureTrustProfile(senderUid)
-        val current = TrustProfiles.selectAll().where { TrustProfiles.id eq senderUid }.first()[TrustProfiles.currentPoints]
-        if (current < amount) return@transaction null
-        addCurrentTrustPointsInTx(senderUid, -amount)
+        if (!debitCurrentTrustPointsInTx(senderUid, amount)) return@transaction null
         val packetId = RedPackets.insertAndGetId {
             it[RedPackets.senderUid] = senderUid
             it[RedPackets.senderName] = senderName.take(64)
@@ -3481,22 +3554,31 @@ object MdtStorage {
         val nextAmount = packet.remainingAmount - amount
         val nextShares = packet.remainingShares - 1
         val newStatus = if (nextAmount <= 0 || nextShares <= 0) "finished" else "active"
+        val updated = RedPackets.update({
+            (RedPackets.id eq packetId) and
+                    (RedPackets.status eq "active") and
+                    (RedPackets.remainingAmount eq packet.remainingAmount) and
+                    (RedPackets.remainingShares eq packet.remainingShares)
+        }) {
+            it[RedPackets.remainingAmount] = nextAmount
+            it[RedPackets.remainingShares] = nextShares
+            it[RedPackets.status] = newStatus
+            it[updatedAt] = now()
+        }
+        if (updated <= 0) {
+            val latest = RedPackets.selectAll().where { RedPackets.id eq packetId }.firstOrNull()?.toRedPacketRecord()
+            return@transaction RedPacketClaimResult(false, latest?.status?.takeIf { it != "active" } ?: "busy", latest)
+        }
         val claimId = RedPacketClaims.insertAndGetId {
             it[RedPacketClaims.packet] = EntityID(packetId, RedPackets)
             it[RedPacketClaims.claimerUid] = claimerUid
             it[RedPacketClaims.claimerName] = claimerName.take(64)
             it[RedPacketClaims.amount] = amount
         }.value
-        RedPackets.update({ RedPackets.id eq packetId }) {
-            it[RedPackets.remainingAmount] = nextAmount
-            it[RedPackets.remainingShares] = nextShares
-            it[RedPackets.status] = newStatus
-            it[updatedAt] = now()
-        }
         if (isSystemRedPacketSender(packet.senderUid)) {
             addTrustPointsInTx(claimerUid, amount)
         } else {
-            addCurrentTrustPointsInTx(claimerUid, amount)
+            creditCurrentTrustPointsInTx(claimerUid, amount)
         }
         val updatedPacket = RedPackets.selectAll().where { RedPackets.id eq packetId }.first().toRedPacketRecord()
         val claim = RedPacketClaims.selectAll().where { RedPacketClaims.id eq claimId }.first().toRedPacketClaimRecord()

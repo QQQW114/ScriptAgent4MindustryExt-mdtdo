@@ -22,6 +22,7 @@ import wayzer.lib.isDatabaseFeatureEnabled
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import java.util.concurrent.ConcurrentHashMap
 
 name = "MDT Wiki系统"
 
@@ -79,9 +80,9 @@ private data class WikiTimedCache<T>(
     val loadedAt: Long,
 )
 
-private val wikiSummaryPageCache = mutableMapOf<String, WikiTimedCache<WikiSummaryPage>>()
-private val wikiPageCache = mutableMapOf<String, WikiTimedCache<WikiPage?>>()
-private val wikiHistoryTextCache = mutableMapOf<String, WikiTimedCache<String>>()
+private val wikiSummaryPageCache = ConcurrentHashMap<String, WikiTimedCache<WikiSummaryPage>>()
+private val wikiPageCache = ConcurrentHashMap<String, WikiTimedCache<WikiPage?>>()
+private val wikiHistoryTextCache = ConcurrentHashMap<String, WikiTimedCache<String>>()
 
 private fun wikiEnabled(): Boolean = isDatabaseFeatureEnabled(DatabaseFeature.Wiki)
 
