@@ -11,43 +11,85 @@
 
 package wayzer.user.ext
 
+import arc.graphics.Color
 import arc.math.Mathf
+import arc.math.geom.Vec2
 import cf.wayzer.placehold.PlaceHoldApi.with
 import coreLibrary.lib.CommandContext
 import coreLibrary.lib.CommandHandler
 import coreMindustry.MenuBuilder
+import coreMindustry.MenuV3
 import coreMindustry.PagedMenuBuilder
 import coreMindustry.lib.ClientOnly
+import coreMindustry.lib.MenuNav
+import coreMindustry.lib.game
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import mindustry.Vars
+import mindustry.ai.types.MissileAI
 import mindustry.content.Blocks
 import mindustry.content.Fx
+import mindustry.content.Items
 import mindustry.content.Planets
 import mindustry.content.StatusEffects
 import mindustry.content.UnitTypes
 import mindustry.content.Weathers
 import mindustry.ctype.ContentType
+import mindustry.entities.Units
 import mindustry.game.EventType
 import mindustry.game.Gamemode
+import mindustry.game.MapObjectives
 import mindustry.game.Team
+import mindustry.gen.Building
 import mindustry.gen.Call
 import mindustry.gen.Groups
 import mindustry.gen.Player
+import mindustry.gen.Sounds
 import mindustry.gen.UnitControlCallPacket
 import mindustry.gen.Unit as MindustryUnit
+import mindustry.graphics.Layer
+import mindustry.logic.LMarkerControl
 import mindustry.type.UnitType
 import mindustry.world.Block
 import mindustry.world.blocks.defense.Wall
 import mindustry.world.blocks.environment.StaticWall
+import mindustry.world.blocks.storage.CoreBlock
 import wayzer.lib.MdtStorage
 import wayzer.lib.PlayerData
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.ceil
+import kotlin.math.max
+import kotlin.math.roundToInt
 import kotlin.math.sqrt
 import kotlin.random.Random
+import kotlin.time.Duration.Companion.seconds
 
 private object SkillShopConfig {
     const val SHOP_CODE = "skill"
     const val FACE_DOCTOR_PENDING_KEY = "skillShop.facephd.pendingBets"
 }
+
+enum class ProtocolTier(val code: String, val label: String, val colorTag: String) {
+    NONE("none", "常规", "[cyan]"),
+    LEGENDARY("legendary", "传说协议", "[gold]"),
+    TRANSCENDENT("transcendent", "超越协议", "[red]"),
+}
+
+data class ProtocolSkillInfo(
+    val code: String,
+    val displayName: String,
+    val plainName: String,
+    val tier: String,
+    val colorTag: String,
+    val description: String,
+    val useCost: Int,
+    val buyPrice: Int,
+    val ruleText: String,
+)
 
 private data class SkillShopDefinition(
     val id: String,
@@ -62,6 +104,7 @@ private data class SkillShopDefinition(
     val oncePerGame: Boolean = false,
     val ignoreNoSkills: Boolean = false,
     val pvpDisabled: Boolean = true,
+    val protocolTier: ProtocolTier = ProtocolTier.NONE,
 )
 
 private val shopList = contextScript<wayzer.user.ShopList>()
@@ -94,9 +137,55 @@ private val skillDefinitions = listOf(
     SkillShopDefinition("17", "fishonlyyou", "此生只属鱼你", "召唤一只只属于你的飞行 risso 鱼鱼，会试图跟随你（释放消耗2 MDC）", buyPrice = 10, useCost = 2, requiredLevelCode = "2"),
     SkillShopDefinition("18", "missileburst", "导弹连射", "从当前单位朝向连续发射40个合金创伤分裂小导弹", buyPrice = 100, useCost = 10),
     SkillShopDefinition("19", "facephd", "[gold]对面对面读博", "双方下注猜胜负；PVP赌胜队，非PVP赌本局正常完成或失败/换图；发起者额外支付10%手续费", buyPrice = 200, useCost = 0, oncePerGame = true, ignoreNoSkills = true, pvpDisabled = false),
+    // 20-30 为抽奖互通协议技能（传说 5 项 + 超越 6 项，商店高价直购，抽奖可免费抽中）
+    SkillShopDefinition("20", "proto_full_battery", "[gold]能源满充协议", "充满当前队伍所有电池储备", buyPrice = 5000, useCost = 45, requiredLevelCode = "2", oncePerGame = true, protocolTier = ProtocolTier.LEGENDARY),
+    SkillShopDefinition("21", "proto_overdrive600", "[gold]过充超速协议", "脚下己方建筑获得600%效率120秒", buyPrice = 5000, useCost = 25, requiredLevelCode = "2", cooldownMillis = 500_000, protocolTier = ProtocolTier.LEGENDARY),
+    SkillShopDefinition("22", "proto_last_breath", "[gold]最后一息协议", "为己方核心张开120秒绝对无敌保护罩", buyPrice = 8000, useCost = 60, requiredLevelCode = "2", oncePerGame = true, protocolTier = ProtocolTier.LEGENDARY),
+    SkillShopDefinition("23", "proto_fireworks", "[gold]烟花庆祝协议", "绽放绚丽零伤害烟花（PVP/noskill可用）", buyPrice = 1500, useCost = 50, requiredLevelCode = "2", cooldownMillis = 500_000, ignoreNoSkills = true, pvpDisabled = false, protocolTier = ProtocolTier.LEGENDARY),
+    SkillShopDefinition("24", "proto_res_supply", "[gold]资源补充协议", "为当前队伍核心添加1500铜与1500铍", buyPrice = 5000, useCost = 60, requiredLevelCode = "2", cooldownMillis = 500_000, protocolTier = ProtocolTier.LEGENDARY),
+    SkillShopDefinition("25", "proto_turtle", "[red]王八协议", "当前队伍建筑血量提升50%持续120秒", buyPrice = 8888, useCost = 100, requiredLevelCode = "2", cooldownMillis = 1_000_000, protocolTier = ProtocolTier.TRANSCENDENT),
+    SkillShopDefinition("26", "proto_hunter", "[red]猎击协议", "召唤巨型反装甲炮击区持续300秒", buyPrice = 10888, useCost = 100, requiredLevelCode = "2", cooldownMillis = 600_000, protocolTier = ProtocolTier.TRANSCENDENT),
+    SkillShopDefinition("27", "proto_medic_all", "[red]救护协议", "回复当前队伍所有存活单位全部血量", buyPrice = 16888, useCost = 138, requiredLevelCode = "2", oncePerGame = true, protocolTier = ProtocolTier.TRANSCENDENT),
+    SkillShopDefinition("28", "proto_portal", "[red]传送协议", "设起点后开火设终点,180秒直径10格传送", buyPrice = 16888, useCost = 98, requiredLevelCode = "2", cooldownMillis = 600_000, protocolTier = ProtocolTier.TRANSCENDENT),
+    SkillShopDefinition("29", "proto_repair_all", "[red]修复协议", "回复当前队伍所有建筑全部血量", buyPrice = 16888, useCost = 168, requiredLevelCode = "2", cooldownMillis = 600_000, protocolTier = ProtocolTier.TRANSCENDENT),
+    SkillShopDefinition("30", "proto_reinforce", "[red]支援协议", "10秒内刷30台单位(必出1T5+2T4),120秒撤离", buyPrice = 18888, useCost = 188, requiredLevelCode = "2", cooldownMillis = 600_000, protocolTier = ProtocolTier.TRANSCENDENT),
 )
 
 private val skillByCode = skillDefinitions.associateBy { it.code }
+
+fun allProtocolSkills(tier: String? = null): List<ProtocolSkillInfo> = skillDefinitions.asSequence()
+    .filter { it.protocolTier != ProtocolTier.NONE }
+    .filter { tier == null || it.protocolTier.code.equals(tier, ignoreCase = true) }
+    .map { def ->
+        ProtocolSkillInfo(
+            code = def.code,
+            displayName = def.displayName,
+            plainName = arc.util.Strings.stripColors(def.displayName),
+            tier = def.protocolTier.code,
+            colorTag = def.protocolTier.colorTag,
+            description = def.description,
+            useCost = def.useCost,
+            buyPrice = def.buyPrice,
+            ruleText = useLimitText(def),
+        )
+    }
+    .toList()
+
+fun isProtocolSkillOwned(playerUid: String, code: String): Boolean =
+    code in loadOwnedSkillCodesCached(playerUid, forceRefresh = false)
+
+fun unownedProtocolSkills(playerUid: String, tier: String): List<ProtocolSkillInfo> {
+    val owned = loadOwnedSkillCodesCached(playerUid, forceRefresh = true)
+    return allProtocolSkills(tier).filter { it.code !in owned }
+}
+
+fun grantProtocolSkillFromLottery(playerUid: String, code: String): Boolean {
+    val def = skillByCode[code] ?: return false
+    if (def.protocolTier == ProtocolTier.NONE) return false
+    val changed = MdtStorage.grantPlayerSkill(playerUid, def.code, "lottery:${def.code}")
+    invalidateOwnedSkillCache(playerUid)
+    return changed
+}
 
 private suspend fun <T> db(block: () -> T): T = withContext(Dispatchers.IO) { block() }
 
@@ -167,6 +256,17 @@ private fun compactShopDescription(def: SkillShopDefinition): String = when (def
     "fishonlyyou" -> "召唤专属跟随鱼鱼"
     "missileburst" -> "朝向连射40发小导弹"
     "facephd" -> "下注猜胜负，发起者付手续费"
+    "proto_full_battery" -> "充满本队全部电池储备"
+    "proto_overdrive600" -> "脚下建筑600%效率120s"
+    "proto_last_breath" -> "核心120秒无敌保护罩"
+    "proto_fireworks" -> "绽放绚丽零伤害烟花"
+    "proto_res_supply" -> "核心+1500铜与1500铍"
+    "proto_turtle" -> "本队建筑血量+50% 120s"
+    "proto_hunter" -> "巨型反装甲炮击区300s"
+    "proto_medic_all" -> "回复本队全单位满血"
+    "proto_portal" -> "180s直径10格传送门"
+    "proto_repair_all" -> "回复本队全建筑满血"
+    "proto_reinforce" -> "10s空投30单位(1T5+2T4)"
     else -> def.description.take(16)
 }
 
@@ -219,7 +319,9 @@ private fun prepareUseError(player: Player, def: SkillShopDefinition): String? {
 }
 
 private class ShopSkillPrecheck(private val def: SkillShopDefinition) : CommandHandler {
-    private val mapDisabled get() = Vars.state.rules.tags.getBool("@noSkills")
+    private val mapDisabled get() =
+        Vars.state.rules.tags.getBool("@noSkills") ||
+            (def.protocolTier != ProtocolTier.NONE && Vars.state.rules.tags.getBool("@pure"))
 
     override suspend fun CommandContext.handle() {
         val player = player ?: returnReply("[red]该技能只能由游戏内玩家使用".with())
@@ -269,23 +371,123 @@ private suspend fun buySkill(player: Player, def: SkillShopDefinition) {
     }
 }
 
-private suspend fun openSkillShop(player: Player) {
+private fun formatShopItemButton(item: SkillShopDefinition, owned: Boolean): String {
+    val namePrefix = if (item.protocolTier != ProtocolTier.NONE) item.displayName else "[cyan]${compactShopName(item)}[]"
+    val statusTag = if (owned) "[green]✓ 已拥有[]" else "[gold]${item.buyPrice} MDC[]"
+    val shortEffect = compactShopDescription(item)
+    val limitPart = buildString {
+        append("用${item.useCost}")
+        item.cooldownMillis?.let { append(" 冷${it / 1000}s") }
+        if (item.oncePerGame) append(" 1局1次")
+        if (!item.ignoreNoSkills) append(" 禁noskill/PVP") else if (!item.pvpDisabled) append(" 全图可用")
+    }
+    return "$namePrefix  $statusTag\n[gray]$shortEffect  [lightgray]($limitPart)"
+}
+
+private suspend fun openSkillShop(player: Player, initialTab: Int = 0) {
     val playerUid = uid(player)
-    val ownedSkills = db { loadOwnedSkillCodesCached(playerUid) }
-    object : PagedMenuBuilder<SkillShopDefinition>(sortedSkillItems(), prePage = 5) {
-        override suspend fun renderItem(item: SkillShopDefinition) {
-            val owned = if (item.code in ownedSkills) " [green]✓[]" else ""
-            option("${item.id}. [cyan]${compactShopName(item)}[]$owned\n[gray]效果：${compactShopDescription(item)}\n[gold]规则：${compactShopRule(item)}") {
-                buySkill(player, item)
+    val regularItems = sortedSkillItems().filter { it.protocolTier == ProtocolTier.NONE }
+    val protocolItems = sortedSkillItems()
+        .filter { it.protocolTier != ProtocolTier.NONE }
+        .sortedWith(
+            compareByDescending<SkillShopDefinition> { it.protocolTier.ordinal }
+                .thenBy { it.id.toIntOrNull() ?: Int.MAX_VALUE }
+        )
+
+    MenuV3(player) {
+        fillScreen = false
+        wrapInPane = false
+        rootWidth = 580f
+        optionHeight = 56f
+        cellPad = 4f
+
+        var tab by stateKey(initialTab.coerceIn(0, 1), keyPrefix = "skillShopTab")
+        var page by stateKey(1, keyPrefix = "skillShopPage")
+
+        val ownedSkills = db { loadOwnedSkillCodesCached(playerUid, forceRefresh = true) }
+        val balance = db { with(trustPoint) { getTrustPoints(playerUid) } }
+        val activeList = if (tab == 1) protocolItems else regularItems
+        val perPage = 5
+        val totalPages = ((activeList.size + perPage - 1) / perPage).coerceAtLeast(1)
+        val curPage = page.coerceIn(1, totalPages)
+        page = curPage
+        val pageItems = activeList.drop((curPage - 1) * perPage).take(perPage)
+
+        title = "技能商店"
+
+        column(2) {
+            option(if (tab == 0) "[cyan]▶ 常规商店技能 (${regularItems.size})[]" else "[lightgray]常规商店技能 (${regularItems.size})") {
+                if (tab != 0) {
+                    tab = 0
+                    page = 1
+                }
+                refresh()
+            }
+            option(if (tab == 1) "[gold]▶ 协议技能 (${protocolItems.size})[]" else "[lightgray]协议技能 (${protocolItems.size})") {
+                if (tab != 1) {
+                    tab = 1
+                    page = 1
+                }
+                refresh()
             }
         }
 
-        override suspend fun build() {
-            title = "[yellow]技能商店"
-            msg = "[acid]点击商品即可购买；购买/使用要求中的等级均为资历等级。已拥有的技能不会重复扣MDC。"
-            super.build()
+        accentBar(if (tab == 1) "#ffd37f" else "#5ce1e6", 3f)
+
+        panel("skillShopBanner", background = "pane-solid", margin = 6f) {
+            val tip = if (tab == 1) {
+                "[gold]余额：[white]$balance MDC  [gray]|  [red]超越/[gold]传说协议[]高价直购，也可在 [gold]/lottery[] 免费抽中（需资历2级）"
+            } else {
+                "[gold]余额：[white]$balance MDC  [gray]|  [lightgray]点击即可购买，已拥有技能不重复扣费；购买与使用等级均为资历等级"
+            }
+            label(tip, align = "center", wrap = true)
         }
-    }.sendTo(player, 60_000)
+
+        pageItems.forEach { item ->
+            val owned = item.code in ownedSkills
+            option(formatShopItemButton(item, owned)) {
+                if (owned) {
+                    player.sendMessage("[yellow]你已经拥有 [white]${item.displayName}[yellow]，可在 [gold]/skill shop[] 中直接使用。")
+                } else {
+                    buySkill(player, item)
+                }
+                refresh()
+            }
+        }
+        repeat((perPage - pageItems.size).coerceAtLeast(0)) {
+            space()
+        }
+
+        column(3) {
+            option(if (curPage > 1) "[cyan]◀ 上一页" else "[gray]上一页") {
+                if (curPage > 1) {
+                    page = curPage - 1
+                    refresh()
+                }
+            }
+            option("[white]第 $curPage / $totalPages 页") {
+                refresh()
+            }
+            option(if (curPage < totalPages) "[cyan]下一页 ▶" else "[gray]下一页") {
+                if (curPage < totalPages) {
+                    page = curPage + 1
+                    refresh()
+                }
+            }
+        }
+
+        if (MenuNav.peek(player) != null) {
+            option("返回上一页", icon = "left") {
+                val navTarget = MenuNav.take(player)
+                close()
+                navTarget?.let { target ->
+                    runCatching { target.action() }.onFailure {
+                        logger.warning("[SkillShop] 返回上一页失败: ${it.message}")
+                    }
+                }
+            }
+        }
+    }.send().awaitWithTimeout(180.seconds)
 }
 
 private fun spawnAround(type: UnitType, player: Player, count: Int, radius: Float = 56f, configure: (MindustryUnit) -> kotlin.Unit = {}) {
@@ -1024,6 +1226,521 @@ private fun lotteryReward(): Int {
     }
 }
 
+// =========================================================================
+// 协议技能运行时引擎（独立 Marker ID 区间 860_000..899_999，换图/卸载全量清理）
+// =========================================================================
+
+private val protoMarkerIdCounter = AtomicInteger(860_000)
+private val protoLabelIdCounter = AtomicInteger(890_000)
+private val activeProtoMarkerIds = ConcurrentHashMap.newKeySet<Int>()
+private val activeProtoLabelIds = ConcurrentHashMap.newKeySet<Int>()
+
+private val protoGold = Color.valueOf("ffd37f")
+private val protoCrimson = Color.valueOf("ff4d5a")
+private val protoCyan = Color.valueOf("5ce1e6")
+private val protoPurple = Color.valueOf("c084fc")
+private val protoGreen = Color.valueOf("84f491")
+private val protoFireworkPalette = listOf(
+    Color.valueOf("ffd37f"),
+    Color.valueOf("ff5e7e"),
+    Color.valueOf("5ce1e6"),
+    Color.valueOf("c084fc"),
+    Color.valueOf("84f491"),
+    Color.valueOf("ff9f5a"),
+)
+
+private fun allocProtoMarkerId(): Int {
+    val id = protoMarkerIdCounter.getAndIncrement()
+    if (id > 889_000) protoMarkerIdCounter.compareAndSet(id + 1, 860_000)
+    return id
+}
+
+private fun allocProtoLabelId(): Int {
+    val id = protoLabelIdCounter.getAndIncrement()
+    if (id > 899_000) protoLabelIdCounter.compareAndSet(id + 1, 890_000)
+    return id
+}
+
+private fun protoCreateShape(
+    x: Float,
+    y: Float,
+    radius: Float,
+    sides: Int,
+    stroke: Float,
+    color: Color,
+    drawLayer: Float = Layer.effect - 1f,
+    fill: Boolean = false,
+    rotation: Float = 0f,
+    startAngle: Float = 0f,
+    endAngle: Float = 360f,
+): Int {
+    val id = allocProtoMarkerId()
+    val marker = MapObjectives.ShapeMarker(x, y, radius, rotation).apply {
+        this.sides = sides
+        this.stroke = stroke
+        this.color = color.cpy()
+        this.fill = fill
+        this.outline = false
+        this.startAngle = startAngle
+        this.endAngle = endAngle
+        this.world = 1
+        this.minimap = -1
+        this.light = -1
+        this.autoscale = false
+        control(LMarkerControl.drawLayer, drawLayer.toDouble(), Double.NaN, Double.NaN)
+    }
+    activeProtoMarkerIds.add(id)
+    Call.createMarker(id, marker)
+    return id
+}
+
+private fun protoCreateLight(x: Float, y: Float, tileRadius: Float, color: Color): Int {
+    val id = allocProtoMarkerId()
+    val marker = MapObjectives.LightMarker(x.toInt(), y.toInt(), tileRadius, color.cpy()).apply {
+        this.pos.set(x, y)
+        this.world = -1
+        this.minimap = -1
+        this.light = 1
+        this.autoscale = false
+    }
+    activeProtoMarkerIds.add(id)
+    Call.createMarker(id, marker)
+    return id
+}
+
+private fun protoCreateLine(
+    x1: Float,
+    y1: Float,
+    x2: Float,
+    y2: Float,
+    stroke: Float,
+    color1: Color,
+    color2: Color = color1,
+    drawLayer: Float = Layer.effect,
+    withLight: Boolean = true,
+): Int {
+    val id = allocProtoMarkerId()
+    val marker = MapObjectives.LineMarker(x1, y1, x2, y2, stroke).apply {
+        this.color1 = color1.cpy()
+        this.color2 = color2.cpy()
+        this.outline = false
+        this.world = 1
+        this.minimap = -1
+        this.light = if (withLight) 1 else -1
+        this.autoscale = false
+        control(LMarkerControl.drawLayer, drawLayer.toDouble(), Double.NaN, Double.NaN)
+    }
+    activeProtoMarkerIds.add(id)
+    Call.createMarker(id, marker)
+    return id
+}
+
+private fun protoCreateMinimapPulse(x: Float, y: Float, tileRadius: Float, stroke: Float, color: Color): Int {
+    val id = allocProtoMarkerId()
+    val marker = MapObjectives.PointMarker(x.toInt(), y.toInt(), tileRadius, stroke, color.cpy()).apply {
+        this.pos.set(x, y)
+        this.world = -1
+        this.minimap = 1
+        this.light = -1
+        this.autoscale = false
+    }
+    activeProtoMarkerIds.add(id)
+    Call.createMarker(id, marker)
+    return id
+}
+
+private fun protoRemoveMarker(id: Int) {
+    if (id < 0) return
+    activeProtoMarkerIds.remove(id)
+    runCatching { Call.removeMarker(id) }
+}
+
+private fun protoRemoveLabel(id: Int) {
+    if (id < 0) return
+    activeProtoLabelIds.remove(id)
+    runCatching {
+        Call.labelReliable(null as String?, id, 0f, 0f, 0f)
+        Call.removeWorldLabel(id)
+    }
+}
+
+private data class Overdrive600Entry(
+    val building: Building,
+    val frameMarkerId: Int,
+    val arcMarkerId: Int,
+    val startAt: Long,
+    val expireAt: Long,
+    var lastArcRatio: Float = 1f,
+)
+
+private data class CoreShieldEntry(
+    val core: CoreBlock.CoreBuild,
+    val team: Team,
+    val radius: Float,
+    val shieldMarkerId: Int,
+    val arcMarkerId: Int,
+    val lightMarkerId: Int,
+    val startAt: Long,
+    val expireAt: Long,
+    var minProtectedHealth: Float,
+    var lastArcRatio: Float = 1f,
+)
+
+private data class TurtleTeamEntry(
+    val team: Team,
+    val token: Int,
+    val expireAt: Long,
+)
+
+private data class PortalEntry(
+    val ownerUuid: String,
+    val team: Team,
+    val startX: Float,
+    val startY: Float,
+    val endX: Float,
+    val endY: Float,
+    val radius: Float,
+    val startOuterId: Int,
+    val startInnerId: Int,
+    val startLightId: Int,
+    val endOuterId: Int,
+    val endInnerId: Int,
+    val endLightId: Int,
+    val linkLineId: Int,
+    val startLabelId: Int,
+    val endLabelId: Int,
+    val expireAt: Long,
+    var angle: Float = 0f,
+    var lastLabelAt: Long = 0L,
+)
+
+private data class ReinforceUnitEntry(
+    val unit: MindustryUnit,
+    val expireAt: Long,
+)
+
+private val activeOverdriveBlocks = ConcurrentHashMap<Int, Overdrive600Entry>()
+private val activeCoreShields = ConcurrentHashMap<Int, CoreShieldEntry>()
+private val activeCoreShieldTeams = ConcurrentHashMap<Int, Long>()
+private val activeTurtleTeams = ConcurrentHashMap<Int, TurtleTeamEntry>()
+private val activeHunterTeams = ConcurrentHashMap<Int, Int>()
+private val activePortals = ConcurrentHashMap<String, PortalEntry>()
+private val unitPortalCooldowns = ConcurrentHashMap<Int, Long>()
+private val activeReinforceUnits = ConcurrentHashMap<Int, ReinforceUnitEntry>()
+private val protoSessionEpoch = AtomicInteger(0)
+private val turtleTokenCounter = AtomicInteger(1)
+private val hunterTokenCounter = AtomicInteger(1)
+
+private fun destroyOverdriveEntry(entry: Overdrive600Entry) {
+    protoRemoveMarker(entry.frameMarkerId)
+    protoRemoveMarker(entry.arcMarkerId)
+}
+
+private fun destroyCoreShieldEntry(entry: CoreShieldEntry) {
+    protoRemoveMarker(entry.shieldMarkerId)
+    protoRemoveMarker(entry.arcMarkerId)
+    protoRemoveMarker(entry.lightMarkerId)
+}
+
+private fun destroyPortalEntry(entry: PortalEntry) {
+    protoRemoveMarker(entry.startOuterId)
+    protoRemoveMarker(entry.startInnerId)
+    protoRemoveMarker(entry.startLightId)
+    protoRemoveMarker(entry.endOuterId)
+    protoRemoveMarker(entry.endInnerId)
+    protoRemoveMarker(entry.endLightId)
+    protoRemoveMarker(entry.linkLineId)
+    protoRemoveLabel(entry.startLabelId)
+    protoRemoveLabel(entry.endLabelId)
+}
+
+private fun clearAllProtocolRuntimeState(restoreTurtleRules: Boolean) {
+    protoSessionEpoch.incrementAndGet()
+
+    activeOverdriveBlocks.values.toList().forEach(::destroyOverdriveEntry)
+    activeOverdriveBlocks.clear()
+
+    activeCoreShields.values.toList().forEach(::destroyCoreShieldEntry)
+    activeCoreShields.clear()
+    activeCoreShieldTeams.clear()
+
+    val turtles = activeTurtleTeams.values.toList()
+    activeTurtleTeams.clear()
+    if (restoreTurtleRules && turtles.isNotEmpty() && Vars.state.isGame) {
+        turtles.forEach { entry ->
+            runCatching {
+                val tr = Vars.state.rules.teams[entry.team]
+                tr.blockHealthMultiplier = (tr.blockHealthMultiplier / 1.5f).coerceAtLeast(0.01f)
+            }
+        }
+        runCatching { Call.setRules(Vars.state.rules) }
+    }
+
+    activeHunterTeams.clear()
+
+    activePortals.values.toList().forEach(::destroyPortalEntry)
+    activePortals.clear()
+    unitPortalCooldowns.clear()
+
+    activeReinforceUnits.clear()
+
+    val leftoverMarkers = activeProtoMarkerIds.toList()
+    activeProtoMarkerIds.clear()
+    leftoverMarkers.forEach { runCatching { Call.removeMarker(it) } }
+
+    val leftoverLabels = activeProtoLabelIds.toList()
+    activeProtoLabelIds.clear()
+    leftoverLabels.forEach { id ->
+        runCatching {
+            Call.labelReliable(null as String?, id, 0f, 0f, 0f)
+            Call.removeWorldLabel(id)
+        }
+    }
+}
+
+private fun safePortalLandingPoint(ex: Float, ey: Float, unit: MindustryUnit): Vec2 {
+    val maxX = (Vars.world.unitWidth() - 16f).coerceAtLeast(16f)
+    val maxY = (Vars.world.unitHeight() - 16f).coerceAtLeast(16f)
+    val clampedX = ex.coerceIn(16f, maxX)
+    val clampedY = ey.coerceIn(16f, maxY)
+    if (unit.isFlying() || unit.type.flying || unit.type.hovering) {
+        return Vec2(clampedX, clampedY)
+    }
+    val direct = Vars.world.tileWorld(clampedX, clampedY)
+    if (direct != null && !direct.solid() && (!direct.floor().isDeep() || unit.type.canBoost)) {
+        return Vec2(clampedX, clampedY)
+    }
+    for (ring in 1..4) {
+        val dist = ring * 10f
+        for (i in 0 until 12) {
+            val ang = i * 30f
+            val cx = (clampedX + Mathf.cosDeg(ang) * dist).coerceIn(16f, maxX)
+            val cy = (clampedY + Mathf.sinDeg(ang) * dist).coerceIn(16f, maxY)
+            val tile = Vars.world.tileWorld(cx, cy) ?: continue
+            if (!tile.solid() && (!tile.floor().isDeep() || unit.type.canBoost)) {
+                return Vec2(cx, cy)
+            }
+        }
+    }
+    return Vec2(clampedX, clampedY)
+}
+
+private fun tickProtocolRuntime() {
+    if (!Vars.state.isPlaying) return
+    val now = System.currentTimeMillis()
+
+    // 1. 最后一息协议：复刻原版 BaseShield 拦弹、推敌与核心无敌保护
+    if (activeCoreShields.isNotEmpty()) {
+        val iter = activeCoreShields.entries.iterator()
+        while (iter.hasNext()) {
+            val entry = iter.next().value
+            val core = entry.core
+            if (!core.isValid || core.dead || now >= entry.expireAt) {
+                iter.remove()
+                destroyCoreShieldEntry(entry)
+                if (core.isValid && !core.dead) {
+                    Call.effect(Fx.shieldBreak, core.x, core.y, entry.radius, entry.team.color)
+                    Call.soundAt(Sounds.shieldBreak, core.x, core.y, 0.9f, 1.0f)
+                }
+                if (activeCoreShields.values.none { it.team == entry.team }) {
+                    activeCoreShieldTeams.remove(entry.team.id)
+                }
+                continue
+            }
+            if (core.health > entry.minProtectedHealth) {
+                entry.minProtectedHealth = core.health
+            } else if (core.health < entry.minProtectedHealth) {
+                core.health = entry.minProtectedHealth
+                core.healthChanged()
+            }
+            val cx = core.x
+            val cy = core.y
+            val rad = entry.radius
+            Groups.bullet.intersect(cx - rad, cy - rad, rad * 2f, rad * 2f, arc.func.Cons<mindustry.gen.Bullet> { bullet ->
+                if (bullet.team != entry.team && bullet.type.absorbable && bullet.within(cx, cy, rad)) {
+                    bullet.absorb()
+                }
+            })
+            Units.nearbyEnemies(entry.team, cx, cy, rad + 10f) { enemy ->
+                if (!enemy.isValid || enemy.dead) return@nearbyEnemies
+                val overlap = (enemy.hitSize / 2f + rad) - enemy.dst(cx, cy)
+                if (overlap > 0f) {
+                    if (overlap > enemy.hitSize * 1.5f) {
+                        enemy.kill()
+                    } else {
+                        enemy.vel.setZero()
+                        val push = Vec2(enemy.x - cx, enemy.y - cy)
+                        if (push.len2() < 0.001f) push.set(1f, 0f)
+                        push.setLength(overlap + 0.01f)
+                        enemy.move(push)
+                        if (Mathf.chance(0.25)) {
+                            Call.effect(Fx.circleColorSpark, enemy.x, enemy.y, 0f, entry.team.color)
+                        }
+                    }
+                }
+            }
+            val ratio = ((entry.expireAt - now).coerceAtLeast(0L).toFloat() / (entry.expireAt - entry.startAt).coerceAtLeast(1L).toFloat()).coerceIn(0f, 1f)
+            if (kotlin.math.abs(ratio - entry.lastArcRatio) >= 0.02f) {
+                entry.lastArcRatio = ratio
+                Call.updateMarker(entry.arcMarkerId, LMarkerControl.arc, 90.0, (90f + (ratio * 360f).coerceAtLeast(4f)).toDouble(), Double.NaN)
+            }
+        }
+    }
+
+    // 2. 过充超速协议建筑边框与倒计时弧
+    if (activeOverdriveBlocks.isNotEmpty()) {
+        val iter = activeOverdriveBlocks.entries.iterator()
+        while (iter.hasNext()) {
+            val entry = iter.next().value
+            val b = entry.building
+            if (!b.isValid || b.dead || now >= entry.expireAt) {
+                iter.remove()
+                destroyOverdriveEntry(entry)
+                continue
+            }
+            val ratio = ((entry.expireAt - now).coerceAtLeast(0L).toFloat() / (entry.expireAt - entry.startAt).coerceAtLeast(1L).toFloat()).coerceIn(0f, 1f)
+            if (kotlin.math.abs(ratio - entry.lastArcRatio) >= 0.02f) {
+                entry.lastArcRatio = ratio
+                Call.updateMarker(entry.arcMarkerId, LMarkerControl.arc, 90.0, (90f + (ratio * 360f).coerceAtLeast(4f)).toDouble(), Double.NaN)
+            }
+        }
+    }
+
+    // 3. 传送协议：旋转特效 + 直径10格友方单位传送
+    if (activePortals.isNotEmpty()) {
+        val iter = activePortals.entries.iterator()
+        while (iter.hasNext()) {
+            val entry = iter.next().value
+            if (now >= entry.expireAt) {
+                iter.remove()
+                destroyPortalEntry(entry)
+                Call.effect(Fx.teleportOut, entry.startX, entry.startY, 0f, protoCyan)
+                Call.effect(Fx.teleportOut, entry.endX, entry.endY, 0f, protoGold)
+                continue
+            }
+            entry.angle = (entry.angle + 3.2f) % 360f
+            Call.updateMarker(entry.startOuterId, LMarkerControl.rotation, entry.angle.toDouble(), Double.NaN, Double.NaN)
+            Call.updateMarker(entry.startInnerId, LMarkerControl.rotation, ((360f - entry.angle * 1.4f) % 360f).toDouble(), Double.NaN, Double.NaN)
+            Call.updateMarker(entry.endOuterId, LMarkerControl.rotation, entry.angle.toDouble(), Double.NaN, Double.NaN)
+            Call.updateMarker(entry.endInnerId, LMarkerControl.rotation, ((360f - entry.angle * 1.4f) % 360f).toDouble(), Double.NaN, Double.NaN)
+
+            if (now - entry.lastLabelAt >= 1_000L) {
+                entry.lastLabelAt = now
+                val remain = ceil((entry.expireAt - now) / 1000.0).toInt().coerceAtLeast(1)
+                Call.label("[cyan]◈ 传送起点 (${remain}s)", entry.startLabelId, 1.5f, entry.startX, entry.startY + entry.radius + 10f)
+                Call.label("[gold]✦ 传送终点 (${remain}s)", entry.endLabelId, 1.5f, entry.endX, entry.endY + entry.radius + 10f)
+            }
+
+            Units.nearby(entry.team, entry.startX, entry.startY, entry.radius) { unit ->
+                if (!unit.isValid || unit.dead) return@nearby
+                if (unit.controller() is MissileAI) return@nearby
+                val nextAllowed = unitPortalCooldowns[unit.id] ?: 0L
+                if (now < nextAllowed) return@nearby
+                unitPortalCooldowns[unit.id] = now + 2_500L
+
+                val land = safePortalLandingPoint(entry.endX, entry.endY, unit)
+                Call.effect(Fx.teleportOut, unit.x, unit.y, 0f, protoCyan)
+                unit.set(land.x, land.y)
+                unit.snapInterpolation()
+                if (unit.isPlayer()) {
+                    unit.getPlayer()?.con?.let { con ->
+                        Call.setPosition(con, land.x, land.y)
+                    }
+                }
+                Call.effect(Fx.teleportActivate, land.x, land.y, 0f, protoGold)
+                Call.effect(Fx.dynamicSpikes, land.x, land.y, 26f, protoGold)
+            }
+        }
+        val cdIter = unitPortalCooldowns.entries.iterator()
+        while (cdIter.hasNext()) {
+            if (now >= cdIter.next().value) cdIter.remove()
+        }
+    }
+
+    // 4. 支援协议限时撤离
+    if (activeReinforceUnits.isNotEmpty()) {
+        val iter = activeReinforceUnits.entries.iterator()
+        while (iter.hasNext()) {
+            val entry = iter.next().value
+            val u = entry.unit
+            if (!u.isValid || u.dead) {
+                iter.remove()
+                continue
+            }
+            if (now >= entry.expireAt) {
+                iter.remove()
+                Call.effect(Fx.unitDespawn, u.x, u.y, u.rotation, protoCrimson, u)
+                Call.effect(Fx.dynamicSpikes, u.x, u.y, 38f, protoGold)
+                Call.unitDespawn(u)
+            }
+        }
+    }
+}
+
+private val protoReinforceT2 = listOf(
+    UnitTypes.mace, UnitTypes.atrax, UnitTypes.pulsar, UnitTypes.horizon, UnitTypes.poly,
+    UnitTypes.minke, UnitTypes.oxynoe, UnitTypes.locus, UnitTypes.cleroi, UnitTypes.avert
+)
+private val protoReinforceT3 = listOf(
+    UnitTypes.fortress, UnitTypes.spiroct, UnitTypes.quasar, UnitTypes.zenith, UnitTypes.mega,
+    UnitTypes.bryde, UnitTypes.cyerce, UnitTypes.precept, UnitTypes.anthicus, UnitTypes.obviate
+)
+private val protoReinforceT4 = listOf(
+    UnitTypes.scepter, UnitTypes.arkyid, UnitTypes.vela, UnitTypes.antumbra, UnitTypes.quad,
+    UnitTypes.sei, UnitTypes.aegires, UnitTypes.vanquish, UnitTypes.tecta, UnitTypes.quell
+)
+private val protoReinforceT5 = listOf(
+    UnitTypes.reign, UnitTypes.corvus, UnitTypes.toxopid, UnitTypes.eclipse, UnitTypes.oct,
+    UnitTypes.omura, UnitTypes.navanax, UnitTypes.conquer, UnitTypes.collaris, UnitTypes.disrupt
+)
+
+private fun legalReinforceUnits(team: Team, candidates: List<UnitType>): List<UnitType> =
+    candidates.filter { it.supportsEnv(Vars.state.rules.env) && !it.isBanned() && Units.canCreate(team, it) }
+
+private fun spawnProtoReinforceUnit(team: Team, type: UnitType, ax: Float, ay: Float, isBoss: Boolean) {
+    val maxX = (Vars.world.unitWidth() - 16f).coerceAtLeast(16f)
+    val maxY = (Vars.world.unitHeight() - 16f).coerceAtLeast(16f)
+    var sx = ax.coerceIn(16f, maxX)
+    var sy = ay.coerceIn(16f, maxY)
+    if (type.flying) {
+        val ang = Random.nextFloat() * 360f
+        val dist = 16f + Random.nextFloat() * 36f
+        sx = (ax + Mathf.cosDeg(ang) * dist).coerceIn(16f, maxX)
+        sy = (ay + Mathf.sinDeg(ang) * dist).coerceIn(16f, maxY)
+    } else {
+        for (attempt in 0 until 14) {
+            val ang = attempt * 26f + Random.nextFloat() * 14f
+            val dist = 20f + (attempt % 4) * 14f
+            val cx = (ax + Mathf.cosDeg(ang) * dist).coerceIn(16f, maxX)
+            val cy = (ay + Mathf.sinDeg(ang) * dist).coerceIn(16f, maxY)
+            val tile = Vars.world.tileWorld(cx, cy) ?: continue
+            if (!tile.solid() && (!tile.floor().isDeep() || type.canBoost || type.hovering)) {
+                sx = cx
+                sy = cy
+                break
+            }
+        }
+    }
+    val spawned = type.create(team).apply {
+        set(sx, sy)
+        rotation(Random.nextFloat() * 360f)
+        add()
+    }
+    Call.spawnEffect(sx, sy, spawned.rotation, type)
+    if (isBoss) {
+        Call.effect(Fx.scatheExplosion, sx, sy, 0f, protoCrimson)
+        Call.effect(Fx.dynamicSpikes, sx, sy, 68f, protoGold)
+        Call.soundAt(Sounds.unitCreateBig, sx, sy, 1.0f, 0.9f)
+        Call.label("[red]★ 支援主力 · ${type.localizedName} (120s撤离)", 3.5f, sx, sy + type.hitSize * 0.65f + 16f)
+    } else {
+        Call.effect(Fx.dynamicSpikes, sx, sy, 28f, protoCyan)
+    }
+    activeReinforceUnits[spawned.id] = ReinforceUnitEntry(
+        unit = spawned,
+        expireAt = System.currentTimeMillis() + 120_000L,
+    )
+}
+
 onEnable {
     launch(Dispatchers.IO) {
         delay(5_000)
@@ -1031,7 +1748,7 @@ onEnable {
             .onFailure { logger.warning("检查遗留面对面读博下注失败：${it.message}") }
     }
     with(shopList) {
-        registerShop(SkillShopConfig.SHOP_CODE, "技能商店", "使用MDC购买特殊/商店技能", "/skillshop")
+        registerShop(SkillShopConfig.SHOP_CODE, "技能商店", "使用MDC购买特殊/商店技能与协议技能", "/skillshop")
     }
     skillDefinitions.forEach { def ->
         SkillMenuRegistry.register(
@@ -1046,9 +1763,26 @@ onEnable {
         )
     }
     launch(Dispatchers.game) {
-        while (true) {
+        while (isActive) {
             delay(EXCLUSIVE_FISH_FOLLOW_INTERVAL_MILLIS)
             updateExclusiveFishFollowers()
+        }
+    }
+    launch(Dispatchers.game) {
+        while (isActive) {
+            runCatching { tickProtocolRuntime() }
+            delay(60L)
+        }
+    }
+}
+
+listen<EventType.BuildDamageEvent> { event ->
+    val b = event.build ?: return@listen
+    val entry = activeCoreShields[b.id] ?: return@listen
+    if (System.currentTimeMillis() < entry.expireAt && b.isValid && !b.dead) {
+        if (b.health < entry.minProtectedHealth) {
+            b.health = entry.minProtectedHealth
+            b.healthChanged()
         }
     }
 }
@@ -1065,6 +1799,7 @@ listen<EventType.PlayerLeave> {
 
 listen<EventType.UnitDestroyEvent> {
     clearExclusiveFish(it.unit.id())
+    activeReinforceUnits.remove(it.unit.id())
 }
 
 listen<EventType.WorldLoadEvent> {
@@ -1072,6 +1807,7 @@ listen<EventType.WorldLoadEvent> {
     faceDoctorUsedThisGame.clear()
     exclusiveFishOwners.clear()
     ownerExclusiveFish.clear()
+    clearAllProtocolRuntimeState(restoreTurtleRules = false)
 }
 
 listen<EventType.ResetEvent> {
@@ -1079,6 +1815,7 @@ listen<EventType.ResetEvent> {
     faceDoctorUsedThisGame.clear()
     exclusiveFishOwners.clear()
     ownerExclusiveFish.clear()
+    clearAllProtocolRuntimeState(restoreTurtleRules = false)
 }
 
 listen<EventType.GameOverEvent> {
@@ -1100,6 +1837,7 @@ listenPacket2Server<UnitControlCallPacket> { con, packet ->
 onDisable {
     refundPendingFaceDoctorBets("脚本卸载")
     faceDoctorUsedThisGame.clear()
+    clearAllProtocolRuntimeState(restoreTurtleRules = true)
     with(shopList) { unregisterShop(SkillShopConfig.SHOP_CODE) }
     skillDefinitions.forEach { SkillMenuRegistry.unregister(it.code) }
     exclusiveFishOwners.keys.toList().forEach { id -> findUnitById(id)?.takeIf { it.isValid && !it.dead }?.kill() }
@@ -1109,8 +1847,13 @@ onDisable {
 
 command("skillshop", "打开技能商店") {
     aliases = listOf("技能商店")
+    usage = "[protocol]"
     attr(ClientOnly)
-    body { openSkillShop(player!!) }
+    body {
+        val tabArg = arg.getOrNull(0)?.trim()?.lowercase().orEmpty()
+        val initialTab = if (tabArg == "protocol" || tabArg == "proto" || tabArg == "协议") 1 else 0
+        openSkillShop(player!!, initialTab)
+    }
 }
 
 /** 雷达开雾令牌：只有最新一次释放负责恢复，避免连续释放互相打架。 */
@@ -1533,6 +2276,654 @@ command("ultirandom", "商店技能：[purple]终极随机".with(), commands = S
                         quite = true
                     )
                 }
+            }
+        }
+    }
+}
+
+// =========================================================================
+// 11 项协议技能指令实现（传说 5 项 + 超越 6 项）
+// =========================================================================
+
+// 1. [传说] 能源满充协议：充满当前队伍所有电池储备（无特效，45 MDC，一局一次）
+command("proto_full_battery", "传说协议：能源满充协议".with(), commands = SkillCommands) {
+    aliases = listOf("能源满充协议", "能源满充", "fullbattery")
+    val def = skillByCode.getValue("proto_full_battery")
+    attr(ShopSkillPrecheck(def)); attr(SkillCooldown(-1))
+    skillBody {
+        val team = player.team()
+        val batteries = mutableListOf<Building>()
+        var needCharge = 0
+        Groups.build.each { b ->
+            val cons = b.block.consPower
+            if (b.team == team && b.enabled && b.power != null && cons != null && cons.buffered && cons.capacity > 0f) {
+                batteries += b
+                if (b.power.status < 0.999f) needCharge++
+            }
+        }
+        if (batteries.isEmpty()) {
+            returnReply("[yellow]当前队伍没有可充能的电池建筑，未扣除 MDC 或冷却。".with())
+        }
+        if (needCharge == 0) {
+            returnReply("[yellow]当前队伍所有电池储备均已满载，未扣除 MDC 或冷却。".with())
+        }
+        prepareUseError(player, def)?.let { returnReply("[red]无法使用技能：$it".with()) }
+        batteries.forEach { b ->
+            b.power.status = 1f
+        }
+        broadcast(
+            "[gold][传说协议] [white]{player.name}[gold] 启动了 [white]能源满充协议[gold]，为本队 [white]{count}[gold] 座电池瞬间充满储备！".with(
+                "player" to player,
+                "count" to batteries.size,
+            ),
+            quite = true
+        )
+    }
+}
+
+// 2. [传说] 过充超速协议：脚下己方方块 600% 效率 120 秒（25 MDC，冷却 500s）
+command("proto_overdrive600", "传说协议：过充超速协议".with(), commands = SkillCommands) {
+    aliases = listOf("过充超速协议", "过充超速", "overdrive600")
+    val def = skillByCode.getValue("proto_overdrive600")
+    attr(ShopSkillPrecheck(def)); attr(SkillCooldown(def.cooldownMillis ?: 500_000))
+    skillBody {
+        val u = player.unit() ?: returnReply("[red]当前没有存活单位。".with())
+        val targetBlock = u.tileOn()?.build
+            ?: returnReply("[yellow]你当前脚下没有建筑方块，无法启动过充超速协议（未扣费/未进冷却）。".with())
+        if (targetBlock.team != player.team()) {
+            returnReply("[yellow]只能对己方建筑使用过充超速协议（未扣费/未进冷却）。".with())
+        }
+        if (!targetBlock.block.canOverdrive) {
+            returnReply("[yellow]脚下建筑 [white]${targetBlock.block.localizedName}[yellow] 不支持超速倍率（未扣费/未进冷却）。".with())
+        }
+        prepareUseError(player, def)?.let { returnReply("[red]无法使用技能：$it".with()) }
+
+        targetBlock.applyBoost(6.0f, 60f * 120f)
+        syncTile(targetBlock)
+
+        val now = System.currentTimeMillis()
+        activeOverdriveBlocks.remove(targetBlock.id)?.let(::destroyOverdriveEntry)
+        val halfSize = targetBlock.block.size * 4f + 4f
+        val frameId = protoCreateShape(
+            x = targetBlock.x,
+            y = targetBlock.y,
+            radius = halfSize * 1.42f,
+            sides = 4,
+            stroke = 2.2f,
+            color = protoGold,
+            drawLayer = Layer.effect - 0.8f,
+            rotation = 45f,
+        )
+        val arcId = protoCreateShape(
+            x = targetBlock.x,
+            y = targetBlock.y,
+            radius = halfSize + 6f,
+            sides = 32,
+            stroke = 2.4f,
+            color = protoGold,
+            drawLayer = Layer.effect - 0.5f,
+            startAngle = 90f,
+            endAngle = 450f,
+        )
+        activeOverdriveBlocks[targetBlock.id] = Overdrive600Entry(
+            building = targetBlock,
+            frameMarkerId = frameId,
+            arcMarkerId = arcId,
+            startAt = now,
+            expireAt = now + 120_000L,
+        )
+        Call.effect(Fx.overdriveWave, targetBlock.x, targetBlock.y, halfSize + 24f, protoGold)
+        Call.effect(Fx.dynamicSpikes, targetBlock.x, targetBlock.y, halfSize + 18f, protoGold)
+        Call.soundAt(Sounds.acceleratorCharge, targetBlock.x, targetBlock.y, 0.9f, 1.15f)
+        Call.label("[gold]⚡ 过充 600% (120s)", 3.5f, targetBlock.x, targetBlock.y + halfSize + 10f)
+        broadcast(
+            "[gold][传说协议] [white]{player.name}[gold] 对 [white]{block}[gold] 启动了 [white]过充超速协议[gold]（600% 效率，持续 120 秒）！".with(
+                "player" to player,
+                "block" to targetBlock.block.localizedName,
+            ),
+            quite = true
+        )
+    }
+}
+
+// 3. [传说] 最后一息协议：核心临时绝对无敌保护罩 120s（方案A：零占地复刻原版 BaseShield，60 MDC，一局一次）
+command("proto_last_breath", "传说协议：最后一息协议".with(), commands = SkillCommands) {
+    aliases = listOf("最后一息协议", "最后一息", "lastbreath")
+    val def = skillByCode.getValue("proto_last_breath")
+    attr(ShopSkillPrecheck(def)); attr(SkillCooldown(-1))
+    skillBody {
+        val team = player.team()
+        val cores = team.cores().toList().filter { it.isValid && !it.dead }
+        if (cores.isEmpty()) {
+            returnReply("[yellow]当前队伍没有存活的核心，无法激活最后一息协议（未扣费/未进冷却）。".with())
+        }
+        if (activeCoreShieldTeams.containsKey(team.id)) {
+            returnReply("[yellow]当前队伍的核心保护罩已在生效中，无需重复启动（未扣费/未进冷却）。".with())
+        }
+        prepareUseError(player, def)?.let { returnReply("[red]无法使用技能：$it".with()) }
+
+        val now = System.currentTimeMillis()
+        val expireAt = now + 120_000L
+        val shieldRadius = 200f
+        activeCoreShieldTeams[team.id] = expireAt
+
+        for (core in cores) {
+            val shieldId = protoCreateShape(
+                x = core.x,
+                y = core.y,
+                radius = shieldRadius,
+                sides = 24,
+                stroke = 2f,
+                color = team.color.cpy().a(0.95f),
+                drawLayer = Layer.shields,
+                fill = true,
+            )
+            val arcId = protoCreateShape(
+                x = core.x,
+                y = core.y,
+                radius = shieldRadius + 4f,
+                sides = 48,
+                stroke = 2.6f,
+                color = protoGold,
+                drawLayer = Layer.effect,
+                startAngle = 90f,
+                endAngle = 450f,
+            )
+            val lightId = protoCreateLight(core.x, core.y, shieldRadius / 8f + 4f, protoGold.cpy().a(0.6f))
+            activeCoreShields[core.id] = CoreShieldEntry(
+                core = core,
+                team = team,
+                radius = shieldRadius,
+                shieldMarkerId = shieldId,
+                arcMarkerId = arcId,
+                lightMarkerId = lightId,
+                startAt = now,
+                expireAt = expireAt,
+                minProtectedHealth = core.health,
+            )
+            Call.effect(Fx.dynamicSpikes, core.x, core.y, 90f, protoGold)
+            Call.effect(Fx.forceShrink, core.x, core.y, shieldRadius, team.color)
+            Call.soundAt(Sounds.shieldWave, core.x, core.y, 1.0f, 0.9f)
+            Call.label("[gold]★ 最后一息 · 核心绝对无敌护盾 (120s)", 4.0f, core.x, core.y + core.block.size * 4f + 16f)
+        }
+        broadcast(
+            "[gold][传说协议] [white]{player.name}[gold] 激活了 [white]最后一息协议[gold]！己方 [white]{count}[gold] 座核心获得 120 秒绝对无敌基地护盾！".with(
+                "player" to player,
+                "count" to cores.size,
+            ),
+            quite = true
+        )
+    }
+}
+
+// 4. [传说] 烟花庆祝协议：零伤害绚丽烟花（50 MDC，冷却 500s，PVP/noskill 不禁用）
+command("proto_fireworks", "传说协议：烟花庆祝协议".with(), commands = SkillCommands) {
+    aliases = listOf("烟花庆祝协议", "烟花庆祝", "烟花", "fireworks")
+    val def = skillByCode.getValue("proto_fireworks")
+    attr(ShopSkillPrecheck(def)); attr(SkillCooldown(def.cooldownMillis ?: 500_000))
+    skillBody {
+        val u = player.unit() ?: returnReply("[red]当前没有存活单位。".with())
+        prepareUseError(player, def)?.let { returnReply("[red]无法使用技能：$it".with()) }
+
+        val cx = u.x
+        val cy = u.y
+        val epoch = protoSessionEpoch.get()
+        broadcast("[gold]{player.name}[gold]正在绽放绚丽烟花！".with("player" to player), quite = true)
+
+        launch(Dispatchers.game) {
+            val ringId = protoCreateShape(cx, cy, 46f, 8, 2.2f, protoGold, drawLayer = Layer.effect - 0.5f)
+            val lightId = protoCreateLight(cx, cy, 18f, protoGold.cpy().a(0.8f))
+            try {
+                for (wave in 0 until 14) {
+                    if (protoSessionEpoch.get() != epoch || !Vars.state.isPlaying) break
+                    val col = protoFireworkPalette[wave % protoFireworkPalette.size]
+                    val ang = wave * 47f + Random.nextFloat() * 25f
+                    val dist = if (wave % 3 == 0) 12f else 36f + Random.nextFloat() * 68f
+                    val fxX = (cx + Mathf.cosDeg(ang) * dist).coerceIn(16f, (Vars.world.unitWidth() - 16f).coerceAtLeast(16f))
+                    val fxY = (cy + Mathf.sinDeg(ang) * dist).coerceIn(16f, (Vars.world.unitHeight() - 16f).coerceAtLeast(16f))
+                    Call.updateMarker(ringId, LMarkerControl.rotation, ((wave * 24f) % 360f).toDouble(), Double.NaN, Double.NaN)
+                    Call.updateMarker(ringId, LMarkerControl.color, col.toDoubleBits(), Double.NaN, Double.NaN)
+                    Call.updateMarker(lightId, LMarkerControl.color, col.cpy().a(0.8f).toDoubleBits(), Double.NaN, Double.NaN)
+                    Call.effect(Fx.scatheExplosion, fxX, fxY, 0f, col)
+                    Call.effect(Fx.dynamicSpikes, fxX, fxY, 34f + (wave % 3) * 16f, col)
+                    Call.effect(Fx.circleColorSpark, fxX, fxY, 0f, protoFireworkPalette[(wave + 2) % protoFireworkPalette.size])
+                    if (wave % 2 == 0) {
+                        Call.effect(Fx.scatheLight, fxX, fxY, 0f, col)
+                        Call.soundAt(Sounds.explosionPlasmaSmall, fxX, fxY, 0.55f, 1.15f + (wave % 4) * 0.1f)
+                    }
+                    delay(460L)
+                }
+            } finally {
+                protoRemoveMarker(ringId)
+                protoRemoveMarker(lightId)
+            }
+        }
+    }
+}
+
+// 5. [传说] 资源补充协议：队伍核心 +1500 铜 + 1500 铍（60 MDC，冷却 500s）
+command("proto_res_supply", "传说协议：资源补充协议".with(), commands = SkillCommands) {
+    aliases = listOf("资源补充协议", "资源补充", "ressupply")
+    val def = skillByCode.getValue("proto_res_supply")
+    attr(ShopSkillPrecheck(def)); attr(SkillCooldown(def.cooldownMillis ?: 500_000))
+    skillBody {
+        val core = player.team().core()
+            ?: returnReply("[yellow]当前队伍没有核心，无法补充资源（未扣费/未进冷却）。".with())
+        prepareUseError(player, def)?.let { returnReply("[red]无法使用技能：$it".with()) }
+
+        val cap = core.storageCapacity
+        val addCopper = (cap - core.items.get(Items.copper)).coerceIn(0, 1500)
+        val addBeryl = (cap - core.items.get(Items.beryllium)).coerceIn(0, 1500)
+        if (addCopper > 0) core.items.add(Items.copper, addCopper)
+        if (addBeryl > 0) core.items.add(Items.beryllium, addBeryl)
+        Call.effect(Fx.dynamicSpikes, core.x, core.y, 48f, protoGold)
+        Call.effect(Fx.scatheLight, core.x, core.y, 0f, protoCyan)
+        Call.soundAt(Sounds.unitCreateBig, core.x, core.y, 0.8f, 1.2f)
+        Call.label("[gold]+${addCopper}铜 +${addBeryl}铍", 3.0f, core.x, core.y + core.block.size * 4f + 12f)
+        broadcast(
+            "[gold][传说协议] [white]{player.name}[gold] 启动了 [white]资源补充协议[gold]，为本队核心补充 [white]+{copper} 铜[gold] 与 [white]+{beryl} 铍[gold]！".with(
+                "player" to player,
+                "copper" to addCopper,
+                "beryl" to addBeryl,
+            ),
+            quite = true
+        )
+    }
+}
+
+// 6. [超越] 王八协议：复用神权菜单队伍建筑血量倍率 +50% 持续 120s（100 MDC，冷却 1000s）
+command("proto_turtle", "超越协议：王八协议".with(), commands = SkillCommands) {
+    aliases = listOf("王八协议", "王八", "turtle")
+    val def = skillByCode.getValue("proto_turtle")
+    attr(ShopSkillPrecheck(def)); attr(SkillCooldown(def.cooldownMillis ?: 1_000_000))
+    skillBody {
+        val team = player.team()
+        if (activeTurtleTeams.containsKey(team.id)) {
+            returnReply("[yellow]当前队伍的王八协议仍在生效中，不可重复叠加（未扣费/未进冷却）。".with())
+        }
+        prepareUseError(player, def)?.let { returnReply("[red]无法使用技能：$it".with()) }
+
+        val token = turtleTokenCounter.getAndIncrement()
+        val epoch = protoSessionEpoch.get()
+        val now = System.currentTimeMillis()
+        activeTurtleTeams[team.id] = TurtleTeamEntry(team, token, now + 120_000L)
+
+        val teamRule = Vars.state.rules.teams[team]
+        teamRule.blockHealthMultiplier *= 1.5f
+        Call.setRules(Vars.state.rules)
+
+        player.unit()?.let { u ->
+            Call.effect(Fx.forceShrink, u.x, u.y, 84f, protoCrimson)
+            Call.effect(Fx.dynamicSpikes, u.x, u.y, 72f, protoCrimson)
+            Call.soundAt(Sounds.shieldWave, u.x, u.y, 1.0f, 0.75f)
+        }
+        broadcast(
+            "[red][超越协议] [white]{player.name}[red] 激活了 [white]王八协议[red]！{team}[red] 建筑血量倍率提升 50%（当前 x{mult}），持续 120 秒！".with(
+                "player" to player,
+                "team" to team.coloredName(),
+                "mult" to "%.2f".format(teamRule.blockHealthMultiplier),
+            ),
+            quite = true
+        )
+
+        launch(Dispatchers.game) {
+            delay(120_000L)
+            if (protoSessionEpoch.get() != epoch) return@launch
+            val cur = activeTurtleTeams[team.id]
+            if (cur != null && cur.token == token) {
+                activeTurtleTeams.remove(team.id)
+                if (Vars.state.isGame) {
+                    val tr = Vars.state.rules.teams[team]
+                    tr.blockHealthMultiplier = (tr.blockHealthMultiplier / 1.5f).coerceAtLeast(0.01f)
+                    Call.setRules(Vars.state.rules)
+                    broadcast(
+                        "[gray][超越协议] {team}[gray] 的 [white]王八协议[gray] 已到期，建筑血量倍率恢复为 x{mult}。".with(
+                            "team" to team.coloredName(),
+                            "mult" to "%.2f".format(tr.blockHealthMultiplier),
+                        ),
+                        quite = true
+                    )
+                }
+            }
+        }
+    }
+}
+
+// 7. [超越] 猎击协议：巨型反装甲炮击区 40 格半径持续 300s（100 MDC，冷却 600s）
+command("proto_hunter", "超越协议：猎击协议".with(), commands = SkillCommands) {
+    aliases = listOf("猎击协议", "猎击", "hunter")
+    val def = skillByCode.getValue("proto_hunter")
+    attr(ShopSkillPrecheck(def)); attr(SkillCooldown(def.cooldownMillis ?: 600_000))
+    skillBody {
+        val team = player.team()
+        if (activeHunterTeams.containsKey(team.id)) {
+            returnReply("[yellow]当前队伍已有活跃的猎击协议炮击区，待其结束后再释放（未扣费/未进冷却）。".with())
+        }
+        prepareUseError(player, def)?.let { returnReply("[red]无法使用技能：$it".with()) }
+
+        val maxX = (Vars.world.unitWidth() - 16f).coerceAtLeast(16f)
+        val maxY = (Vars.world.unitHeight() - 16f).coerceAtLeast(16f)
+        val hx = player.mouseX.coerceIn(16f, maxX)
+        val hy = player.mouseY.coerceIn(16f, maxY)
+        val radius = 40f * Vars.tilesize // 半径 40 格（直径 80 格，面积为原 3 级炮击的 4 倍）
+        val token = hunterTokenCounter.getAndIncrement()
+        val epoch = protoSessionEpoch.get()
+        activeHunterTeams[team.id] = token
+
+        broadcast(
+            "[red][超越协议] [white]{player.name}[red] 在坐标 [white]({x}, {y})[red] 展开了巨型 [white]猎击协议[red] 炮击领域（半径 40 格，持续 300 秒）！".with(
+                "player" to player,
+                "x" to (hx / Vars.tilesize).roundToInt(),
+                "y" to (hy / Vars.tilesize).roundToInt(),
+            ),
+            quite = true
+        )
+
+        launch(Dispatchers.game) {
+            val outerId = protoCreateShape(hx, hy, radius, 48, 2.8f, protoCrimson, drawLayer = Layer.effect - 0.8f)
+            val innerId = protoCreateShape(hx, hy, radius * 0.65f, 6, 1.8f, protoGold, drawLayer = Layer.effect - 1.2f)
+            val pulseId = protoCreateMinimapPulse(hx, hy, 40f, 5f, protoCrimson)
+            val labelId = allocProtoLabelId()
+            activeProtoLabelIds.add(labelId)
+            val endAt = System.currentTimeMillis() + 300_000L
+            var locked: MindustryUnit? = null
+            var rot = 0f
+            try {
+                Call.effect(Fx.scatheExplosion, hx, hy, 0f, protoCrimson)
+                Call.soundAt(Sounds.waveSpawn, hx, hy, 1.0f, 0.85f)
+                while (System.currentTimeMillis() < endAt && protoSessionEpoch.get() == epoch && Vars.state.isPlaying) {
+                    rot = (rot + 18f) % 360f
+                    Call.updateMarker(innerId, LMarkerControl.rotation, rot.toDouble(), Double.NaN, Double.NaN)
+                    val remain = ceil((endAt - System.currentTimeMillis()).coerceAtLeast(0L) / 1000.0).toInt()
+                    Call.label("[red]◎ 猎击协议 · 巨型炮击区 (${remain}s)", labelId, 2.0f, hx, hy)
+                    Call.effect(Fx.dynamicWave, hx, hy, radius, protoCrimson)
+
+                    val stillValid = locked?.takeIf { it.isValid && !it.dead && it.team != team && it.within(hx, hy, radius) }
+                    if (stillValid == null) {
+                        var best: MindustryUnit? = null
+                        var bestHp = -1f
+                        Units.nearbyEnemies(team, hx, hy, radius) { cand ->
+                            if (cand.isValid && !cand.dead && cand.maxHealth > bestHp) {
+                                best = cand
+                                bestHp = cand.maxHealth
+                            }
+                        }
+                        locked = best
+                    }
+                    locked?.let { target ->
+                        val dmg = target.maxHealth * 0.10f + 800f
+                        val tx = target.x
+                        val ty = target.y
+                        val beamId = protoCreateLine(tx, ty + 320f, tx, ty, 5.5f, Color.white, protoCrimson, Layer.effect, true)
+                        Call.effect(Fx.scatheExplosion, tx, ty, 0f, protoCrimson)
+                        Call.effect(Fx.dynamicSpikes, tx, ty, 38f, protoGold)
+                        Call.logicExplosion(team, tx, ty, 14f, 0f, true, true, false, true)
+                        target.damage(dmg)
+                        Call.label("[red]猎击炮击 -${dmg.roundToInt()}", 1.1f, tx, ty + 14f)
+                        launch(Dispatchers.game) {
+                            delay(240L)
+                            protoRemoveMarker(beamId)
+                        }
+                        if (!target.isValid || target.dead || target.health <= 0f) locked = null
+                    }
+                    delay(1_500L)
+                }
+            } finally {
+                if (activeHunterTeams[team.id] == token) activeHunterTeams.remove(team.id)
+                protoRemoveMarker(outerId)
+                protoRemoveMarker(innerId)
+                protoRemoveMarker(pulseId)
+                protoRemoveLabel(labelId)
+            }
+        }
+    }
+}
+
+// 8. [超越] 救护协议：回复本队所有存活单位 100% 血量（138 MDC，一局一次）
+command("proto_medic_all", "超越协议：救护协议".with(), commands = SkillCommands) {
+    aliases = listOf("救护协议", "全队救护", "medicall")
+    val def = skillByCode.getValue("proto_medic_all")
+    attr(ShopSkillPrecheck(def)); attr(SkillCooldown(-1))
+    skillBody {
+        val team = player.team()
+        val units = team.data().units.toList().filter { it.isValid && !it.dead }
+        if (units.isEmpty()) {
+            returnReply("[yellow]当前队伍没有存活单位（未扣费/未进冷却）。".with())
+        }
+        prepareUseError(player, def)?.let { returnReply("[red]无法使用技能：$it".with()) }
+
+        var healed = 0
+        var fxCount = 0
+        for (u in units) {
+            if (u.damaged()) healed++
+            u.heal(u.maxHealth())
+            if (fxCount < 24) {
+                fxCount++
+                Call.effect(Fx.healWave, u.x, u.y, 0f, protoGreen)
+            }
+        }
+        player.unit()?.let { anchor ->
+            Call.effect(Fx.dynamicSpikes, anchor.x, anchor.y, 76f, protoGreen)
+            Call.soundAt(Sounds.healWave, anchor.x, anchor.y, 1.0f, 1.0f)
+        }
+        broadcast(
+            "[red][超越协议] [white]{player.name}[red] 激活了 [white]救护协议[red]！{team}[red] 全军 [white]{total}[red] 台单位恢复满血（治愈受伤 {healed} 台）！".with(
+                "player" to player,
+                "team" to team.coloredName(),
+                "total" to units.size,
+                "healed" to healed,
+            ),
+            quite = true
+        )
+    }
+}
+
+// 9. [超越] 传送协议：起点 + 开火点终点，180s 内直径 10 格友方单位传送（98 MDC，冷却 600s）
+command("proto_portal", "超越协议：传送协议".with(), commands = SkillCommands) {
+    aliases = listOf("传送协议", "时空传送门", "portal")
+    val def = skillByCode.getValue("proto_portal")
+    attr(ShopSkillPrecheck(def)); attr(SkillCooldown(def.cooldownMillis ?: 600_000))
+    skillBody {
+        useRequirementError(player, def)?.let { returnReply("[red]无法使用技能：$it".with()) }
+        if (def.useCost > 0 && SkillCostManager.freeCostSponsor() == null) {
+            val bal = db { with(trustPoint) { getTrustPoints(uid(player)) } }
+            if (bal < def.useCost) {
+                returnReply("[red]无法使用技能：MDC不足：使用该技能需要 ${def.useCost} MDC".with())
+            }
+        }
+        val sourceUnit = player.unit()?.takeIf { it.isValid && !it.dead }
+            ?: returnReply("[red]死亡状态无法使用技能".with())
+        val team = player.team()
+        val sx = sourceUnit.x
+        val sy = sourceUnit.y
+        val portalRadius = 5f * Vars.tilesize // 直径 10 格 = 半径 5 格 (40px)
+        val epoch = protoSessionEpoch.get()
+
+        val previewRingId = protoCreateShape(sx, sy, portalRadius, 24, 2.2f, protoCyan, Layer.effect)
+        val previewLabelId = allocProtoLabelId()
+        activeProtoLabelIds.add(previewLabelId)
+        Call.label("[cyan]◈ 传送起点已锁定\n[gold]请开火点击目标位置设为终点 (20s)", previewLabelId, 20f, sx, sy + portalRadius + 14f)
+        player.sendMessage("[cyan][传送协议] 已锁定当前位置为传送起点！请在 [gold]20 秒[cyan] 内按开火点击目标位置生成传送终点。")
+
+        // 若玩家刚点击完菜单仍按着开火，先等待松手（最多 1.2s）防止误触
+        var releaseWait = 0
+        while (releaseWait < 1200 && player.con?.isConnected == true && (player.shooting || player.unit()?.isShooting == true)) {
+            delay(60L)
+            releaseWait += 60
+        }
+
+        var chosenEnd: Vec2? = null
+        val waitDeadline = System.currentTimeMillis() + 20_000L
+        try {
+            while (System.currentTimeMillis() < waitDeadline) {
+                if (protoSessionEpoch.get() != epoch || !Vars.state.isPlaying) break
+                if (player.con?.isConnected != true || player.dead()) break
+                val curUnit = player.unit()
+                if (player.shooting || curUnit?.isShooting == true) {
+                    val maxX = (Vars.world.unitWidth() - 16f).coerceAtLeast(16f)
+                    val maxY = (Vars.world.unitHeight() - 16f).coerceAtLeast(16f)
+                    val rawX = if (player.mouseX != 0f || player.mouseY != 0f) player.mouseX else curUnit?.aimX ?: sx
+                    val rawY = if (player.mouseX != 0f || player.mouseY != 0f) player.mouseY else curUnit?.aimY ?: sy
+                    chosenEnd = Vec2(rawX.coerceIn(16f, maxX), rawY.coerceIn(16f, maxY))
+                    break
+                }
+                delay(60L)
+            }
+        } finally {
+            protoRemoveMarker(previewRingId)
+            protoRemoveLabel(previewLabelId)
+        }
+
+        val endPos = chosenEnd
+            ?: returnReply("[yellow][传送协议] 选点已超时或中断，传送门未建立（未扣除 MDC 或冷却）。".with())
+
+        prepareUseError(player, def)?.let { returnReply("[red]无法使用技能：$it".with()) }
+
+        activePortals.remove(player.uuid())?.let(::destroyPortalEntry)
+
+        val startOuterId = protoCreateShape(sx, sy, portalRadius, 24, 2.6f, protoCyan, Layer.effect - 0.5f)
+        val startInnerId = protoCreateShape(sx, sy, portalRadius * 0.65f, 6, 1.8f, Color.white, Layer.effect - 0.8f)
+        val startLightId = protoCreateLight(sx, sy, 10f, protoCyan.cpy().a(0.75f))
+
+        val endOuterId = protoCreateShape(endPos.x, endPos.y, portalRadius, 24, 2.6f, protoGold, Layer.effect - 0.5f)
+        val endInnerId = protoCreateShape(endPos.x, endPos.y, portalRadius * 0.65f, 6, 1.8f, protoCrimson, Layer.effect - 0.8f)
+        val endLightId = protoCreateLight(endPos.x, endPos.y, 10f, protoGold.cpy().a(0.75f))
+
+        val linkLineId = protoCreateLine(sx, sy, endPos.x, endPos.y, 2.2f, protoCyan, protoGold, Layer.effect - 1.5f, true)
+        val startLabelId = allocProtoLabelId()
+        val endLabelId = allocProtoLabelId()
+        activeProtoLabelIds.add(startLabelId)
+        activeProtoLabelIds.add(endLabelId)
+
+        val now = System.currentTimeMillis()
+        activePortals[player.uuid()] = PortalEntry(
+            ownerUuid = player.uuid(),
+            team = team,
+            startX = sx,
+            startY = sy,
+            endX = endPos.x,
+            endY = endPos.y,
+            radius = portalRadius,
+            startOuterId = startOuterId,
+            startInnerId = startInnerId,
+            startLightId = startLightId,
+            endOuterId = endOuterId,
+            endInnerId = endInnerId,
+            endLightId = endLightId,
+            linkLineId = linkLineId,
+            startLabelId = startLabelId,
+            endLabelId = endLabelId,
+            expireAt = now + 180_000L,
+        )
+        Call.effect(Fx.teleportActivate, sx, sy, 0f, protoCyan)
+        Call.effect(Fx.teleportActivate, endPos.x, endPos.y, 0f, protoGold)
+        Call.effect(Fx.dynamicSpikes, endPos.x, endPos.y, 54f, protoGold)
+        Call.soundAt(Sounds.acceleratorCharge, sx, sy, 0.9f, 1.2f)
+        broadcast(
+            "[red][超越协议] [white]{player.name}[red] 架设了 [white]传送协议[red] 空间门（起点 ({sx},{sy}) -> 终点 ({ex},{ey})，直径 10 格，持续 180 秒）！".with(
+                "player" to player,
+                "sx" to (sx / Vars.tilesize).roundToInt(),
+                "sy" to (sy / Vars.tilesize).roundToInt(),
+                "ex" to (endPos.x / Vars.tilesize).roundToInt(),
+                "ey" to (endPos.y / Vars.tilesize).roundToInt(),
+            ),
+            quite = true
+        )
+    }
+}
+
+// 10. [超越] 修复协议：回复本队所有建筑 100% 血量（168 MDC，冷却 600s）
+command("proto_repair_all", "超越协议：修复协议".with(), commands = SkillCommands) {
+    aliases = listOf("修复协议", "全图修复", "repairall")
+    val def = skillByCode.getValue("proto_repair_all")
+    attr(ShopSkillPrecheck(def)); attr(SkillCooldown(def.cooldownMillis ?: 600_000))
+    skillBody {
+        val team = player.team()
+        val damagedBuilds = mutableListOf<Building>()
+        Groups.build.each { b ->
+            if (b.team == team && b.isValid && !b.dead && b.damaged()) {
+                damagedBuilds += b
+            }
+        }
+        if (damagedBuilds.isEmpty()) {
+            returnReply("[yellow]当前队伍所有建筑均处于满血状态，无需修复（未扣费/未进冷却）。".with())
+        }
+        prepareUseError(player, def)?.let { returnReply("[red]无法使用技能：$it".with()) }
+
+        var fxCount = 0
+        for (b in damagedBuilds) {
+            b.heal(b.maxHealth())
+            if (fxCount < 24) {
+                fxCount++
+                Call.effect(Fx.healBlockFull, b.x, b.y, b.block.size.toFloat(), protoGreen)
+            }
+        }
+        player.unit()?.let { anchor ->
+            Call.effect(Fx.dynamicSpikes, anchor.x, anchor.y, 76f, protoGreen)
+            Call.soundAt(Sounds.healWave, anchor.x, anchor.y, 1.0f, 0.9f)
+        }
+        broadcast(
+            "[red][超越协议] [white]{player.name}[red] 激活了 [white]修复协议[red]！{team}[red] 全图 [white]{count}[red] 座受损建筑已全部满血修复！".with(
+                "player" to player,
+                "team" to team.coloredName(),
+                "count" to damagedBuilds.size,
+            ),
+            quite = true
+        )
+    }
+}
+
+// 11. [超越] 支援协议：10 秒内每秒生成 3 台 T2~T4 单位（必含 1×T5 + 2×T4），120s 撤离（188 MDC，冷却 600s）
+command("proto_reinforce", "超越协议：支援协议".with(), commands = SkillCommands) {
+    aliases = listOf("支援协议", "主力支援", "reinforce")
+    val def = skillByCode.getValue("proto_reinforce")
+    attr(ShopSkillPrecheck(def)); attr(SkillCooldown(def.cooldownMillis ?: 600_000))
+    skillBody {
+        val team = player.team()
+        val u = player.unit() ?: returnReply("[red]当前没有存活单位。".with())
+        val initialPool = legalReinforceUnits(team, protoReinforceT2 + protoReinforceT3 + protoReinforceT4 + protoReinforceT5)
+        if (initialPool.isEmpty()) {
+            returnReply("[yellow]当前地图或单位上限下无法投放支援单位（未扣费/未进冷却）。".with())
+        }
+        prepareUseError(player, def)?.let { returnReply("[red]无法使用技能：$it".with()) }
+
+        val fallbackX = u.x
+        val fallbackY = u.y
+        val epoch = protoSessionEpoch.get()
+        broadcast(
+            "[red][超越协议] [white]{player.name}[red] 呼叫了 [white]支援协议[red]！10 秒内空投 30 台强袭支援编队（含保底 1×T5 + 2×T4），120 秒后撤离！".with(
+                "player" to player,
+            ),
+            quite = true
+        )
+
+        launch(Dispatchers.game) {
+            for (sec in 1..10) {
+                if (protoSessionEpoch.get() != epoch || !Vars.state.isPlaying) break
+                val liveUnit = player.unit()?.takeIf { it.isValid && !it.dead }
+                val ax = liveUnit?.x ?: fallbackX
+                val ay = liveUnit?.y ?: fallbackY
+                val legalT24 = legalReinforceUnits(team, protoReinforceT2 + protoReinforceT3 + protoReinforceT4)
+                val legalT4 = legalReinforceUnits(team, protoReinforceT4)
+                val legalT5 = legalReinforceUnits(team, protoReinforceT5)
+                if (legalT24.isEmpty() && legalT5.isEmpty()) break
+
+                val guaranteedType: UnitType? = when (sec) {
+                    4, 7 -> legalT4.randomOrNull() ?: legalT24.randomOrNull()
+                    10 -> legalT5.randomOrNull() ?: legalT4.randomOrNull() ?: legalT24.randomOrNull()
+                    else -> null
+                }
+
+                for (slot in 0 until 3) {
+                    val chosen = if (slot == 0 && guaranteedType != null) {
+                        guaranteedType
+                    } else {
+                        legalT24.randomOrNull() ?: legalT5.randomOrNull()
+                    } ?: continue
+                    if (!Units.canCreate(team, chosen)) continue
+                    spawnProtoReinforceUnit(team, chosen, ax, ay, isBoss = (slot == 0 && sec == 10))
+                }
+                if (sec < 10) delay(1_000L)
             }
         }
     }

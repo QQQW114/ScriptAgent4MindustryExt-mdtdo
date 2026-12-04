@@ -1,12 +1,14 @@
 @file:Depends("coreMindustry/menu", "MenuV3 抽奖大厅与跨菜单导航")
-@file:Depends("coreLibrary/db", "极简保底表持久化")
-@file:Depends("wayzer/user/trustPoint", "MDC 扣除与奖励发放")
+@file:Depends("coreLibrary/db", "保底与全服共振进度持久化")
+@file:Depends("wayzer/user/trustPoint", "MDC 扣除、奖励发放与全服共振系统红包")
 @file:Depends("wayzer/user/ext/skills", "资历等级校验与技能主菜单入口")
-@file:Depends("wayzer/user/ext/skillsLotteryUnits", "分级模块化特殊单位与即时特效引擎")
+@file:Depends("wayzer/user/skillShop", "11 项传说/超越协议技能互通解锁")
+@file:Depends("wayzer/user/ext/skillsLotteryUnits", "分级模块化特殊单位、World Markers 引擎与即时特效")
 
 package wayzer.user.ext
 
 import arc.graphics.Color
+import arc.math.Mathf
 import arc.util.Scaling
 import cf.wayzer.placehold.PlaceHoldApi.with
 import coreLib.db.DBApi
@@ -17,6 +19,7 @@ import coreLibrary.lib.requirePermission
 import coreMindustry.MenuV3
 import coreMindustry.lib.ClientOnly
 import coreMindustry.lib.MenuNav
+import coreMindustry.lib.RootCommands
 import coreMindustry.lib.broadcast
 import coreMindustry.lib.game
 import kotlinx.coroutines.Dispatchers
@@ -25,12 +28,16 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import mindustry.Vars
 import mindustry.content.Fx
+import mindustry.game.EventType
 import mindustry.gen.Call
 import mindustry.gen.Groups
 import mindustry.gen.Player
 import mindustry.gen.Sounds
+import mindustry.graphics.Layer
 import mindustry.net.NetConnection
+import org.jetbrains.exposed.sql.SortOrder
 import org.jetbrains.exposed.sql.SqlExpressionBuilder.eq
+import org.jetbrains.exposed.sql.SqlExpressionBuilder.greater
 import org.jetbrains.exposed.sql.Table
 import org.jetbrains.exposed.sql.insert
 import org.jetbrains.exposed.sql.selectAll
@@ -39,6 +46,7 @@ import org.jetbrains.exposed.sql.update
 import wayzer.lib.PlayerData
 import java.io.File
 import java.nio.charset.StandardCharsets
+import java.time.LocalDate
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.cos
@@ -50,11 +58,15 @@ name = "抽奖系统"
 
 private val skillsCore = contextScript<Skills>()
 private val trustPoint = contextScript<wayzer.user.TrustPoint>()
+private val skillShop = contextScript<SkillShop>()
 private val unitEngine = contextScript<SkillsLotteryUnits>()
 
 private val singleCost by config.key(50, "单抽消耗 MDC 数量")
 private val tenCost by config.key(450, "十连抽消耗 MDC 数量")
-private val pityLimit by config.key(80, "传说保底抽数上限")
+private val pityLimit by config.key(80, "个人传说保底抽数上限")
+private val transcendentPityLimit by config.key(300, "个人超越大保底抽数上限")
+private val globalResonanceLimit by config.key(300, "全服共享保底触发抽数")
+private val globalTranscendentBonus by config.key(50, "抽中超越时为全服共享保底额外充能抽数")
 private var lotteryEnabled by config.key(true, "是否启用抽奖系统")
 private val externalJokesFile by config.key(
     "config/lottery/jokes.txt",
@@ -64,9 +76,11 @@ private val externalJokesFile by config.key(
 private val BANNER_TEXTURE_NAME = "lottery_banner"
 private val BANNER_MAX_BYTES = 64 * 1024
 private val MENU_TIMEOUT_SECONDS = 180L
-private val LOBBY_WIDTH = 540f
-private val GUIDE_WIDTH = 620f
+private val CHOICE_TIMEOUT_SECONDS = 20L
+private val LOBBY_WIDTH = 560f
+private val GUIDE_WIDTH = 640f
 private val RESULT_WIDTH = 560f
+private val CHOICE_WIDTH = 580f
 
 private val FALLBACK_MDC_T3 = 40
 private val FALLBACK_MDC_T4 = 120
@@ -74,6 +88,11 @@ private val FALLBACK_MDC_T5 = 350
 private val FALLBACK_MDC_SHIELD = 15
 private val FALLBACK_MDC_HEAL = 15
 private val FALLBACK_MDC_CHAOS = 45
+private val PROTOCOL_OWNED_MDC_LEGENDARY = 1000
+private val PROTOCOL_OWNED_MDC_TRANSCENDENT = 2500
+
+private val GLOBAL_RESONANCE_KEY = "global_resonance_v3"
+private val globalResonanceLock = Any()
 
 private val BUILTIN_JOKES = listOf(
     "路由器塞了五个出口，结果最忙的还是那个反向分拣器。",
@@ -108,14 +127,36 @@ private val BUILTIN_JOKES = listOf(
     "胜败乃兵家常事，大侠不妨清清传送带再抽一发。"
 )
 
-// 极简保底表：仅记录账号保底进度，不建背包/历史/名人堂冗余表
+// 保留原 80 抽保底表不动，另增轻量伴生状态表与全局单行共振表，零迁移风险
 private object MdtLotteryPity : Table("MdtLotteryPity") {
     val uid = varchar("uid", 64)
     val pity = integer("pity").default(0)
     val updatedAt = long("updatedAt").default(0L)
     override val primaryKey = PrimaryKey(uid)
 }
+
+private object MdtLotteryExtraState : Table("MdtLotteryExtraState") {
+    val uid = varchar("uid", 64)
+    val pity300 = integer("pity300").default(0)
+    val lastFreeDrawDate = varchar("lastFreeDrawDate", 16).default("")
+    val roundDraws = integer("roundDraws").default(0)
+    val lastPlayerName = varchar("lastPlayerName", 64).default("")
+    val updatedAt = long("updatedAt").default(0L)
+    override val primaryKey = PrimaryKey(uid)
+}
+
+private object MdtLotteryGlobalState : Table("MdtLotteryGlobalState") {
+    val key = varchar("key", 32)
+    val resonanceCount = integer("resonanceCount").default(0)
+    val resonanceRound = integer("resonanceRound").default(0)
+    val lastTriggerInfo = varchar("lastTriggerInfo", 180).default("")
+    val updatedAt = long("updatedAt").default(0L)
+    override val primaryKey = PrimaryKey(key)
+}
+
 DBApi.registerTable(MdtLotteryPity)
+DBApi.registerTable(MdtLotteryExtraState)
+DBApi.registerTable(MdtLotteryGlobalState)
 
 private enum class LotteryQuality(
     val rank: Int,
@@ -129,6 +170,7 @@ private enum class LotteryQuality(
     RARE(1, "稀有", "●", "[cyan]", "#5ce1e6", Color.valueOf("5ce1e6")),
     EPIC(2, "史诗", "◆", "[purple]", "#c084fc", Color.valueOf("c084fc")),
     LEGENDARY(3, "传说", "★", "[gold]", "#ffd37f", Color.valueOf("ffd37f")),
+    TRANSCENDENT(4, "超越", "✦", "[red]", "#ff4d5a", Color.valueOf("ff4d5a")),
 }
 
 private enum class RewardKind(val quality: LotteryQuality, val displayLabel: String) {
@@ -142,14 +184,58 @@ private enum class RewardKind(val quality: LotteryQuality, val displayLabel: Str
     EPIC_UNIT_T4(LotteryQuality.EPIC, "3 模块招牌/随机 T4 单位"),
     EPIC_MDC_150(LotteryQuality.EPIC, "+150 MDC"),
     LEGENDARY_UNIT_T5(LotteryQuality.LEGENDARY, "5 模块限时 180s T5 单位"),
+    LEGENDARY_PROTOCOL(LotteryQuality.LEGENDARY, "传说协议技能（优先未拥有）"),
     LEGENDARY_MDC_1000(LotteryQuality.LEGENDARY, "+1000 MDC"),
+    TRANSCENDENT_PROTOCOL(LotteryQuality.TRANSCENDENT, "超越协议技能三选一"),
 }
+
+private data class PlayerLotteryState(
+    val pity80: Int,
+    val pity300: Int,
+    val lastFreeDrawDate: String,
+    val roundDraws: Int,
+)
+
+private data class GlobalResonanceSnapshot(
+    val count: Int,
+    val round: Int,
+    val lastTriggerInfo: String,
+)
+
+private data class ResonanceAdvanceResult(
+    val prevCount: Int,
+    val newCount: Int,
+    val triggeredCount: Int,
+    val newRound: Int,
+    val mvpName: String,
+    val mvpDraws: Int,
+)
 
 private data class PlannedRoll(
     val index: Int,
     val reward: RewardKind,
-    val isHardPity: Boolean,
+    val isHardPity80: Boolean,
+    val isHardPity300: Boolean,
     val isTenGuarantee: Boolean,
+    val triggerChoiceBox: Boolean,
+)
+
+private enum class ChoiceEntryType {
+    UNIT_PREVIEW,
+    PROTOCOL_SKILL,
+    CHAOS_GUN,
+    MDC_DIRECT,
+}
+
+private data class ChoiceOption(
+    val title: String,
+    val subtitle: String,
+    val type: ChoiceEntryType,
+    val quality: LotteryQuality,
+    val unitPreview: SkillsLotteryUnits.UnitPlanPreview? = null,
+    val protocol: SkillShop.ProtocolSkillInfo? = null,
+    val mdcAmount: Int = 0,
+    val chaosSeconds: Int = 15,
 )
 
 private data class ResolvedDraw(
@@ -162,14 +248,18 @@ private data class ResolvedDraw(
     val mdcGained: Int,
     val isFallback: Boolean,
     val broadcastPrizeName: String,
+    val chosenFromBox: Boolean = false,
 )
 
 private data class DrawBatchSummary(
     val count: Int,
     val cost: Int,
+    val isFreeDraw: Boolean,
     val totalMdcGained: Int,
-    val newPity: Int,
+    val newPity80: Int,
+    val newPity300: Int,
     val balanceAfter: Int,
+    val globalSnapshot: GlobalResonanceSnapshot,
     val results: List<ResolvedDraw>,
 )
 
@@ -192,7 +282,11 @@ private var jokesSourceLabel: String = "内置 ${BUILTIN_JOKES.size} 条"
 
 private fun effectiveSingleCost(): Int = singleCost.coerceAtLeast(1)
 private fun effectiveTenCost(): Int = tenCost.coerceAtLeast(1)
-private fun effectivePityLimit(): Int = pityLimit.coerceAtLeast(1)
+private fun effectivePityLimit80(): Int = pityLimit.coerceAtLeast(1)
+private fun effectivePityLimit300(): Int = transcendentPityLimit.coerceAtLeast(1)
+private fun effectiveGlobalResonanceLimit(): Int = globalResonanceLimit.coerceAtLeast(10)
+private fun effectiveGlobalTranscendentBonus(): Int = globalTranscendentBonus.coerceAtLeast(0)
+private fun todayDateKey(): String = LocalDate.now().toString()
 
 private fun isAccountAuthed(player: Player): Boolean {
     val data = PlayerData[player]
@@ -227,7 +321,7 @@ private fun checkLotteryAccess(player: Player): String? {
 }
 
 // ---------------------------------------------------------------------------
-// 极简保底 DB & MDC IO 封装（所有 DB 读写严格在 Dispatchers.IO 中执行）
+// 数据库 IO 封装（严格在 Dispatchers.IO 执行）
 // ---------------------------------------------------------------------------
 
 private suspend fun <T> lotteryDb(block: () -> T): T = withContext(Dispatchers.IO) {
@@ -235,38 +329,192 @@ private suspend fun <T> lotteryDb(block: () -> T): T = withContext(Dispatchers.I
     exposedTransaction(database) { block() }
 }
 
-private suspend fun loadPity(uid: String): Int = runCatching {
+private suspend fun loadPlayerState(uid: String): PlayerLotteryState = runCatching {
     lotteryDb {
-        MdtLotteryPity.selectAll()
+        val pity80 = MdtLotteryPity.selectAll()
             .where { MdtLotteryPity.uid eq uid }
             .firstOrNull()
             ?.get(MdtLotteryPity.pity)
             ?.coerceAtLeast(0)
             ?: 0
+        val extraRow = MdtLotteryExtraState.selectAll()
+            .where { MdtLotteryExtraState.uid eq uid }
+            .firstOrNull()
+        PlayerLotteryState(
+            pity80 = pity80,
+            pity300 = extraRow?.get(MdtLotteryExtraState.pity300)?.coerceAtLeast(0) ?: 0,
+            lastFreeDrawDate = extraRow?.get(MdtLotteryExtraState.lastFreeDrawDate).orEmpty(),
+            roundDraws = extraRow?.get(MdtLotteryExtraState.roundDraws)?.coerceAtLeast(0) ?: 0,
+        )
     }
 }.onFailure {
-    logger.warning("[Lottery] 读取保底进度失败 uid=$uid: ${it.message}")
-}.getOrDefault(0)
+    logger.warning("[Lottery] 读取玩家保底状态失败 uid=$uid: ${it.message}")
+}.getOrDefault(PlayerLotteryState(0, 0, "", 0))
 
-private suspend fun savePity(uid: String, newPity: Int) {
-    val safePity = newPity.coerceAtLeast(0)
+private suspend fun savePlayerState(
+    uid: String,
+    playerName: String,
+    newPity80: Int,
+    newPity300: Int,
+    markFreeDrawDate: String? = null,
+) {
+    val safe80 = newPity80.coerceAtLeast(0)
+    val safe300 = newPity300.coerceAtLeast(0)
     val now = System.currentTimeMillis()
+    val safeName = playerName.take(64)
     runCatching {
         lotteryDb {
-            val updated = MdtLotteryPity.update({ MdtLotteryPity.uid eq uid }) {
-                it[pity] = safePity
+            val updatedPity = MdtLotteryPity.update({ MdtLotteryPity.uid eq uid }) {
+                it[pity] = safe80
                 it[updatedAt] = now
             }
-            if (updated == 0) {
+            if (updatedPity == 0) {
                 MdtLotteryPity.insert {
                     it[MdtLotteryPity.uid] = uid
-                    it[pity] = safePity
+                    it[pity] = safe80
+                    it[updatedAt] = now
+                }
+            }
+            val existingExtra = MdtLotteryExtraState.selectAll()
+                .where { MdtLotteryExtraState.uid eq uid }
+                .firstOrNull()
+            if (existingExtra == null) {
+                MdtLotteryExtraState.insert {
+                    it[MdtLotteryExtraState.uid] = uid
+                    it[pity300] = safe300
+                    it[lastFreeDrawDate] = markFreeDrawDate.orEmpty()
+                    it[roundDraws] = 0
+                    it[lastPlayerName] = safeName
+                    it[updatedAt] = now
+                }
+            } else {
+                MdtLotteryExtraState.update({ MdtLotteryExtraState.uid eq uid }) {
+                    it[pity300] = safe300
+                    if (markFreeDrawDate != null) {
+                        it[lastFreeDrawDate] = markFreeDrawDate
+                    }
+                    it[lastPlayerName] = safeName
                     it[updatedAt] = now
                 }
             }
         }
     }.onFailure {
-        logger.warning("[Lottery] 保存保底进度失败 uid=$uid pity=$safePity: ${it.message}")
+        logger.warning("[Lottery] 保存玩家状态失败 uid=$uid: ${it.message}")
+    }
+}
+
+private suspend fun loadGlobalResonance(): GlobalResonanceSnapshot = runCatching {
+    lotteryDb {
+        val row = MdtLotteryGlobalState.selectAll()
+            .where { MdtLotteryGlobalState.key eq GLOBAL_RESONANCE_KEY }
+            .firstOrNull()
+        GlobalResonanceSnapshot(
+            count = row?.get(MdtLotteryGlobalState.resonanceCount)?.coerceAtLeast(0) ?: 0,
+            round = row?.get(MdtLotteryGlobalState.resonanceRound)?.coerceAtLeast(0) ?: 0,
+            lastTriggerInfo = row?.get(MdtLotteryGlobalState.lastTriggerInfo).orEmpty(),
+        )
+    }
+}.onFailure {
+    logger.warning("[Lottery] 读取全服共振状态失败: ${it.message}")
+}.getOrDefault(GlobalResonanceSnapshot(0, 0, ""))
+
+private suspend fun advanceGlobalResonance(
+    uid: String,
+    playerName: String,
+    deltaDraws: Int,
+): ResonanceAdvanceResult = withContext(Dispatchers.IO) {
+    if (deltaDraws <= 0) {
+        val snap = loadGlobalResonance()
+        return@withContext ResonanceAdvanceResult(snap.count, snap.count, 0, snap.round, playerName, 0)
+    }
+    synchronized(globalResonanceLock) {
+        val database = DBApi.db.get()
+        exposedTransaction(database) {
+            val now = System.currentTimeMillis()
+            val safeName = playerName.take(64)
+            val limit = effectiveGlobalResonanceLimit()
+
+            // 累加玩家本轮贡献抽数
+            val curExtra = MdtLotteryExtraState.selectAll()
+                .where { MdtLotteryExtraState.uid eq uid }
+                .firstOrNull()
+            if (curExtra == null) {
+                MdtLotteryExtraState.insert {
+                    it[MdtLotteryExtraState.uid] = uid
+                    it[pity300] = 0
+                    it[lastFreeDrawDate] = ""
+                    it[roundDraws] = deltaDraws
+                    it[lastPlayerName] = safeName
+                    it[updatedAt] = now
+                }
+            } else {
+                val curContrib = curExtra[MdtLotteryExtraState.roundDraws].coerceAtLeast(0)
+                MdtLotteryExtraState.update({ MdtLotteryExtraState.uid eq uid }) {
+                    it[roundDraws] = curContrib + deltaDraws
+                    it[lastPlayerName] = safeName
+                    it[updatedAt] = now
+                }
+            }
+
+            val row = MdtLotteryGlobalState.selectAll()
+                .where { MdtLotteryGlobalState.key eq GLOBAL_RESONANCE_KEY }
+                .firstOrNull()
+            val prevCount = row?.get(MdtLotteryGlobalState.resonanceCount)?.coerceAtLeast(0) ?: 0
+            val prevRound = row?.get(MdtLotteryGlobalState.resonanceRound)?.coerceAtLeast(0) ?: 0
+            val sumCount = prevCount + deltaDraws
+            val triggers = sumCount / limit
+            val nextCount = sumCount % limit
+            val nextRound = prevRound + triggers
+
+            var mvpName = safeName
+            var mvpDraws = deltaDraws
+            var triggerInfo = row?.get(MdtLotteryGlobalState.lastTriggerInfo).orEmpty()
+
+            if (triggers > 0) {
+                val topRow = MdtLotteryExtraState.selectAll()
+                    .orderBy(MdtLotteryExtraState.roundDraws to SortOrder.DESC)
+                    .limit(1)
+                    .firstOrNull()
+                if (topRow != null) {
+                    val topDraws = topRow[MdtLotteryExtraState.roundDraws].coerceAtLeast(0)
+                    val topName = topRow[MdtLotteryExtraState.lastPlayerName].ifBlank { safeName }
+                    if (topDraws > 0) {
+                        mvpName = topName
+                        mvpDraws = topDraws
+                    }
+                }
+                triggerInfo = "第${nextRound}轮：引爆者 $safeName / 贡献王 $mvpName(${mvpDraws}抽)"
+                MdtLotteryExtraState.update({ MdtLotteryExtraState.roundDraws greater 0 }) {
+                    it[roundDraws] = 0
+                }
+            }
+
+            if (row == null) {
+                MdtLotteryGlobalState.insert {
+                    it[key] = GLOBAL_RESONANCE_KEY
+                    it[resonanceCount] = nextCount
+                    it[resonanceRound] = nextRound
+                    it[lastTriggerInfo] = triggerInfo.take(180)
+                    it[updatedAt] = now
+                }
+            } else {
+                MdtLotteryGlobalState.update({ MdtLotteryGlobalState.key eq GLOBAL_RESONANCE_KEY }) {
+                    it[resonanceCount] = nextCount
+                    it[resonanceRound] = nextRound
+                    it[lastTriggerInfo] = triggerInfo.take(180)
+                    it[updatedAt] = now
+                }
+            }
+
+            ResonanceAdvanceResult(
+                prevCount = prevCount,
+                newCount = nextCount,
+                triggeredCount = triggers,
+                newRound = nextRound,
+                mvpName = mvpName,
+                mvpDraws = mvpDraws,
+            )
+        }
     }
 }
 
@@ -284,7 +532,7 @@ private suspend fun rewardMdc(uid: String, amount: Int, reason: String): Int = w
 }
 
 // ---------------------------------------------------------------------------
-// 自定义横幅贴图加载与按连接单次流式下发（netServer.sendTexture）
+// 横幅贴图与冷笑话加载
 // ---------------------------------------------------------------------------
 
 private fun locateBannerFile(): File? {
@@ -384,64 +632,127 @@ private fun reloadJokesResource(): String {
 }
 
 // ---------------------------------------------------------------------------
-// 奖池概率、80 抽硬保底与十连必出史诗+
+// 五档万分比奖池概率、80/300 双保底、每日免费削弱池与 3 选 1 触发器
 // ---------------------------------------------------------------------------
 
-private fun rollLegendaryReward(): RewardKind =
-    if (Random.nextInt(100) < 80) RewardKind.LEGENDARY_UNIT_T5 else RewardKind.LEGENDARY_MDC_1000
-
-private fun rollEpicReward(): RewardKind =
-    if (Random.nextInt(100) < 85) RewardKind.EPIC_UNIT_T4 else RewardKind.EPIC_MDC_150
-
-private fun rollNormalReward(): RewardKind {
-    // 总权重 1000：普通 550 (55%) / 稀有 320 (32%) / 史诗 100 (10%) / 传说 30 (3%)
-    val r = Random.nextInt(1000)
+private fun rollLegendaryReward(): RewardKind {
+    val r = Random.nextInt(100)
     return when {
-        r < 220 -> RewardKind.COMMON_MDC_10      // 22.0%
-        r < 350 -> RewardKind.COMMON_MDC_20      // 13.0%
-        r < 460 -> RewardKind.COMMON_SHIELD      // 11.0%
-        r < 550 -> RewardKind.COMMON_HEAL        //  9.0%
-        r < 760 -> RewardKind.RARE_UNIT_T3       // 21.0%
-        r < 830 -> RewardKind.RARE_CHAOS_GUN     //  7.0%
-        r < 870 -> RewardKind.RARE_MDC_50        //  4.0%
-        r < 955 -> RewardKind.EPIC_UNIT_T4       //  8.5%
-        r < 970 -> RewardKind.EPIC_MDC_150       //  1.5%
-        r < 994 -> RewardKind.LEGENDARY_UNIT_T5  //  2.4% (金池 80%)
-        else -> RewardKind.LEGENDARY_MDC_1000    //  0.6% (金池 20%)
+        r < 50 -> RewardKind.LEGENDARY_UNIT_T5
+        r < 85 -> RewardKind.LEGENDARY_PROTOCOL
+        else -> RewardKind.LEGENDARY_MDC_1000
     }
 }
 
-private fun planDrawBatch(count: Int, startPity: Int, limit: Int): Pair<List<PlannedRoll>, Int> {
-    var curPity = startPity.coerceAtLeast(0)
+private fun rollEpicReward(): RewardKind =
+    if (Random.nextInt(920) < 780) RewardKind.EPIC_UNIT_T4 else RewardKind.EPIC_MDC_150
+
+private fun rollNormalReward(): RewardKind {
+    // 总权重 10000：普通 5500 (55.0%) / 稀有 3200 (32.0%) / 史诗 920 (9.2%) / 传说 300 (3.0%) / 超越 80 (0.8%)
+    val r = Random.nextInt(10_000)
+    return when {
+        r < 2200 -> RewardKind.COMMON_MDC_10        // 22.00%
+        r < 3500 -> RewardKind.COMMON_MDC_20        // 13.00%
+        r < 4600 -> RewardKind.COMMON_SHIELD        // 11.00%
+        r < 5500 -> RewardKind.COMMON_HEAL          //  9.00%
+        r < 7600 -> RewardKind.RARE_UNIT_T3         // 21.00%
+        r < 8300 -> RewardKind.RARE_CHAOS_GUN       //  7.00%
+        r < 8700 -> RewardKind.RARE_MDC_50          //  4.00%
+        r < 9480 -> RewardKind.EPIC_UNIT_T4         //  7.80%
+        r < 9620 -> RewardKind.EPIC_MDC_150         //  1.40%
+        r < 9770 -> RewardKind.LEGENDARY_UNIT_T5    //  1.50%
+        r < 9875 -> RewardKind.LEGENDARY_PROTOCOL   //  1.05%
+        r < 9920 -> RewardKind.LEGENDARY_MDC_1000   //  0.45%
+        else -> RewardKind.TRANSCENDENT_PROTOCOL    //  0.80%
+    }
+}
+
+private fun rollFreeDrawReward(): RewardKind {
+    // 每日免费削弱池总权重 10000：史诗/传说/超越概率 ÷ 3
+    // 普通 6066 (60.66%) / 稀有 3500 (35.00%) / 史诗 307 (3.07%) / 传说 100 (1.00%) / 超越 27 (0.27%)
+    val r = Random.nextInt(10_000)
+    return when {
+        r < 2426 -> RewardKind.COMMON_MDC_10
+        r < 3860 -> RewardKind.COMMON_MDC_20
+        r < 5073 -> RewardKind.COMMON_SHIELD
+        r < 6066 -> RewardKind.COMMON_HEAL
+        r < 8363 -> RewardKind.RARE_UNIT_T3
+        r < 9129 -> RewardKind.RARE_CHAOS_GUN
+        r < 9566 -> RewardKind.RARE_MDC_50
+        r < 9826 -> RewardKind.EPIC_UNIT_T4
+        r < 9873 -> RewardKind.EPIC_MDC_150
+        r < 9923 -> RewardKind.LEGENDARY_UNIT_T5
+        r < 9958 -> RewardKind.LEGENDARY_PROTOCOL
+        r < 9973 -> RewardKind.LEGENDARY_MDC_1000
+        else -> RewardKind.TRANSCENDENT_PROTOCOL
+    }
+}
+
+private fun rollChoiceBoxTrigger(quality: LotteryQuality): Boolean = when (quality) {
+    LotteryQuality.TRANSCENDENT -> true
+    LotteryQuality.LEGENDARY -> Random.nextInt(100) < 25
+    LotteryQuality.EPIC -> Random.nextInt(100) < 20
+    LotteryQuality.RARE -> Random.nextInt(100) < 15
+    LotteryQuality.COMMON -> false
+}
+
+private fun planDrawBatch(
+    count: Int,
+    startPity80: Int,
+    startPity300: Int,
+    limit80: Int,
+    limit300: Int,
+    isFreeDraw: Boolean,
+): Triple<List<PlannedRoll>, Int, Int> {
+    var cur80 = startPity80.coerceAtLeast(0)
+    var cur300 = startPity300.coerceAtLeast(0)
     val planned = ArrayList<PlannedRoll>(count)
+
     for (i in 0 until count) {
-        val hitHardPity = curPity + 1 >= limit
-        val reward = if (hitHardPity) rollLegendaryReward() else rollNormalReward()
-        if (reward.quality == LotteryQuality.LEGENDARY) {
-            curPity = 0
-        } else {
-            curPity++
+        val hit300 = cur300 + 1 >= limit300
+        val hit80 = !hit300 && (cur80 + 1 >= limit80)
+        val reward = when {
+            hit300 -> RewardKind.TRANSCENDENT_PROTOCOL
+            hit80 -> rollLegendaryReward()
+            isFreeDraw -> rollFreeDrawReward()
+            else -> rollNormalReward()
+        }
+        when (reward.quality) {
+            LotteryQuality.TRANSCENDENT -> {
+                cur300 = 0
+                cur80 = 0
+            }
+            LotteryQuality.LEGENDARY -> {
+                cur80 = 0
+                cur300++
+            }
+            else -> {
+                cur80++
+                cur300++
+            }
         }
         planned.add(
             PlannedRoll(
                 index = i,
                 reward = reward,
-                isHardPity = hitHardPity,
+                isHardPity80 = hit80,
+                isHardPity300 = hit300,
                 isTenGuarantee = false,
+                triggerChoiceBox = rollChoiceBoxTrigger(reward.quality),
             )
         )
     }
-    if (count >= 10 && planned.none {
-            it.reward.quality == LotteryQuality.EPIC || it.reward.quality == LotteryQuality.LEGENDARY
-        }
-    ) {
+
+    if (count >= 10 && planned.none { it.reward.quality.rank >= LotteryQuality.EPIC.rank }) {
         val last = planned.last()
+        val upgraded = rollEpicReward()
         planned[planned.lastIndex] = last.copy(
-            reward = rollEpicReward(),
+            reward = upgraded,
             isTenGuarantee = true,
+            triggerChoiceBox = rollChoiceBoxTrigger(upgraded.quality),
         )
     }
-    return planned to curPity
+    return Triple(planned, cur80, cur300)
 }
 
 private fun pickBatchJoke(usedIndices: MutableSet<Int>): String {
@@ -459,25 +770,17 @@ private fun pickBatchJoke(usedIndices: MutableSet<Int>): String {
 }
 
 // ---------------------------------------------------------------------------
-// 奖励落地执行（含单位上限折算补偿 & 无存活单位即时增益补偿）
+// 奖励落地（含协议技能互通、单位上限补偿、即时增益补偿）
 // ---------------------------------------------------------------------------
 
-private fun resolveUnitRewardOnGameThread(
-    player: Player,
-    uid: String,
+private fun buildUnitResolvedDraw(
     roll: PlannedRoll,
     tier: Int,
     fallbackMdc: Int,
     online: Boolean,
+    outcome: SkillsLotteryUnits.UnitSpawnOutcome?,
+    chosenFromBox: Boolean = false,
 ): ResolvedDraw {
-    val outcome = if (online) {
-        runCatching { unitEngine.rollAndSpawnTierUnit(player, uid, tier) }
-            .onFailure { logger.warning("[Lottery] 生成 T$tier 单位异常 uid=$uid: ${it.message}") }
-            .getOrNull()
-    } else {
-        null
-    }
-
     if (outcome != null && outcome.spawned) {
         val timedSuffix = if (outcome.timedSeconds > 0) "（限时${outcome.timedSeconds}秒）" else ""
         val fullTitle = "${outcome.displayName}$timedSuffix"
@@ -518,6 +821,7 @@ private fun resolveUnitRewardOnGameThread(
             mdcGained = 0,
             isFallback = outcome.capFallback,
             broadcastPrizeName = broadcastName,
+            chosenFromBox = chosenFromBox,
         )
     }
 
@@ -536,7 +840,26 @@ private fun resolveUnitRewardOnGameThread(
         mdcGained = fallbackMdc,
         isFallback = true,
         broadcastPrizeName = "${roll.reward.quality.label} T${tier} 单位上限折算 ${fallbackMdc} MDC",
+        chosenFromBox = chosenFromBox,
     )
+}
+
+private fun resolveUnitRewardOnGameThread(
+    player: Player,
+    uid: String,
+    roll: PlannedRoll,
+    tier: Int,
+    fallbackMdc: Int,
+    online: Boolean,
+): ResolvedDraw {
+    val outcome = if (online) {
+        runCatching { unitEngine.rollAndSpawnTierUnit(player, uid, tier) }
+            .onFailure { logger.warning("[Lottery] 生成 T$tier 单位异常 uid=$uid: ${it.message}") }
+            .getOrNull()
+    } else {
+        null
+    }
+    return buildUnitResolvedDraw(roll, tier, fallbackMdc, online, outcome)
 }
 
 private fun resolveInstantBuffOnGameThread(
@@ -544,6 +867,7 @@ private fun resolveInstantBuffOnGameThread(
     roll: PlannedRoll,
     fallbackMdc: Int,
     online: Boolean,
+    chosenFromBox: Boolean = false,
     applier: () -> SkillsLotteryUnits.InstantEffectOutcome,
 ): ResolvedDraw {
     val outcome = if (online) {
@@ -565,6 +889,7 @@ private fun resolveInstantBuffOnGameThread(
             mdcGained = 0,
             isFallback = false,
             broadcastPrizeName = outcome.displayName,
+            chosenFromBox = chosenFromBox,
         )
     }
 
@@ -578,10 +903,68 @@ private fun resolveInstantBuffOnGameThread(
         mdcGained = fallbackMdc,
         isFallback = true,
         broadcastPrizeName = "+${fallbackMdc} MDC",
+        chosenFromBox = chosenFromBox,
     )
 }
 
-private fun executeSingleRollOnGameThread(
+private suspend fun resolveProtocolSkillReward(
+    uid: String,
+    roll: PlannedRoll,
+    tierCode: String,
+    fullOwnedMdc: Int,
+    specificProtocol: SkillShop.ProtocolSkillInfo? = null,
+    chosenFromBox: Boolean = false,
+): ResolvedDraw {
+    val quality = roll.reward.quality
+    val chosen = specificProtocol ?: withContext(Dispatchers.IO) {
+        skillShop.unownedProtocolSkills(uid, tierCode).randomOrNull()
+    }
+    if (chosen == null) {
+        return ResolvedDraw(
+            roll = roll,
+            quality = quality,
+            title = "${quality.label}协议集齐折算 +$fullOwnedMdc MDC",
+            floatingTitle = "+$fullOwnedMdc MDC(协议集齐)",
+            detail = "你已解锁全部${quality.label}协议技能，自动折算为 +$fullOwnedMdc MDC（计入当前与累计）",
+            joke = null,
+            mdcGained = fullOwnedMdc,
+            isFallback = true,
+            broadcastPrizeName = "${quality.label}协议集齐折算 $fullOwnedMdc MDC",
+            chosenFromBox = chosenFromBox,
+        )
+    }
+    val granted = withContext(Dispatchers.IO) {
+        skillShop.grantProtocolSkillFromLottery(uid, chosen.code)
+    }
+    if (!granted) {
+        return ResolvedDraw(
+            roll = roll,
+            quality = quality,
+            title = "${chosen.plainName}（已拥有折算 +$fullOwnedMdc MDC）",
+            floatingTitle = "+$fullOwnedMdc MDC(重复折算)",
+            detail = "你已拥有 ${chosen.plainName}，自动折算为 +$fullOwnedMdc MDC",
+            joke = null,
+            mdcGained = fullOwnedMdc,
+            isFallback = true,
+            broadcastPrizeName = "${chosen.plainName}重复折算 $fullOwnedMdc MDC",
+            chosenFromBox = chosenFromBox,
+        )
+    }
+    return ResolvedDraw(
+        roll = roll,
+        quality = quality,
+        title = "解锁协议：${chosen.plainName}",
+        floatingTitle = "${quality.badge} ${chosen.plainName}",
+        detail = "${chosen.description}（已永久解锁，可在 /skill shop 协议分区使用）",
+        joke = null,
+        mdcGained = 0,
+        isFallback = false,
+        broadcastPrizeName = "${quality.label}协议【${chosen.plainName}】",
+        chosenFromBox = chosenFromBox,
+    )
+}
+
+private suspend fun executeSingleRoll(
     player: Player,
     uid: String,
     roll: PlannedRoll,
@@ -650,6 +1033,9 @@ private fun executeSingleRollOnGameThread(
     RewardKind.LEGENDARY_UNIT_T5 -> resolveUnitRewardOnGameThread(
         player, uid, roll, tier = 5, fallbackMdc = FALLBACK_MDC_T5, online = online
     )
+    RewardKind.LEGENDARY_PROTOCOL -> resolveProtocolSkillReward(
+        uid, roll, tierCode = "legendary", fullOwnedMdc = PROTOCOL_OWNED_MDC_LEGENDARY
+    )
     RewardKind.LEGENDARY_MDC_1000 -> ResolvedDraw(
         roll = roll,
         quality = LotteryQuality.LEGENDARY,
@@ -661,10 +1047,289 @@ private fun executeSingleRollOnGameThread(
         isFallback = false,
         broadcastPrizeName = "1000 MDC",
     )
+    RewardKind.TRANSCENDENT_PROTOCOL -> resolveProtocolSkillReward(
+        uid, roll, tierCode = "transcendent", fullOwnedMdc = PROTOCOL_OWNED_MDC_TRANSCENDENT
+    )
 }
 
 // ---------------------------------------------------------------------------
-// 世界空间高情绪开奖演出
+// 3 选 1 战术弹窗（稀有 15% / 史诗 20% / 传说 25% / 超越 100%，20s 超时自动随机）
+// ---------------------------------------------------------------------------
+
+private suspend fun buildChoiceOptionsForRoll(
+    player: Player,
+    uid: String,
+    roll: PlannedRoll,
+    allowWorld: Boolean,
+): List<ChoiceOption> {
+    val q = roll.reward.quality
+    val list = mutableListOf<ChoiceOption>()
+
+    fun unitPreviewOption(tier: Int, exclude: Set<String>): ChoiceOption? {
+        if (!allowWorld) return null
+        val preview = runCatching { unitEngine.previewTierUnit(player, uid, tier, exclude) }.getOrNull() ?: return null
+        val shortMod = preview.moduleNames.take(3).joinToString("·")
+        val titleText = if (preview.isSignature) {
+            "${q.colorTag}★ ${preview.displayName}[]"
+        } else {
+            "${q.colorTag}T$tier ${preview.unitCnName}[]"
+        }
+        val subText = buildString {
+            append(shortMod.ifBlank { preview.detailText.take(28) })
+            if (preview.timedSeconds > 0) append(" (${preview.timedSeconds}s)")
+        }
+        return ChoiceOption(
+            title = titleText,
+            subtitle = subText,
+            type = ChoiceEntryType.UNIT_PREVIEW,
+            quality = q,
+            unitPreview = preview,
+        )
+    }
+
+    when (q) {
+        LotteryQuality.RARE -> {
+            val u1 = unitPreviewOption(3, emptySet())
+            if (u1 != null) list += u1
+            list += ChoiceOption(
+                title = "[cyan]✦ 混沌枪膛 (强化 15s)[]",
+                subtitle = "开火倾泻随机原版强力炮台弹幕，时长可叠加",
+                type = ChoiceEntryType.CHAOS_GUN,
+                quality = q,
+                chaosSeconds = 15,
+            )
+            list += ChoiceOption(
+                title = "[cyan]+60 MDC 补给[]",
+                subtitle = "直接入账 60 MDC（计入当前与累计）",
+                type = ChoiceEntryType.MDC_DIRECT,
+                quality = q,
+                mdcAmount = 60,
+            )
+            if (list.size < 3) {
+                list += ChoiceOption(
+                    title = "[cyan]+50 MDC 备选补给[]",
+                    subtitle = "直接入账 50 MDC（计入当前与累计）",
+                    type = ChoiceEntryType.MDC_DIRECT,
+                    quality = q,
+                    mdcAmount = 50,
+                )
+            }
+        }
+        LotteryQuality.EPIC -> {
+            val u1 = unitPreviewOption(4, emptySet())
+            if (u1 != null) list += u1
+            val ex = u1?.unitPreview?.unitId?.let { setOf(it) } ?: emptySet()
+            val u2 = unitPreviewOption(4, ex)
+            if (u2 != null) list += u2
+            list += ChoiceOption(
+                title = "[purple]+150 MDC 史诗补给[]",
+                subtitle = "直接入账 150 MDC（计入当前与累计）",
+                type = ChoiceEntryType.MDC_DIRECT,
+                quality = q,
+                mdcAmount = 150,
+            )
+            while (list.size < 3) {
+                list += ChoiceOption(
+                    title = "[purple]+160 MDC 备选补给[]",
+                    subtitle = "直接入账 160 MDC（计入当前与累计）",
+                    type = ChoiceEntryType.MDC_DIRECT,
+                    quality = q,
+                    mdcAmount = 160,
+                )
+            }
+        }
+        LotteryQuality.LEGENDARY -> {
+            val u1 = unitPreviewOption(5, emptySet())
+            if (u1 != null) list += u1
+            val unownedLeg = withContext(Dispatchers.IO) {
+                skillShop.unownedProtocolSkills(uid, "legendary").shuffled()
+            }
+            if (unownedLeg.isNotEmpty()) {
+                val p = unownedLeg.first()
+                list += ChoiceOption(
+                    title = "[gold]★ 传说协议：${p.plainName}[]",
+                    subtitle = "${p.description.take(26)} (永久解锁)",
+                    type = ChoiceEntryType.PROTOCOL_SKILL,
+                    quality = q,
+                    protocol = p,
+                )
+            } else {
+                list += ChoiceOption(
+                    title = "[gold]+1000 MDC（传说协议已集齐）[]",
+                    subtitle = "已解锁全部传说协议，自动折算 1000 MDC",
+                    type = ChoiceEntryType.MDC_DIRECT,
+                    quality = q,
+                    mdcAmount = PROTOCOL_OWNED_MDC_LEGENDARY,
+                )
+            }
+            if (list.size < 3 && unownedLeg.size >= 2 && u1 == null) {
+                val p2 = unownedLeg[1]
+                list += ChoiceOption(
+                    title = "[gold]★ 传说协议：${p2.plainName}[]",
+                    subtitle = "${p2.description.take(26)} (永久解锁)",
+                    type = ChoiceEntryType.PROTOCOL_SKILL,
+                    quality = q,
+                    protocol = p2,
+                )
+            }
+            list += ChoiceOption(
+                title = "[gold]★ +1000 MDC 巨额大奖[]",
+                subtitle = "直接入账 1000 MDC（计入当前与累计）",
+                type = ChoiceEntryType.MDC_DIRECT,
+                quality = q,
+                mdcAmount = 1000,
+            )
+        }
+        LotteryQuality.TRANSCENDENT -> {
+            val unownedTrans = withContext(Dispatchers.IO) {
+                skillShop.unownedProtocolSkills(uid, "transcendent").shuffled()
+            }
+            if (unownedTrans.isEmpty()) {
+                // 全部 6 项超越协议均已拥有：跳过冗余三选一，直接折算 2500 MDC
+                return emptyList()
+            }
+            unownedTrans.take(3).forEach { p ->
+                list += ChoiceOption(
+                    title = "[red]✦ 超越协议：${p.plainName}[]",
+                    subtitle = "${p.description.take(26)} (永久解锁)",
+                    type = ChoiceEntryType.PROTOCOL_SKILL,
+                    quality = q,
+                    protocol = p,
+                )
+            }
+            var fillIdx = 1
+            while (list.size < 3) {
+                list += ChoiceOption(
+                    title = "[red]✦ 超越基金 +$PROTOCOL_OWNED_MDC_TRANSCENDENT MDC" + (if (fillIdx > 1) " ($fillIdx)" else "") + "[]",
+                    subtitle = "放弃协议槽位，直接领取 $PROTOCOL_OWNED_MDC_TRANSCENDENT MDC",
+                    type = ChoiceEntryType.MDC_DIRECT,
+                    quality = q,
+                    mdcAmount = PROTOCOL_OWNED_MDC_TRANSCENDENT,
+                )
+                fillIdx++
+            }
+        }
+        LotteryQuality.COMMON -> Unit
+    }
+    return list.take(3)
+}
+
+private suspend fun resolveChoiceBox(
+    player: Player,
+    uid: String,
+    roll: PlannedRoll,
+    allowWorld: Boolean,
+): ResolvedDraw {
+    val options = buildChoiceOptionsForRoll(player, uid, roll, allowWorld)
+    if (options.isEmpty()) {
+        return resolveProtocolSkillReward(
+            uid = uid,
+            roll = roll,
+            tierCode = if (roll.reward.quality == LotteryQuality.TRANSCENDENT) "transcendent" else "legendary",
+            fullOwnedMdc = if (roll.reward.quality == LotteryQuality.TRANSCENDENT) PROTOCOL_OWNED_MDC_TRANSCENDENT else PROTOCOL_OWNED_MDC_LEGENDARY,
+        )
+    }
+
+    var selectedIdx: Int? = null
+    if (isPlayerOnline(player)) {
+        val q = roll.reward.quality
+        MenuV3(player) {
+            fillScreen = false
+            wrapInPane = false
+            rootWidth = CHOICE_WIDTH
+            optionHeight = 62f
+            cellPad = 5f
+
+            title = "${q.label} · 战术三选一"
+
+            panel("choiceHeader", background = "pane-solid", margin = 8f) {
+                val pityNote = when {
+                    roll.isHardPity300 -> "[red]★ 300 抽个人超越大保底触发！\n"
+                    roll.isHardPity80 -> "[gold]★ 80 抽传说保底触发！\n"
+                    roll.isTenGuarantee -> "[purple]◆ 十连保底触发！\n"
+                    else -> ""
+                }
+                val header = "${pityNote}${q.colorTag}${q.badge} 恭喜触发【${q.label}】三选一！[]\n[lightgray]请在 [gold]${CHOICE_TIMEOUT_SECONDS} 秒[lightgray] 内任选 1 项领取；超时或关闭将自动随机发放 1 项。"
+                label(header, align = "center", wrap = true)
+            }
+
+            accentBar(q.accentHex, 3f)
+
+            options.forEachIndexed { idx, opt ->
+                option("${opt.title}\n[lightgray]${opt.subtitle}") {
+                    selectedIdx = idx
+                    close()
+                }
+            }
+        }.send().awaitWithTimeout(CHOICE_TIMEOUT_SECONDS.seconds)
+    }
+
+    val timedOut = selectedIdx == null
+    val chosenIdx = selectedIdx ?: Random.nextInt(options.size)
+    val chosen = options[chosenIdx]
+
+    // 清理未选中项的单位预览缓存
+    options.forEachIndexed { idx, opt ->
+        if (idx != chosenIdx) {
+            opt.unitPreview?.token?.let { unitEngine.discardPreview(it) }
+        }
+    }
+
+    if (timedOut && isPlayerOnline(player)) {
+        player.sendMessage("[yellow][三选一超时] 已自动为你随机抽取：[white]${arc.util.Strings.stripColors(chosen.title)}[yellow]！")
+    }
+
+    val liveOnline = isPlayerOnline(player) && mapRuleDisableReason() == null
+    return when (chosen.type) {
+        ChoiceEntryType.UNIT_PREVIEW -> {
+            val preview = chosen.unitPreview!!
+            val fallback = when (preview.tier) {
+                5 -> FALLBACK_MDC_T5
+                4 -> FALLBACK_MDC_T4
+                else -> FALLBACK_MDC_T3
+            }
+            val outcome = if (liveOnline) {
+                runCatching { unitEngine.spawnPreviewedUnit(player, uid, preview.token) }
+                    .onFailure { logger.warning("[Lottery] 投放三选一单位异常: ${it.message}") }
+                    .getOrNull()
+            } else {
+                unitEngine.discardPreview(preview.token)
+                null
+            }
+            buildUnitResolvedDraw(roll, preview.tier, fallback, liveOnline, outcome, chosenFromBox = true)
+        }
+        ChoiceEntryType.PROTOCOL_SKILL -> {
+            val p = chosen.protocol!!
+            val isTrans = roll.reward.quality == LotteryQuality.TRANSCENDENT
+            resolveProtocolSkillReward(
+                uid = uid,
+                roll = roll,
+                tierCode = if (isTrans) "transcendent" else "legendary",
+                fullOwnedMdc = if (isTrans) PROTOCOL_OWNED_MDC_TRANSCENDENT else PROTOCOL_OWNED_MDC_LEGENDARY,
+                specificProtocol = p,
+                chosenFromBox = true,
+            )
+        }
+        ChoiceEntryType.CHAOS_GUN -> resolveInstantBuffOnGameThread(
+            player, roll, FALLBACK_MDC_CHAOS, liveOnline, chosenFromBox = true
+        ) { unitEngine.applyChaosGun(player, chosen.chaosSeconds) }
+        ChoiceEntryType.MDC_DIRECT -> ResolvedDraw(
+            roll = roll,
+            quality = roll.reward.quality,
+            title = "+${chosen.mdcAmount} MDC（三选一）",
+            floatingTitle = "${roll.reward.quality.badge} +${chosen.mdcAmount} MDC",
+            detail = "三选一自选资金补给 +${chosen.mdcAmount} MDC（计入当前与累计）",
+            joke = null,
+            mdcGained = chosen.mdcAmount,
+            isFallback = false,
+            broadcastPrizeName = "${chosen.mdcAmount} MDC",
+            chosenFromBox = true,
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 五档电影级开奖演出（旋转召唤阵 + 变速十连 + 紫碎变金 + 金裂转红）
 // ---------------------------------------------------------------------------
 
 private fun playerAnchor(player: Player): Pair<Float, Float> {
@@ -686,215 +1351,534 @@ private fun staggeredLabelPos(cx: Float, cy: Float, index: Int, total: Int): Pai
     val maxX = (Vars.world.unitWidth() - 16f).coerceAtLeast(16f)
     val maxY = (Vars.world.unitHeight() - 16f).coerceAtLeast(16f)
     if (total <= 1) {
-        return cx.coerceIn(16f, maxX) to (cy + 34f).coerceIn(16f, maxY)
+        return cx.coerceIn(16f, maxX) to (cy + 36f).coerceIn(16f, maxY)
     }
     val angle = (Math.PI * 2.0 * index.toDouble() / total.toDouble()) - (Math.PI / 2.0)
-    // 内外双环交错排布（46 / 76），十连浮标互不遮挡
-    val radius = if (index % 2 == 0) 46f else 76f
+    val radius = if (index % 2 == 0) 50f else 82f
     val lx = (cx + cos(angle).toFloat() * radius).coerceIn(16f, maxX)
     val ly = (cy + sin(angle).toFloat() * radius).coerceIn(16f, maxY)
     return lx to ly
 }
 
-private fun playRevealFx(cx: Float, cy: Float, lx: Float, ly: Float, draw: ResolvedDraw) {
-    val q = draw.quality
-    when (q) {
+private fun flashVerticalPillar(x: Float, y: Float, color: Color, stroke: Float, durationMs: Long) {
+    val lineId = unitEngine.allocMarkerId()
+    val lightId = unitEngine.allocMarkerId()
+    val topY = (y + 420f).coerceAtMost(Vars.world.unitHeight().toFloat() + 140f)
+    unitEngine.createWorldLineMarker(lineId, x, topY, x, y, stroke, Color.white, color, Layer.effect, true)
+    unitEngine.createWorldLightMarker(lightId, x, y, 18f, color.cpy().a(0.9f))
+    launch(Dispatchers.game) {
+        try {
+            val steps = 6
+            val stepMs = (durationMs / steps).coerceAtLeast(50L)
+            for (i in 1..steps) {
+                delay(stepMs)
+                val fade = (1f - i.toFloat() / steps.toFloat()).coerceAtLeast(0.06f)
+                Call.updateMarker(lineId, mindustry.logic.LMarkerControl.stroke, (stroke * fade).toDouble(), Double.NaN, Double.NaN)
+            }
+        } finally {
+            unitEngine.removeWorldMarker(lineId)
+            unitEngine.removeWorldMarker(lightId)
+        }
+    }
+}
+
+private fun playRevealFx(cx: Float, cy: Float, lx: Float, ly: Float, quality: LotteryQuality, floatingTag: String) {
+    when (quality) {
+        LotteryQuality.TRANSCENDENT -> {
+            flashVerticalPillar(lx, ly, quality.fxColor, stroke = 12f, durationMs = 1_100L)
+            Call.effect(Fx.impactReactorExplosion, lx, ly, 0f, quality.fxColor)
+            Call.effect(Fx.scatheExplosion, lx, ly, 0f, quality.fxColor)
+            Call.effect(Fx.scatheSlash, lx, ly, 45f, LotteryQuality.LEGENDARY.fxColor)
+            Call.effect(Fx.dynamicSpikes, lx, ly, 98f, quality.fxColor)
+            Call.effect(Fx.pointShockwave, cx, cy, 130f, quality.fxColor)
+            Call.soundAt(Sounds.explosionArtilleryShockBig, lx, ly, 1.0f, 0.9f)
+            Call.soundAt(Sounds.waveSpawn, cx, cy, 1.0f, 1.1f)
+        }
         LotteryQuality.LEGENDARY -> {
-            Call.effect(Fx.upgradeCore, lx, ly, 0f, q.fxColor)
-            Call.effect(Fx.greenBomb, lx, ly, 0f, q.fxColor)
-            Call.effect(Fx.pointShockwave, cx, cy, 112f, q.fxColor)
+            flashVerticalPillar(lx, ly, quality.fxColor, stroke = 9f, durationMs = 820L)
+            Call.effect(Fx.scatheExplosion, lx, ly, 0f, quality.fxColor)
+            Call.effect(Fx.scatheLight, lx, ly, 0f, quality.fxColor)
+            Call.effect(Fx.dynamicSpikes, lx, ly, 78f, quality.fxColor)
+            Call.effect(Fx.pointShockwave, cx, cy, 112f, quality.fxColor)
             Call.soundAt(Sounds.unitCreateBig, lx, ly, 1.0f, 1.0f)
             Call.soundAt(Sounds.waveSpawn, cx, cy, 0.9f, 1.25f)
         }
         LotteryQuality.EPIC -> {
-            Call.effect(Fx.shieldWave, lx, ly, 44f, q.fxColor)
-            Call.effect(Fx.spawn, lx, ly, 0f, q.fxColor)
+            Call.effect(Fx.scatheLight, lx, ly, 0f, quality.fxColor)
+            Call.effect(Fx.dynamicSpikes, lx, ly, 56f, quality.fxColor)
+            Call.effect(Fx.forceShrink, lx, ly, 36f, quality.fxColor)
             Call.soundAt(Sounds.unitCreateBig, lx, ly, 0.8f, 1.15f)
         }
         LotteryQuality.RARE -> {
-            Call.effect(Fx.spawn, lx, ly, 0f, q.fxColor)
-            Call.effect(Fx.absorb, lx, ly, 0f, q.fxColor)
+            val rayId = unitEngine.allocMarkerId()
+            unitEngine.createWorldLineMarker(rayId, cx, cy, lx, ly, 2.4f, Color.white, quality.fxColor, Layer.effect, false)
+            launch(Dispatchers.game) {
+                delay(320L)
+                unitEngine.removeWorldMarker(rayId)
+            }
+            Call.effect(Fx.dynamicSpikes, lx, ly, 34f, quality.fxColor)
+            Call.effect(Fx.teleportActivate, lx, ly, 0f, quality.fxColor)
             Call.soundAt(Sounds.shootLancer, lx, ly, 0.7f, 1.25f)
         }
         LotteryQuality.COMMON -> {
-            Call.effect(Fx.absorb, lx, ly, 0f, q.fxColor)
-            Call.soundAt(Sounds.uiButton, lx, ly, 0.65f, 1.1f)
+            Call.effect(Fx.circleColorSpark, lx, ly, 0f, quality.fxColor)
+            Call.soundAt(Sounds.uiButton, lx, ly, 0.65f, 1.15f)
         }
     }
-    val tag = buildString {
-        append(q.colorTag)
-        append(q.badge)
-        append(' ')
-        append(draw.floatingTitle)
-        if (draw.roll.isHardPity) append(" [yellow](保底)")
-        else if (draw.roll.isTenGuarantee) append(" [purple](十连)")
-        append("[]")
+    Call.label(floatingTag, 5.2f, lx, ly)
+}
+
+private fun broadcastHighTierPrize(playerName: String, draw: ResolvedDraw) {
+    val pityTag = when {
+        draw.roll.isHardPity300 -> "[red]（300抽大保底）"
+        draw.roll.isHardPity80 -> "[yellow]（80抽保底）"
+        else -> ""
     }
-    Call.label(tag, 5.5f, lx, ly)
+    if (draw.quality == LotteryQuality.TRANSCENDENT) {
+        broadcast(
+            "[red]✦✦ [超越降临] [white]{name}[red] 抽中了超越大奖$pityTag：[gold]{prize}[red]！！"
+                .with("name" to playerName, "prize" to draw.broadcastPrizeName),
+            quite = true
+        )
+    } else if (draw.quality == LotteryQuality.LEGENDARY) {
+        broadcast(
+            "[gold]★ [抽奖出金] [white]{name}[gold] 抽中了传说大奖$pityTag：[white]{prize}[gold]！"
+                .with("name" to playerName, "prize" to draw.broadcastPrizeName),
+            quite = true
+        )
+    }
 }
 
-private fun broadcastGoldPrize(playerName: String, draw: ResolvedDraw) {
-    val pityTag = if (draw.roll.isHardPity) "[yellow]（保底）" else ""
-    broadcast(
-        "[gold]★ [抽奖出金] [white]{name}[gold] 抽中了传说大奖$pityTag：[white]{prize}[gold]！"
-            .with("name" to playerName, "prize" to draw.broadcastPrizeName),
-        quite = true
-    )
+// ---------------------------------------------------------------------------
+// 全服共享 300 抽共振保底：3 波次 300~500 MDC 系统红包雨 + 全服烟花
+// ---------------------------------------------------------------------------
+
+private fun emitServerCelebrationFireworks(color: Color) {
+    val online = Groups.player.toList().take(16)
+    for (p in online) {
+        val u = p.unit()?.takeIf { it.isValid && !it.dead }
+        val fx = u?.x ?: p.x
+        val fy = u?.y ?: p.y
+        if (fx == 0f && fy == 0f) continue
+        Call.effect(Fx.scatheExplosion, fx, fy + 24f, 0f, color)
+        Call.effect(Fx.dynamicSpikes, fx, fy + 24f, 64f, LotteryQuality.LEGENDARY.fxColor)
+        Call.soundAt(Sounds.waveSpawn, fx, fy, 0.65f, 1.25f)
+    }
 }
 
-private suspend fun performDraw(player: Player, count: Int) {
+private fun launchGlobalRedPacketRain(round: Int, triggerName: String, mvpName: String, mvpDraws: Int) {
+    launch(Dispatchers.game) {
+        broadcast(
+            """
+                |[gold]========================================
+                |[red]✦ [全服共享共振保底触发 · 第 $round 轮] ✦
+                |[gold]感谢 [white]$triggerName[gold] 点燃最后一抽！本轮贡献王：[white]$mvpName[gold] ($mvpDraws 抽)
+                |[cyan]系统将在接下来 40 秒内分 [white]3 波[cyan] 发放 [gold]300~500 MDC[cyan] 均匀手气红包，所有已登录玩家输入 [white]/grab <编号>[cyan] 即可领取！
+                |[gold]========================================
+            """.trimMargin().with(),
+            quite = true
+        )
+        emitServerCelebrationFireworks(LotteryQuality.TRANSCENDENT.fxColor)
+
+        val waves = listOf(
+            Triple("第 1/3 波 · 共振启幕", LotteryQuality.RARE.fxColor, "全服第${round}轮共振第1波：感谢 $triggerName 引爆！"),
+            Triple("第 2/3 波 · 欧气共振", LotteryQuality.LEGENDARY.fxColor, "全服第${round}轮共振第2波：致敬贡献王 $mvpName！"),
+            Triple("第 3/3 波 · 终极狂欢", LotteryQuality.TRANSCENDENT.fxColor, "全服第${round}轮压轴大红包，手气更平均人人有份！"),
+        )
+        delay(2_000L)
+        for ((idx, wave) in waves.withIndex()) {
+            val (label, fxColor, msg) = wave
+            val amount = Random.nextInt(300, 501)
+            val authedOnline = Groups.player.count { isAccountAuthed(it) }
+            val shares = authedOnline.coerceIn(5, 30)
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    trustPoint.createLotterySystemRedPacket(
+                        totalAmount = amount,
+                        totalShares = shares,
+                        message = msg,
+                        waveLabel = label,
+                    )
+                }.onFailure {
+                    logger.warning("[Lottery] 发放全服共振红包波次 ${idx + 1} 失败: ${it.message}")
+                }
+            }
+            emitServerCelebrationFireworks(fxColor)
+            if (idx < waves.lastIndex) {
+                delay(20_000L)
+            }
+        }
+    }
+}
+
+private suspend fun handleGlobalResonanceUpdate(
+    uid: String,
+    playerName: String,
+    baseDraws: Int,
+    transcendentHits: Int,
+) {
+    val bonus = transcendentHits * effectiveGlobalTranscendentBonus()
+    val totalDelta = baseDraws + bonus
+    if (totalDelta <= 0) return
+
+    if (bonus > 0) {
+        broadcast(
+            "[red]✦ [全服共振暴击] [white]{name}[red] 抽中超越大奖，为全服共享保底池额外充能 [gold]+{bonus} 抽[red]！"
+                .with("name" to playerName, "bonus" to bonus),
+            quite = true
+        )
+    }
+
+    val res = runCatching { advanceGlobalResonance(uid, playerName, totalDelta) }
+        .onFailure { logger.warning("[Lottery] 更新全服共享保底失败: ${it.message}") }
+        .getOrNull() ?: return
+
+    val limit = effectiveGlobalResonanceLimit()
+    if (res.triggeredCount > 0) {
+        repeat(res.triggeredCount.coerceAtMost(3)) { idx ->
+            val roundNum = res.newRound - res.triggeredCount + 1 + idx
+            launchGlobalRedPacketRain(roundNum, playerName, res.mvpName, res.mvpDraws)
+        }
+    } else {
+        val mark80 = (limit * 0.80).toInt()
+        val mark95 = (limit * 0.95).toInt()
+        if (res.prevCount < mark95 && res.newCount >= mark95) {
+            broadcast(
+                "[gold]★ [全服共振] 共享保底池已达 [white]${res.newCount}/$limit[gold]！再抽 [red]${limit - res.newCount} 发[gold] 即触发 3 波 300~500 MDC 全服红包雨！".with(),
+                quite = true
+            )
+        } else if (res.prevCount < mark80 && res.newCount >= mark80) {
+            broadcast(
+                "[gold]★ [全服共振] 共享保底池已充能至 [white]${res.newCount}/$limit[gold]（满 $limit 抽全服发 3 波 MDC 红包）！".with(),
+                quite = true
+            )
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 核心抽奖主流程（付费单抽 / 十连 / 每日免费削弱抽）
+// ---------------------------------------------------------------------------
+
+private suspend fun performDraw(player: Player, count: Int, isFreeDraw: Boolean = false) {
     checkLotteryAccess(player)?.let { err ->
         player.sendMessage(err)
         return
     }
     val uid = PlayerData[player].id
-    val cost = if (count >= 10) effectiveTenCost() else effectiveSingleCost()
+    val actualCount = if (isFreeDraw) 1 else count
+    val cost = when {
+        isFreeDraw -> 0
+        actualCount >= 10 -> effectiveTenCost()
+        else -> effectiveSingleCost()
+    }
     if (!drawingPlayers.add(uid)) {
         player.sendMessage("[yellow]你当前正在抽奖中，请稍候本轮开奖完成。")
         return
     }
 
     try {
-        val paid = spendMdc(uid, cost, "Lottery:draw")
-        if (!paid) {
-            val currentBal = readMdcBalance(uid)
-            player.sendMessage("[red]MDC 余额不足：本次需要 [white]$cost MDC[red]，当前余额 [white]$currentBal MDC[red]。")
-            return
+        val pState = loadPlayerState(uid)
+        val today = todayDateKey()
+        if (isFreeDraw) {
+            if (pState.lastFreeDrawDate == today) {
+                player.sendMessage("[yellow]你今天的每日免费抽已经使用过了，请明天 00:00 后再来！")
+                return
+            }
+        } else {
+            val paid = spendMdc(uid, cost, "Lottery:draw")
+            if (!paid) {
+                val currentBal = readMdcBalance(uid)
+                player.sendMessage("[red]MDC 余额不足：本次需要 [white]$cost MDC[red]，当前余额 [white]$currentBal MDC[red]。")
+                return
+            }
         }
 
-        val limit = effectivePityLimit()
-        val oldPity = loadPity(uid)
-        val (planned, newPity) = planDrawBatch(count, oldPity, limit)
-        savePity(uid, newPity)
-
-        val playerName = player.plainName()
-        val modeLabel = if (count >= 10) "十连抽" else "单抽"
-        broadcast(
-            "[gold][抽奖] [white]{name}[gold] 消耗 [white]{cost} MDC[gold] 开启了{mode}！"
-                .with("name" to playerName, "cost" to cost, "mode" to modeLabel),
-            quite = true
+        val limit80 = effectivePityLimit80()
+        val limit300 = effectivePityLimit300()
+        val (planned, newPity80, newPity300) = planDrawBatch(
+            count = actualCount,
+            startPity80 = pState.pity80,
+            startPity300 = pState.pity300,
+            limit80 = limit80,
+            limit300 = limit300,
+            isFreeDraw = isFreeDraw,
         )
+        val playerName = player.plainName()
+        savePlayerState(
+            uid = uid,
+            playerName = playerName,
+            newPity80 = newPity80,
+            newPity300 = newPity300,
+            markFreeDrawDate = if (isFreeDraw) today else null,
+        )
+
+        if (isFreeDraw) {
+            broadcast(
+                "[green][每日免费抽] [white]{name}[green] 开启了今日免费幸运一抽！"
+                    .with("name" to playerName),
+                quite = true
+            )
+        } else {
+            val modeLabel = if (actualCount >= 10) "十连抽" else "单抽"
+            broadcast(
+                "[gold][抽奖] [white]{name}[gold] 消耗 [white]{cost} MDC[gold] 开启了{mode}！"
+                    .with("name" to playerName, "cost" to cost, "mode" to modeLabel),
+                quite = true
+            )
+        }
 
         val bestPlannedQuality = planned.maxOf { it.reward.quality }
         val skipAnim = skipAnimPrefs[uid] == true
         val usedJokes = mutableSetOf<Int>()
         val resolvedList = ArrayList<ResolvedDraw>(planned.size)
+        val pendingChoiceRolls = ArrayList<PlannedRoll>()
+        var totalMdc = 0
 
         if (skipAnim) {
-            var totalMdc = 0
             val online = isPlayerOnline(player)
-            val allowWorldEffect = online && mapRuleDisableReason() == null
+            val allowWorld = online && mapRuleDisableReason() == null
             val (ax, ay) = playerAnchor(player)
             for (roll in planned) {
-                val res = executeSingleRollOnGameThread(player, uid, roll, usedJokes, allowWorldEffect)
-                resolvedList.add(res)
-                totalMdc += res.mdcGained
-                if (res.quality == LotteryQuality.LEGENDARY) {
-                    broadcastGoldPrize(playerName, res)
+                if (roll.triggerChoiceBox) {
+                    pendingChoiceRolls += roll
+                } else {
+                    val res = executeSingleRoll(player, uid, roll, usedJokes, allowWorld)
+                    resolvedList += res
+                    totalMdc += res.mdcGained
+                    if (res.quality.rank >= LotteryQuality.LEGENDARY.rank) {
+                        broadcastHighTierPrize(playerName, res)
+                    }
                 }
             }
             if (totalMdc > 0) {
                 rewardMdc(uid, totalMdc, "Lottery:reward")
             }
-            if (online) {
-                Call.effect(Fx.pointShockwave, ax, ay, if (bestPlannedQuality == LotteryQuality.LEGENDARY) 104f else 64f, bestPlannedQuality.fxColor)
-                if (bestPlannedQuality == LotteryQuality.LEGENDARY) {
-                    Call.effect(Fx.upgradeCore, ax, ay, 0f, LotteryQuality.LEGENDARY.fxColor)
+            if (allowWorld) {
+                Call.effect(Fx.dynamicSpikes, ax, ay, if (bestPlannedQuality.rank >= LotteryQuality.LEGENDARY.rank) 90f else 56f, bestPlannedQuality.fxColor)
+                if (bestPlannedQuality == LotteryQuality.TRANSCENDENT) {
+                    flashVerticalPillar(ax, ay, bestPlannedQuality.fxColor, 11f, 900L)
+                    Call.soundAt(Sounds.explosionArtilleryShockBig, ax, ay, 1.0f, 0.9f)
+                } else if (bestPlannedQuality == LotteryQuality.LEGENDARY) {
+                    flashVerticalPillar(ax, ay, bestPlannedQuality.fxColor, 8.5f, 750L)
                     Call.soundAt(Sounds.waveSpawn, ax, ay, 1.0f, 1.15f)
                 } else {
-                    Call.effect(Fx.spawn, ax, ay, 0f, bestPlannedQuality.fxColor)
                     Call.soundAt(Sounds.unitCreateBig, ax, ay, 0.8f, 1.1f)
                 }
             }
-            val balanceAfter = readMdcBalance(uid)
-            if (isPlayerOnline(player)) {
-                openResultMenu(
-                    player,
-                    DrawBatchSummary(
-                        count = count,
-                        cost = cost,
-                        totalMdcGained = totalMdc,
-                        newPity = newPity,
-                        balanceAfter = balanceAfter,
-                        results = resolvedList,
-                    )
-                )
-            }
-            return
-        }
+        } else {
+            // 完整五档变速开奖演出：旋转召唤阵 + 轨道星点 + 紫碎变金 / 金裂转红
+            val onlineStart = isPlayerOnline(player) && mapRuleDisableReason() == null
+            val ritualMarkers = mutableListOf<Int>()
+            val starMarkers = mutableListOf<Int>()
+            var summonRingId = -1
+            var summonTexId = -1
+            var summonLightId = -1
 
-        // 完整开奖演出：蓄能脉冲 -> 逐抽环绕揭晓 + 即时落地
-        if (isPlayerOnline(player)) {
-            val (ax, ay) = playerAnchor(player)
-            Call.effect(Fx.coreLaunchConstruct, ax, ay, 48f, bestPlannedQuality.fxColor)
-            Call.effect(
-                Fx.pointShockwave,
-                ax,
-                ay,
-                if (bestPlannedQuality == LotteryQuality.LEGENDARY) 96f else 64f,
-                bestPlannedQuality.fxColor
-            )
-            Call.soundAt(
-                if (bestPlannedQuality == LotteryQuality.LEGENDARY) Sounds.chargeCorvus else Sounds.chargeLancer,
-                ax,
-                ay,
-                0.9f,
-                1.0f
-            )
-            if (bestPlannedQuality == LotteryQuality.LEGENDARY) {
-                delay(220L)
-                if (isPlayerOnline(player)) {
-                    val (ax2, ay2) = playerAnchor(player)
-                    Call.effect(Fx.upgradeCore, ax2, ay2, 0f, LotteryQuality.LEGENDARY.fxColor)
-                    Call.soundAt(Sounds.waveSpawn, ax2, ay2, 1.0f, 1.15f)
-                }
-                delay(300L)
-            } else {
-                delay(320L)
-            }
-        }
-
-        var totalMdc = 0
-        for (roll in planned) {
-            val online = isPlayerOnline(player)
-            val allowWorldEffect = online && mapRuleDisableReason() == null
-            val res = executeSingleRollOnGameThread(player, uid, roll, usedJokes, allowWorldEffect)
-            resolvedList.add(res)
-            if (res.mdcGained > 0) {
-                totalMdc += res.mdcGained
-                rewardMdc(uid, res.mdcGained, "Lottery:reward")
-            }
-            if (res.quality == LotteryQuality.LEGENDARY) {
-                broadcastGoldPrize(playerName, res)
-            }
-            if (allowWorldEffect) {
-                val (cx, cy) = playerAnchor(player)
-                val (lx, ly) = staggeredLabelPos(cx, cy, roll.index, planned.size)
-                playRevealFx(cx, cy, lx, ly, res)
-                if (planned.size > 1) {
-                    val stepDelay = if (res.quality == LotteryQuality.LEGENDARY) 2_500L + 600L else 2_500L
-                    if (roll.index < planned.lastIndex || res.quality == LotteryQuality.LEGENDARY) {
-                        delay(stepDelay)
+            try {
+                if (onlineStart) {
+                    unitEngine.ensureAuraTexturesStreamed(player)
+                    val (ax, ay) = playerAnchor(player)
+                    val initColor = if (bestPlannedQuality.rank >= LotteryQuality.LEGENDARY.rank) {
+                        LotteryQuality.EPIC.fxColor
+                    } else {
+                        bestPlannedQuality.fxColor
                     }
-                } else {
-                    delay(if (res.quality == LotteryQuality.LEGENDARY) 900L else 500L)
+                    summonRingId = unitEngine.allocMarkerId()
+                    unitEngine.createWorldShapeMarker(summonRingId, ax, ay, 66f, 8, 2.4f, initColor, Layer.effect - 0.8f)
+                    ritualMarkers += summonRingId
+
+                    if (unitEngine.hasAuraTexture("summon")) {
+                        summonTexId = unitEngine.allocMarkerId()
+                        unitEngine.createWorldTextureMarker(
+                            summonTexId,
+                            unitEngine.auraTextureRegionName("summon"),
+                            ax, ay, 148f, initColor.cpy().a(0.85f), Layer.bullet + 1f
+                        )
+                        ritualMarkers += summonTexId
+                    }
+
+                    summonLightId = unitEngine.allocMarkerId()
+                    unitEngine.createWorldLightMarker(summonLightId, ax, ay, 18f, initColor.cpy().a(0.8f))
+                    ritualMarkers += summonLightId
+
+                    if (planned.size > 1) {
+                        for (i in planned.indices) {
+                            val (sx, sy) = staggeredLabelPos(ax, ay, i, planned.size)
+                            val sid = unitEngine.allocMarkerId()
+                            unitEngine.createWorldShapeMarker(sid, sx, sy, 6f, 4, 1.8f, Color.valueOf("667080"), Layer.effect - 0.5f, fill = true)
+                            starMarkers += sid
+                            ritualMarkers += sid
+                        }
+                    }
+
+                    Call.effect(Fx.teleport, ax, ay, 0f, initColor)
+                    Call.soundAt(Sounds.chargeLancer, ax, ay, 0.9f, 1.0f)
+
+                    when (bestPlannedQuality) {
+                        LotteryQuality.TRANSCENDENT -> {
+                            delay(360L)
+                            // 第一段反转：紫碎变金
+                            Call.effect(Fx.forceShrink, ax, ay, 72f, LotteryQuality.EPIC.fxColor)
+                            unitEngine.updateWorldMarkerColor(summonRingId, LotteryQuality.LEGENDARY.fxColor)
+                            unitEngine.updateWorldMarkerColor(summonTexId, LotteryQuality.LEGENDARY.fxColor.cpy().a(0.9f))
+                            unitEngine.updateWorldMarkerColor(summonLightId, LotteryQuality.LEGENDARY.fxColor.cpy().a(0.85f))
+                            unitEngine.rotateWorldMarker(summonRingId, 45f)
+                            unitEngine.rotateWorldMarker(summonTexId, -30f)
+                            Call.effect(Fx.dynamicSpikes, ax, ay, 74f, LotteryQuality.LEGENDARY.fxColor)
+                            Call.soundAt(Sounds.chargeCorvus, ax, ay, 1.0f, 1.05f)
+                            delay(480L)
+                            // 第二段反转：金裂转红（超越天启！）
+                            Call.effect(Fx.forceShrink, ax, ay, 92f, LotteryQuality.LEGENDARY.fxColor)
+                            delay(240L)
+                            unitEngine.updateWorldMarkerColor(summonRingId, LotteryQuality.TRANSCENDENT.fxColor)
+                            unitEngine.updateWorldMarkerColor(summonTexId, LotteryQuality.TRANSCENDENT.fxColor.cpy().a(0.95f))
+                            unitEngine.updateWorldMarkerColor(summonLightId, LotteryQuality.TRANSCENDENT.fxColor.cpy().a(0.95f))
+                            unitEngine.rotateWorldMarker(summonRingId, 90f)
+                            unitEngine.rotateWorldMarker(summonTexId, 60f)
+                            flashVerticalPillar(ax, ay, LotteryQuality.TRANSCENDENT.fxColor, 13f, 950L)
+                            Call.effect(Fx.impactReactorExplosion, ax, ay, 0f, LotteryQuality.TRANSCENDENT.fxColor)
+                            Call.effect(Fx.scatheExplosion, ax, ay, 0f, LotteryQuality.TRANSCENDENT.fxColor)
+                            Call.soundAt(Sounds.explosionArtilleryShockBig, ax, ay, 1.0f, 0.9f)
+                            Call.soundAt(Sounds.waveSpawn, ax, ay, 1.0f, 1.15f)
+                            delay(620L)
+                        }
+                        LotteryQuality.LEGENDARY -> {
+                            delay(360L)
+                            // 紫碎变金
+                            Call.effect(Fx.forceShrink, ax, ay, 72f, LotteryQuality.EPIC.fxColor)
+                            delay(240L)
+                            unitEngine.updateWorldMarkerColor(summonRingId, LotteryQuality.LEGENDARY.fxColor)
+                            unitEngine.updateWorldMarkerColor(summonTexId, LotteryQuality.LEGENDARY.fxColor.cpy().a(0.9f))
+                            unitEngine.updateWorldMarkerColor(summonLightId, LotteryQuality.LEGENDARY.fxColor.cpy().a(0.9f))
+                            unitEngine.rotateWorldMarker(summonRingId, 45f)
+                            unitEngine.rotateWorldMarker(summonTexId, -45f)
+                            flashVerticalPillar(ax, ay, LotteryQuality.LEGENDARY.fxColor, 10f, 820L)
+                            Call.effect(Fx.scatheExplosion, ax, ay, 0f, LotteryQuality.LEGENDARY.fxColor)
+                            Call.effect(Fx.dynamicSpikes, ax, ay, 82f, LotteryQuality.LEGENDARY.fxColor)
+                            Call.soundAt(Sounds.waveSpawn, ax, ay, 1.0f, 1.15f)
+                            delay(540L)
+                        }
+                        else -> {
+                            Call.effect(Fx.pointShockwave, ax, ay, 66f, initColor)
+                            delay(300L)
+                        }
+                    }
+                }
+
+                for (roll in planned) {
+                    val online = isPlayerOnline(player)
+                    val allowWorld = online && mapRuleDisableReason() == null
+                    val q = roll.reward.quality
+                    val floatLabel: String
+                    if (roll.triggerChoiceBox) {
+                        pendingChoiceRolls += roll
+                        val pityNote = when {
+                            roll.isHardPity300 -> " [red](300抽保底)"
+                            roll.isHardPity80 -> " [yellow](保底)"
+                            roll.isTenGuarantee -> " [purple](十连)"
+                            else -> ""
+                        }
+                        floatLabel = "${q.colorTag}${q.badge} 触发${q.label}三选一!$pityNote[]"
+                    } else {
+                        val res = executeSingleRoll(player, uid, roll, usedJokes, allowWorld)
+                        resolvedList += res
+                        if (res.mdcGained > 0) {
+                            totalMdc += res.mdcGained
+                            rewardMdc(uid, res.mdcGained, "Lottery:reward")
+                        }
+                        if (res.quality.rank >= LotteryQuality.LEGENDARY.rank) {
+                            broadcastHighTierPrize(playerName, res)
+                        }
+                        floatLabel = buildString {
+                            append(q.colorTag)
+                            append(q.badge)
+                            append(' ')
+                            append(res.floatingTitle)
+                            if (roll.isHardPity300) append(" [red](300保底)")
+                            else if (roll.isHardPity80) append(" [yellow](保底)")
+                            else if (roll.isTenGuarantee) append(" [purple](十连)")
+                            append("[]")
+                        }
+                    }
+
+                    if (allowWorld) {
+                        val (cx, cy) = playerAnchor(player)
+                        val (lx, ly) = staggeredLabelPos(cx, cy, roll.index, planned.size)
+                        if (summonRingId >= 0) {
+                            unitEngine.rotateWorldMarker(summonRingId, ((roll.index + 1) * 32f) % 360f)
+                            unitEngine.rotateWorldMarker(summonTexId, (-(roll.index + 1) * 24f + 360f) % 360f)
+                        }
+                        if (roll.index < starMarkers.size) {
+                            val sid = starMarkers[roll.index]
+                            unitEngine.updateWorldMarkerColor(sid, q.fxColor)
+                            unitEngine.updateWorldMarkerRadius(sid, if (q.rank >= LotteryQuality.EPIC.rank) 10f else 7.5f)
+                        }
+                        playRevealFx(cx, cy, lx, ly, q, floatLabel)
+
+                        val stepDelay = when (q) {
+                            LotteryQuality.TRANSCENDENT -> 3_600L
+                            LotteryQuality.LEGENDARY -> 2_600L
+                            LotteryQuality.EPIC -> 1_550L
+                            LotteryQuality.RARE -> 880L
+                            LotteryQuality.COMMON -> 450L
+                        }
+                        if (planned.size > 1) {
+                            if (roll.index < planned.lastIndex || q.rank >= LotteryQuality.LEGENDARY.rank) {
+                                delay(stepDelay)
+                            }
+                        } else {
+                            delay((stepDelay * 0.55).toLong().coerceIn(380L, 1_400L))
+                        }
+                    }
+                }
+            } finally {
+                ritualMarkers.forEach { unitEngine.removeWorldMarker(it) }
+            }
+        }
+
+        // 统一按品质降序弹出所有待抉择的 3 选 1 弹窗（不打断十连演出）
+        if (pendingChoiceRolls.isNotEmpty()) {
+            val orderedChoices = pendingChoiceRolls.sortedWith(
+                compareByDescending<PlannedRoll> { it.reward.quality.rank }.thenBy { it.index }
+            )
+            for (choiceRoll in orderedChoices) {
+                val allowWorld = isPlayerOnline(player) && mapRuleDisableReason() == null
+                val chosenRes = resolveChoiceBox(player, uid, choiceRoll, allowWorld)
+                resolvedList += chosenRes
+                if (chosenRes.mdcGained > 0) {
+                    totalMdc += chosenRes.mdcGained
+                    rewardMdc(uid, chosenRes.mdcGained, "Lottery:reward")
+                }
+                if (chosenRes.quality.rank >= LotteryQuality.LEGENDARY.rank) {
+                    broadcastHighTierPrize(playerName, chosenRes)
                 }
             }
+        }
+
+        // 仅付费抽计入全服 300 抽共享保底池（每日免费抽不计入全服池）
+        if (!isFreeDraw) {
+            val transcendentHits = resolvedList.count { it.quality == LotteryQuality.TRANSCENDENT }
+            handleGlobalResonanceUpdate(uid, playerName, actualCount, transcendentHits)
         }
 
         val balanceAfter = readMdcBalance(uid)
+        val globalSnap = loadGlobalResonance()
         if (isPlayerOnline(player)) {
-            delay(320L)
+            delay(260L)
         }
         if (isPlayerOnline(player)) {
             openResultMenu(
                 player,
                 DrawBatchSummary(
-                    count = count,
+                    count = actualCount,
                     cost = cost,
+                    isFreeDraw = isFreeDraw,
                     totalMdcGained = totalMdc,
-                    newPity = newPity,
+                    newPity80 = newPity80,
+                    newPity300 = newPity300,
                     balanceAfter = balanceAfter,
+                    globalSnapshot = globalSnap,
                     results = resolvedList,
                 )
             )
@@ -905,20 +1889,20 @@ private suspend fun performDraw(player: Player, count: Int) {
 }
 
 // ---------------------------------------------------------------------------
-// MenuV3 三页界面（严格遵守 fillScreen=false / wrapInPane=false / <=680px）
+// MenuV3 界面（大厅 / 5 页签图鉴 / 结算页）
 // ---------------------------------------------------------------------------
 
-private fun buildPityProgressBar(pity: Int, limit: Int, slots: Int = 10): String {
+private fun buildProgressBar(current: Int, limit: Int, fillTag: String = "[gold]", slots: Int = 10): String {
     val safeLimit = limit.coerceAtLeast(1)
-    val filled = ((pity.coerceIn(0, safeLimit).toFloat() / safeLimit.toFloat()) * slots).toInt().coerceIn(0, slots)
+    val filled = ((current.coerceIn(0, safeLimit).toFloat() / safeLimit.toFloat()) * slots).toInt().coerceIn(0, slots)
     val bar = buildString {
-        append("[gold]")
+        append(fillTag)
         repeat(filled) { append('=') }
         append("[gray]")
         repeat(slots - filled) { append('-') }
         append("[]")
     }
-    return "$bar [white]$pity/$safeLimit"
+    return "$bar [white]$current/$safeLimit"
 }
 
 private suspend fun openLotteryLobby(player: Player) {
@@ -932,22 +1916,28 @@ private suspend fun openLotteryLobby(player: Player) {
         fillScreen = false
         wrapInPane = false
         rootWidth = LOBBY_WIDTH
-        optionHeight = 52f
+        optionHeight = 50f
         cellPad = 4f
 
         val balance = readMdcBalance(uid)
-        val pity = loadPity(uid)
+        val pState = loadPlayerState(uid)
+        val globalSnap = loadGlobalResonance()
         val bannerReady = ensureBannerStreamed(player)
-        val limit = effectivePityLimit()
+        unitEngine.ensureAuraTexturesStreamed(player)
+
+        val limit80 = effectivePityLimit80()
+        val limit300 = effectivePityLimit300()
+        val globalLimit = effectiveGlobalResonanceLimit()
         val sCost = effectiveSingleCost()
         val tCost = effectiveTenCost()
         val skipAnim = skipAnimPrefs[uid] == true
         val globalUnits = unitEngine.activeScriptUnitCount()
-        val globalLimit = unitEngine.activeScriptUnitLimit()
+        val globalUnitLimit = unitEngine.activeScriptUnitLimit()
         val myUnits = unitEngine.playerScriptUnitCount(uid)
-        val myLimit = unitEngine.playerScriptUnitLimit()
+        val myUnitLimit = unitEngine.playerScriptUnitLimit()
+        val freeAvailable = pState.lastFreeDrawDate != todayDateKey()
 
-        title = "抽奖"
+        title = "抽奖大厅"
 
         if (bannerReady) {
             image("net-$BANNER_TEXTURE_NAME", 460f, 92f, placeholder = "whiteui", scaling = Scaling.fit)
@@ -956,11 +1946,22 @@ private suspend fun openLotteryLobby(player: Player) {
         }
 
         panel("lotteryStats", background = "pane-solid", margin = 8f) {
-            val summaryText = """
-                |[gold]余额：[white]$balance MDC  [gray]|  [lightgray]特化单位 [white]$globalUnits/$globalLimit [gray](我 $myUnits/$myLimit)
-                |[gold]保底：${buildPityProgressBar(pity, limit)}  [purple]十连必出紫+
-                |[gold]★ T5五模(180s)/1000MDC [purple]◆ T4三模 [cyan]● T3三模
-            """.trimMargin()
+            val isMobile = player.con?.mobile == true
+            val summaryText = if (isMobile) {
+                """
+                |[gold]余额：[white]$balance MDC  [gray]|  [lightgray]单位 [white]$globalUnits/$globalUnitLimit [gray](我 $myUnits/$myUnitLimit)
+                |[gold]传说：${buildProgressBar(pState.pity80, limit80, "[gold]", 6)}  [red]超越：${buildProgressBar(pState.pity300, limit300, "[red]", 6)}
+                |[red]全服池：${buildProgressBar(globalSnap.count, globalLimit, "[red]", 6)} [gold](满发3波红包)
+                |[red]✦超越0.8% [gold]★传说3% [purple]◆史诗9.2% [cyan]●稀有32%
+                """.trimMargin()
+            } else {
+                """
+                |[gold]余额：[white]$balance MDC  [gray]|  [lightgray]特化单位 [white]$globalUnits/$globalUnitLimit [gray](我 $myUnits/$myUnitLimit)
+                |[gold]传说保底：${buildProgressBar(pState.pity80, limit80, "[gold]", 8)}  [red]超越大保底：${buildProgressBar(pState.pity300, limit300, "[red]", 8)}
+                |[red]全服共享池：${buildProgressBar(globalSnap.count, globalLimit, "[red]", 10)} [gold](满发3波300-500红包)
+                |[red]✦超越0.8%(必3选1) [gold]★传说3% [purple]◆史诗9.2% [cyan]●稀有32%
+                """.trimMargin()
+            }
             label(summaryText, align = "center", wrap = true)
         }
 
@@ -969,22 +1970,43 @@ private suspend fun openLotteryLobby(player: Player) {
         column(2) {
             option("[cyan]单抽 · $sCost MDC", icon = "play") {
                 close()
-                launch(Dispatchers.game) { performDraw(player, 1) }
+                launch(Dispatchers.game) { performDraw(player, 1, isFreeDraw = false) }
             }
             option("[gold]十连 · $tCost MDC", icon = "effect") {
                 close()
-                launch(Dispatchers.game) { performDraw(player, 10) }
+                launch(Dispatchers.game) { performDraw(player, 10, isFreeDraw = false) }
             }
         }
 
         column(2) {
-            option("概率与模块图鉴", icon = "book") {
-                close()
-                launch(Dispatchers.game) { openLotteryGuide(player) }
+            option(
+                if (freeAvailable) "[green]每日免费抽 · 剩余 1/1[]" else "[gray]每日免费抽 · 明日刷新[]",
+                icon = "star"
+            ) {
+                if (freeAvailable) {
+                    close()
+                    launch(Dispatchers.game) { performDraw(player, 1, isFreeDraw = true) }
+                } else {
+                    player.sendMessage("[yellow]今日免费抽已使用，明天 00:00 自动刷新。")
+                }
             }
             option("跳过演出：${if (skipAnim) "[green]开[]" else "[gray]关[]"}", icon = "refresh") {
                 skipAnimPrefs[uid] = !skipAnim
                 refresh()
+            }
+        }
+
+        column(2) {
+            option("概率与图鉴 (含协议)", icon = "book") {
+                close()
+                launch(Dispatchers.game) { openLotteryGuide(player) }
+            }
+            option("[gold]协议技能商店", icon = "box") {
+                MenuNav.push(player, "返回抽奖大厅") {
+                    launch(Dispatchers.game) { openLotteryLobby(player) }
+                }
+                close()
+                launch(Dispatchers.game) { RootCommands.handleInput("/skillshop protocol", player, "/") }
             }
         }
 
@@ -1005,35 +2027,58 @@ private suspend fun openLotteryLobby(player: Player) {
 private fun formatGuideRulesText(): String {
     val sCost = effectiveSingleCost()
     val tCost = effectiveTenCost()
-    val limit = effectivePityLimit()
-    val globalLimit = unitEngine.activeScriptUnitLimit()
+    val limit80 = effectivePityLimit80()
+    val limit300 = effectivePityLimit300()
+    val globalLimit = effectiveGlobalResonanceLimit()
+    val transBonus = effectiveGlobalTranscendentBonus()
+    val globalUnitLimit = unitEngine.activeScriptUnitLimit()
     val perPlayerLimit = unitEngine.playerScriptUnitLimit()
     return """
-        |[gold]=== 基础规则与门槛 ===
+        |[gold]=== 基础规则与每日免费抽 ===
         |[white]• 消耗：[cyan]单抽 $sCost MDC[white] / [gold]十连 $tCost MDC[white]（十连 9 折）
-        |[white]• 解锁：需已登录账号且资历达到 [green]2 级[white]（信任4级/管理员自动满足）
-        |[white]• 地图限制：PVP、@noSkills、@pure、@pureNoLevel3Skills 地图禁用；沙盒与编辑模式正常开放。
-        |[white]• MDC 奖励同时计入[gold]当前余额与累计 MDC[white]。
+        |[white]• [green]每日免费抽[white]：已登录且资历 ≥ 2 级每日免费 1 抽，史诗/传说/超越概率降至正常池 1/3（史诗 3.07% / 传说 1.00% / 超越 0.27%）；计入个人 80/300 保底，[orange]不计入全服 300 抽共享池[white]。
+        |[white]• 地图限制：PVP、@noSkills、@pure、@pureNoLevel3Skills 禁用；沙盒/编辑正常开放。
         |
-        |[gold]=== 公示概率（严格独立随机）===
-        |[gold]★ 传说（3%）：
-        |[lightgray]  • 5 模块限时 180s T5 单位（占金池 80% / 2.4%）
-        |[lightgray]  • +1000 MDC 巨额大奖（占金池 20% / 0.6%）
-        |[purple]◆ 史诗（10%）：
-        |[lightgray]  • 3 模块招牌/随机 T4 单位（8.5%）  • +150 MDC（1.5%）
-        |[cyan]● 稀有（32%）：
-        |[lightgray]  • 3 模块特色 T3 单位（21%）  • 混沌枪膛 12s（7%）  • +50 MDC（4%）
-        |[white]○ 普通（55%）：
-        |[lightgray]  • +10 MDC 含冷笑话（22%）  • +20 MDC 含冷笑话（13%）
-        |[lightgray]  • 瞬态超频护盾 25s（11%）  • 战地群体修复（9%）
+        |[gold]=== 五档公示概率（严格独立随机）===
+        |[red]✦ 超越（0.8%）：[white]100% 必触发超越协议技能 3 选 1（6 项超越协议优先未拥有，集齐折算 $PROTOCOL_OWNED_MDC_TRANSCENDENT MDC）
+        |[gold]★ 传说（3.0%）：[lightgray]5 模块限时 180s T5 单位（1.50%） · 传说协议技能（1.05%） · +1000 MDC（0.45%）
+        |[purple]◆ 史诗（9.2%）：[lightgray]3 模块招牌/随机 T4 单位（7.80%） · +150 MDC（1.40%）
+        |[cyan]● 稀有（32.0%）：[lightgray]3 模块特色 T3 单位（21.0%） · 混沌枪膛 12s（7.0%） · +50 MDC（4.0%）
+        |[white]○ 普通（55.0%）：[lightgray]+10 MDC（22%） · +20 MDC（13%） · 超频护盾 25s（11%） · 战地急救（9%）
         |
-        |[gold]=== 保底与双槽装配 ===
-        |[white]• [gold]传说硬保底[white]：连续未出金计入保底，第 [gold]$limit[white] 抽必出传说并重置；提前出金亦重置。
-        |[white]• [purple]十连保底[white]：每次十连至少包含 1 个史诗及以上奖励。
-        |[white]• [cyan]能力/武器双槽[white]：共 32 台主力单位、23 能力 + 22 武器模块及 14 台招牌预设（35% 招牌 / 65% 随机双槽）。
-        |[white]• [cyan]阶位配比[white]：T3 携 [white]1 能力 + 2 武器[white]（至多 1 史诗，0 传说）；T4 携 [white]2 能力 + 1 武器[white]（至多 1 传说）；T5 携 [white]3 能力 + 2 武器[white]（保底 1~2 传说，限时 180s 退场）。
-        |[white]• [orange]容量与折算[white]：全场特化上限 [white]$globalLimit[white]（单人上限 [white]$perPlayerLimit[white]）；T3/T4 满员时转为常规强化形态，T5 与无法投放场景自动折算 MDC（T3 +$FALLBACK_MDC_T3 / T4 +$FALLBACK_MDC_T4 / T5 +$FALLBACK_MDC_T5）；无存活单位抽到即时增益自动补偿（护盾/修复 +$FALLBACK_MDC_SHIELD / 混沌枪膛 +$FALLBACK_MDC_CHAOS）。
+        |[gold]=== 3 选 1 弹窗与三层保底 ===
+        |[white]• [cyan]战术 3 选 1[white]：稀有 15% / 史诗 20% / 传说 25% / 超越 100% 触发；20 秒内自选 1 项，超时自动随机发 1 项。
+        |[white]• [gold]80 抽个人传说保底[white]：第 [gold]$limit80[white] 抽必出传说及以上（出金重置 80，不重置 300）。
+        |[white]• [red]300 抽个人超越大保底[white]：第 [red]$limit300[white] 抽必出超越协议 3 选 1（提前出红同时重置 300 与 80）。
+        |[white]• [red]全服共享 $globalLimit 抽保底[white]：全服付费抽共同累积（出超越额外 [gold]+$transBonus 抽[white]），满 $globalLimit 抽独立分 3 波发放 [gold]300~500 MDC[white] 均匀手气系统红包，所有已登录玩家 [cyan]/grab <ID>[white] 即可领！
+        |[white]• [orange]容量与折算[white]：全场特化上限 [white]$globalUnitLimit[white]（单人 [white]$perPlayerLimit[white]）；T3/T4 满员降级常规强化，无法投放自动折算 MDC；传说协议集齐折算 $PROTOCOL_OWNED_MDC_LEGENDARY MDC，超越协议集齐折算 $PROTOCOL_OWNED_MDC_TRANSCENDENT MDC。
     """.trimMargin()
+}
+
+private fun formatGuideProtocolsText(ownedCodes: Set<String>): String {
+    val all = runCatching { skillShop.allProtocolSkills() }.getOrDefault(emptyList())
+    if (all.isEmpty()) return "[gray]暂无已注册协议技能。"
+    val trans = all.filter { it.tier == "transcendent" }
+    val leg = all.filter { it.tier == "legendary" }
+    return buildString {
+        append("[red]=== 超越级协议技能（0.8% / 300抽大保底必出 3 选 1）===")
+        append("\n[gray]全部协议与 /skillshop 商店高价直购互通，解锁后在 /skill shop 协议分区使用（需资历2级）。")
+        trans.forEach { p ->
+            val owned = p.code in ownedCodes
+            val tag = if (owned) " [green][已解锁][]" else " [gray][未解锁][]"
+            append("\n\n[red]✦ ${p.plainName}[]$tag  [gold]商店直购 ${p.buyPrice} MDC")
+            append("\n[white]  效果：${p.description}")
+            append("\n[gray]  规则：${p.ruleText}")
+        }
+        append("\n\n[gold]=== 传说级协议技能（3.0% 传说池 / 80抽保底可出）===")
+        leg.forEach { p ->
+            val owned = p.code in ownedCodes
+            val tag = if (owned) " [green][已解锁][]" else " [gray][未解锁][]"
+            append("\n\n[gold]★ ${p.plainName}[]$tag  [gold]商店直购 ${p.buyPrice} MDC")
+            append("\n[white]  效果：${p.description}")
+            append("\n[gray]  规则：${p.ruleText}")
+        }
+    }
 }
 
 private fun formatModuleListByKind(modules: List<SkillsLotteryUnits.ModuleInfo>, kindTitle: String): String {
@@ -1074,7 +2119,7 @@ private fun formatGuideSignaturesText(): String {
     val sorted = presets.sortedByDescending { it.tier }
     return buildString {
         append("[gold]=== 招牌特化单位一览（共 ${presets.size} 台）===")
-        append("\n[gray]抽取对应阶位单位时有 35% 概率直接召唤以下定型招牌机，能力与武器高度协同。")
+        append("\n[gray]抽取对应阶位单位时有 35% 概率直接召唤以下定型招牌机，自带专属发光法阵与协同模块。")
         sorted.forEach { p ->
             val tierColor = when (p.tier) {
                 5 -> "[gold]"
@@ -1092,6 +2137,7 @@ private fun formatGuideSignaturesText(): String {
 }
 
 private suspend fun openLotteryGuide(player: Player) {
+    val uid = PlayerData[player].id
     MenuV3(player) {
         fillScreen = false
         wrapInPane = false
@@ -1100,39 +2146,50 @@ private suspend fun openLotteryGuide(player: Player) {
         cellPad = 4f
 
         var tab by stateKey(0, keyPrefix = "lotteryGuideTab")
-        title = "概率与模块图鉴"
+        title = "概率、协议与模块图鉴"
 
-        column(4) {
-            option(if (tab == 0) "[gold]▶ 概率规则[]" else "[lightgray]概率规则") {
+        column(5) {
+            option(if (tab == 0) "[gold]▶ 概率[]" else "[lightgray]概率规则") {
                 tab = 0
                 refresh()
             }
-            option(if (tab == 1) "[cyan]▶ 能力模块[]" else "[lightgray]能力模块") {
+            option(if (tab == 1) "[red]▶ 协议[]" else "[lightgray]协议技能") {
                 tab = 1
                 refresh()
             }
-            option(if (tab == 2) "[orange]▶ 武器模块[]" else "[lightgray]武器模块") {
+            option(if (tab == 2) "[cyan]▶ 能力[]" else "[lightgray]能力模块") {
                 tab = 2
                 refresh()
             }
-            option(if (tab == 3) "[purple]▶ 招牌单位[]" else "[lightgray]招牌单位") {
+            option(if (tab == 3) "[orange]▶ 武器[]" else "[lightgray]武器模块") {
                 tab = 3
+                refresh()
+            }
+            option(if (tab == 4) "[purple]▶ 招牌[]" else "[lightgray]招牌单位") {
+                tab = 4
                 refresh()
             }
         }
 
         val barHex = when (tab) {
-            1 -> "#5ce1e6"
-            2 -> "#ff9f5a"
-            3 -> "#c084fc"
+            1 -> "#ff4d5a"
+            2 -> "#5ce1e6"
+            3 -> "#ff9f5a"
+            4 -> "#c084fc"
             else -> "#ffd37f"
         }
         accentBar(barHex, 3f)
 
+        val ownedProtocols = withContext(Dispatchers.IO) {
+            runCatching {
+                skillShop.allProtocolSkills().filter { skillShop.isProtocolSkillOwned(uid, it.code) }.map { it.code }.toSet()
+            }.getOrDefault(emptySet())
+        }
         val bodyText = when (tab) {
-            1 -> formatGuideAbilityModulesText()
-            2 -> formatGuideWeaponModulesText()
-            3 -> formatGuideSignaturesText()
+            1 -> formatGuideProtocolsText(ownedProtocols)
+            2 -> formatGuideAbilityModulesText()
+            3 -> formatGuideWeaponModulesText()
+            4 -> formatGuideSignaturesText()
             else -> formatGuideRulesText()
         }
         pane("lotteryGuidePane", 350f) {
@@ -1147,6 +2204,7 @@ private suspend fun openLotteryGuide(player: Player) {
 }
 
 private fun resultHeadline(best: LotteryQuality): String = when (best) {
+    LotteryQuality.TRANSCENDENT -> "[red]✦✦ 超越天启！红光降世！✦✦"
     LotteryQuality.LEGENDARY -> "[gold]★ 金光降临！天选欧皇！"
     LotteryQuality.EPIC -> "[purple]◆ 紫气东来！高阶出货！"
     LotteryQuality.RARE -> "[cyan]● 稀有入列！战力升级！"
@@ -1161,8 +2219,10 @@ private fun formatResultEntries(results: List<ResolvedDraw>): String {
         sorted.forEachIndexed { idx, item ->
             if (idx > 0) append("\n")
             val tags = buildString {
-                if (item.roll.isHardPity) append(" [yellow][保底]")
+                if (item.roll.isHardPity300) append(" [red][300抽保底]")
+                else if (item.roll.isHardPity80) append(" [yellow][80抽保底]")
                 if (item.roll.isTenGuarantee) append(" [purple][十连保底]")
+                if (item.chosenFromBox) append(" [cyan][三选一]")
                 if (item.isFallback) append(" [orange][折算补偿]")
             }
             append("${item.quality.colorTag}${item.quality.badge} [${item.quality.label}] ${item.title}[]$tags")
@@ -1178,7 +2238,9 @@ private fun formatResultEntries(results: List<ResolvedDraw>): String {
 
 private suspend fun openResultMenu(player: Player, summary: DrawBatchSummary) {
     val best = summary.results.maxOfOrNull { it.quality } ?: LotteryQuality.COMMON
-    val limit = effectivePityLimit()
+    val limit80 = effectivePityLimit80()
+    val limit300 = effectivePityLimit300()
+    val globalLimit = effectiveGlobalResonanceLimit()
     val sCost = effectiveSingleCost()
     val tCost = effectiveTenCost()
 
@@ -1189,31 +2251,33 @@ private suspend fun openResultMenu(player: Player, summary: DrawBatchSummary) {
         optionHeight = 48f
         cellPad = 4f
 
-        title = "抽奖结果"
+        title = if (summary.isFreeDraw) "每日免费抽结果" else "抽奖结果"
 
         panel("lotteryResultHeader", background = "pane-solid", margin = 8f) {
+            val costText = if (summary.isFreeDraw) "[green]每日免费" else "[white]${summary.cost} MDC"
             val mdcGainPart = if (summary.totalMdcGained > 0) "[green]获赠 +${summary.totalMdcGained} MDC" else "[gray]获赠 +0 MDC"
             val headerText = """
                 |${resultHeadline(best)}
-                |[gray]消耗 [white]${summary.cost} MDC  [gray]|  $mdcGainPart  [gray]|  [gold]余额 [white]${summary.balanceAfter}  [gray]|  [gold]保底 [white]${summary.newPity}/$limit
+                |[gray]消耗 $costText  [gray]|  $mdcGainPart  [gray]|  [gold]余额 [white]${summary.balanceAfter}
+                |[gold]传说保底 [white]${summary.newPity80}/$limit80  [gray]|  [red]超越保底 [white]${summary.newPity300}/$limit300  [gray]|  [red]全服池 [white]${summary.globalSnapshot.count}/$globalLimit
             """.trimMargin()
             label(headerText, align = "center", wrap = true)
         }
 
         accentBar(best.accentHex, 3f)
 
-        pane("lotteryResultPane", 290f) {
+        pane("lotteryResultPane", 280f) {
             label(formatResultEntries(summary.results), align = "left", wrap = true)
         }
 
         column(2) {
             option("[cyan]再抽一次 · $sCost", icon = "play") {
                 close()
-                launch(Dispatchers.game) { performDraw(player, 1) }
+                launch(Dispatchers.game) { performDraw(player, 1, isFreeDraw = false) }
             }
             option("[gold]再来十连 · $tCost", icon = "effect") {
                 close()
-                launch(Dispatchers.game) { performDraw(player, 10) }
+                launch(Dispatchers.game) { performDraw(player, 10, isFreeDraw = false) }
             }
         }
 
@@ -1228,6 +2292,24 @@ private suspend fun openResultMenu(player: Player, summary: DrawBatchSummary) {
 // 生命周期与事件监听
 // ---------------------------------------------------------------------------
 
+listen<EventType.ResetEvent> {
+    bannerSentGen.clear()
+}
+
+listen<EventType.WorldLoadEvent> {
+    // 客户端换图时 DataImagePacker.unload() 会清空 net-lottery_banner，延迟 1.5s 主动补推
+    bannerSentGen.clear()
+    launch(Dispatchers.game) {
+        delay(1_500L)
+        if (!Vars.state.isGame) return@launch
+        Groups.player.each { p ->
+            if (p.con?.isConnected == true) {
+                ensureBannerStreamed(p)
+            }
+        }
+    }
+}
+
 listen<EventType.PlayerLeave> { event ->
     event.player.con?.let { bannerSentGen.remove(it) }
     skipAnimPrefs.remove(PlayerData[event.player].id)
@@ -1241,7 +2323,7 @@ onEnable {
     SkillMainMenuRegistry.register(
         SkillMainMenuEntry(
             "lottery_hall",
-            "[gold]抽奖[]\n[gray]资历2级解锁：消耗MDC抽取特殊单位与大奖",
+            "[gold]抽奖[]\n[gray]资历2级解锁：五档抽奖、协议技能与全服300抽红包池",
             visible = { skillsCore.levelOrder(it) >= skillsCore.requiredOrder("2") },
             action = { player ->
                 MenuNav.push(player, "返回技能菜单") {
@@ -1288,14 +2370,16 @@ command("lotteryadmin", "抽奖管理：status/toggle/reload") {
                     ?: "[yellow]未加载 ($bannerSourcePath)"
                 val engineLine = runCatching { unitEngine.runtimeStatusLine() }
                     .getOrElse { "[red]引擎状态读取失败: ${it.message}" }
+                val globalSnap = loadGlobalResonance()
+                val protoCount = runCatching { skillShop.allProtocolSkills().size }.getOrDefault(0)
                 reply(
                     """
-                        |[gold]=== 抽奖系统运行状态 ===
+                        |[gold]=== 抽奖系统 v3 运行状态 ===
                         |[cyan]全局开关：[white]${if (lotteryEnabled) "[green]开启" else "[red]关闭"}  [cyan]当前地图：[white]$mapState
-                        |[cyan]经济参数：[white]单抽 ${effectiveSingleCost()} MDC / 十连 ${effectiveTenCost()} MDC / 保底 ${effectivePityLimit()} 抽
-                        |[cyan]横幅贴图：[white]$bannerInfo  [gray](已下发连接 ${bannerSentGen.size})
-                        |[cyan]笑话词库：[white]$jokesSourceLabel
-                        |[cyan]正在开奖：[white]${drawingPlayers.size} 人  [cyan]混沌枪膛活跃：[white]${unitEngine.activeChaosGunCount()}
+                        |[cyan]经济参数：[white]单抽 ${effectiveSingleCost()} / 十连 ${effectiveTenCost()} / 个人保底 ${effectivePityLimit80()}·${effectivePityLimit300()}
+                        |[cyan]全服共享池：[white]${globalSnap.count}/${effectiveGlobalResonanceLimit()} [gray](已完成 ${globalSnap.round} 轮，超越+${effectiveGlobalTranscendentBonus()}抽)
+                        |[cyan]协议技能库：[white]$protoCount 项  [cyan]横幅贴图：[white]$bannerInfo [gray](已下发 ${bannerSentGen.size})
+                        |[cyan]笑话词库：[white]$jokesSourceLabel  [cyan]正在开奖：[white]${drawingPlayers.size} 人
                         |[cyan]单位引擎：[white]$engineLine
                     """.trimMargin().with()
                 )
@@ -1311,13 +2395,14 @@ command("lotteryadmin", "抽奖管理：status/toggle/reload") {
                 )
             }
             "reload", "重载" -> {
-                val (bannerMsg, jokesMsg) = withContext(Dispatchers.IO) {
-                    reloadBannerResource() to reloadJokesResource()
+                val (bannerMsg, jokesMsg, auraMsg) = withContext(Dispatchers.IO) {
+                    Triple(reloadBannerResource(), reloadJokesResource(), unitEngine.reloadAuraTextures())
                 }
                 reply(
                     """
                         |[green]抽奖资源已重载：
                         |[cyan]• 横幅：[white]$bannerMsg
+                        |[cyan]• 法阵：[white]$auraMsg
                         |[cyan]• 笑话：[white]$jokesMsg
                     """.trimMargin().with()
                 )
