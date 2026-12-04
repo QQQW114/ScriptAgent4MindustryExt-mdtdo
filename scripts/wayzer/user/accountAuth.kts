@@ -12,9 +12,10 @@
 
 package wayzer.user
 
-import coreMindustry.MenuBuilder
 import coreMindustry.MenuV3
+import coreMindustry.lib.MenuNav
 import coreLibrary.lib.event.RequestPermissionEvent
+import kotlin.time.Duration.Companion.seconds
 import wayzer.lib.MdtStorage
 import wayzer.lib.PlayerData
 import wayzer.lib.ServerFeatureSettings
@@ -443,27 +444,69 @@ suspend fun openAccountMenu(player: Player) {
         "注册前需本次启动累计在线满 ${registrationOnlineRequirementHours()} 小时（管理员可调，0=关闭）。"
     else
         "管理员已关闭注册在线时长要求，可直接注册。"
-    MenuBuilder<Unit>("MDT账号系统") {
-        msg = """
-            |[cyan]当前状态：[white]${if (authed) "已登录" else "未登录"}
-            |[cyan]当前账号：[white]${account?.qq ?: "无"}
-            |[gray]同一客户端通常会自动登录；默认未登录玩家仍可游玩。
-            |[gray]登录账号不需要验证码；$registerRequirementText
-            |
-            |[yellow]注册提示：
-            |$registerWarning
-        """.trimMargin()
-        if (!authed) {
-            option("登录账号") { loginFlow(player) }
-            option("注册账号") { registerFlow(player) }
-        } else {
-            option("退出登录") { logoutAccountFlow(player) }
-            option("修改密码") { changePasswordFlow(player) }
-            option("注销账号") { deleteOwnAccountFlow(player) }
+    MenuV3(player) {
+        fillScreen = false
+        wrapInPane = false
+        rootWidth = 580f
+        optionHeight = 50f
+        cellPad = 4f
+
+        title = "MDT 账号中心"
+        panel("accountStatusCard", background = "pane-solid", margin = 8f) {
+            val statusText = if (authed) "[green]已登录[]" else "[yellow]未登录（游客）[]"
+            label(
+                """
+                    |[cyan]当前状态：$statusText  [gray]|  [cyan]当前账号：[white]${account?.qq ?: "无"}
+                    |[lightgray]同一客户端通常会自动登录；登录账号不需要验证码。
+                    |[lightgray]$registerRequirementText
+                """.trimMargin(),
+                align = "center",
+                wrap = true,
+            )
         }
-        newRow()
-        option("关闭") { }
-    }.sendTo(player, 60_000)
+        accentBar(if (authed) "#84f491" else "#5ce1e6", 3f)
+        panel("accountRegisterTip", background = "pane-solid", margin = 6f) {
+            label("[yellow]注册提示：\n$registerWarning", align = "center", wrap = true)
+        }
+
+        if (!authed) {
+            column(2) {
+                option("[green]登录账号", icon = "ok") {
+                    close()
+                    launch(Dispatchers.game) { loginFlow(player) }
+                }
+                option("[cyan]注册账号", icon = "add") {
+                    close()
+                    launch(Dispatchers.game) { registerFlow(player) }
+                }
+            }
+        } else {
+            column(2) {
+                option("[cyan]修改密码", icon = "lock") {
+                    close()
+                    launch(Dispatchers.game) { changePasswordFlow(player) }
+                }
+                option("[yellow]退出登录", icon = "exit") {
+                    close()
+                    launch(Dispatchers.game) { logoutAccountFlow(player) }
+                }
+            }
+            option("[scarlet]注销账号（永久清空数据）", icon = "trash") {
+                close()
+                launch(Dispatchers.game) { deleteOwnAccountFlow(player) }
+            }
+        }
+
+        if (MenuNav.peek(player) != null) {
+            option("返回上一页", icon = "left") {
+                val navTarget = MenuNav.take(player)
+                close()
+                if (navTarget != null) {
+                    launch(Dispatchers.game) { runCatching { navTarget.action() } }
+                }
+            }
+        }
+    }.send().awaitWithTimeout(180.seconds)
 }
 
 /** 注册成功后的欢迎页（仅注册流程显示；可随时关闭，不影响后续；登录/注册失败不显示）。 */
@@ -589,18 +632,35 @@ private suspend fun confirmAdminPasswordReset(
     val onlineNote = onlineHolderName?.let {
         "\n[yellow]当前在线会话：[white]$it[yellow]（重置后将立即退出登录，不踢出服务器）"
     }.orEmpty()
-    MenuBuilder<Unit>("确认重置密码") {
-        msg = """
-            |[red]确认要重置此账号密码吗？
-            |[cyan]QQ账号：[white]$qq
-            |[cyan]新密码长度：[white]$passwordLength
-            |
-            |[yellow]密码将由脚本内部加密保存。
-            |[yellow]重置后该账号名下所有设备的自动登录都会失效，且当前在线会话会立即退出登录，需要重新用新密码 /login 一次。$onlineNote
-        """.trimMargin()
-        option("确认重置") { confirmed = true }
-        option("取消") { }
-    }.sendTo(admin, 60_000)
+    MenuV3(admin) {
+        fillScreen = false
+        wrapInPane = false
+        rootWidth = 560f
+        optionHeight = 48f
+        cellPad = 4f
+
+        title = "确认重置密码"
+        panel("confirmResetCard", background = "pane-solid", margin = 8f) {
+            label(
+                """
+                    |[red]确认要重置此账号密码吗？
+                    |[cyan]QQ账号：[white]$qq  [gray]|  [cyan]新密码长度：[white]$passwordLength
+                    |[yellow]密码将由脚本内部加密保存。
+                    |[yellow]重置后该账号名下所有设备的自动登录都会失效，且当前在线会话会立即退出登录，需要重新用新密码 /login 一次。$onlineNote
+                """.trimMargin(),
+                align = "center",
+                wrap = true,
+            )
+        }
+        accentBar("#ff6b6b", 3f)
+        column(2) {
+            option("[scarlet]确认重置", icon = "ok") {
+                confirmed = true
+                close()
+            }
+            option("[lightgray]取消", icon = "cancel") { close() }
+        }
+    }.send().awaitWithTimeout(60.seconds)
     return confirmed
 }
 
@@ -646,16 +706,34 @@ private suspend fun adminResetPassword(admin: Player?, qq: String, newPassword: 
 
 private suspend fun confirmAccountDeletion(operator: Player, qq: String, title: String = "确认删除账号"): Boolean {
     var confirmed = false
-    MenuBuilder<Unit>(title) {
-        msg = """
-            |[red]此操作会删除账号登录记录、解除设备绑定，并清空该账号相关业务数据。
-            |[cyan]QQ账号：[white]$qq
-            |
-            |[yellow]将一并删除该账号主体及已绑定游戏UUID主体下的MDC、称号、赞踩、认可、成就、技能、随机形态、禁言、帖子/评论、红包记录等数据。
-        """.trimMargin()
-        option("确认删除") { confirmed = true }
-        option("取消") { }
-    }.sendTo(operator, 60_000)
+    MenuV3(operator) {
+        fillScreen = false
+        wrapInPane = false
+        rootWidth = 560f
+        optionHeight = 48f
+        cellPad = 4f
+
+        this.title = title
+        panel("confirmDeleteCard", background = "pane-solid", margin = 8f) {
+            label(
+                """
+                    |[red]此操作会删除账号登录记录、解除设备绑定，并清空该账号相关业务数据。
+                    |[cyan]QQ账号：[white]$qq
+                    |[yellow]将一并删除该账号主体及已绑定游戏UUID主体下的MDC、称号、赞踩、认可、成就、技能、随机形态、禁言、帖子/评论、红包记录等数据。
+                """.trimMargin(),
+                align = "center",
+                wrap = true,
+            )
+        }
+        accentBar("#ff6b6b", 3f)
+        column(2) {
+            option("[scarlet]确认删除", icon = "trash") {
+                confirmed = true
+                close()
+            }
+            option("[lightgray]取消", icon = "cancel") { close() }
+        }
+    }.send().awaitWithTimeout(60.seconds)
     return confirmed
 }
 

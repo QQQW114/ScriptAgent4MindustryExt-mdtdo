@@ -2,6 +2,7 @@
 @file:Depends("wayzer/user/trustLevel", "信任等级")
 @file:Depends("wayzer/user/seniorityLevel", "资历等级（仅清理旧版锁定快照）")
 @file:Depends("wayzer/user/trustPoint", "MDC")
+@file:Depends("wayzer/user/accountMigrate", "老账号补绑自动迁移 QQ")
 @file:Depends("coreMindustry/utilTextInput", "邮箱/验证码输入")
 
 package wayzer.user
@@ -26,6 +27,7 @@ import java.util.concurrent.ConcurrentHashMap
 private val trustLevel = contextScript<wayzer.user.TrustLevel>()
 private val seniorityLevel = contextScript<wayzer.user.SeniorityLevel>()
 private val trustPoint = contextScript<wayzer.user.TrustPoint>()
+private val accountMigrate = contextScript<wayzer.user.AccountMigrate>()
 private val textInput = contextScript<UtilTextInput>()
 
 private val emailServiceUrl by config.key("http://127.0.0.1:40150/send", "邮箱验证码服务地址")
@@ -217,13 +219,14 @@ private suspend fun sendCode(email: String, code: String, purpose: String): Stri
     return if (result.first == 200) null else mapEmailServiceError(result.first, result.second)
 }
 
-private suspend fun askEmail(player: Player, title: String): String? {
+private suspend fun askEmail(player: Player, title: String, extraHint: String = ""): String? {
+    val hintSuffix = if (extraHint.isNotBlank()) "\n$extraHint" else ""
     val raw = with(textInput) {
         textInput(
             player, title,
             "请输入 QQ 邮箱（例如 123456@qq.com）。只允许数字@qq.com。\n" +
                     "如果你有 QQ 账号，输入你的 QQ 号@qq.com 即为你的 QQ 邮箱（如 12345678@qq.com）。\n" +
-                    "验证码发送后打开 QQ，在消息列表等待验证码邮件即可。",
+                    "验证码发送后打开 QQ，在消息列表等待验证码邮件即可。$hintSuffix",
             lengthLimit = 64, timeoutMillis = effectiveEmailInputTimeoutSeconds * 1000
         )
     } ?: run {
@@ -453,17 +456,78 @@ private suspend fun bindExisting(player: Player) {
         player.sendMessage("[yellow]该账号已经绑定邮箱".with())
         return
     }
-    val account = MdtStorage.findAccountById(accountId)
-    val currentQq = account?.qq?.takeIf { Regex("^\\d{5,12}$").matches(it) }.orEmpty()
-    val email = askEmail(player, "绑定 QQ 邮箱") ?: return
-    val qq = email.substringBefore('@')
-    if (currentQq.isNotEmpty() && currentQq != qq) {
-        player.sendMessage("[red]邮箱前缀必须与当前账号 QQ 号一致；历史账号迁移请联系管理员".with())
+    val account = MdtStorage.findAccountById(accountId) ?: run {
+        player.sendMessage("[red]账号不存在或已注销，请重新登录".with())
         return
     }
+    val oldQq = account.qq
+    val email = askEmail(
+        player,
+        "绑定 QQ 邮箱",
+        "若旧账号原 QQ 与你的真实 QQ 不同，验证通过后会自动将本账号登录 QQ 更新为新邮箱对应的 QQ。"
+    ) ?: return
+    val qq = email.substringBefore('@')
+
+    // 发验证码前先做冲突预检查，避免白消耗邮件额度。
+    val emailOwner = MdtStorage.getSetting("email.index.${sha256(email)}")?.toIntOrNull()
+    if (emailOwner != null && emailOwner != accountId) {
+        player.sendMessage("[red]该 QQ 邮箱已绑定其他账号".with())
+        return
+    }
+    val qqOwner = MdtStorage.getSetting("qq.index.$qq")?.toIntOrNull()
+    if (qqOwner != null && qqOwner != accountId) {
+        player.sendMessage("[red]该 QQ 号已绑定其他账号".with())
+        return
+    }
+    if (oldQq != qq) {
+        val existing = MdtStorage.findAccountByQq(qq)
+        if (existing != null && existing.id != accountId) {
+            player.sendMessage("[red]目标 QQ 号已被其他账号使用，请更换其他 QQ 邮箱或直接登录该账号".with())
+            return
+        }
+        player.sendMessage(
+            "[yellow]检测到新邮箱 QQ（[white]$qq[yellow]）与当前账号原 QQ（[white]$oldQq[yellow]）不同：验证通过后将自动把本账号的登录 QQ 迁移为 [white]$qq[yellow]，密码与所有账号数据保持不变。".with()
+        )
+    }
+
     if (!verifyEmailCode(player, email, "bind")) return
+
+    if (accountIdOf(player) != accountId) {
+        player.sendMessage("[red]登录状态已变更，已取消邮箱绑定".with())
+        return
+    }
+    if (MdtStorage.getSetting("email.bind.$accountId") != null) {
+        player.sendMessage("[yellow]该账号已经绑定邮箱".with())
+        return
+    }
+
+    val latestAccount = MdtStorage.findAccountById(accountId) ?: run {
+        player.sendMessage("[red]账号不存在或已注销，已取消邮箱绑定".with())
+        return
+    }
+    val latestOldQq = latestAccount.qq
+    var migrated = false
+    if (latestOldQq != qq) {
+        val (ok, migrateMsg) = with(accountMigrate) { migrateAccountQq(accountId, qq, clearEmail = false) }
+        if (!ok) {
+            player.sendMessage("[red]自动迁移账号 QQ 失败：$migrateMsg".with())
+            return
+        }
+        migrated = true
+    }
+
     val error = bindEmail(accountId, email, qq, isNewAccount = false)
-    player.sendMessage((if (error == null) "[green]QQ 邮箱绑定成功" else "[red]$error").with())
+    if (error != null) {
+        player.sendMessage("[red]$error".with())
+        return
+    }
+    if (migrated) {
+        player.sendMessage(
+            "[green]QQ 邮箱绑定成功！账号登录 QQ 已自动更新为 [white]$qq[green]（原 $latestOldQq），密码与所有账号数据保持不变；下次手动登录请使用新 QQ。".with()
+        )
+    } else {
+        player.sendMessage("[green]QQ 邮箱绑定成功".with())
+    }
 }
 
 /** 供入服弹窗“绑定邮箱”按钮/其它脚本复用的公开入口。 */

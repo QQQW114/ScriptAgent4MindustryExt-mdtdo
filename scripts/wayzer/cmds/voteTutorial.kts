@@ -5,8 +5,9 @@
 package wayzer.cmds
 
 import cf.wayzer.placehold.PlaceHoldApi.with
-import coreMindustry.MenuBuilder
+import coreMindustry.MenuV3
 import coreMindustry.lib.command
+import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
@@ -218,57 +219,92 @@ private fun markTutorialCompleted(player: Player) {
     logger.info("玩家 ${player.plainName()} 完成了投票教程（游客=${!data.authed}）")
 }
 
-private suspend fun showTutorialPage(player: Player, page: Int): Int? {
+/** 多步教程：单会话 V3 弹窗，翻页无闪烁，直到完成/关闭/超时。 */
+private suspend fun openTutorial(player: Player) {
     val lastContentPage = tutorialPages.size
     val congratsPage = lastContentPage + 1
-    return MenuBuilder<Int>("[gold]新手投票教程") {
+    MenuV3(player) {
+        fillScreen = false
+        wrapInPane = false
+        rootWidth = 600f
+        optionHeight = 50f
+        cellPad = 4f
+
+        var page by stateKey(PAGE_INTRO, keyPrefix = "voteTutorialPage")
+
         when (page) {
             PAGE_INTRO -> {
-                msg = tutorialIntroText
-                option("[green]开始学习") { 1 }
-                newRow()
-                option("[gray]稍后再说") { PAGE_EXIT }
+                title = "新手投票教程 · 导览"
+                panel("voteTutHeader", background = "pane-solid", margin = 6f) {
+                    label("[gold]共 $lastContentPage 步  [gray]|  [lightgray]完成后立即解锁投票权", align = "center", wrap = true)
+                }
+                accentBar("#ffd37f", 3f)
+                panel("voteTutBody", background = "pane-solid", margin = 10f) {
+                    label(tutorialIntroText, align = "left", wrap = true)
+                }
+                column(2) {
+                    option("[green]开始学习 ▶", icon = "play") {
+                        page = 1
+                        refresh()
+                    }
+                    option("[lightgray]稍后再说", icon = "cancel") {
+                        close()
+                    }
+                }
             }
 
             congratsPage -> {
-                msg = tutorialCongratsText
-                option("[gray]上一步") { lastContentPage }
-                newRow()
-                option("[green]完成") { PAGE_COMPLETE }
+                title = "新手投票教程 · 完成"
+                panel("voteTutHeader", background = "pane-solid", margin = 6f) {
+                    label("[green]全部 $lastContentPage 步已阅读完毕", align = "center", wrap = true)
+                }
+                accentBar("#84f491", 3f)
+                panel("voteTutBody", background = "pane-solid", margin = 10f) {
+                    label(tutorialCongratsText, align = "left", wrap = true)
+                }
+                column(2) {
+                    option("[lightgray]◀ 上一步", icon = "left") {
+                        page = lastContentPage
+                        refresh()
+                    }
+                    option("[green]完成并解锁投票权", icon = "ok") {
+                        markTutorialCompleted(player)
+                        close()
+                    }
+                }
             }
 
             else -> {
                 val index = (page - 1).coerceIn(0, tutorialPages.lastIndex)
                 val content = tutorialPages[index]
-                msg = "[cyan]第 ${index + 1}/${lastContentPage} 步：${content.title}\n\n${content.text}"
-                option("[gray]上一步") { page - 1 }
-                if (index < tutorialPages.lastIndex) {
-                    option("[green]下一步") { page + 1 }
-                } else {
-                    option("[green]下一步") { congratsPage }
+                title = "新手投票教程（${index + 1}/${lastContentPage}）"
+                panel("voteTutHeader", background = "pane-solid", margin = 6f) {
+                    label("[cyan]第 ${index + 1}/${lastContentPage} 步：${content.title}", align = "center", wrap = true)
                 }
-                newRow()
-                option("[gray]退出") { PAGE_EXIT }
+                accentBar("#5ce1e6", 3f)
+                panel("voteTutBody", background = "pane-solid", margin = 10f) {
+                    label(content.text, align = "left", wrap = true)
+                }
+                column(2) {
+                    option("[lightgray]◀ 上一步", icon = "left") {
+                        page = page - 1
+                        refresh()
+                    }
+                    if (index < tutorialPages.lastIndex) {
+                        option("[green]下一步 ▶", icon = "right") {
+                            page = page + 1
+                            refresh()
+                        }
+                    } else {
+                        option("[green]下一步 ▶", icon = "right") {
+                            page = congratsPage
+                            refresh()
+                        }
+                    }
+                }
             }
         }
-    }.sendTo(player, 120_000)
-}
-
-/** 多步教程主循环：逐页弹窗，直到退出/完成/超时。 */
-private suspend fun openTutorial(player: Player) {
-    var page = PAGE_INTRO
-    while (true) {
-        val next = showTutorialPage(player, page) ?: return
-        when (next) {
-            PAGE_EXIT -> return
-            PAGE_COMPLETE -> {
-                markTutorialCompleted(player)
-                return
-            }
-
-            else -> page = next
-        }
-    }
+    }.send().awaitWithTimeout(300.seconds)
 }
 
 listen<EventType.PlayerJoin> { event ->

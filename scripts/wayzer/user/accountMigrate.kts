@@ -11,6 +11,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.jetbrains.exposed.dao.id.EntityID
 import org.jetbrains.exposed.sql.and
+import org.jetbrains.exposed.sql.insert
 import org.jetbrains.exposed.sql.selectAll
 import org.jetbrains.exposed.sql.transactions.transaction
 import org.jetbrains.exposed.sql.update
@@ -68,13 +69,30 @@ private fun migrate(accountId: Int, newQqRaw: String, clearEmail: Boolean): Migr
                 error = "目标 QQ 已存在账号"
                 return@transaction
             }
+            if (MdtStorage.AccountBindings.selectAll().where {
+                    (MdtStorage.AccountBindings.type eq "QQ") and
+                        (MdtStorage.AccountBindings.identifier eq newQq) and
+                        (MdtStorage.AccountBindings.account neq eid)
+                }.any()
+            ) {
+                error = "目标 QQ 绑定已被其他账号占用"
+                return@transaction
+            }
             MdtStorage.Accounts.update({ MdtStorage.Accounts.id eq eid }) {
                 it[MdtStorage.Accounts.username] = newQq
             }
-            MdtStorage.AccountBindings.update({
+            val updatedBindings = MdtStorage.AccountBindings.update({
                 (MdtStorage.AccountBindings.account eq eid) and (MdtStorage.AccountBindings.type eq "QQ")
             }) {
                 it[MdtStorage.AccountBindings.identifier] = newQq
+            }
+            if (updatedBindings == 0) {
+                MdtStorage.AccountBindings.insert {
+                    it[MdtStorage.AccountBindings.account] = eid
+                    it[MdtStorage.AccountBindings.type] = "QQ"
+                    it[MdtStorage.AccountBindings.identifier] = newQq
+                    it[MdtStorage.AccountBindings.verified] = true
+                }
             }
         } catch (e: Throwable) {
             error = "数据库更新失败：${e.message}"
@@ -82,7 +100,9 @@ private fun migrate(accountId: Int, newQqRaw: String, clearEmail: Boolean): Migr
     }
     if (error != null) return MigrateResult(false, error!!, accountId, oldQq, newQq)
 
-    MdtStorage.setSetting("qq.index.$oldQq", null)
+    if (MdtStorage.getSetting("qq.index.$oldQq")?.toIntOrNull() == accountId) {
+        MdtStorage.setSetting("qq.index.$oldQq", null)
+    }
     MdtStorage.setSetting("qq.index.$newQq", accountId.toString())
     if (clearEmail && boundEmail != null) {
         val hash = java.security.MessageDigest.getInstance("SHA-256")
@@ -93,6 +113,12 @@ private fun migrate(accountId: Int, newQqRaw: String, clearEmail: Boolean): Migr
     }
     Log.info("[accountMigrate] account:$accountId $oldQq -> $newQq clearEmail=$clearEmail")
     return MigrateResult(true, "迁移成功：$oldQq -> $newQq；请让玩家用新 QQ 登录并 /bindemail", accountId, oldQq, newQq)
+}
+
+/** 供其它脚本调用的账号 QQ 迁移入口（返回 Pair<是否成功, 提示文案>）。 */
+fun migrateAccountQq(accountId: Int, newQqRaw: String, clearEmail: Boolean = false): Pair<Boolean, String> {
+    val r = migrate(accountId, newQqRaw, clearEmail)
+    return r.ok to r.message
 }
 
 private fun processRequests() {

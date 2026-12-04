@@ -19,7 +19,6 @@ import arc.struct.Seq
 import arc.util.pooling.Pools
 import arc.util.serialization.Jval
 import cf.wayzer.placehold.PlaceHoldApi.with
-import coreMindustry.MenuBuilder
 import coreMindustry.MenuV3
 import coreMindustry.lib.ClientOnly
 import coreMindustry.lib.MenuNav
@@ -121,46 +120,20 @@ fun categoryVisible(player: Player, category: SkillMenuCategory): Boolean {
     }
 }
 
-suspend fun openSkillMainMenu(player: Player) {
-    val categories = SkillMenuCategory.values().filter { categoryVisible(player, it) }
-    val extraEntries = SkillMainMenuRegistry.visibleEntries(player)
-    MenuBuilder<Unit>("技能菜单") {
-        msg = """
-            |[cyan]请选择技能分类。
-            |[gray]2级/3级/管理员技能按资历等级开放；信任4级/已登录admin 默认视为资历4级。
-            |[gray]技能仍通过 /skill <技能名> 使用；菜单按钮只是快捷入口。
-        """.trimMargin()
-        categories.forEach { category ->
-            option("${skillCategoryMenuTitle(category)}\n[gray]${category.description}") {
-                if (category == SkillMenuCategory.Shop) {
-                    MenuNav.push(player, "返回技能菜单") {
-                        launch(Dispatchers.game) { openSkillMainMenu(player) }
-                    }
-                    launch(Dispatchers.game) { openShopSkillCategoryMenuV3(player) }
-                } else {
-                    openSkillCategoryMenu(player, category)
-                }
-            }
-            newRow()
-        }
-        extraEntries.forEach { entry ->
-            option(entry.optionText) { entry.action(player) }
-            newRow()
-        }
-        // 从玩家面板等入口进入时才有"上一页"（2026-09-19：入口记父页，本菜单加一行）
-        if (MenuNav.peek(player) != null) {
-            option("返回上一菜单") { MenuNav.take(player)?.let { it.action() } }
-        }
-        option("关闭") {}
-    }.sendTo(player, 60_000)
-}
+private val SKILL_TAB_COMMON = 0
+private val SKILL_TAB_LEVEL2 = 1
+private val SKILL_TAB_LEVEL3 = 2
+private val SKILL_TAB_SHOP = 3
+private val SKILL_TAB_PROTOCOL = 4
+private val SKILL_TAB_ADMIN = 5
+private val SKILL_CENTER_PAGE_SIZE = 5
 
 fun skillMenuNameColor(category: SkillMenuCategory): String = when (category) {
     SkillMenuCategory.Common -> "[cyan]"
     SkillMenuCategory.Level2 -> "[green]"
     SkillMenuCategory.Level3 -> "[purple]"
     SkillMenuCategory.Shop -> "[cyan]"
-    SkillMenuCategory.Admin -> "[yellow]"
+    SkillMenuCategory.Admin -> "[gold]"
 }
 
 val readableSkillCategories = setOf(
@@ -170,130 +143,257 @@ val readableSkillCategories = setOf(
     SkillMenuCategory.Shop,
 )
 
-private val skillCategoryPageSize = 8
-
 fun skillCategoryMenuTitle(category: SkillMenuCategory): String =
     if (category in readableSkillCategories) {
         "${skillMenuNameColor(category)}${category.displayName}[]"
     } else category.displayName
 
-fun skillMenuOptionText(entry: SkillMenuEntry): String {
-    if (entry.category !in readableSkillCategories) {
-        return "${entry.displayName}\n[gray]${entry.description}\n[accent]${entry.command}"
-    }
-    val parts = entry.description.split("；", limit = 2)
+private fun compactSkillRule(rule: String): String = rule
+    .replace(" MDC", "MDC")
+    .replace("使用", "用")
+    .replace("冷却", "冷")
+    .replace("秒", "s")
+    .replace("一局一次", "1局1次")
+    .replace("每天一次", "每日1次")
+    .replace("noskill禁用 / PVP禁用", "禁noskill/PVP")
+    .replace("PVP与noskill禁用", "禁PVP/noskill")
+    .replace(" / ", " ")
+    .replace("，", " ")
+    .trim()
+
+private fun formatSkillCenterV3Option(entry: SkillMenuEntry): String {
+    val cleanDesc = if (entry.category == SkillMenuCategory.Admin) {
+        entry.description.removePrefix("管理员技能：").trim()
+    } else entry.description
+    val parts = cleanDesc.split("；", limit = 2)
     val effect = parts.getOrNull(0)?.trim().orEmpty()
     val rule = parts.getOrNull(1)?.trim().orEmpty()
-    return buildString {
-        append("${skillMenuNameColor(entry.category)}${entry.displayName}[]")
-        if (effect.isNotBlank()) append("\n[gray]效果：$effect")
-        if (rule.isNotBlank()) append("\n[gold]规则：$rule")
+    val titlePart = when {
+        entry.code.startsWith("proto_") -> entry.displayName
+        else -> "${skillMenuNameColor(entry.category)}${entry.displayName}[]"
     }
-}
-
-private fun formatShopSkillV3Option(entry: SkillMenuEntry): String {
-    val parts = entry.description.split("；", limit = 2)
-    val effect = parts.getOrNull(0)?.trim().orEmpty().take(15)
-    val compactRule = parts.getOrNull(1)?.trim().orEmpty()
-        .replace(" MDC", "")
-        .replace("使用", "用")
-        .replace("冷却", "冷")
-        .replace("秒", "s")
-        .replace("一局一次", "1局1次")
-        .replace("noskill禁用 / PVP禁用", "禁noskill/PVP")
-        .replace(" / ", " ")
-        .take(26)
-    val titlePart = if (entry.code.startsWith("proto_")) entry.displayName else "[cyan]${entry.displayName}[]"
     return buildString {
         append(titlePart)
-        if (effect.isNotBlank()) append("\n[gray]$effect")
-        if (compactRule.isNotBlank()) append("  [gold]($compactRule)")
+        if (effect.isNotBlank() || rule.isNotBlank()) append("\n")
+        if (effect.isNotBlank()) {
+            val maxEffect = if (rule.isBlank()) 34 else 20
+            val shortEffect = if (effect.length > maxEffect) effect.take(maxEffect) + "…" else effect
+            append("[lightgray]$shortEffect")
+        }
+        if (rule.isNotBlank()) {
+            val compact = compactSkillRule(rule)
+            val shortRule = if (compact.length > 26) compact.take(26) + "…" else compact
+            if (effect.isNotBlank()) append("  ")
+            append("[gold]($shortRule)")
+        }
     }
 }
 
-suspend fun openShopSkillCategoryMenuV3(player: Player, selectedPage: Int = 1, initialTab: Int = 0) {
-    val allEntries = SkillMenuRegistry.visibleEntries(player, SkillMenuCategory.Shop)
-    val regularEntries = allEntries.filter { !it.code.startsWith("proto_") }
-    val protocolEntries = allEntries.filter { it.code.startsWith("proto_") }
+private fun skillCenterRestrictionHint(): String {
+    val flags = mutableListOf<String>()
+    if (Vars.state.rules.pvp) flags += "[red]PVP模式[]"
+    if (Vars.state.rules.tags.getBool("@noSkills")) flags += "[orange]本图@noSkills[]"
+    if (Vars.state.rules.tags.getBool("@pureNoLevel3Skills")) flags += "[yellow]纯净模式[]"
+    return if (flags.isEmpty()) "[green]正常开放[]" else flags.joinToString("[gray] / ")
+}
+
+private fun skillExtraEntryLabel(entry: SkillMainMenuEntry): String =
+    entry.optionText.lineSequence().firstOrNull()?.trim().orEmpty().ifBlank { entry.code }
+
+private fun skillExtraEntryIcon(code: String): String = when (code.lowercase()) {
+    "lottery_hall" -> "effect"
+    "hybrid" -> "units"
+    "godmenu" -> "admin"
+    else -> "star"
+}
+
+suspend fun openSkillCenterMenuV3(
+    player: Player,
+    initialTab: Int = SKILL_TAB_COMMON,
+    selectedPage: Int = 1,
+) {
+    val commonEntries = SkillMenuRegistry.visibleEntries(player, SkillMenuCategory.Common)
+    val canLevel2 = categoryVisible(player, SkillMenuCategory.Level2)
+    val canLevel3 = categoryVisible(player, SkillMenuCategory.Level3)
+    val canAdmin = categoryVisible(player, SkillMenuCategory.Admin)
+    val level2Entries = if (canLevel2) SkillMenuRegistry.visibleEntries(player, SkillMenuCategory.Level2) else emptyList()
+    val level3Entries = if (canLevel3) SkillMenuRegistry.visibleEntries(player, SkillMenuCategory.Level3) else emptyList()
+    val shopAllEntries = SkillMenuRegistry.visibleEntries(player, SkillMenuCategory.Shop)
+    val regularShopEntries = shopAllEntries.filter { !it.code.startsWith("proto_") }
+    val protocolEntries = shopAllEntries.filter { it.code.startsWith("proto_") }
         .sortedWith(
             compareByDescending<SkillMenuEntry> { if (it.displayName.startsWith("[red]")) 2 else 1 }
                 .thenBy { it.code }
         )
-    val defaultTab = when {
-        initialTab == 1 -> 1
-        regularEntries.isEmpty() && protocolEntries.isNotEmpty() -> 1
-        else -> 0
+    val adminEntries = if (canAdmin) SkillMenuRegistry.visibleEntries(player, SkillMenuCategory.Admin) else emptyList()
+    val extraEntries = SkillMainMenuRegistry.visibleEntries(player)
+
+    val seniorityCode = with(seniorityLevel) { getSeniorityLevelCode(player) }
+    val currentMdc = with(trustPoint) { getCachedTrustPoints(PlayerData[player].id) }
+    val freeSponsor = SkillCostManager.freeCostSponsor()
+
+    val normalizedInitialTab = when (initialTab) {
+        SKILL_TAB_LEVEL2 -> if (canLevel2) SKILL_TAB_LEVEL2 else SKILL_TAB_COMMON
+        SKILL_TAB_LEVEL3 -> if (canLevel3) SKILL_TAB_LEVEL3 else SKILL_TAB_COMMON
+        SKILL_TAB_ADMIN -> if (canAdmin) SKILL_TAB_ADMIN else SKILL_TAB_COMMON
+        SKILL_TAB_SHOP -> if (regularShopEntries.isEmpty() && protocolEntries.isNotEmpty()) SKILL_TAB_PROTOCOL else SKILL_TAB_SHOP
+        SKILL_TAB_PROTOCOL -> SKILL_TAB_PROTOCOL
+        else -> SKILL_TAB_COMMON
     }
 
     MenuV3(player) {
         fillScreen = false
         wrapInPane = false
-        rootWidth = 580f
-        optionHeight = 56f
-        cellPad = 4f
+        rootWidth = 620f
+        optionHeight = 46f
+        cellPad = 3f
 
-        var tab by stateKey(defaultTab, keyPrefix = "skillShopUseTab")
-        var page by stateKey(selectedPage.coerceAtLeast(1), keyPrefix = "skillShopUsePage")
+        var tab by stateKey(normalizedInitialTab, keyPrefix = "skillCenterTab")
+        var page by stateKey(selectedPage.coerceAtLeast(1), keyPrefix = "skillCenterPage")
 
-        val activeList = if (tab == 1) protocolEntries else regularEntries
-        val perPage = 5
+        val activeList = when (tab) {
+            SKILL_TAB_LEVEL2 -> level2Entries
+            SKILL_TAB_LEVEL3 -> level3Entries
+            SKILL_TAB_SHOP -> regularShopEntries
+            SKILL_TAB_PROTOCOL -> protocolEntries
+            SKILL_TAB_ADMIN -> adminEntries
+            else -> commonEntries
+        }
+        val perPage = SKILL_CENTER_PAGE_SIZE
         val totalPages = ((activeList.size + perPage - 1) / perPage).coerceAtLeast(1)
         val curPage = page.coerceIn(1, totalPages)
         page = curPage
         val pageItems = activeList.drop((curPage - 1) * perPage).take(perPage)
 
-        title = "特殊 / 商店技能"
+        title = "技能中心"
 
-        column(2) {
-            option(if (tab == 0) "[cyan]▶ 常规商店技能 (${regularEntries.size})[]" else "[lightgray]常规商店技能 (${regularEntries.size})") {
-                if (tab != 0) {
-                    tab = 0
+        // 第一行 Tab：通用 / 2级 / 3级（经典阶梯技能合并同页切换）
+        column(3) {
+            option(if (tab == SKILL_TAB_COMMON) "[cyan]▶ 通用 (${commonEntries.size})[]" else "[lightgray]通用 (${commonEntries.size})") {
+                if (tab != SKILL_TAB_COMMON) {
+                    tab = SKILL_TAB_COMMON
                     page = 1
                 }
                 refresh()
             }
-            option(if (tab == 1) "[gold]▶ 协议技能 (${protocolEntries.size})[]" else "[lightgray]协议技能 (${protocolEntries.size})") {
-                if (tab != 1) {
-                    tab = 1
-                    page = 1
+            val l2Label = when {
+                !canLevel2 -> "[gray]2级 (需资历2)"
+                tab == SKILL_TAB_LEVEL2 -> "[green]▶ 2级 (${level2Entries.size})[]"
+                else -> "[lightgray]2级 (${level2Entries.size})"
+            }
+            option(l2Label) {
+                if (!canLevel2) {
+                    player.sendMessage("[yellow]需要至少资历 2 级才能使用 2 级技能（输入 /seniority 查看进度）。")
+                } else {
+                    if (tab != SKILL_TAB_LEVEL2) {
+                        tab = SKILL_TAB_LEVEL2
+                        page = 1
+                    }
+                    refresh()
                 }
-                refresh()
+            }
+            val l3Label = when {
+                !canLevel3 -> "[gray]3级 (需资历3)"
+                tab == SKILL_TAB_LEVEL3 -> "[purple]▶ 3级 (${level3Entries.size})[]"
+                else -> "[lightgray]3级 (${level3Entries.size})"
+            }
+            option(l3Label) {
+                if (!canLevel3) {
+                    player.sendMessage("[yellow]需要至少资历 3 级才能使用 3 级技能（输入 /seniority 查看进度）。")
+                } else {
+                    if (tab != SKILL_TAB_LEVEL3) {
+                        tab = SKILL_TAB_LEVEL3
+                        page = 1
+                    }
+                    refresh()
+                }
             }
         }
 
-        accentBar(if (tab == 1) "#ffd37f" else "#5ce1e6", 3f)
+        // 第二行 Tab：商店技能 / 协议技能 /（管理技能）
+        column(if (canAdmin) 3 else 2) {
+            option(if (tab == SKILL_TAB_SHOP) "[cyan]▶ 商店技能 (${regularShopEntries.size})[]" else "[lightgray]商店技能 (${regularShopEntries.size})") {
+                if (tab != SKILL_TAB_SHOP) {
+                    tab = SKILL_TAB_SHOP
+                    page = 1
+                }
+                refresh()
+            }
+            option(if (tab == SKILL_TAB_PROTOCOL) "[gold]▶ 协议技能 (${protocolEntries.size})[]" else "[lightgray]协议技能 (${protocolEntries.size})") {
+                if (tab != SKILL_TAB_PROTOCOL) {
+                    tab = SKILL_TAB_PROTOCOL
+                    page = 1
+                }
+                refresh()
+            }
+            if (canAdmin) {
+                option(if (tab == SKILL_TAB_ADMIN) "[gold]▶ 管理技能 (${adminEntries.size})[]" else "[lightgray]管理技能 (${adminEntries.size})") {
+                    if (tab != SKILL_TAB_ADMIN) {
+                        tab = SKILL_TAB_ADMIN
+                        page = 1
+                    }
+                    refresh()
+                }
+            }
+        }
+
+        val barColor = when (tab) {
+            SKILL_TAB_LEVEL2 -> "#84f491"
+            SKILL_TAB_LEVEL3 -> "#c882ff"
+            SKILL_TAB_PROTOCOL, SKILL_TAB_ADMIN -> "#ffd37f"
+            else -> "#5ce1e6"
+        }
+        accentBar(barColor, 3f)
+
+        // 状态与说明卡片
+        panel("skillCenterStatus", background = "pane-solid", margin = 6f) {
+            val mdcText = if (freeSponsor != null) "[green]本局免费(${freeSponsor}买单)[]" else "[gold]$currentMdc MDC[]"
+            val tabTip = when (tab) {
+                SKILL_TAB_COMMON -> "[cyan]通用技能[] · 全员可用，直接点击释放"
+                SKILL_TAB_LEVEL2 -> "[green]2级技能[] · 资历2级开放，直接点击释放"
+                SKILL_TAB_LEVEL3 -> "[purple]3级技能[] · 无视普通@noSkills（纯净模式禁用）"
+                SKILL_TAB_SHOP -> "[cyan]常规商店技能[] · 可在 /skillshop 解锁更多"
+                SKILL_TAB_PROTOCOL -> "[gold]协议技能[] · [red]超越/[gold]传说协议[]经抽奖或商店解锁"
+                SKILL_TAB_ADMIN -> "[gold]管理员技能[] · 无视 @noSkills 与 PVP 限制"
+                else -> ""
+            }
+            label(
+                "[cyan]资历：[white]${seniorityCode}级  [gray]|  [cyan]余额：$mdcText  [gray]|  [cyan]状态：${skillCenterRestrictionHint()}\n$tabTip",
+                align = "center",
+                wrap = true,
+            )
+        }
 
         if (activeList.isEmpty()) {
-            panel("skillShopEmpty", background = "pane-solid", margin = 10f) {
-                val emptyMsg = if (tab == 1) {
-                    "[yellow]你尚未解锁任何协议技能。\n[lightgray]可通过 [gold]/lottery[] 抽奖免费获取，或在 [cyan]/skillshop[] 协议分区高价直购。"
-                } else {
-                    "[yellow]你尚未解锁常规商店技能，可在 [cyan]/skillshop[] 购买。"
+            panel("skillCenterEmpty", background = "pane-solid", margin = 10f) {
+                val emptyMsg = when (tab) {
+                    SKILL_TAB_PROTOCOL -> "[yellow]你尚未解锁任何协议技能。\n[lightgray]可通过 [gold]/lottery[] 抽奖获取，或在 [cyan]/skillshop[] 协议分区直购。"
+                    SKILL_TAB_SHOP -> "[yellow]你尚未解锁常规商店技能，可在 [cyan]/skillshop[] 购买。"
+                    else -> "[yellow]当前分类暂无可用技能。"
                 }
                 label(emptyMsg, align = "center", wrap = true)
             }
-            column(2) {
-                option("[gold]前往抽奖大厅", icon = "effect") {
-                    close()
-                    launch(Dispatchers.game) { RootCommands.handleInput("/lottery", player, "/") }
-                }
-                option("[cyan]前往技能商店", icon = "box") {
-                    close()
-                    launch(Dispatchers.game) { RootCommands.handleInput("/skillshop", player, "/") }
+            if (tab == SKILL_TAB_SHOP || tab == SKILL_TAB_PROTOCOL) {
+                column(2) {
+                    option("[gold]前往抽奖大厅", icon = "effect") {
+                        MenuNav.push(player, "返回技能中心") {
+                            launch(Dispatchers.game) { openSkillCenterMenuV3(player, tab, curPage) }
+                        }
+                        close()
+                        launch(Dispatchers.game) { RootCommands.handleInput("/lottery", player, "/") }
+                    }
+                    option("[cyan]前往技能商店", icon = "box") {
+                        MenuNav.push(player, "返回技能中心") {
+                            launch(Dispatchers.game) { openSkillCenterMenuV3(player, tab, curPage) }
+                        }
+                        close()
+                        launch(Dispatchers.game) { RootCommands.handleInput("/skillshop", player, "/") }
+                    }
                 }
             }
         } else {
-            panel("skillShopUseTip", background = "pane-solid", margin = 6f) {
-                val tip = if (tab == 1) {
-                    "[gold]点击直接释放已解锁协议技能  [gray]|  [red]超越/[gold]传说协议[]可经抽奖或商店解锁"
-                } else {
-                    "[acid]点击直接释放已解锁技能  [gray]|  [lightgray]第 $curPage/$totalPages 页（共 ${activeList.size} 项）"
-                }
-                label(tip, align = "center", wrap = true)
-            }
-
             pageItems.forEach { entry ->
-                option(formatShopSkillV3Option(entry)) {
+                option(formatSkillCenterV3Option(entry)) {
                     close()
                     launch(Dispatchers.game) { RootCommands.handleInput(entry.command, player, "/") }
                 }
@@ -321,6 +421,34 @@ suspend fun openShopSkillCategoryMenuV3(player: Player, selectedPage: Int = 1, i
             }
         }
 
+        // 底部快捷扩展入口（技能商店 + 抽奖/杂交/神权等注册入口）
+        val quickButtons = buildList<Triple<String, String, suspend () -> Unit>> {
+            add(Triple("[cyan]技能商店", "box") {
+                MenuNav.push(player, "返回技能中心") {
+                    launch(Dispatchers.game) { openSkillCenterMenuV3(player, tab, curPage) }
+                }
+                close()
+                launch(Dispatchers.game) { RootCommands.handleInput("/skillshop", player, "/") }
+            })
+            extraEntries.forEach { entry ->
+                add(Triple(skillExtraEntryLabel(entry), skillExtraEntryIcon(entry.code)) {
+                    MenuNav.push(player, "返回技能中心") {
+                        launch(Dispatchers.game) { openSkillCenterMenuV3(player, tab, curPage) }
+                    }
+                    close()
+                    launch(Dispatchers.game) { entry.action(player) }
+                })
+            }
+        }
+        if (quickButtons.isNotEmpty()) {
+            val cols = quickButtons.size.coerceIn(1, 4)
+            column(cols) {
+                quickButtons.forEach { (label, icon, act) ->
+                    option(label, icon = icon) { act() }
+                }
+            }
+        }
+
         if (MenuNav.peek(player) != null) {
             option("返回上一页", icon = "left") {
                 val navTarget = MenuNav.take(player)
@@ -331,49 +459,28 @@ suspend fun openShopSkillCategoryMenuV3(player: Player, selectedPage: Int = 1, i
                     }
                 }
             }
-        } else {
-            option("返回技能菜单", icon = "left") {
-                close()
-                launch(Dispatchers.game) { openSkillMainMenu(player) }
-            }
         }
     }.send().awaitWithTimeout(180.seconds)
 }
 
+suspend fun openSkillMainMenu(player: Player) {
+    openSkillCenterMenuV3(player, SKILL_TAB_COMMON, 1)
+}
+
+suspend fun openShopSkillCategoryMenuV3(player: Player, selectedPage: Int = 1, initialTab: Int = 0) {
+    val targetTab = if (initialTab == 1) SKILL_TAB_PROTOCOL else SKILL_TAB_SHOP
+    openSkillCenterMenuV3(player, targetTab, selectedPage)
+}
+
 suspend fun openSkillCategoryMenu(player: Player, category: SkillMenuCategory, selectedPage: Int = 1) {
-    if (category == SkillMenuCategory.Shop) {
-        openShopSkillCategoryMenuV3(player, selectedPage)
-        return
+    val targetTab = when (category) {
+        SkillMenuCategory.Common -> SKILL_TAB_COMMON
+        SkillMenuCategory.Level2 -> SKILL_TAB_LEVEL2
+        SkillMenuCategory.Level3 -> SKILL_TAB_LEVEL3
+        SkillMenuCategory.Shop -> SKILL_TAB_SHOP
+        SkillMenuCategory.Admin -> SKILL_TAB_ADMIN
     }
-    val entries = SkillMenuRegistry.visibleEntries(player, category)
-    MenuBuilder<Unit>(skillCategoryMenuTitle(category)) {
-        if (entries.isEmpty()) {
-            msg = "[yellow]当前分类暂无你可用的技能。"
-            option("返回上一菜单") { openSkillMainMenu(player) }
-            option("关闭") {}
-        } else {
-            val totalPage = ((entries.size + skillCategoryPageSize - 1) / skillCategoryPageSize).coerceAtLeast(1)
-            val page = selectedPage.coerceIn(1, totalPage)
-            val pageItems = entries.drop((page - 1) * skillCategoryPageSize).take(skillCategoryPageSize)
-            msg = if (category in readableSkillCategories) {
-                "[acid]点击技能可直接执行；按钮按“效果 / 规则”分行显示。\n[gray]每页最多 $skillCategoryPageSize 项，当前 ${pageItems.size}/${entries.size}。"
-            } else {
-                "[cyan]点击技能可直接执行。\n[gray]每页最多 $skillCategoryPageSize 项，当前 ${pageItems.size}/${entries.size}。"
-            }
-            pageItems.forEach { entry ->
-                option(skillMenuOptionText(entry)) {
-                    RootCommands.handleInput(entry.command, player, "/")
-                }
-                newRow()
-            }
-            option("<-") { openSkillCategoryMenu(player, category, page - 1) }
-            option("$page/$totalPage") { openSkillCategoryMenu(player, category, page) }
-            option("->") { openSkillCategoryMenu(player, category, page + 1) }
-            newRow()
-            option("返回上一菜单") { openSkillMainMenu(player) }
-            option("关闭") {}
-        }
-    }.sendTo(player, 60_000)
+    openSkillCenterMenuV3(player, targetTab, selectedPage)
 }
 
 fun registerSkillMenu(

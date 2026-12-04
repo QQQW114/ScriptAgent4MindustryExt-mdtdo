@@ -22,12 +22,11 @@
 
 package wayzer.ext
 
-import coreMindustry.MenuBuilder
 import coreMindustry.MenuV3
-import coreMindustry.PagedMenuBuilder
 import coreMindustry.lib.MenuNav
 import coreMindustry.lib.RootCommands
 import coreLibrary.lib.PermissionApi
+import kotlin.time.Duration.Companion.seconds
 import wayzer.VoteEvent
 import wayzer.lib.DatabaseFeature
 import wayzer.lib.DatabaseFeatureChangedEvent
@@ -503,14 +502,55 @@ private fun resolveOnlineTarget(text: String): Player? {
 }
 
 private suspend fun chooseOnlineTarget(viewer: Player): Player? {
+    val players = Groups.player.toList().sortedBy { it.plainName().lowercase() }
+    if (players.isEmpty()) return null
     var result: Player? = null
-    PagedMenuBuilder(Groups.player.toList().sortedBy { it.plainName() }) {
-        option(it.name) { result = it }
-    }.apply {
+    MenuV3(viewer) {
+        fillScreen = false
+        wrapInPane = false
+        rootWidth = 540f
+        optionHeight = 48f
+        cellPad = 4f
+
+        var page by stateKey(1, keyPrefix = "pinfoChoosePage")
+        val perPage = 6
+        val totalPages = ((players.size + perPage - 1) / perPage).coerceAtLeast(1)
+        val curPage = page.coerceIn(1, totalPages)
+        page = curPage
+        val pageItems = players.drop((curPage - 1) * perPage).take(perPage)
+
         title = "选择玩家"
-        msg = "选择要打开信息面板的玩家"
-        sendTo(viewer, 60_000)
-    }
+        panel("pinfoChooseTip", background = "pane-solid", margin = 6f) {
+            label("[cyan]选择要打开信息面板的在线玩家  [gray]|  [lightgray]共 ${players.size} 人", align = "center", wrap = true)
+        }
+        accentBar("#5ce1e6", 3f)
+
+        pageItems.forEach { target ->
+            val shortId = PlayerData[target].shortId
+            val selfTag = if (target === viewer) " [gold](自己)[]" else ""
+            option("[white]${target.name}$selfTag  [gray](#$shortId)", icon = "players") {
+                result = target
+                close()
+            }
+        }
+        repeat((perPage - pageItems.size).coerceAtLeast(0)) { space() }
+
+        column(3) {
+            option(if (curPage > 1) "[cyan]◀ 上一页" else "[gray]上一页") {
+                if (curPage > 1) {
+                    page = curPage - 1
+                    refresh()
+                }
+            }
+            option("[white]$curPage / $totalPages") { refresh() }
+            option(if (curPage < totalPages) "[cyan]下一页 ▶" else "[gray]下一页") {
+                if (curPage < totalPages) {
+                    page = curPage + 1
+                    refresh()
+                }
+            }
+        }
+    }.send().awaitWithTimeout(120.seconds)
     return result
 }
 
@@ -694,244 +734,323 @@ private suspend fun showPlayerInfo(viewer: Player, target: Player) {
     val viewerCanStartRestrictVote = viewerRestrictVoteBlockReason == null
     val targetReportStatus = targetReportStatusText(target)
 
-    MenuBuilder<Unit>("玩家信息") {
-        msg = (profile?.let {
-            """
-                |[cyan]名字：[white]${it.name}
-                |[cyan]称号：[white]${it.title}
-                |[cyan]信任等级：[white]${it.level}
-                |[cyan]资历等级：[white]${it.seniorityLevel}
-                |[cyan]累计在线：[white]${it.playHours}
-                |[cyan]被赞数：[white]${it.liked}
-                |[cyan]被踩数：[white]${it.disliked}
-                |[cyan]给别人的赞：[white]${it.givenLikes}
-                |[cyan]踩别人的数：[white]${it.givenDislikes}
-                |[cyan]有效被踩：[white]${it.effectiveDisliked}
-                |[cyan]被认可：[white]${it.receivedRecognitions}
-                |[cyan]认可他人：[white]${it.givenRecognitions}
-                |[cyan]当前MDC：[white]${it.points}
-                |[cyan]累计MDC：[white]${it.totalPoints}
-            """.trimMargin()
-        } ?: """
-            |[cyan]名字：[white]$targetDisplayName
-            |[gray]玩家资料统计显示已被管理员关闭；交互与管理按钮仍可正常使用。
-        """.trimMargin()) + "\n" + targetReportStatus
+    MenuV3(viewer) {
+        fillScreen = false
+        wrapInPane = false
+        rootWidth = 600f
+        optionHeight = 48f
+        cellPad = 4f
+
+        title = if (isSelf) "个人中心 · 玩家信息" else "玩家信息 · 交互面板"
+
+        panel("playerProfileCard", background = "pane-solid", margin = 8f) {
+            val cardText = if (profile != null) {
+                """
+                    |[white]${profile.name}[]  ${profile.title}
+                    |[cyan]信任：[white]${profile.level}  [gray]|  [cyan]资历：[white]${profile.seniorityLevel}  [gray]|  [cyan]在线：[white]${profile.playHours}
+                    |[gold]当前MDC：[white]${profile.points}  [gray]|  [gold]累计MDC：[white]${profile.totalPoints}
+                    |[green]赞：[white]${profile.liked}[gray](送${profile.givenLikes})  [red]踩：[white]${profile.disliked}[gray](有效${profile.effectiveDisliked}/送${profile.givenDislikes})  [yellow]认可：[white]${profile.receivedRecognitions}[gray](送${profile.givenRecognitions})
+                    |$targetReportStatus
+                """.trimMargin()
+            } else {
+                """
+                    |[cyan]名字：[white]$targetDisplayName
+                    |[gray]玩家资料统计显示已被管理员关闭；交互与管理按钮仍可正常使用。
+                    |$targetReportStatus
+                """.trimMargin()
+            }
+            label(cardText, align = "center", wrap = true)
+        }
+
+        accentBar("#5ce1e6", 3f)
 
         if (isSelf) {
-            // 2026-09-19（最小口径）：跳转前记一下父页，目标菜单里各加一行"返回"就能回到本面板
             fun openSub(command: String) {
-                MenuNav.push(viewer, "返回玩家信息") { showPlayerInfo(viewer, target) }
+                MenuNav.push(viewer, "返回个人中心") {
+                    launch(Dispatchers.game) { showPlayerInfo(viewer, target) }
+                }
+                close()
                 launch(Dispatchers.game) { quickCommand(viewer, command) }
             }
-            option("打开称号面板") { openSub("/title") }
-            option("打开技能面板") { openSub("/skills") }
-            newRow()
-            option("打开商店列表") { openSub("/shop") }
-            if (isDatabaseFeatureEnabled(DatabaseFeature.Achievement)) {
-                option("打开成就系统") { openSub("/achievements") }
-            } else option("") { }
-            newRow()
-            option("随机变换形态") { with(playerRandomForm) { toggleRandomForm(viewer) } }
-            option("打开投票页面") { openSub("/vote") }
-            newRow()
-            option("打开/help页面") { openSub("/help") }
+
+            column(3) {
+                option("[cyan]技能中心", icon = "play") { openSub("/skills") }
+                option("[gold]称号面板", icon = "star") { openSub("/title") }
+                option("[cyan]商店列表", icon = "box") { openSub("/shop") }
+            }
+            column(3) {
+                if (isDatabaseFeatureEnabled(DatabaseFeature.Achievement)) {
+                    option("[yellow]成就系统", icon = "star") { openSub("/achievements") }
+                } else {
+                    option("[gray]成就已关闭") { viewer.sendMessage("[yellow]成就系统已被管理员关闭。") }
+                }
+                option("[yellow]排行榜", icon = "list") { openSub("/rank") }
+                option("[cyan]账号管理", icon = "players") { openSub("/account") }
+            }
+            column(3) {
+                option("[pink]帖子社区", icon = "chat") { openSub("/posts") }
+                option("[cyan]Wiki百科", icon = "book") { openSub("/wiki") }
+                option("[green]投票菜单", icon = "ok") { openSub("/vote") }
+            }
+            column(2) {
+                option("[pink]随机变换形态", icon = "refresh") {
+                    close()
+                    launch(Dispatchers.game) { with(playerRandomForm) { toggleRandomForm(viewer) } }
+                }
+                option("[cyan]帮助中心 (/help)", icon = "info") { openSub("/help") }
+            }
         } else {
             if (socialActionsEnabled()) {
-                option("赞ta") { with(playerReputation) { likePlayer(viewer, targetUid, targetDisplayName) } }
-                option("踩ta") { with(playerReputation) { dislikePlayer(viewer, targetUid, targetDisplayName) } }
-                if (viewerOrder >= order2) {
-                    option("认可ta") { with(playerRecognition) { recognizePlayer(viewer, targetUid, targetDisplayName) } }
+                column(if (viewerOrder >= order2) 3 else 2) {
+                    option("[green]赞ta", icon = "up") {
+                        close()
+                        launch(Dispatchers.game) { with(playerReputation) { likePlayer(viewer, targetUid, targetDisplayName) } }
+                    }
+                    option("[red]踩ta", icon = "down") {
+                        close()
+                        launch(Dispatchers.game) { with(playerReputation) { dislikePlayer(viewer, targetUid, targetDisplayName) } }
+                    }
+                    if (viewerOrder >= order2) {
+                        option("[gold]认可ta", icon = "star") {
+                            close()
+                            launch(Dispatchers.game) { with(playerRecognition) { recognizePlayer(viewer, targetUid, targetDisplayName) } }
+                        }
+                    }
                 }
             }
+
             if (canVotePunishZero) {
-                newRow()
-                option("投票踢出此玩家") {
-                    val reason = askReason(viewer, "投票踢出理由", target) ?: return@option
-                    with(voteKick) { startKickVote(viewer, target, reason) }
-                }
-                if (viewerCanStartRestrictVote) {
-                    option("投票强制观战此玩家") {
-                        val reason = askReason(viewer, "投票强制观战理由", target) ?: return@option
-                        with(voteOb) { startObVote(viewer, target, reason) }
-                    }
-                } else {
-                    // 查看者被检举封禁“发起限制类投票”：保留按钮位并标注不可用，点击给出剩余时间/永久原因。
-                    // 判断依据 = playerMute.canStartRestrictVote（voteOb.startObVote 内部同样拦截）；投票踢出（/vote kick）不属于限制类投票，不受影响。
-                    option("投票强制观战此玩家（已被检举封禁）") {
-                        viewer.sendMessage(viewerRestrictVoteBlockReason ?: "[red]你当前被禁止发起限制类投票。")
-                    }
-                }
-            }
-            if ((!targetForceOb && canDirectForceOb) || canReleaseForceOb) {
-                newRow()
-                if (targetForceOb) {
-                    option("解除ta强制观战") {
-                        val currentViewerUid = playerUid(viewer)
-                        val currentViewerOrder = with(trustLevel) { getTrustLevelOrder(currentViewerUid, viewer) }
-                        val released = with(voteOb) {
-                            if (currentViewerOrder >= order4 ||
-                                (currentViewerOrder >= order3PlusPlus && with(trustLevel) { canModerateTrustTarget(viewer, target) })
-                            ) releaseForceObPlayer(target)
-                            else releaseOwnForceObPlayer(target, currentViewerUid)
+                column(2) {
+                    option("[orange]投票踢出", icon = "warning") {
+                        close()
+                        launch(Dispatchers.game) {
+                            val reason = askReason(viewer, "投票踢出理由", target) ?: return@launch
+                            with(voteKick) { startKickVote(viewer, target, reason) }
                         }
-                        if (released)
-                            viewer.sendMessage("[green]已解除 [white]${target.name}[green] 的强制观战")
-                        else
-                            viewer.sendMessage("[yellow]目标当前不在你可解除的强制观战状态")
                     }
-                } else if (viewerCanDirectRestrict) {
-                    option("强制观战此玩家") {
-                        var currentViewerUid = playerUid(viewer)
-                        var currentViewerOrder = with(trustLevel) { getTrustLevelOrder(currentViewerUid, viewer) }
-                        var currentAllowed = viewer !== target && currentViewerUid != playerUid(target) && (
-                                (!PlayerData[target].authed && currentViewerOrder >= order3) ||
-                                        with(trustLevel) { canDirectRestrictTrustTarget(viewer, target) }
-                                )
-                        if (!currentAllowed) {
-                            viewer.sendMessage("[yellow]操作者权限或目标状态已变化，无法直接强制观战。")
-                            return@option
-                        }
-                        if (currentViewerOrder < order4) {
-                            val left = with(voteOb) { directForceObCooldownLeft(currentViewerUid) }
-                            if (left > 0L) {
-                                viewer.sendMessage("[yellow]直接强制观战冷却中，还需 [white]${(left + 999L) / 1000L}[yellow] 秒。")
-                                return@option
+                    if (viewerCanStartRestrictVote) {
+                        option("[orange]投票强制观战", icon = "warning") {
+                            close()
+                            launch(Dispatchers.game) {
+                                val reason = askReason(viewer, "投票强制观战理由", target) ?: return@launch
+                                with(voteOb) { startObVote(viewer, target, reason) }
                             }
                         }
-                        val reason = askReason(viewer, "强制观战理由", target) ?: return@option
+                    } else {
+                        option("[gray]投票观战(检举封禁)") {
+                            viewer.sendMessage(viewerRestrictVoteBlockReason ?: "[red]你当前被禁止发起限制类投票。")
+                        }
+                    }
+                }
+            }
 
-                        // 理由输入期间玩家可能完成登录、等级变化或已被其他人处理，执行前必须再次校验。
-                        currentViewerUid = playerUid(viewer)
-                        currentViewerOrder = with(trustLevel) { getTrustLevelOrder(currentViewerUid, viewer) }
-                        currentAllowed = viewer !== target && currentViewerUid != playerUid(target) && (
-                                (!PlayerData[target].authed && currentViewerOrder >= order3) ||
-                                        with(trustLevel) { canDirectRestrictTrustTarget(viewer, target) }
-                                )
-                        if (!currentAllowed) {
-                            viewer.sendMessage("[yellow]操作者权限或目标状态已变化，本次强制观战已取消。")
-                            return@option
-                        }
-                        if (with(voteOb) { isForceOb(target) }) {
-                            viewer.sendMessage("[yellow]目标已处于强制观战状态。")
-                            return@option
-                        }
-                        if (currentViewerOrder < order4) {
-                            val left = with(voteOb) { directForceObCooldownLeft(currentViewerUid) }
-                            if (left > 0L) {
-                                viewer.sendMessage("[yellow]直接强制观战冷却中，还需 [white]${(left + 999L) / 1000L}[yellow] 秒。")
-                                return@option
+            val staffActions = buildList<Triple<String, String?, suspend () -> Unit>> {
+                if ((!targetForceOb && canDirectForceOb) || canReleaseForceOb) {
+                    if (targetForceOb) {
+                        add(Triple("[green]解除强制观战", "ok") {
+                            close()
+                            launch(Dispatchers.game) {
+                                val currentViewerUid = playerUid(viewer)
+                                val currentViewerOrder = with(trustLevel) { getTrustLevelOrder(currentViewerUid, viewer) }
+                                val released = with(voteOb) {
+                                    if (currentViewerOrder >= order4 ||
+                                        (currentViewerOrder >= order3PlusPlus && with(trustLevel) { canModerateTrustTarget(viewer, target) })
+                                    ) releaseForceObPlayer(target)
+                                    else releaseOwnForceObPlayer(target, currentViewerUid)
+                                }
+                                if (released)
+                                    viewer.sendMessage("[green]已解除 [white]${target.name}[green] 的强制观战")
+                                else
+                                    viewer.sendMessage("[yellow]目标当前不在你可解除的强制观战状态")
                             }
-                        }
+                        })
+                    } else if (viewerCanDirectRestrict) {
+                        add(Triple("[red]强制观战", "lock") {
+                            close()
+                            launch(Dispatchers.game) {
+                                var currentViewerUid = playerUid(viewer)
+                                var currentViewerOrder = with(trustLevel) { getTrustLevelOrder(currentViewerUid, viewer) }
+                                var currentAllowed = viewer !== target && currentViewerUid != playerUid(target) && (
+                                        (!PlayerData[target].authed && currentViewerOrder >= order3) ||
+                                                with(trustLevel) { canDirectRestrictTrustTarget(viewer, target) }
+                                        )
+                                if (!currentAllowed) {
+                                    viewer.sendMessage("[yellow]操作者权限或目标状态已变化，无法直接强制观战。")
+                                    return@launch
+                                }
+                                if (currentViewerOrder < order4) {
+                                    val left = with(voteOb) { directForceObCooldownLeft(currentViewerUid) }
+                                    if (left > 0L) {
+                                        viewer.sendMessage("[yellow]直接强制观战冷却中，还需 [white]${(left + 999L) / 1000L}[yellow] 秒。")
+                                        return@launch
+                                    }
+                                }
+                                val reason = askReason(viewer, "强制观战理由", target) ?: return@launch
 
-                        val directOwnerUid = currentViewerUid.takeIf { currentViewerOrder < order4 }
-                        with(voteOb) { forceObPlayer(target, reason, viewer, directOwnerUid) }
-                        if (directOwnerUid != null) with(voteOb) { markDirectForceObCooldown(directOwnerUid) }
+                                // 理由输入期间玩家可能完成登录、等级变化或已被其他人处理，执行前必须再次校验。
+                                currentViewerUid = playerUid(viewer)
+                                currentViewerOrder = with(trustLevel) { getTrustLevelOrder(currentViewerUid, viewer) }
+                                currentAllowed = viewer !== target && currentViewerUid != playerUid(target) && (
+                                        (!PlayerData[target].authed && currentViewerOrder >= order3) ||
+                                                with(trustLevel) { canDirectRestrictTrustTarget(viewer, target) }
+                                        )
+                                if (!currentAllowed) {
+                                    viewer.sendMessage("[yellow]操作者权限或目标状态已变化，本次强制观战已取消。")
+                                    return@launch
+                                }
+                                if (with(voteOb) { isForceOb(target) }) {
+                                    viewer.sendMessage("[yellow]目标已处于强制观战状态。")
+                                    return@launch
+                                }
+                                if (currentViewerOrder < order4) {
+                                    val left = with(voteOb) { directForceObCooldownLeft(currentViewerUid) }
+                                    if (left > 0L) {
+                                        viewer.sendMessage("[yellow]直接强制观战冷却中，还需 [white]${(left + 999L) / 1000L}[yellow] 秒。")
+                                        return@launch
+                                    }
+                                }
+
+                                val directOwnerUid = currentViewerUid.takeIf { currentViewerOrder < order4 }
+                                with(voteOb) { forceObPlayer(target, reason, viewer, directOwnerUid) }
+                                if (directOwnerUid != null) with(voteOb) { markDirectForceObCooldown(directOwnerUid) }
+                            }
+                        })
+                    } else {
+                        add(Triple("[gray]强制观战(检举封禁)", null) {
+                            viewer.sendMessage(viewerDirectRestrictBlockReason ?: "[red]你当前被禁止直接限制他人。")
+                        })
                     }
-                } else {
-                    // 查看者被检举封禁“直接限制”权限：保留按钮位并标注不可用，点击时给出剩余时间/永久原因。
-                    // 判断依据 = playerMute.canDirectRestrict（核心 forceObPlayer 应用前同样会拦截）。
-                    option("强制观战此玩家（已被检举封禁）") {
-                        viewer.sendMessage(viewerDirectRestrictBlockReason ?: "[red]你当前被禁止直接限制他人。")
+                }
+
+                if (canDirectRestrictTarget) {
+                    if (targetMuted) {
+                        add(Triple("[green]解除禁言", "ok") {
+                            close()
+                            launch(Dispatchers.game) {
+                                if (!with(playerMute) { canManagePlayerMute(viewer, target) }) {
+                                    viewer.sendMessage("[yellow]操作者权限或目标等级已变化，无法解除禁言。")
+                                    return@launch
+                                }
+                                if (!with(playerMute) { unmutePlayer(target, viewer) })
+                                    viewer.sendMessage("[yellow]目标当前未被禁言")
+                            }
+                        })
+                    } else if (viewerCanDirectRestrict) {
+                        add(Triple("[red]禁言此玩家", "cancel") {
+                            close()
+                            launch(Dispatchers.game) {
+                                val duration = askModerationDuration(viewer, "禁言时长", target.plainName()) ?: return@launch
+                                val reason = askReason(viewer, "禁言理由", target) ?: return@launch
+                                val success = if (duration.minutes == null) {
+                                    with(playerMute) { mutePlayer(target, reason, viewer) }
+                                } else {
+                                    with(playerMute) { mutePlayerTemporary(target, duration.minutes, reason, viewer) }
+                                }
+                                if (!success) viewer.sendMessage("[yellow]操作者权限或目标等级已变化，本次禁言已取消。")
+                            }
+                        })
+                    } else {
+                        add(Triple("[gray]禁言(检举封禁)", null) {
+                            viewer.sendMessage(viewerDirectRestrictBlockReason ?: "[red]你当前被禁止直接限制他人。")
+                        })
+                    }
+                }
+
+                if (canBuildBanTarget) {
+                    if (targetBuildBanned) {
+                        add(Triple("[green]解除禁建", "ok") {
+                            close()
+                            launch(Dispatchers.game) {
+                                if (!with(playerBuildBan) { canManageBuildBan(viewer, target) }) {
+                                    viewer.sendMessage("[yellow]操作者权限或目标等级已变化，无法解除禁建。")
+                                    return@launch
+                                }
+                                if (!with(playerBuildBan) { enableBuild(target, viewer) })
+                                    viewer.sendMessage("[yellow]目标当前未被禁止建造/拆除")
+                            }
+                        })
+                    } else if (viewerCanDirectRestrict) {
+                        add(Triple("[red]禁止建造", "lock") {
+                            close()
+                            launch(Dispatchers.game) {
+                                val duration = askModerationDuration(viewer, "禁止建造时长", target.plainName()) ?: return@launch
+                                val reason = askReason(viewer, "禁止建造理由", target) ?: return@launch
+                                val success = if (duration.minutes == null) {
+                                    with(playerBuildBan) { disableBuild(target, reason, viewer) }
+                                } else {
+                                    with(playerBuildBan) { disableBuildTemporary(target, duration.minutes, reason, viewer) }
+                                }
+                                if (!success) viewer.sendMessage("[yellow]操作者权限或目标等级已变化，本次禁建已取消。")
+                            }
+                        })
+                    } else {
+                        add(Triple("[gray]禁止建造(检举封禁)", null) {
+                            viewer.sendMessage(viewerDirectRestrictBlockReason ?: "[red]你当前被禁止直接限制他人。")
+                        })
+                    }
+                }
+
+                if (canAdminBan) {
+                    add(Triple("[scarlet]封禁账号", "trash") {
+                        close()
+                        launch(Dispatchers.game) { banAccountFlow(viewer, target.plainName(), PlayerData[target]) }
+                    })
+                    add(Triple("[scarlet]封禁IP", "trash") {
+                        close()
+                        launch(Dispatchers.game) {
+                            banIpFlow(viewer, target.plainName(), with(securityGuard) { playerIpForAdmin(target) }, PlayerData[target], target.uuid())
+                        }
+                    })
+                }
+
+                if (canManageVoteStartBan) {
+                    if (targetVoteStartBanned) {
+                        add(Triple("[green]解除禁止投票", "ok") {
+                            close()
+                            launch(Dispatchers.game) {
+                                val done = VoteEvent.unbanVoteStarter(targetUid)
+                                if (done) {
+                                    viewer.sendMessage("[green]已解除 [white]${target.plainName()}[green] 的禁止发起投票")
+                                    target.sendMessage("[green]管理员已解除你的禁止发起投票状态。")
+                                } else {
+                                    viewer.sendMessage("[yellow]目标当前没有禁止发起投票记录")
+                                }
+                            }
+                        })
+                    } else {
+                        add(Triple("[orange]禁止发起投票", "cancel") {
+                            close()
+                            launch(Dispatchers.game) {
+                                val reason = askReason(viewer, "禁止发起投票理由", target) ?: return@launch
+                                VoteEvent.banVoteStarter(targetUid, reason)
+                                viewer.sendMessage("[green]已禁止 [white]${target.plainName()}[green] 发起投票：[white]$reason")
+                                target.sendMessage("[yellow]你已被管理员禁止发起投票：[white]$reason")
+                            }
+                        })
                     }
                 }
             }
-            if (canDirectRestrictTarget) {
-                newRow()
-                if (targetMuted) {
-                    option("解除ta禁言") {
-                        if (!with(playerMute) { canManagePlayerMute(viewer, target) }) {
-                            viewer.sendMessage("[yellow]操作者权限或目标等级已变化，无法解除禁言。")
-                            return@option
-                        }
-                        if (!with(playerMute) { unmutePlayer(target, viewer) })
-                            viewer.sendMessage("[yellow]目标当前未被禁言")
-                    }
-                } else if (viewerCanDirectRestrict) {
-                    option("禁言此玩家") {
-                        val duration = askModerationDuration(viewer, "禁言时长", target.plainName()) ?: return@option
-                        val reason = askReason(viewer, "禁言理由", target) ?: return@option
-                        val success = if (duration.minutes == null) {
-                            with(playerMute) { mutePlayer(target, reason, viewer) }
-                        } else {
-                            with(playerMute) { mutePlayerTemporary(target, duration.minutes, reason, viewer) }
-                        }
-                        if (!success) viewer.sendMessage("[yellow]操作者权限或目标等级已变化，本次禁言已取消。")
-                    }
-                } else {
-                    // 查看者被检举封禁“直接限制”权限（禁言留空/带时间同样受限）；点击时给出剩余时间/永久原因。
-                    option("禁言此玩家（已被检举封禁）") {
-                        viewer.sendMessage(viewerDirectRestrictBlockReason ?: "[red]你当前被禁止直接限制他人。")
-                    }
-                }
-            }
-            if (canBuildBanTarget) {
-                newRow()
-                if (targetBuildBanned) {
-                    option("解除ta禁建") {
-                        if (!with(playerBuildBan) { canManageBuildBan(viewer, target) }) {
-                            viewer.sendMessage("[yellow]操作者权限或目标等级已变化，无法解除禁建。")
-                            return@option
-                        }
-                        if (!with(playerBuildBan) { enableBuild(target, viewer) })
-                            viewer.sendMessage("[yellow]目标当前未被禁止建造/拆除")
-                    }
-                } else if (viewerCanDirectRestrict) {
-                    option("禁止ta建造") {
-                        val duration = askModerationDuration(viewer, "禁止建造时长", target.plainName()) ?: return@option
-                        val reason = askReason(viewer, "禁止建造理由", target) ?: return@option
-                        val success = if (duration.minutes == null) {
-                            with(playerBuildBan) { disableBuild(target, reason, viewer) }
-                        } else {
-                            with(playerBuildBan) { disableBuildTemporary(target, duration.minutes, reason, viewer) }
-                        }
-                        if (!success) viewer.sendMessage("[yellow]操作者权限或目标等级已变化，本次禁建已取消。")
-                    }
-                } else {
-                    // 查看者被检举封禁“直接限制”权限（禁建留空/带时间同样受限）；点击时给出剩余时间/永久原因。
-                    option("禁止ta建造（已被检举封禁）") {
-                        viewer.sendMessage(viewerDirectRestrictBlockReason ?: "[red]你当前被禁止直接限制他人。")
-                    }
-                }
-            }
-            if (canAdminBan) {
-                newRow()
-                option("ban掉ta") {
-                    banAccountFlow(viewer, target.plainName(), PlayerData[target])
-                }
-                option("ban掉ta的ip") {
-                    banIpFlow(viewer, target.plainName(), with(securityGuard) { playerIpForAdmin(target) }, PlayerData[target], target.uuid())
-                }
-            }
-            if (canManageVoteStartBan) {
-                newRow()
-                if (targetVoteStartBanned) {
-                    option("解除禁止发起投票") {
-                        val done = VoteEvent.unbanVoteStarter(targetUid)
-                        if (done) {
-                            viewer.sendMessage("[green]已解除 [white]${target.plainName()}[green] 的禁止发起投票")
-                            target.sendMessage("[green]管理员已解除你的禁止发起投票状态。")
-                        } else {
-                            viewer.sendMessage("[yellow]目标当前没有禁止发起投票记录")
-                        }
-                    }
-                } else {
-                    option("禁止ta发起投票") {
-                        val reason = askReason(viewer, "禁止发起投票理由", target) ?: return@option
-                        VoteEvent.banVoteStarter(targetUid, reason)
-                        viewer.sendMessage("[green]已禁止 [white]${target.plainName()}[green] 发起投票：[white]$reason")
-                        target.sendMessage("[yellow]你已被管理员禁止发起投票：[white]$reason")
+
+            if (staffActions.isNotEmpty()) {
+                accentBar("#ff6b6b", 3f)
+                column(2) {
+                    staffActions.forEach { (btnLabel, icon, act) ->
+                        option(btnLabel, icon = icon) { act() }
                     }
                 }
             }
         }
-        newRow()
-        // 2026-09-19：独占一行的"返回上一菜单"。有上一页就回上一页（独立协程执行，避免本菜单收尾被挂住）；
-        // 没有上一页时保持原行为（回调直接返回 = 关闭菜单）。
-        option("返回上一菜单") {
-            val navTarget = MenuNav.take(viewer)
-            if (navTarget != null) launch(Dispatchers.game) { runCatching { navTarget.action() } }
+
+        if (MenuNav.peek(viewer) != null) {
+            option("返回上一页", icon = "left") {
+                val navTarget = MenuNav.take(viewer)
+                close()
+                if (navTarget != null) {
+                    launch(Dispatchers.game) { runCatching { navTarget.action() } }
+                }
+            }
         }
-    }.sendTo(viewer, 60_000)
+    }.send().awaitWithTimeout(180.seconds)
 }
 
 private fun canUseRecentPlayerPanel(viewer: Player): Boolean {
@@ -952,57 +1071,49 @@ private suspend fun showRecentPlayerPanel(viewer: Player, record: RecentPlayerRe
     val profile = if (profileStatsEnabled()) withContext(Dispatchers.IO) {
         loadPlayerProfileViewFromStorage(record.uid, record.name, authed = null, admin = false)
     } else null
-
-    lateinit var menu: MenuV3
-    menu = MenuV3(viewer) {
-        // 详情页：内容按 rootWidth 限宽居中，不铺满窗口、不依赖 wrapInPane 滚动。
+    MenuV3(viewer) {
         fillScreen = false
         wrapInPane = false
-        rootWidth = 540f
-        title = "[cyan]最近玩家信息"
+        rootWidth = 580f
+        optionHeight = 48f
+        cellPad = 4f
 
-        val identityText = """
-            |[cyan]名字：[white]${record.name}
-            |[cyan]短ID：[white]${record.shortId}
-            |[cyan]UID：[white]${record.uid}
-            |[cyan]UUID：[white]${record.uuid}
-            |[cyan]IP：[white]${record.ip}
-            |[cyan]最后在线：[white]${formatAgo(record.lastSeen)}
-        """.trimMargin()
-        val profileText = profile?.let {
-            """
-                |[cyan]称号：[white]${it.title}
-                |[cyan]信任等级：[white]${it.level}
-                |[cyan]资历等级：[white]${it.seniorityLevel}
-                |[cyan]累计在线：[white]${it.playHours}
-                |[cyan]被赞/踩：[white]${it.liked}/${it.disliked}
-                |[cyan]有效被踩：[white]${it.effectiveDisliked}
-                |[cyan]被认可：[white]${it.receivedRecognitions}
-                |[cyan]当前/累计MDC：[white]${it.points}/${it.totalPoints}
+        title = "最近玩家信息（离线）"
+        panel("recentPlayerCard", background = "pane-solid", margin = 8f) {
+            val identityText = """
+                |[white]${record.name}  [gray](#${record.shortId})  [lightgray]最后在线：${formatAgo(record.lastSeen)}
+                |[cyan]UID：[white]${record.uid}
+                |[cyan]UUID：[white]${record.uuid}
+                |[cyan]IP：[white]${record.ip}
             """.trimMargin()
-        } ?: "[gray]玩家资料统计显示已关闭。"
-        msg = "$identityText\n$profileText"
-
+            val profileText = profile?.let {
+                """
+                    |[cyan]称号：[white]${it.title}  [gray]|  [cyan]信任：[white]${it.level}  [gray]|  [cyan]资历：[white]${it.seniorityLevel}
+                    |[cyan]在线：[white]${it.playHours}  [gray]|  [gold]MDC：[white]${it.points}/${it.totalPoints}
+                    |[green]赞/踩：[white]${it.liked}/${it.disliked}[gray](有效${it.effectiveDisliked})  [gray]|  [yellow]认可：[white]${it.receivedRecognitions}
+                """.trimMargin()
+            } ?: "[gray]玩家资料统计显示已关闭。"
+            label("$identityText\n$profileText", align = "center", wrap = true)
+        }
+        accentBar("#ff6b6b", 3f)
         val targetData = record.toPlayerData()
         if (canStaffBanTarget(viewer, targetData)) {
-            // 封禁流程会打开旧式 textInput 菜单，必须先关闭本页，避免两个弹窗叠加。
-            option("ban掉ta") {
-                menu.close()
-                banAccountFlow(viewer, record.name, targetData)
-            }
-            option("ban掉ta的ip") {
-                menu.close()
-                banIpFlow(viewer, record.name, record.ip, targetData, record.uuid)
+            column(2) {
+                option("[scarlet]封禁账号", icon = "trash") {
+                    close()
+                    launch(Dispatchers.game) { banAccountFlow(viewer, record.name, targetData) }
+                }
+                option("[scarlet]封禁IP", icon = "trash") {
+                    close()
+                    launch(Dispatchers.game) { banIpFlow(viewer, record.name, record.ip, targetData, record.uuid) }
+                }
             }
         }
-        newRow()
-        option("返回最近玩家") {
-            menu.close()
-            openRecentPlayersMenu(viewer, returnPage)
+        option("返回最近玩家", icon = "left") {
+            close()
+            launch(Dispatchers.game) { openRecentPlayersMenu(viewer, returnPage) }
         }
-        // 不再放自定义"关闭"按钮：MenuV3 页面底部有原版对话框自带的返回大按钮（服务端去不掉）。
-    }
-    menu.send().awaitWithTimeout(120.seconds)
+    }.send().awaitWithTimeout(120.seconds)
 }
 
 private fun escapeMarkup(text: String): String = text.replace("[", "[[")
