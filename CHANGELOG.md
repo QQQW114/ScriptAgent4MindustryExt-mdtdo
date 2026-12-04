@@ -6,6 +6,9 @@
 ## Unreleased
 
 - **IP 准入风控**：新增 `wayzer/security/ipAccessGuard.kts` 与 `/ipaccess`，连接握手期按机房/数据中心、VPN、Tor、Cloudflare 四类 CIDR 名单拒绝入服；名单异步加载为内存区间表（握手零 IO），支持白名单、`log` 观察模式与运行时下载更新。
+- **IP 封禁支持离线+按 IP 直达**：原 `/banip <玩家>` 改名为 `/banipuid`，在线优先、离线用最近玩家记录（≤1000 条）/账号最近登录 IP 解析后封其最近一次 IP；新 `/banip <IP>` 直接按 IP 封禁，能关联到玩家时沿用目标等级边界并记录关联玩家名/UUID。
+- **最近玩家查询升级 MenuV3**：记录上限 80→1000，`/recentplayers` 每页 25 条分页，新增按玩家名/短ID/UUID/IP 搜索（结果按 uid/uuid 去重、命中片段高亮、完成后弹结果页），搜索为内存扫描并限制 8 秒预算，不查库。
+- **抽奖系统 v3 全面升级（#24）**：升级 World Markers 视觉引擎与 6 套自制透明 PNG 法阵贴图，新增超越档（0.8%）与 11 项传说/超越协议技能（`/skillshop` 与 `/skill shop` 升级 MenuV3 双页签与抽奖互通），落地 3 选 1 弹窗、个人 80/300 双重保底、每日免费削弱抽与全服 300 抽共享三波 `300~500 MDC` 系统均值红包雨。
 - **MDC 经济账户化重构**：MDC 的读写、获取、展示、转账/红包、商店、面对面读博与排行榜统一收口为仅已登录账号（`account:<id>`）可用，彻底阻断冒用他人 UUID 继承、转出或借注册/登录窃取 MDC；移除 `ConnectAsyncEvent` 写库与主线程同步查库，仅对原先已绑定同一账号的旧设备在认证成功后并回历史残留，并修复 `/trustpoint` 自动定位账号与防误改。
 - **标准 Minecraft 风格目标选择器升级**：基于 `SelectorSyntax` 升级 `wayzer/cmds/unitSelector.lib.kt`，支持玩家与单位双模型（含无单位观察者）、`@e/@a/@p/@r/@s`、否定条件 `!`、`distance/r/rm`、`limit/c`、`sort=nearest|furthest|random|arbitrary`、`player/ob/guest`、精准中文报错与单目标护栏（惩罚/封禁/账户命令禁群选），并全面接入 `/kill`、`/tp`、`/effect`、`/team` 与 `/spawn`（兼容旧 `@t[...]`/`@u[...]`）。
 - **通用抽奖系统**：新增 `/lottery`（`/抽奖`，`/skill` 主菜单并列入口，已登录且资历 ≥ 2 级开放）与 `/lotteryadmin`，内置能力/武器双槽模块化架构（32 主力单位、23 能力 + 22 武器共 45 模块、14 款招牌预设含 T5 180 秒限时）、混沌枪膛与 MenuV3 工业横幅四页签大厅及大世界演出，`MdtLotteryPity` 持久化 80 抽保底，详见 `docs/lottery-system.md`。

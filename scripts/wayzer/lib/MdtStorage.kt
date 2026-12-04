@@ -3336,12 +3336,30 @@ object MdtStorage {
         claimedAt = get(RedPacketClaims.claimedAt),
     )
 
+    private fun isSystemRedPacketSender(senderUid: String): Boolean =
+        senderUid.startsWith("system:")
+
+    private fun addTrustPointsInTx(uid: String, amount: Int): Int {
+        ensureTrustProfile(uid)
+        val row = TrustProfiles.selectAll().where { TrustProfiles.id eq uid }.first()
+        val current = row[TrustProfiles.currentPoints]
+        val total = row[TrustProfiles.totalPoints]
+        val newCurrent = (current + amount).coerceAtLeast(0)
+        val newTotal = if (amount > 0) total + amount else total
+        TrustProfiles.update({ TrustProfiles.id eq uid }) {
+            it[currentPoints] = newCurrent
+            it[totalPoints] = newTotal
+            it[updatedAt] = now()
+        }
+        return newCurrent
+    }
+
     private fun expireRedPacketsInTx(now: Instant = now()): List<RedPacketRecord> {
         val expired = RedPackets.selectAll().where { RedPackets.status eq "active" }
             .map { it.toRedPacketRecord() }
             .filter { !it.expireAt.isAfter(now) }
         expired.forEach { packet ->
-            if (packet.remainingAmount > 0) {
+            if (packet.remainingAmount > 0 && !isSystemRedPacketSender(packet.senderUid)) {
                 addCurrentTrustPointsInTx(packet.senderUid, packet.remainingAmount)
             }
             RedPackets.update({ RedPackets.id eq packet.id }) {
@@ -3373,6 +3391,33 @@ object MdtStorage {
         addCurrentTrustPointsInTx(senderUid, -amount)
         val packetId = RedPackets.insertAndGetId {
             it[RedPackets.senderUid] = senderUid
+            it[RedPackets.senderName] = senderName.take(64)
+            it[RedPackets.totalAmount] = amount
+            it[RedPackets.remainingAmount] = amount
+            it[RedPackets.totalShares] = shares
+            it[RedPackets.remainingShares] = shares
+            it[RedPackets.message] = message.replace('\n', ' ').replace('\r', ' ').trim().take(120)
+            it[RedPackets.status] = "active"
+            it[RedPackets.expireAt] = expireAt
+        }.value
+        RedPackets.selectAll().where { RedPackets.id eq packetId }.firstOrNull()?.toRedPacketRecord()
+    }
+
+    /** 创建系统出资红包（如全服抽奖共振保底红包）：不扣玩家余额、过期不退回、支持均匀手气分包。 */
+    fun createSystemRedPacket(
+        senderTag: String,
+        senderName: String,
+        totalAmount: Int,
+        totalShares: Int,
+        message: String,
+        expireAt: Instant,
+    ): RedPacketRecord? = transaction {
+        val amount = totalAmount.coerceAtLeast(0)
+        val shares = totalShares.coerceAtLeast(0)
+        if (amount <= 0 || shares <= 0 || amount < shares) return@transaction null
+        val normalizedSender = if (senderTag.startsWith("system:")) senderTag else "system:$senderTag"
+        val packetId = RedPackets.insertAndGetId {
+            it[RedPackets.senderUid] = normalizedSender.take(64)
             it[RedPackets.senderName] = senderName.take(64)
             it[RedPackets.totalAmount] = amount
             it[RedPackets.remainingAmount] = amount
@@ -3423,7 +3468,16 @@ object MdtStorage {
         if (exists) return@transaction RedPacketClaimResult(false, "claimed", packet)
 
         val maxAmount = packet.remainingAmount - (packet.remainingShares - 1)
-        val amount = if (packet.remainingShares == 1) packet.remainingAmount else Random.nextInt(1, maxAmount + 1)
+        val amount = when {
+            packet.remainingShares == 1 -> packet.remainingAmount
+            packet.senderUid.startsWith("system:lottery") -> {
+                val avg = packet.remainingAmount.toDouble() / packet.remainingShares.toDouble()
+                val low = kotlin.math.floor(avg * 0.65).toInt().coerceIn(1, maxAmount)
+                val high = kotlin.math.ceil(avg * 1.35).toInt().coerceIn(low, maxAmount)
+                Random.nextInt(low, high + 1)
+            }
+            else -> Random.nextInt(1, maxAmount + 1)
+        }
         val nextAmount = packet.remainingAmount - amount
         val nextShares = packet.remainingShares - 1
         val newStatus = if (nextAmount <= 0 || nextShares <= 0) "finished" else "active"
@@ -3439,7 +3493,11 @@ object MdtStorage {
             it[RedPackets.status] = newStatus
             it[updatedAt] = now()
         }
-        addCurrentTrustPointsInTx(claimerUid, amount)
+        if (isSystemRedPacketSender(packet.senderUid)) {
+            addTrustPointsInTx(claimerUid, amount)
+        } else {
+            addCurrentTrustPointsInTx(claimerUid, amount)
+        }
         val updatedPacket = RedPackets.selectAll().where { RedPackets.id eq packetId }.first().toRedPacketRecord()
         val claim = RedPacketClaims.selectAll().where { RedPacketClaims.id eq claimId }.first().toRedPacketClaimRecord()
         RedPacketClaimResult(true, "ok", updatedPacket, claim)
