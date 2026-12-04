@@ -7,7 +7,7 @@
 | 维度 | 主服 MDT DO（`main`） | 分服 MDC DO（`mdc-do`） |
 |---|---|---|
 | **定位** | 功能完整的主线正式服 | 客制化经济宽松分服（玩法与通用功能跟随主服） |
-| **账号体系** | 强制 QQ 邮箱注册/补绑（无 `/captcha`），配备本地 `email-service` | 账号系统宽松，**不启用邮箱绑定与 `email-service`**，保留 `/captcha` |
+| **账号体系** | 强制 QQ 邮箱注册/补绑（无 `/captcha`），配备本地 `email-service` | 账号系统宽松，**不启用邮箱绑定与 `email-service`**，直接 QQ 号 + 密码注册（无 `/captcha`） |
 | **经济与社区** | 标准结算倍率与完整帖子/社区功能 | 货币（MDC）收入倍率调高（经济自由），运营侧关闭部分帖子系统 |
 | **生产更新脚本** | `updater/update-mainserver.bat`（或仅插件版） | `updater/update-subserver.bat`（默认拉取 `mdc-do` 分支） |
 
@@ -38,7 +38,7 @@
 - `updater/update-email-service.ps1` / `updater/update-email-service.bat`
 - `updater/update-mainserver-scripts.bat`
 
-> 另有共用文件 `scripts/wayzer/user/accountAuth.kts`、`scripts/wayzer/user/serverFeatureSettings.kts`、`scripts/coreMindustry/menu.kts` 在两分支上关于 `/captcha` 与邮箱入口存在差异，同步通用修复时请按文件或 `git cherry-pick` 仔细核对，避免带入邮箱依赖。
+> 另有共用文件 `scripts/wayzer/user/accountAuth.kts`、`scripts/coreMindustry/menu.kts` 在两分支上关于邮箱注册/绑定入口存在差异，同步通用修复时请按文件或 `git cherry-pick` 仔细核对，避免带入邮箱依赖。
 
 ---
 

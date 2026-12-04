@@ -250,6 +250,49 @@ private fun currentAccount(player: Player): MdtStorage.AccountRecord? {
     return MdtStorage.getAccountForGameUuid(player.uuid())
 }
 
+private fun resetGhostAuthedSession(player: Player) {
+    val data = PlayerData[player]
+    if (!data.authed) return
+    val oldUid = data.id
+    val oldLevel = with(trustLevel) { getTrustLevelCode(oldUid, player) }
+    val oldSeniorityLevel = with(seniorityLevel) { getSeniorityLevelCode(oldUid, player) }
+    data.resetToGuest()
+    val newLevel = with(trustLevel) { getTrustLevelCode(data.id, player) }
+    val newSeniorityLevel = with(seniorityLevel) { getSeniorityLevelCode(data.id, player) }
+    if (oldLevel != newLevel) {
+        with(trustLevel) { emitTrustLevelChanged(data.id, oldLevel, newLevel) }
+    }
+    if (oldSeniorityLevel != newSeniorityLevel) {
+        with(seniorityLevel) { emitSeniorityLevelChanged(data.id, oldSeniorityLevel, newSeniorityLevel) }
+    }
+    with(trustPromotion) { checkTrustLevel(data.id) }
+    logger.warning("检测到异常已登录会话(账号不存在或状态异常)，已自动重置为未登录态: player=${player.plainName()} uuid=${player.uuid()} staleId=$oldUid")
+}
+
+/**
+ * 校验当前会话的已登录态是否对应有效账号（仅校验当前会话绑定的 account:<id>）。
+ * 若出现 PlayerData.authed 为 true 但账号不存在或状态异常的幽灵登录态，自动重置为未登录游客，避免死锁。
+ */
+private suspend fun reconcileAuthedAccount(player: Player, notifyIfReset: Boolean = true): MdtStorage.AccountRecord? {
+    if (!Groups.player.contains(player) || player.con == null) return null
+    val data = PlayerData[player]
+    if (!data.authed) return null
+    val uid = data.id
+    val accountId = if (uid.startsWith("account:")) uid.substringAfter("account:").toIntOrNull() else null
+    val account = if (accountId != null) {
+        withContext(Dispatchers.IO) { MdtStorage.findAccountById(accountId) }
+    } else null
+    if (!Groups.player.contains(player) || player.con == null) return null
+    if (account != null && account.status == "normal") return account
+    if (PlayerData[player].id == uid) {
+        resetGhostAuthedSession(player)
+        if (notifyIfReset) {
+            player.sendMessage("[yellow]检测到当前账号会话状态异常，已自动重置为未登录状态；请重新使用 [gold]/login[] 登录。")
+        }
+    }
+    return null
+}
+
 private fun resolveAccountRef(input: String): AccountLookupResult? {
     val text = input.trim()
     if (text.isEmpty()) return null
@@ -453,8 +496,8 @@ private suspend fun askNewPasswordTwice(player: Player, title: String): String? 
 }
 
 suspend fun openAccountMenu(player: Player) {
-    val authed = PlayerData[player].authed
-    val account = if (authed) currentAccount(player) else null
+    val account = reconcileAuthedAccount(player, notifyIfReset = true)
+    val authed = account != null && PlayerData[player].authed
     val registerRequirementText = if (registrationOnlineRequirementEnabled())
         "注册前需本次启动累计在线满 ${registrationOnlineRequirementHours()} 小时（管理员可调，0=关闭）。"
     else
@@ -553,7 +596,7 @@ suspend fun registerFlow(player: Player) {
         return
     }
     try {
-        if (PlayerData[player].authed) {
+        if (reconcileAuthedAccount(player) != null) {
             player.sendMessage("[yellow]你已经登录账号，无需注册")
             return
         }
@@ -566,7 +609,7 @@ suspend fun registerFlow(player: Player) {
         val password = askNewPasswordTwice(player, "注册账号") ?: return
         val (qq, email) = with(emailBind) { verifyEmailForRegistration(player) } ?: return
         if (!Groups.player.contains(player) || player.con == null) return
-        if (PlayerData[player].authed) {
+        if (reconcileAuthedAccount(player) != null) {
             player.sendMessage("[yellow]你已经登录账号，无需注册")
             return
         }
@@ -613,7 +656,7 @@ suspend fun loginFlow(player: Player) {
         return
     }
     try {
-        if (PlayerData[player].authed) {
+        if (reconcileAuthedAccount(player) != null) {
             player.sendMessage("[yellow]你已经登录账号")
             return
         }
@@ -622,7 +665,7 @@ suspend fun loginFlow(player: Player) {
         val qq = askQq(player, "登录账号") ?: return
         val password = askPassword(player, "登录账号", "请输入账号密码。\n不要把密码或账号发到聊天栏(废话)。") ?: return
         if (!Groups.player.contains(player) || player.con == null) return
-        if (PlayerData[player].authed) {
+        if (reconcileAuthedAccount(player) != null) {
             player.sendMessage("[yellow]你已经登录账号")
             return
         }
@@ -645,9 +688,10 @@ suspend fun loginFlow(player: Player) {
 }
 
 suspend fun changePasswordFlow(player: Player) {
-    val account = withContext(Dispatchers.IO) { currentAccount(player) }
-    if (!PlayerData[player].authed || account == null) {
-        player.sendMessage("[red]请先登录账号")
+    val wasAuthed = PlayerData[player].authed
+    val account = reconcileAuthedAccount(player)
+    if (account == null) {
+        if (!wasAuthed) player.sendMessage("[red]请先登录账号")
         return
     }
     val oldPassword = askPassword(player, "修改密码", "请输入当前密码。") ?: return
@@ -660,8 +704,8 @@ suspend fun changePasswordFlow(player: Player) {
     }
     val newPassword = askNewPasswordTwice(player, "修改密码") ?: return
     // 弹窗等待期间若会话已被强制退出或密码已被管理员重置，必须拒绝继续改密。
-    val latestAccount = withContext(Dispatchers.IO) { currentAccount(player) }
-    if (!PlayerData[player].authed || latestAccount == null || latestAccount.id != account.id) {
+    val latestAccount = reconcileAuthedAccount(player, notifyIfReset = false)
+    if (latestAccount == null || latestAccount.id != account.id) {
         player.sendMessage("[red]登录状态已失效，请重新登录后再修改密码")
         return
     }
@@ -877,9 +921,10 @@ private suspend fun adminDeleteAccount(operator: Player?, target: String, confir
 }
 
 suspend fun deleteOwnAccountFlow(player: Player) {
-    val account = currentAccount(player)
-    if (!PlayerData[player].authed || account == null) {
-        player.sendMessage("[red]请先登录账号")
+    val wasAuthed = PlayerData[player].authed
+    val account = reconcileAuthedAccount(player)
+    if (account == null) {
+        if (!wasAuthed) player.sendMessage("[red]请先登录账号")
         return
     }
     val password = askPassword(player, "注销账号", "请输入当前密码以确认身份。\n此操作会删除账号登录记录并退出登录。") ?: return
@@ -891,14 +936,14 @@ suspend fun deleteOwnAccountFlow(player: Player) {
         player.sendMessage("[yellow]已取消注销账号")
         return
     }
-    val latestAccount = currentAccount(player)
-    if (!PlayerData[player].authed || latestAccount == null || latestAccount.id != account.id ||
+    val latestAccount = reconcileAuthedAccount(player, notifyIfReset = false)
+    if (latestAccount == null || latestAccount.id != account.id ||
         !with(passwordTool) { verifyPassword(password, latestAccount.passwordHash) }
     ) {
         player.sendMessage("[red]登录状态或密码校验已失效，请重新登录后再注销账号")
         return
     }
-    val deleted = MdtStorage.deleteAccount(latestAccount.id)
+    val deleted = withContext(Dispatchers.IO) { MdtStorage.deleteAccount(latestAccount.id) }
     if (!deleted) {
         player.sendMessage("[red]注销账号失败，请联系管理员")
         return
@@ -907,14 +952,20 @@ suspend fun deleteOwnAccountFlow(player: Player) {
 }
 
 suspend fun logoutAccountFlow(player: Player) {
-    val account = currentAccount(player)
-    if (!PlayerData[player].authed || account == null) {
+    val wasAuthed = PlayerData[player].authed
+    val account = reconcileAuthedAccount(player, notifyIfReset = false)
+    if (!wasAuthed) {
         player.sendMessage("[red]你尚未登录账号，无需退出")
+        return
+    }
+    if (account == null) {
+        withContext(Dispatchers.IO) { MdtStorage.logoutDevice(player.uuid()) }
+        player.sendMessage("[green]已清理异常登录态并重置为未登录状态，现在可以正常使用 [gold]/login[] 或 [gold]/register[]。".with())
         return
     }
     val subjectUid = MdtStorage.accountSubjectUid(account.id)
     downgradeOnlineSessionToGuest(player, subjectUid)
-    MdtStorage.logoutDevice(player.uuid())
+    withContext(Dispatchers.IO) { MdtStorage.logoutDevice(player.uuid()) }
     player.sendMessage(
         "[green]已退出登录 QQ 账号 [white]${account.qq}[green]。\n[gray]本机已解除自动登录，下次进服需手动 [gold]/login[gray]。".with()
     )
@@ -925,6 +976,8 @@ listenTo<ConnectAsyncEvent> {
     if (data.authed) return@listenTo
     val record = MdtStorage.autoLoginByDevice(packet.uuid, packet.usid) ?: return@listenTo
     if (record.account.status == "normal") {
+        val onlineHolder = PlayerData.findOnlineById(record.subjectUid)
+        if (onlineHolder != null && onlineHolder.uuid() != packet.uuid) return@listenTo
         // 正常批量修改已覆盖既有账号；这里再做一次按账号兜底，兼容数据库恢复、
         // 并发注册/登录或旧版本留下的低等级资料，不扫描全库。
         MdtStorage.ensureMinimumBoundPlayerLevels(record.subjectUid, defaultBoundTrustLevelCode())
@@ -946,20 +999,21 @@ listen<EventType.PlayerJoin> {
     pruneSessionOnlineCache(now)
     val data = PlayerData[player]
     if (data.authed) {
-        // 自动登录已通过 UUID+USID 校验并成功入服：在 IO 协程一次性并回该旧设备 UUID 历史上残留的 MDC。
+        // 入服后先校验会话账号有效性（拦截幽灵已登录态），再在 IO 协程一次性并回旧设备 UUID 历史上残留的 MDC。
         val uuid = player.uuid()
         val subjectUid = data.id
-        launch(Dispatchers.IO) {
-            val migrated = with(trustPoint) { migrateBoundUuidMdcToAccount(uuid, subjectUid) }
-            if (migrated?.changed == true) {
-                launch(Dispatchers.game) {
-                    if (Groups.player.contains(player) && PlayerData[player].id == subjectUid) {
-                        player.sendMessage(
-                            "[green]已将旧设备残留 MDC 自动并入账号：当前 +[white]${migrated.migratedCurrent}[green]，累计 +[white]${migrated.migratedTotal}[green]。" +
-                                    " 当前账号余额：[gold]${migrated.targetCurrent} MDC"
-                        )
-                    }
-                }
+        launch(Dispatchers.game) {
+            val verified = reconcileAuthedAccount(player, notifyIfReset = true) ?: return@launch
+            val verifiedSubjectUid = MdtStorage.accountSubjectUid(verified.id)
+            if (verifiedSubjectUid != subjectUid) return@launch
+            val migrated = withContext(Dispatchers.IO) {
+                with(trustPoint) { migrateBoundUuidMdcToAccount(uuid, verifiedSubjectUid) }
+            }
+            if (migrated?.changed == true && Groups.player.contains(player) && PlayerData[player].id == verifiedSubjectUid) {
+                player.sendMessage(
+                    "[green]已将旧设备残留 MDC 自动并入账号：当前 +[white]${migrated.migratedCurrent}[green]，累计 +[white]${migrated.migratedTotal}[green]。" +
+                            " 当前账号余额：[gold]${migrated.targetCurrent} MDC"
+                )
             }
         }
     } else {

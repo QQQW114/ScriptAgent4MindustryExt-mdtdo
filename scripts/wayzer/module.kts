@@ -52,9 +52,18 @@ listenPacket2ServerAsync<ConnectPacket> { con, packet ->
         con.kick(Packets.KickReason.idInUse)
         return@listenPacket2ServerAsync false
     }
-    val event = ConnectAsyncEvent(con, packet).emitAsync()
-    if (event.cancelled && !con.kicked)
-        con.kick("[red]拒绝入服: ${event.reason}")
+    PlayerData.clearPreOnline(packet.usid)
+    val event = try {
+        ConnectAsyncEvent(con, packet).emitAsync()
+    } catch (e: Throwable) {
+        PlayerData.clearPreOnline(packet.usid)
+        throw e
+    }
+    if (event.cancelled) {
+        PlayerData.clearPreOnline(packet.usid)
+        if (!con.kicked)
+            con.kick("[red]拒绝入服: ${event.reason}")
+    }
     !event.cancelled
 }
 
