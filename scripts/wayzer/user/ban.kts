@@ -220,14 +220,38 @@ fun Player.kick(ban: PlayerBan) {
     )
 }
 
+suspend fun enforceActiveBanOnPlayer(player: Player, extraIds: Collection<String> = emptyList()): Boolean {
+    val data = PlayerData[player]
+    val candidateIds = linkedSetOf<String>().apply {
+        add(data.id)
+        addAll(data.ids)
+        add(player.uuid())
+        addAll(extraIds)
+    }.filter { it.isNotBlank() }
+    val ban = withContext(Dispatchers.IO) {
+        candidateIds.asSequence().mapNotNull { store.findNotEnd(it) }.firstOrNull()
+    } ?: return false
+    withContext(Dispatchers.IO) {
+        with(ipGuard) { markRiskIpForPlayer(player, "禁封账号尝试进入: ${ban.reason}") }
+    }
+    withContext(Dispatchers.game) {
+        player.kick(ban)
+    }
+    return true
+}
+
 listen<EventType.PlayerConnect> {
     launch(Dispatchers.IO) {
-        val ban = store.findNotEnd(PlayerData[it.player].id) ?: return@launch
-        withContext(Dispatchers.game) {
-            with(ipGuard) { markRiskIpForPlayer(it.player, "禁封账号尝试进入: ${ban.reason}") }
-            it.player.kick(ban)
-        }
+        enforceActiveBanOnPlayer(it.player)
     }
+}
+
+onEnable {
+    MdtStorage.activeBanEnforcer = { p, extraIds -> enforceActiveBanOnPlayer(p, extraIds) }
+}
+
+onDisable {
+    MdtStorage.activeBanEnforcer = null
 }
 
 suspend fun ban(player: PlayerData, time: Int, reason: String, operate: Player?) {
@@ -246,7 +270,10 @@ suspend fun ban(player: PlayerData, time: Int, reason: String, operate: Player?)
         // 管理禁封或其它非投票封禁仍立即触发风险IP，避免被封账号换游客继续进入。
         with(ipGuard) { markRiskIpForPlayerData(player, riskReason, operate) }
     }
-    Groups.player.filter { PlayerData[it].id in player.ids }.forEach {
+    Groups.player.filter { p ->
+        val d = PlayerData[p]
+        d.id in player.ids || d.ids.any { it in player.ids }
+    }.forEach {
         it.kick(ban)
         broadcast("[red] 管理员禁封了{target.name},原因: [yellow]{reason}".with("target" to it, "reason" to reason))
     }
@@ -258,7 +285,7 @@ command("banX", "管理指令: 禁封") {
     body {
         if (arg.size < 3) replyUsage()
         if (SelectorSyntax.isSelectorToken(arg[0])) {
-            returnReply("[red]封禁指令禁止使用群体/目标选择器（${arg[0]}），请指定单个玩家（三位ID/UUID）。".with())
+            returnReply("[red]封禁指令禁止使用群体/目标选择器（{token}），请指定单个玩家（三位ID/UUID）。".with("token" to arg[0]))
         }
         val target = PlayerData.findByShortId(arg[0])
             ?: returnReply("[red]未找到目标, 请输入目标UUID/3位ID.".with())

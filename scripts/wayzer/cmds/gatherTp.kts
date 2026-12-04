@@ -52,7 +52,7 @@ private fun parseTeleportAxis(input: String, axis: Char, executor: Player?): Flo
         val unit = executor?.let { safePlayerUnit(it) } ?: return null
         return (if (axis == 'x') unit.tileX() else unit.tileY()).toFloat()
     }
-    return text.toFloatOrNull()
+    return text.toFloatOrNull()?.takeIf { it.isFinite() }
 }
 
 private fun parseTeleportCoordinate(xText: String, yText: String, executor: Player?): TeleportPoint? {
@@ -115,7 +115,7 @@ command("tp", "传送到鼠标坐标/地图坐标/玩家/选择器") {
         val tokens = try {
             if (rawInput.isEmpty()) emptyList() else SelectorSyntax.tokenize(rawInput)
         } catch (e: SelectorSyntaxException) {
-            returnReply("[red]${e.message}".with())
+            returnReply("[red]{msg}".with("msg" to (e.message ?: "语法错误")))
         }
         when (tokens.size) {
             0 -> {
@@ -140,15 +140,15 @@ command("tp", "传送到鼠标坐标/地图坐标/玩家/选择器") {
                     val selection = try {
                         resolveUnitSelection(token, player)
                     } catch (e: SelectorSyntaxException) {
-                        returnReply("[red]${e.message}".with())
-                    } ?: returnReply("[red]找不到选择器目标：[white]$token[red]。\n[gray]选择器：${unitSelectorHelpText()}".with())
+                        returnReply("[red]{msg}".with("msg" to (e.message ?: "选择器错误")))
+                    } ?: returnReply("[red]找不到选择器目标：[white]{token}[red]。\n[gray]选择器：{help}".with("token" to token, "help" to unitSelectorHelpText()))
                     val point = TeleportPoint(player.mouseX, player.mouseY, "鼠标位置")
                     val count = teleportUnits(selection.units, point)
-                    if (count == 0) returnReply("[yellow]目标 [white]${selection.label}[yellow] 没有可传送的有效单位。".with())
-                    reply("[green]已将 [white]${selection.label}[green] 的 [gold]${count}[green] 个单位传送到鼠标位置。".with())
+                    if (count == 0) returnReply("[yellow]目标 [white]{label}[yellow] 没有可传送的有效单位。".with("label" to selection.label))
+                    reply("[green]已将 [white]{label}[green] 的 [gold]{count}[green] 个单位传送到鼠标位置。".with("label" to selection.label, "count" to count))
                 } else {
                     val target = findOnlinePlayer(token)
-                        ?: returnReply("[red]找不到在线玩家：[white]$token[red]。".with())
+                        ?: returnReply("[red]找不到在线玩家：[white]{token}[red]。".with("token" to token))
                     val targetUnit = safePlayerUnit(target)
                         ?: returnReply("[yellow]目标玩家 [white]{target.name}[yellow] 当前没有有效单位。".with("target" to target))
                     val selfUnit = safePlayerUnit(player) ?: returnReply("[red]你当前没有可传送的有效单位。".with())
@@ -172,21 +172,21 @@ command("tp", "传送到鼠标坐标/地图坐标/玩家/选择器") {
                 val source = try {
                     resolveUnitSelection(sourceText, player)
                 } catch (e: SelectorSyntaxException) {
-                    returnReply("[red]${e.message}".with())
-                } ?: returnReply("[red]找不到传送对象：[white]$sourceText[red]。可用玩家UUID/三位ID/#游戏ID/名字或选择器。\n[gray]选择器：${unitSelectorHelpText()}".with())
+                    returnReply("[red]{msg}".with("msg" to (e.message ?: "选择器错误")))
+                } ?: returnReply("[red]找不到传送对象：[white]{src}[red]。可用玩家UUID/三位ID/#游戏ID/名字或选择器。\n[gray]选择器：{help}".with("src" to sourceText, "help" to unitSelectorHelpText()))
                 val point = try {
                     resolveTeleportPoint(destText, player)
                 } catch (e: SelectorSyntaxException) {
-                    returnReply("[red]${e.message}".with())
-                } ?: returnReply("[red]找不到传送目标位置：[white]$destText[red]。请使用在线玩家、坐标或选择器。".with())
+                    returnReply("[red]{msg}".with("msg" to (e.message ?: "选择器错误")))
+                } ?: returnReply("[red]找不到传送目标位置：[white]{dst}[red]。请使用在线玩家、坐标或选择器。".with("dst" to destText))
                 val count = teleportUnits(source.units, point)
-                if (count == 0) returnReply("[yellow]传送对象 [white]${source.label}[yellow] 没有可传送的有效单位。".with())
-                reply("[green]已将 [white]${source.label}[green] 的 [gold]${count}[green] 个单位传送到 [white]${point.label}[green]。".with())
+                if (count == 0) returnReply("[yellow]传送对象 [white]{label}[yellow] 没有可传送的有效单位。".with("label" to source.label))
+                reply("[green]已将 [white]{label}[green] 的 [gold]{count}[green] 个单位传送到 [white]{point}[green]。".with("label" to source.label, "count" to count, "point" to point.label))
             }
 
             else -> {
                 val point = parseTeleportCoordinate(tokens[tokens.size - 2], tokens[tokens.size - 1], player)
-                    ?: returnReply("[red]无法解析坐标或参数：[white]${tokens.takeLast(2).joinToString(" ")}[red]。坐标应为地图格坐标 x y，~ 表示自己当前单位所在轴（含空格的玩家名请加引号）。".with())
+                    ?: returnReply("[red]无法解析坐标或参数：[white]{raw}[red]。坐标应为地图格坐标 x y，~ 表示自己当前单位所在轴（含空格的玩家名请加引号）。".with("raw" to tokens.takeLast(2).joinToString(" ")))
                 if (tokens.size > 3 && SelectorSyntax.isSelectorToken(tokens[0])) {
                     returnReply("[red]源选择器后存在多余参数，格式：/tp <选择器> <x> <y>".with())
                 }
@@ -194,11 +194,11 @@ command("tp", "传送到鼠标坐标/地图坐标/玩家/选择器") {
                 val source = try {
                     resolveUnitSelection(sourceText, player)
                 } catch (e: SelectorSyntaxException) {
-                    returnReply("[red]${e.message}".with())
-                } ?: returnReply("[red]找不到传送对象：[white]$sourceText[red]。可用玩家UUID/三位ID/#游戏ID/名字或选择器。\n[gray]选择器：${unitSelectorHelpText()}".with())
+                    returnReply("[red]{msg}".with("msg" to (e.message ?: "选择器错误")))
+                } ?: returnReply("[red]找不到传送对象：[white]{src}[red]。可用玩家UUID/三位ID/#游戏ID/名字或选择器。\n[gray]选择器：{help}".with("src" to sourceText, "help" to unitSelectorHelpText()))
                 val count = teleportUnits(source.units, point)
-                if (count == 0) returnReply("[yellow]传送对象 [white]${source.label}[yellow] 没有可传送的有效单位。".with())
-                reply("[green]已将 [white]${source.label}[green] 的 [gold]${count}[green] 个单位传送到 [white]${point.label}[green]。".with())
+                if (count == 0) returnReply("[yellow]传送对象 [white]{label}[yellow] 没有可传送的有效单位。".with("label" to source.label))
+                reply("[green]已将 [white]{label}[green] 的 [gold]{count}[green] 个单位传送到 [white]{point}[green]。".with("label" to source.label, "count" to count, "point" to point.label))
             }
         }
     }

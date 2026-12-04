@@ -43,9 +43,10 @@ function Invoke-DirectMailSend {
     }
     if ($AliyunConfig.fromAlias) { $params['FromAlias'] = [string]$AliyunConfig.fromAlias }
 
-    $keys = @($params.Keys | Sort-Object)
-    $canonical = (($keys | ForEach-Object { (ConvertTo-Rfc3986 $_) + '=' + (ConvertTo-Rfc3986 ([string]$params[$_])) }) -join '&')
-    $stringToSign = 'GET&' + (ConvertTo-Rfc3986 '/') + '&' + (ConvertTo-Rfc3986 $canonical)
+    $keyArr = [string[]]@($params.Keys)
+    [Array]::Sort($keyArr, [System.StringComparer]::Ordinal)
+    $canonical = (($keyArr | ForEach-Object { (ConvertTo-Rfc3986 $_) + '=' + (ConvertTo-Rfc3986 ([string]$params[$_])) }) -join '&')
+    $stringToSign = 'POST&' + (ConvertTo-Rfc3986 '/') + '&' + (ConvertTo-Rfc3986 $canonical)
 
     $keyBytes = [Text.Encoding]::UTF8.GetBytes(([string]$AliyunConfig.accessKeySecret) + '&')
     $hmac = New-Object System.Security.Cryptography.HMACSHA1(, $keyBytes)
@@ -55,10 +56,11 @@ function Invoke-DirectMailSend {
         $hmac.Dispose()
     }
 
-    $url = $endpoint.TrimEnd('/') + '/?Signature=' + (ConvertTo-Rfc3986 $signature) + '&' + $canonical
+    $url = $endpoint.TrimEnd('/') + '/'
+    $formBody = 'Signature=' + (ConvertTo-Rfc3986 $signature) + '&' + $canonical
 
     try {
-        $response = Invoke-WebRequest -Uri $url -Method Get -TimeoutSec 20 -UseBasicParsing
+        $response = Invoke-WebRequest -Uri $url -Method Post -ContentType 'application/x-www-form-urlencoded; charset=utf-8' -Body $formBody -TimeoutSec 20 -MaximumRedirection 0 -UseBasicParsing
         return [pscustomobject]@{
             Ok      = $true
             Status  = [int]$response.StatusCode

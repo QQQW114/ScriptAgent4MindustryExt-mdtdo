@@ -260,6 +260,7 @@ function Start-PortalLogDownload {
         pendingWrite = $null
         pendingLen   = 0
         startedAt = Get-PortalNowMillis
+        lastProgressAt = Get-PortalNowMillis
         clientIp  = $ClientIp
         actor     = $Actor
     }
@@ -313,9 +314,15 @@ function Invoke-PortalDownloadPump {
     # 主循环每轮调用：用异步写（BeginWrite/EndWrite 分离）向每个进行中的下载泵数据。
     # 不能用同步 Write：慢速客户端会把整个单线程门户主循环卡住（生产上会表现为所有 API 超时）。
     if ($script:PortalDownloadActive.Count -eq 0) { return }
+    $nowMs = Get-PortalNowMillis
     foreach ($entry in @($script:PortalDownloadActive)) {
         $entryConfig = $entry.config
         try {
+            if (($nowMs - [long]$entry.lastProgressAt) -gt 30000L -or ($nowMs - [long]$entry.startedAt) -gt 600000L) {
+                try { $entry.context.Response.Abort() } catch { }
+                Complete-PortalDownloadEntry -Config $entryConfig -Entry $entry -Status "abort" -ErrorMessage "download timeout"
+                continue
+            }
             # 1) 处理上一次未完成的异步写
             if ($null -ne $entry.pendingWrite) {
                 $iar = $entry.pendingWrite
@@ -327,6 +334,7 @@ function Invoke-PortalDownloadPump {
                     continue
                 }
                 $entry.sent = [long]$entry.sent + [long]$entry.pendingLen
+                $entry.lastProgressAt = Get-PortalNowMillis
                 $entry.pendingWrite = $null
                 $entry.pendingLen = 0
                 if ($entry.sent -ge $entry.length) {

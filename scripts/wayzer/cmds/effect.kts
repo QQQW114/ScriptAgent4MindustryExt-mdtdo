@@ -105,7 +105,7 @@ command("effect", "管理指令：给单位添加或清除状态效果") {
         val tokens = try {
             SelectorSyntax.tokenize(rawInput)
         } catch (e: SelectorSyntaxException) {
-            returnReply("[red]${e.message}".with())
+            returnReply("[red]{msg}".with("msg" to (e.message ?: "语法错误")))
         }
         if (tokens.isEmpty()) returnReply(effectUsage().with())
 
@@ -114,21 +114,24 @@ command("effect", "管理指令：给单位添加或清除状态效果") {
             try {
                 resolveUnitSelection(firstArg, player, maxLimit = effectMaxTargets)
             } catch (e: SelectorSyntaxException) {
-                returnReply("[red]${e.message}".with())
-            } ?: returnReply("[red]找不到选择器：[white]$firstArg[red]。\n[gray]选择器：${unitSelectorHelpText()}".with())
+                returnReply("[red]{msg}".with("msg" to (e.message ?: "选择器错误")))
+            } ?: returnReply("[red]找不到选择器：[white]{arg}[red]。\n[gray]选择器：{help}".with("arg" to firstArg, "help" to unitSelectorHelpText()))
         } else if (tokens.size >= 2) {
             // 为避免与效果名冲突，非@目标只按精确玩家UUID/三位ID/#游戏ID/名字识别，不做名字模糊匹配。
             resolveUnitSelection(firstArg, player, allowFuzzyPlayer = false, maxLimit = effectMaxTargets)
         } else null
         val hasExplicitTarget = selectorTarget != null
-        val selection = selectorTarget ?: resolveUnitSelection("@s", player, maxLimit = effectMaxTargets)
-            ?: returnReply("[red]无法获取默认目标。".with())
+        val selection = selectorTarget ?: try {
+            resolveUnitSelection("@s", player, maxLimit = effectMaxTargets)
+        } catch (e: SelectorSyntaxException) {
+            returnReply("[red]{msg}".with("msg" to (e.message ?: "控制台请显式指定目标")))
+        } ?: returnReply("[red]无法获取默认目标。".with())
         val effectIndex = if (hasExplicitTarget) 1 else 0
         val effectText = tokens.getOrNull(effectIndex)?.trim().orEmpty()
         if (effectText.isBlank()) returnReply(effectUsage().with())
 
         val units = selection.units.filter { it.isValid && !it.dead }
-        if (units.isEmpty()) returnReply("[yellow]目标 [white]${selection.label}[yellow] 当前没有可操作状态效果的有效单位。".with())
+        if (units.isEmpty()) returnReply("[yellow]目标 [white]{label}[yellow] 当前没有可操作状态效果的有效单位。".with("label" to selection.label))
         if (units.size > effectMaxTargets) {
             returnReply("[red]目标单位过多：[white]${units.size}[red] 个，当前单次上限为 [white]$effectMaxTargets[red] 个。".with())
         }
@@ -138,7 +141,7 @@ command("effect", "管理指令：给单位添加或清除状态效果") {
             val effect = if (clearEffectText.isBlank()) null else findStatusEffect(clearEffectText) ?: run {
                 val suggestions = suggestStatusEffects(clearEffectText)
                 val suffix = if (suggestions.isBlank()) "" else "\n[gray]相近效果：$suggestions"
-                returnReply("[red]未找到状态效果：[white]$clearEffectText$suffix".with())
+                returnReply("[red]未找到状态效果：[white]{name}{suffix}".with("name" to clearEffectText, "suffix" to suffix))
             }
 
             var affectedUnits = 0
@@ -152,7 +155,8 @@ command("effect", "管理指令：给单位添加或清除状态效果") {
             }
             val targetText = effect?.let { statusName(it) } ?: "[yellow]全部状态效果"
             reply(
-                "[green]已清除 [white]${selection.label}[green] 的 $targetText[green]：目标 [gold]$affectedUnits[green]/${units.size} 个单位，清理 [gold]$clearedEntries[green] 个状态条目。".with()
+                "[green]已清除 [white]{label}[green] 的 {target}[green]：目标 [gold]{affected}[green]/{total} 个单位，清理 [gold]{entries}[green] 个状态条目。"
+                    .with("label" to selection.label, "target" to targetText, "affected" to affectedUnits, "total" to units.size, "entries" to clearedEntries)
             )
             logger.info("${player?.plainName() ?: "Console"} effect-clear selector='${if (hasExplicitTarget) firstArg else "@s"}' effect=${effect?.name ?: "*"} entries=$clearedEntries units=$affectedUnits/${units.size}")
             return@body
@@ -161,7 +165,7 @@ command("effect", "管理指令：给单位添加或清除状态效果") {
         val effect = findStatusEffect(effectText) ?: run {
             val suggestions = suggestStatusEffects(effectText)
             val suffix = if (suggestions.isBlank()) "" else "\n[gray]相近效果：$suggestions"
-            returnReply("[red]未找到状态效果：[white]$effectText$suffix".with())
+            returnReply("[red]未找到状态效果：[white]{name}{suffix}".with("name" to effectText, "suffix" to suffix))
         }
         if (effect == StatusEffects.none || effect == StatusEffects.dynamic) {
             returnReply("[red]该状态效果不能直接添加：[white]${effect.name}".with())
@@ -169,13 +173,13 @@ command("effect", "管理指令：给单位添加或清除状态效果") {
 
         val stacksText = tokens.getOrNull(effectIndex + 1)
         val stacks = if (stacksText == null) 1 else stacksText.toIntOrNull()
-            ?: returnReply("[red]叠加数必须为正整数：[white]$stacksText".with())
+            ?: returnReply("[red]叠加数必须为正整数：[white]{val}".with("val" to stacksText))
         if (stacks <= 0) returnReply("[red]叠加数必须为正整数。".with())
         if (stacks > effectMaxStacks) returnReply("[red]叠加数过大：[white]$stacks[red]，当前上限为 [white]$effectMaxStacks[red]。".with())
 
         val durationText = tokens.getOrNull(effectIndex + 2)
         val durationSeconds = if (durationText == null) effectDefaultDurationSeconds.toFloat() else durationText.toFloatOrNull()?.takeIf { it.isFinite() }
-            ?: returnReply("[red]持续秒数必须为正数：[white]$durationText".with())
+            ?: returnReply("[red]持续秒数必须为正数：[white]{val}".with("val" to durationText))
         if (durationSeconds <= 0f) returnReply("[red]持续秒数必须为正数。".with())
         if (durationSeconds > effectMaxDurationSeconds) {
             returnReply("[red]持续时间过长：[white]${durationSeconds}[red] 秒，当前上限为 [white]$effectMaxDurationSeconds[red] 秒。".with())
@@ -192,7 +196,8 @@ command("effect", "管理指令：给单位添加或清除状态效果") {
             }
         }
         reply(
-            "[green]已为 [white]${selection.label}[green] 添加 ${statusName(effect)}[green]：目标 [gold]$affectedUnits[green]/${units.size} 个单位，叠加 [gold]$appliedStacks[green] 层，持续 [white]${durationSeconds}[green] 秒。".with()
+            "[green]已为 [white]{label}[green] 添加 {effect}[green]：目标 [gold]{affected}[green]/{total} 个单位，叠加 [gold]{stacks}[green] 层，持续 [white]{sec}[green] 秒。"
+                .with("label" to selection.label, "effect" to statusName(effect), "affected" to affectedUnits, "total" to units.size, "stacks" to appliedStacks, "sec" to durationSeconds)
         )
         logger.info("${player?.plainName() ?: "Console"} effect selector='${if (hasExplicitTarget) firstArg else "@s"}' effect=${effect.name} stacks=$stacks duration=${durationSeconds}s units=$affectedUnits/${units.size}")
     }

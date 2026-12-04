@@ -197,14 +197,14 @@ private data class ForumPostChangeRecord(
     val title: String,
 )
 
-private val forumSectionsCache = mutableMapOf<Boolean, ForumTimedCache<List<MdtStorage.ForumSectionRecord>>>()
-private var forumStatsCache: ForumTimedCache<MdtStorage.ForumStats>? = null
-private val forumPostListCache = mutableMapOf<String, ForumTimedCache<ForumPostListCacheValue>>()
-private val forumPostCache = mutableMapOf<Int, ForumTimedCache<MdtStorage.ForumPostRecord?>>()
-private val forumCommentPageCache = mutableMapOf<String, ForumTimedCache<MdtStorage.ForumCommentPage>>()
-private var lockedForumPostIdsCache: ForumTimedCache<Set<Int>>? = null
-private var protectedForumPostIdsCache: ForumTimedCache<Set<Int>>? = null
-private var forumPostHistoryCache: ForumTimedCache<String>? = null
+private val forumSectionsCache = ConcurrentHashMap<Boolean, ForumTimedCache<List<MdtStorage.ForumSectionRecord>>>()
+@Volatile private var forumStatsCache: ForumTimedCache<MdtStorage.ForumStats>? = null
+private val forumPostListCache = ConcurrentHashMap<String, ForumTimedCache<ForumPostListCacheValue>>()
+private val forumPostCache = ConcurrentHashMap<Int, ForumTimedCache<MdtStorage.ForumPostRecord?>>()
+private val forumCommentPageCache = ConcurrentHashMap<String, ForumTimedCache<MdtStorage.ForumCommentPage>>()
+@Volatile private var lockedForumPostIdsCache: ForumTimedCache<Set<Int>>? = null
+@Volatile private var protectedForumPostIdsCache: ForumTimedCache<Set<Int>>? = null
+@Volatile private var forumPostHistoryCache: ForumTimedCache<String>? = null
 
 private fun <T> forumCacheValue(entry: ForumTimedCache<T>?): T? {
     if (entry == null) return null

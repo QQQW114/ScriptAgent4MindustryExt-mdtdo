@@ -43,7 +43,7 @@ fun voteMap(player: Player, map: MapInfo, options: MapLaunchOptions) {
         broadcast("[yellow]异步加载地图中，请耐心等待".with())
         if (MapManager.loadMapSync(map, options)) {
             val optSuffix = if (options.isEmpty) "" else "[gray]（${options.compactSummary()}）"
-            broadcast("[green]换图成功,当前地图[yellow]{map.name}[green](id: {map.id})$optSuffix".with())
+            broadcast("[green]换图成功,当前地图[yellow]{map.name}[green](id: {map.id}){opt}".with("opt" to optSuffix))
         }
     }
 }
@@ -78,8 +78,9 @@ fun voteNextAutoMap(player: Player, map: MapInfo, options: MapLaunchOptions) {
         MapManager.setPendingAutoRotateMap(map, player.plainName(), options)
         val optSuffix = if (options.isEmpty) "" else "[gray]（${options.compactSummary()}）"
         broadcast(
-            "[green]投票通过：下次自动轮换地图将换到 [yellow]{nextMap.name}[green](id: {nextMap.id})$optSuffix[green]，发起人：[white]{player.name}".with(
+            "[green]投票通过：下次自动轮换地图将换到 [yellow]{nextMap.name}[green](id: {nextMap.id}){opt}[green]，发起人：[white]{player.name}".with(
                 "nextMap" to map,
+                "opt" to optSuffix,
                 "player" to player,
             )
         )
@@ -95,7 +96,7 @@ fun VoteService.register() {
         val options = try {
             MapLaunchOptions.parse(arg.drop(1).joinToString(" "), requireVotable = true)
         } catch (e: SelectorSyntaxException) {
-            returnReply("[red]${e.message}".with())
+            returnReply("[red]{msg}".with("msg" to (e.message ?: "参数格式错误")))
         }
         if (options.dpTargets.isNotEmpty() && MapManager.mapForbidsDp(map)) {
             returnReply("[red]该地图自带 @nodp，不能通过投票附加 DP。".with())
@@ -110,7 +111,7 @@ fun VoteService.register() {
         val options = try {
             MapLaunchOptions.parse(arg.drop(1).joinToString(" "), requireVotable = true)
         } catch (e: SelectorSyntaxException) {
-            returnReply("[red]${e.message}".with())
+            returnReply("[red]{msg}".with("msg" to (e.message ?: "参数格式错误")))
         }
         if (options.dpTargets.isNotEmpty() && MapManager.mapForbidsDp(map)) {
             returnReply("[red]该地图自带 @nodp，不能通过投票附加 DP。".with())

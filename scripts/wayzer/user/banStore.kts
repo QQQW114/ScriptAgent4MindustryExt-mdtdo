@@ -103,9 +103,15 @@ object ServiceImpl : UnicastRemoteObject(), Ban.PlayerBanStore {
             }
         }
 
-    override fun findNotEnd(id: String): Ban.PlayerBan? = transaction {
-        Table.selectAll().where { (Table.ids like "%$${id}$%") and Table.endTime.greater(CurrentTimestamp) }
-            .firstOrNull()?.toBan()
+    override fun findNotEnd(id: String): Ban.PlayerBan? {
+        val fixed = id.trim()
+        if (fixed.isEmpty() || fixed.any { it == '%' || it == '_' || it == '\\' || it == '$' }) return null
+        return transaction {
+            Table.selectAll().where { (Table.ids like "%$${fixed}$%") and Table.endTime.greater(CurrentTimestamp) }
+                .asSequence()
+                .map { it.toBan() }
+                .firstOrNull { fixed in it.ids }
+        }
     }
 
     override fun findNotEndByShortId(shortId: String): Ban.PlayerBan? = transaction {

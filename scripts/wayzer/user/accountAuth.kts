@@ -18,6 +18,7 @@ import coreLibrary.lib.event.RequestPermissionEvent
 import wayzer.lib.MdtStorage
 import wayzer.lib.PlayerData
 import wayzer.lib.ServerFeatureSettings
+import java.util.concurrent.ConcurrentHashMap
 
 private val passwordTool = contextScript<AccountPassword>()
 private val emailBind = contextScript<wayzer.user.EmailBind>()
@@ -27,6 +28,7 @@ private val trustLevel = contextScript<TrustLevel>()
 private val seniorityLevel = contextScript<SeniorityLevel>()
 private val trustPromotion = contextScript<TrustPromotion>()
 private val trustPoint = contextScript<TrustPoint>()
+private val activeAuthFlows = ConcurrentHashMap<String, Boolean>()
 
 private val QQ_MIN_LENGTH = 5
 private val QQ_MAX_LENGTH = 12
@@ -342,11 +344,14 @@ private fun ensureAccountCanLoginHere(player: Player, account: MdtStorage.Accoun
     return true
 }
 
-private fun finishLogin(
+private suspend fun finishLogin(
     player: Player,
     account: MdtStorage.AccountRecord,
     action: String,
 ): Boolean {
+    if (!Groups.player.contains(player) || player.con == null) return false
+    val targetSubjectUid = MdtStorage.accountSubjectUid(account.id)
+    if (MdtStorage.activeBanEnforcer?.invoke(player, listOf(targetSubjectUid)) == true) return false
     if (!ensureAccountCanLoginHere(player, account)) return false
     if (!with(ipGuard) { allowAccountLogin(player, account) }) return false
 
@@ -354,19 +359,27 @@ private fun finishLogin(
     val oldLevel = with(trustLevel) { getTrustLevelCode(data.id, player) }
     val oldSeniorityLevel = with(seniorityLevel) { getSeniorityLevelCode(data.id, player) }
     val defaultLevel = defaultBoundTrustLevelCode()
+    val uuid = player.uuid()
+    val address = player.con?.address ?: return false
+    val usid = player.usid()
+    val plainName = player.plainName()
     // 必须在 recordAccountLogin 写入绑定前读取旧绑定状态：
     // 只有原本就已绑定到此账号的设备 UUID 才允许并回历史残留 MDC，
     // 绝不允许新绑定/未绑定 UUID 在 /login 或 /register 时把历史游客 MDC 并入当前账号。
-    val previouslyBoundSameAccount = MdtStorage.getAccountForGameUuid(player.uuid())?.id == account.id
-    val subjectUid = MdtStorage.recordAccountLogin(
-        player.uuid(),
-        account.id,
-        player.con.address,
-        player.usid(),
-        player.plainName(),
-        minimumTrustLevelCode = defaultLevel,
-        minimumSeniorityLevelCode = defaultLevel,
-    )
+    val (previouslyBoundSameAccount, subjectUid) = withContext(Dispatchers.IO) {
+        val prev = MdtStorage.getAccountForGameUuid(uuid)?.id == account.id
+        val uid = MdtStorage.recordAccountLogin(
+            uuid,
+            account.id,
+            address,
+            usid,
+            plainName,
+            minimumTrustLevelCode = defaultLevel,
+            minimumSeniorityLevelCode = defaultLevel,
+        )
+        prev to uid
+    }
+    if (!Groups.player.contains(player) || player.con == null) return false
     // recordAccountLogin 可能刚把旧账号的信任/资历抬到新默认等级；
     // 清掉该主体的旧缓存，避免同一进程内显示迁移前等级。
     with(trustLevel) { invalidateTrustLevelCache(subjectUid) }
@@ -374,9 +387,11 @@ private fun finishLogin(
     data.addId(subjectUid, asPrimary = true)
     with(ipGuard) { onAccountAuthed(player) }
     val migratedMdc = if (previouslyBoundSameAccount) {
-        runCatching { with(trustPoint) { migrateBoundUuidMdcToAccount(player.uuid(), subjectUid) } }
-            .onFailure { e -> logger.warning("登录时并回旧设备残留MDC失败: uuid=${player.uuid()} account=$subjectUid error=${e.message}") }
-            .getOrNull()
+        withContext(Dispatchers.IO) {
+            runCatching { with(trustPoint) { migrateBoundUuidMdcToAccount(uuid, subjectUid) } }
+                .onFailure { e -> logger.warning("登录时并回旧设备残留MDC失败: uuid=$uuid account=$subjectUid error=${e.message}") }
+                .getOrNull()
+        }
     } else null
     val effectiveUid = PlayerData[player].id
     val newLevel = with(trustLevel) { getTrustLevelCode(effectiveUid, player) }
@@ -489,82 +504,141 @@ private suspend fun showRegisterWelcome(player: Player) {
 }
 
 suspend fun registerFlow(player: Player) {
-    if (PlayerData[player].authed) {
-        player.sendMessage("[yellow]你已经登录账号，无需注册")
+    val flowKey = player.uuid()
+    if (activeAuthFlows.putIfAbsent(flowKey, true) != null) {
+        player.sendMessage("[yellow]你已有一个正在进行的账号操作，请先完成或取消当前弹窗")
         return
     }
-    MdtStorage.getAccountForGameUuid(player.uuid())?.let {
-        player.sendMessage("[yellow]此客户端已注册/绑定过 QQ 账号：[white]${it.qq}[]，请使用 /login 登录")
-        return
-    }
-    if (!with(ipGuard) { allowAccountRegister(player) }) return
-    registrationOnlineRequirementError(player)?.let { player.sendMessage(it); return }
-    val password = askNewPasswordTwice(player, "注册账号") ?: return
-    val (qq, email) = with(emailBind) { verifyEmailForRegistration(player) } ?: return
-    if (MdtStorage.findAccountByQq(qq) != null) {
-        player.sendMessage("[red]此 QQ 已注册，请使用 /login 登录；如忘记密码请联系管理员")
-        return
-    }
-    val account = MdtStorage.createAccount(qq, with(passwordTool) { hashPassword(password) })
-    if (account == null) {
-        player.sendMessage("[red]注册失败：此 QQ 可能已被注册")
-        return
-    }
-    val bindError = with(emailBind) { bindEmail(account.id, email, qq, isNewAccount = true) }
-    if (bindError != null) {
-        player.sendMessage("[red]注册失败：$bindError，请联系管理员清理 account:${account.id}")
-        return
-    }
-    if (finishLogin(player, account, "注册")) {
-        showRegisterWelcome(player)
+    try {
+        if (PlayerData[player].authed) {
+            player.sendMessage("[yellow]你已经登录账号，无需注册")
+            return
+        }
+        withContext(Dispatchers.IO) { MdtStorage.getAccountForGameUuid(player.uuid()) }?.let {
+            player.sendMessage("[yellow]此客户端已注册/绑定过 QQ 账号：[white]${it.qq}[]，请使用 /login 登录")
+            return
+        }
+        if (!with(ipGuard) { allowAccountRegister(player) }) return
+        registrationOnlineRequirementError(player)?.let { player.sendMessage(it); return }
+        val password = askNewPasswordTwice(player, "注册账号") ?: return
+        val (qq, email) = with(emailBind) { verifyEmailForRegistration(player) } ?: return
+        if (!Groups.player.contains(player) || player.con == null) return
+        if (PlayerData[player].authed) {
+            player.sendMessage("[yellow]你已经登录账号，无需注册")
+            return
+        }
+        withContext(Dispatchers.IO) { MdtStorage.getAccountForGameUuid(player.uuid()) }?.let {
+            player.sendMessage("[yellow]此客户端已注册/绑定过 QQ 账号：[white]${it.qq}[]，请使用 /login 登录")
+            return
+        }
+        if (!with(ipGuard) { allowAccountRegister(player) }) return
+        if (withContext(Dispatchers.IO) { MdtStorage.findAccountByQq(qq) } != null) {
+            player.sendMessage("[red]此 QQ 已注册，请使用 /login 登录；如忘记密码请联系管理员")
+            return
+        }
+        val passwordHash = withContext(Dispatchers.Default) {
+            with(passwordTool) { hashPassword(password) }
+        }
+        val account = withContext(Dispatchers.IO) { MdtStorage.createAccount(qq, passwordHash) }
+        if (account == null) {
+            player.sendMessage("[red]注册失败：此 QQ 可能已被注册")
+            return
+        }
+        val bindError = withContext(Dispatchers.IO) {
+            with(emailBind) { bindEmail(account.id, email, qq, isNewAccount = true) }
+        }
+        if (bindError != null) {
+            withContext(Dispatchers.IO) {
+                runCatching { MdtStorage.deleteAccount(account.id) }
+                    .onFailure { logger.warning("注册绑定邮箱失败后回滚账号失败 account=${account.id}: ${it.message}") }
+            }
+            player.sendMessage("[red]注册失败：$bindError，请重试或联系管理员")
+            return
+        }
+        if (finishLogin(player, account, "注册")) {
+            showRegisterWelcome(player)
+        }
+    } finally {
+        activeAuthFlows.remove(flowKey)
     }
 }
 
 suspend fun loginFlow(player: Player) {
-    if (PlayerData[player].authed) {
-        player.sendMessage("[yellow]你已经登录账号")
+    val flowKey = player.uuid()
+    if (activeAuthFlows.putIfAbsent(flowKey, true) != null) {
+        player.sendMessage("[yellow]你已有一个正在进行的账号操作，请先完成或取消当前弹窗")
         return
     }
-    if (!checkLoginCooldown(player)) return
+    try {
+        if (PlayerData[player].authed) {
+            player.sendMessage("[yellow]你已经登录账号")
+            return
+        }
+        if (!checkLoginCooldown(player)) return
 
-    val qq = askQq(player, "登录账号") ?: return
-    val password = askPassword(player, "登录账号", "请输入账号密码。\n不要把密码或账号发到聊天栏(废话)。") ?: return
-    val account = MdtStorage.findAccountByQq(qq)
-    if (account == null || !with(passwordTool) { verifyPassword(password, account.passwordHash) }) {
-        recordLoginFailure(player)
-        player.sendMessage("[red]账号或密码错误")
-        return
+        val qq = askQq(player, "登录账号") ?: return
+        val password = askPassword(player, "登录账号", "请输入账号密码。\n不要把密码或账号发到聊天栏(废话)。") ?: return
+        if (!Groups.player.contains(player) || player.con == null) return
+        if (PlayerData[player].authed) {
+            player.sendMessage("[yellow]你已经登录账号")
+            return
+        }
+        if (!checkLoginCooldown(player)) return
+        val account = withContext(Dispatchers.IO) { MdtStorage.findAccountByQq(qq) }
+        val passwordOk = if (account != null) {
+            withContext(Dispatchers.Default) {
+                with(passwordTool) { verifyPassword(password, account.passwordHash) }
+            }
+        } else false
+        if (account == null || !passwordOk) {
+            recordLoginFailure(player)
+            player.sendMessage("[red]账号或密码错误")
+            return
+        }
+        finishLogin(player, account, "登录")
+    } finally {
+        activeAuthFlows.remove(flowKey)
     }
-    finishLogin(player, account, "登录")
 }
 
 suspend fun changePasswordFlow(player: Player) {
-    val account = currentAccount(player)
+    val account = withContext(Dispatchers.IO) { currentAccount(player) }
     if (!PlayerData[player].authed || account == null) {
         player.sendMessage("[red]请先登录账号")
         return
     }
     val oldPassword = askPassword(player, "修改密码", "请输入当前密码。") ?: return
-    if (!with(passwordTool) { verifyPassword(oldPassword, account.passwordHash) }) {
+    val oldOk = withContext(Dispatchers.Default) {
+        with(passwordTool) { verifyPassword(oldPassword, account.passwordHash) }
+    }
+    if (!oldOk) {
         player.sendMessage("[red]当前密码错误")
         return
     }
     val newPassword = askNewPasswordTwice(player, "修改密码") ?: return
     // 弹窗等待期间若会话已被强制退出或密码已被管理员重置，必须拒绝继续改密。
-    val latestAccount = currentAccount(player)
+    val latestAccount = withContext(Dispatchers.IO) { currentAccount(player) }
     if (!PlayerData[player].authed || latestAccount == null || latestAccount.id != account.id) {
         player.sendMessage("[red]登录状态已失效，请重新登录后再修改密码")
         return
     }
-    if (!with(passwordTool) { verifyPassword(oldPassword, latestAccount.passwordHash) }) {
+    val latestOldOk = withContext(Dispatchers.Default) {
+        with(passwordTool) { verifyPassword(oldPassword, latestAccount.passwordHash) }
+    }
+    if (!latestOldOk) {
         player.sendMessage("[red]当前密码校验已失效，请确认账号密码后重试")
         return
     }
-    val revokedOthers = MdtStorage.resetAccountPasswordAndRevokeDeviceBindings(
-        latestAccount.id,
-        with(passwordTool) { hashPassword(newPassword) },
-        keepGameUuid = player.uuid(),
-    ) ?: run {
+    val newHash = withContext(Dispatchers.Default) {
+        with(passwordTool) { hashPassword(newPassword) }
+    }
+    val revokedOthers = withContext(Dispatchers.IO) {
+        MdtStorage.resetAccountPasswordAndRevokeDeviceBindings(
+            latestAccount.id,
+            newHash,
+            keepGameUuid = player.uuid(),
+        )
+    } ?: run {
         player.sendMessage("[red]修改密码失败：账号不存在或已注销")
         return
     }
@@ -687,7 +761,7 @@ private fun logoutAccountSessions(
         val data = PlayerData[online]
         if (data.id == subjectUid || subjectUid in data.ids) {
             downgradeOnlineSessionToGuest(online, subjectUid)
-            online.sendMessage(message.with())
+            online.sendMessage(message)
             loggedOut++
         }
     }
@@ -811,11 +885,18 @@ listen<EventType.PlayerJoin> {
             }
         }
     } else {
-        val registerText = if (registrationOnlineRequirementEnabled())
-            "注册需本次启动累计在线满 ${registrationOnlineRequirementHours()} 小时后输入 /register。"
-        else
-            "管理员已关闭注册在线时长要求，可直接输入 /register 注册。"
-        player.sendMessage("[yellow]你尚未登录账号。已有账号可直接输入 [gold]/login[] 登录；$registerText")
+        launch(Dispatchers.IO) {
+            val enabled = registrationOnlineRequirementEnabled()
+            val hours = if (enabled) registrationOnlineRequirementHours() else 0
+            launch(Dispatchers.game) {
+                if (!Groups.player.contains(player) || PlayerData[player].authed) return@launch
+                val registerText = if (enabled)
+                    "注册需本次启动累计在线满 $hours 小时后输入 /register。"
+                else
+                    "管理员已关闭注册在线时长要求，可直接输入 /register 注册。"
+                player.sendMessage("[yellow]你尚未登录账号。已有账号可直接输入 [gold]/login[] 登录；$registerText")
+            }
+        }
     }
 }
 
@@ -920,7 +1001,7 @@ command("deleteaccount", "管理指令：删除玩家账号") {
         if (arg.isEmpty()) replyUsage()
         val target = arg[0]
         if (SelectorSyntax.isSelectorToken(target)) {
-            returnReply("[red]账号删除指令禁止使用群体/目标选择器（$target），请指定单个账号目标。".with())
+            returnReply("[red]账号删除指令禁止使用群体/目标选择器（{token}），请指定单个账号目标。".with("token" to target))
         }
         val operator = player
         val consoleConfirmed = operator == null && arg.getOrNull(1)?.lowercase() == "confirm"
@@ -939,8 +1020,8 @@ command("accountqq", "管理指令：查询玩家对应QQ账号") {
         if (!canManageAccount(player)) returnReply("[red]权限不足：需要账号管理权限".with())
         if (arg.isEmpty()) replyUsage()
         val lookup = resolveAccountRef(arg[0])
-            ?: returnReply("[red]未找到账号：${arg[0]}，可使用玩家3位ID、完整UUID、account:<id> 或 QQ账号".with())
-        reply(accountLookupText(lookup).with())
+            ?: returnReply("[red]未找到账号：{input}，可使用玩家3位ID、完整UUID、account:<id> 或 QQ账号".with("input" to arg[0]))
+        reply("{text}".with("text" to accountLookupText(lookup)))
     }
 }
 
