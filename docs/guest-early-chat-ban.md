@@ -6,7 +6,7 @@
 
 针对“连接成功后立刻刷屏”的机器人：未登录游客在进服窗口（默认 90 秒）内发出聊天时，立即封禁其来源 IP 并踢出，该条发言不广播。
 
-另外在进服后的观察窗口（默认 210 秒）内，对所有非管理员玩家检测刷屏、连发相同文本、短文本连发，命中同样直接封禁来源 IP。
+另外，游客在监控期结束后、观察窗口（默认 210 秒）之内继续发言时，检测短时间连发（默认 2 秒内超过 2 条）与单条发言长度（默认超过 10 字），命中同样直接封禁来源 IP。已登录玩家与管理员不参与规则二。
 
 ## 2. 判定规则
 
@@ -14,13 +14,12 @@
 2. “发言”：普通公屏消息，以及 `/t`、`/a` 两个聊天通道指令；`/login`、`/register`、`/help` 等指令不参与判定，避免误封正在登录的新玩家。
 3. 计时起点：`PlayerJoin`（玩家真正进入服务器）。两条规则按进服时长依次生效：
    - 规则一（游客速发言）：游客在 `joinWindowMillis`（默认 90000ms，即 90 秒）内任一条发言即命中；
-   - 规则二（观察窗口）：所有非管理员玩家在 `observationMillis`（默认 210000ms，即 210 秒）内，满足下列任一条件即命中：
-     - 刷屏：`spamWindowMillis`（默认 10 秒）内消息条数达到 `spamCount`（默认 10）；
-     - 连发：相同文本（归一化后）在观察窗口内重复达到 `repeatCount`（默认 5）次；
-     - 短文本连发：`shortTextWindowMillis`（默认 30 秒）内，去除空白后字数不超过 `shortTextMaxLength`（默认 2）的消息达到 `shortTextCount`（默认 6）条。
+   - 规则二（连发/长文本）：游客在监控期（`joinWindowMillis`）之后、观察窗口 `observationMillis`（默认 210000ms）之内，满足下列任一条件即命中：
+     - 连发：`spamWindowMillis`（默认 2 秒）内消息条数超过 `spamCount - 1`（默认 3 条，即超过 2 条）；
+     - 长文本：单条消息去除空白后字数超过 `maxChars`（默认 10 字）。
    命中后先丢弃本条输入（`OnChat.received = true`），再执行封禁；每次进服只尝试一次封禁。
 4. 封禁：调用 `SecurityGuard.manualBanIp` 写入安全风控的 IP 封禁表（键 `security.ipBan.*`，跨重启保留），并立即踢出同 IP 的在线玩家。
-5. 豁免与范围：原生 admin（`player.admin`）两条规则都跳过；规则一（游客速发言）只判定未登录游客，规则二（观察窗口）对所有非管理员玩家生效；`securityGuard` 忽略的本地/内网 IP 不封禁；`securityGuard` 总开关关闭时无法封禁（只写日志）。
+5. 豁免与范围：原生 admin（`player.admin`）与其他非游客（已登录/自动登录）都跳过判定；两条规则都只作用于未登录游客；`securityGuard` 忽略的本地/内网 IP 不封禁；`securityGuard` 总开关关闭时无法封禁（只写日志）。
 6. 清理：玩家离开与换图（`ResetEvent`）清理进服计时与已命中记录。脚本热重载后已在线的玩家没有计时记录，不会被补判。
 
 ## 3. 配置项
@@ -32,13 +31,10 @@ SA 配置键全名 = `wayzer.security.guestEarlyChatBan.<键名>`（`sa config g
 | `enabled` | `true` | 默认开关；仅当数据库中没有持久化开关值时生效 |
 | `joinWindowMillis` | `90000` | 规则一：游客进服后多少毫秒内发言即判定为刷屏机器人（默认 90 秒） |
 | `banMinutes` | `1440` | 命中后的 IP 封禁时长（分钟），不足 1 分钟按 1 分钟处理 |
-| `observationMillis` | `210000` | 规则二：进服后观察窗口长度（默认 210 秒），窗口内做刷屏/连发/短文本检测 |
-| `spamWindowMillis` | `10000` | 刷屏统计时间窗（毫秒） |
-| `spamCount` | `10` | 刷屏：时间窗内消息条数达到该值即封禁 |
-| `repeatCount` | `5` | 连发：相同文本在观察窗口内重复达到该次数即封禁 |
-| `shortTextMaxLength` | `2` | 短文本：去除空白后字数不超过该值算作短文本 |
-| `shortTextWindowMillis` | `30000` | 短文本统计时间窗（毫秒） |
-| `shortTextCount` | `6` | 短文本连发：时间窗内短文本条数达到该值即封禁 |
+| `observationMillis` | `210000` | 规则二：游客监控期之后的观察窗口长度（默认 210 秒） |
+| `spamWindowMillis` | `2000` | 连发统计时间窗（毫秒） |
+| `spamCount` | `3` | 连发：时间窗内消息条数达到该值即封禁（默认超过 2 条） |
+| `maxChars` | `10` | 长文本：单条去除空白后字数超过该值即封禁 |
 
 ## 4. 开关、指令与投票
 
@@ -52,7 +48,7 @@ SA 配置键全名 = `wayzer.security.guestEarlyChatBan.<键名>`（`sa config g
 
 ## 5. 与其他 IP 封禁系统的关系
 
-- 封禁记录就是 `securityGuard` 的单 IP 记录：`/banips` 可查看（原因为“游客进服5秒内发言，判定为刷屏机器人：…”），`/unbanip <ip>` 或 `/security unbanip <ip>` 解除。
+- 封禁记录就是 `securityGuard` 的单 IP 记录：`/banips` 可查看（原因为“游客进服速发言/连发/长文本，判定为刷屏机器人：…”），`/unbanip <ip>` 或 `/security unbanip <ip>` 解除。
 - 与 `ipRangeBan`（CIDR 网段）、`ipAccessGuard`（机房/VPN/Tor）、`freeProxyGuard`（免费代理）互不共享数据，连接期先命中先拒绝。
 - 与 `securityGuard` 的聊天限速叠加：本插件只处理“进服窗口内的聊天输入”，命中即封禁；窗口外的输入仍走原有风控限速。
 
@@ -64,7 +60,7 @@ SA 配置键全名 = `wayzer.security.guestEarlyChatBan.<键名>`（`sa config g
 4. 数据库不可写时 `manualBanIp` 抛错：本条发言仍被丢弃，只写告警日志、不踢人。
 5. 只覆盖客户端聊天输入路径（`SendChatMessageCallPacket`，含普通聊天与 `/t`、`/a`）；地图脚本或服务端直接调用 `Call.sendMessage` 不经过本规则。
 6. 开关在启动时异步读取，读取完成前不拦截聊天；持久化写入失败只记告警，当前运行期的开关状态仍然立即生效。
-7. 刷屏/连发/短文本规则对所有非管理员玩家生效，阈值偏松时可能误伤正常聊天（尤其短文本连发）；误封后用 `/unbanip` 解除，或调整上述配置项。
+7. 连发/长文本规则只作用于游客，阈值偏紧时会误伤正常聊天的游客（尤其 2 秒内连续发送 3 条、或单条超过 10 字）；误封后用 `/unbanip` 解除，或调整上述配置项。
 
 ## 相关文档
 
