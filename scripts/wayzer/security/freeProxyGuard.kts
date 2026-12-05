@@ -3,10 +3,13 @@ package wayzer.security
 import cf.wayzer.scriptAgent.Event
 import coreLibrary.lib.PermissionApi
 import coreLibrary.lib.asPlaceHoldString
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -24,7 +27,10 @@ import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 // 免费代理 IP 封禁：按固定周期从公开免费代理列表拉取 IP，连接握手阶段直接拒绝。
 //
@@ -276,6 +282,10 @@ private val sessionRejected = AtomicInteger(0)
 private val sessionLogged = AtomicInteger(0)
 private val hitLogAt = ConcurrentHashMap<String, Long>()
 private val refreshMutex = Mutex()
+
+// 手动刷新闸门：在指令线程上原子占用，避免“刚点完 refresh 再点一次”时因
+// refreshing 尚未在协程内置位而重复排队执行两次完整下载。
+private val manualRefreshGate = AtomicBoolean(false)
 private var refreshJob: Job? = null
 
 // ---------- IPv4 工具 ----------
@@ -382,21 +392,32 @@ private fun readLimited(input: InputStream, limit: Int): ByteArray {
     return out.toByteArray()
 }
 
-private fun downloadText(url: String): String {
-    val conn = if (proxyEnabled) {
+private fun openConnection(url: String): HttpURLConnection {
+    val conn = (if (proxyEnabled) {
         URL(url).openConnection(Proxy(normalizedProxyType(), InetSocketAddress(proxyHost, proxyPort)))
     } else {
         URL(url).openConnection()
-    }
+    }) as HttpURLConnection
     conn.connectTimeout = 15_000
     conn.readTimeout = 45_000
-    if (conn is HttpURLConnection) {
-        conn.setRequestProperty("User-Agent", "MdtFreeProxyGuard/1.0")
-        conn.setRequestProperty("Accept", "text/plain,text/html,application/json,*/*")
+    conn.setRequestProperty("User-Agent", "MdtFreeProxyGuard/1.0")
+    conn.setRequestProperty("Accept", "text/plain,text/html,application/json,*/*")
+    return conn
+}
+
+// 阻塞 IO 放进可取消的挂起点：取消时从外部断开连接，让 read 立刻抛异常，
+// 这样停用/卸载脚本时刷新协程能在毫秒级中止，不会挂住 ScriptAgent 的停止事务。
+private suspend fun downloadText(url: String): String {
+    val conn = openConnection(url)
+    val body = suspendCancellableCoroutine<ByteArray> { cont ->
+        cont.invokeOnCancellation { runCatching { conn.disconnect() } }
+        try {
+            cont.resume(conn.getInputStream().use { readLimited(it, MAX_DOWNLOAD_BYTES) })
+        } catch (e: Throwable) {
+            cont.resumeWithException(e)
+        }
     }
-    return conn.getInputStream().use { input ->
-        readLimited(input, MAX_DOWNLOAD_BYTES).toString(Charsets.UTF_8)
-    }
+    return body.toString(Charsets.UTF_8)
 }
 
 // ---------- 解析 ----------
@@ -427,7 +448,7 @@ private class FetchResult(
     val error: String?,
 )
 
-private fun fetchPlain(spec: SourceDef): FetchResult {
+private suspend fun fetchPlain(spec: SourceDef): FetchResult {
     var lastError: String? = null
     for (url in spec.urls) {
         try {
@@ -438,13 +459,14 @@ private fun fetchPlain(spec: SourceDef): FetchResult {
             }
             return FetchResult(ips, null)
         } catch (e: Exception) {
+            if (e is CancellationException) throw e
             lastError = e.message ?: e.javaClass.simpleName
         }
     }
     return FetchResult(LinkedHashSet(), lastError ?: "下载失败")
 }
 
-private fun fetchGeonode(spec: SourceDef): FetchResult {
+private suspend fun fetchGeonode(spec: SourceDef): FetchResult {
     val union = LinkedHashSet<String>()
     var lastError: String? = null
     for (page in 1..spec.maxPages) {
@@ -455,6 +477,7 @@ private fun fetchGeonode(spec: SourceDef): FetchResult {
             if (pageIps.isEmpty()) break
             union.addAll(pageIps)
         } catch (e: Exception) {
+            if (e is CancellationException) throw e
             lastError = e.message ?: e.javaClass.simpleName
             break
         }
@@ -465,7 +488,7 @@ private fun fetchGeonode(spec: SourceDef): FetchResult {
     return FetchResult(union, null)
 }
 
-private fun fetchProxydb(spec: SourceDef): FetchResult {
+private suspend fun fetchProxydb(spec: SourceDef): FetchResult {
     val union = LinkedHashSet<String>()
     var lastError: String? = null
     for (protocol in spec.protocols) {
@@ -477,6 +500,7 @@ private fun fetchProxydb(spec: SourceDef): FetchResult {
                 if (pageIps.isEmpty()) break
                 union.addAll(pageIps)
             } catch (e: Exception) {
+                if (e is CancellationException) throw e
                 lastError = e.message ?: e.javaClass.simpleName
                 break
             }
@@ -488,7 +512,7 @@ private fun fetchProxydb(spec: SourceDef): FetchResult {
     return FetchResult(union, null)
 }
 
-private fun fetchFreeProxyList(spec: SourceDef): FetchResult {
+private suspend fun fetchFreeProxyList(spec: SourceDef): FetchResult {
     val url = spec.urls.firstOrNull() ?: return FetchResult(LinkedHashSet(), "未配置地址")
     return try {
         val ips = parseFreeProxyList(downloadText(url))
@@ -498,11 +522,12 @@ private fun fetchFreeProxyList(spec: SourceDef): FetchResult {
             FetchResult(ips, null)
         }
     } catch (e: Exception) {
+        if (e is CancellationException) throw e
         FetchResult(LinkedHashSet(), e.message ?: e.javaClass.simpleName)
     }
 }
 
-private fun fetchSource(spec: SourceDef): FetchResult = when (spec.kind) {
+private suspend fun fetchSource(spec: SourceDef): FetchResult = when (spec.kind) {
     SourceKind.PLAIN -> fetchPlain(spec)
     SourceKind.GEONODE -> fetchGeonode(spec)
     SourceKind.PROXYDB -> fetchProxydb(spec)
@@ -543,6 +568,7 @@ private suspend fun refreshNow(reason: String): RefreshOutcome = refreshMutex.wi
             val errors = ArrayList<String>()
 
             for (spec in specs) {
+                coroutineContext.ensureActive()
                 val result = fetchSource(spec)
                 if (result.error != null) {
                     failCount++
@@ -573,6 +599,7 @@ private suspend fun refreshNow(reason: String): RefreshOutcome = refreshMutex.wi
                 union
             }
 
+            coroutineContext.ensureActive()
             saveAtomically(dataFile(), buildFileText(finalSet, now, counts))
             activeIps = HashSet(finalSet)
             lastUpdatedAt = now
@@ -695,6 +722,8 @@ onEnable {
             }
             try {
                 refreshNow("定时刷新")
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 logger.warning("[免费代理封禁] 定时刷新异常：${e.message}")
                 lastResultText = "刷新异常：${e.message}"
@@ -705,8 +734,13 @@ onEnable {
 }
 
 onDisable {
+    runtimeEnabled = false
     refreshJob?.cancel()
     refreshJob = null
+    refreshing = false
+    manualRefreshGate.set(false)
+    activeIps = emptySet()
+    logger.info("[免费代理封禁] 已停用：中止进行中的刷新，内存名单已清空（磁盘文件保留）")
 }
 
 // ---------- 握手拦截 ----------
@@ -737,24 +771,32 @@ command("proxyguard", "管理指令：免费代理 IP 封禁（每日拉取名�
             null, "", "status", "状态" -> reply(statusText().asPlaceHoldString())
 
             "refresh", "刷新", "update", "更新" -> {
-                if (refreshing) returnReply("[yellow]正在刷新中，请稍后再试。".asPlaceHoldString())
+                if (!manualRefreshGate.compareAndSet(false, true)) {
+                    returnReply("[yellow]正在刷新中，请稍后再试。".asPlaceHoldString())
+                }
                 val notify = player
                 reply("[yellow]开始刷新免费代理名单（后台进行，完成后通知）……".asPlaceHoldString())
                 launch(Dispatchers.IO) {
-                    val outcome = try {
-                        refreshNow("手动刷新")
-                    } catch (e: Exception) {
-                        logger.warning("[免费代理封禁] 手动刷新异常：${e.message}")
-                        lastResultText = "刷新异常：${e.message}"
-                        RefreshOutcome(false, activeIps.size, 0, 0, "刷新异常：${e.message}")
+                    try {
+                        val outcome = try {
+                            refreshNow("手动刷新")
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            logger.warning("[免费代理封禁] 手动刷新异常：${e.message}")
+                            lastResultText = "刷新异常：${e.message}"
+                            RefreshOutcome(false, activeIps.size, 0, 0, "刷新异常：${e.message}")
+                        }
+                        val text = if (outcome.ok) {
+                            "[green]免费代理名单已更新：[white]${outcome.total}[green] 个 IP（成功 ${outcome.sourcesOk} 源，失败 ${outcome.sourcesFail} 源）"
+                        } else {
+                            "[yellow]刷新未更新名单：${outcome.message}"
+                        }
+                        notify?.sendMessage(text.asPlaceHoldString())
+                        logger.info("[免费代理封禁] 手动刷新结果：${outcome.message}")
+                    } finally {
+                        manualRefreshGate.set(false)
                     }
-                    val text = if (outcome.ok) {
-                        "[green]免费代理名单已更新：[white]${outcome.total}[green] 个 IP（成功 ${outcome.sourcesOk} 源，失败 ${outcome.sourcesFail} 源）"
-                    } else {
-                        "[yellow]刷新未更新名单：${outcome.message}"
-                    }
-                    notify?.sendMessage(text.asPlaceHoldString())
-                    logger.info("[免费代理封禁] 手动刷新结果：${outcome.message}")
                 }
             }
 
@@ -795,6 +837,9 @@ command("proxyguard", "管理指令：免费代理 IP 封禁（每日拉取名�
             }
 
             "reload", "重载" -> {
+                if (refreshing) {
+                    returnReply("[yellow]正在刷新名单，暂不能从磁盘重载；请等刷新结束后再试。".asPlaceHoldString())
+                }
                 loadFromDisk()
                 reply(
                     ("[green]已从磁盘重新加载名单：[white]${activeIps.size}[green] 个 IP；" +
@@ -815,6 +860,7 @@ command("proxyguard", "管理指令：免费代理 IP 封禁（每日拉取名�
             }
 
             "on", "enable", "开启" -> {
+                if (activeIps.isEmpty()) loadFromDisk()
                 runtimeEnabled = true
                 reply("[green]免费代理封禁已启用（运行期，重启后回到配置值）。".asPlaceHoldString())
             }

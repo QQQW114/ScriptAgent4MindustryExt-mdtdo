@@ -98,7 +98,7 @@ SA 配置键全名 = `wayzer.security.freeProxyGuard.<键名>`（`sa config get/
 | `refresh` | 立即后台刷新，完成后私聊发起者（控制台写日志） |
 | `list [页码]` | 分页查看当前名单（每页 20 条） |
 | `check <ip>` | 查询某 IP 是否在当前名单中 |
-| `reload` | 从磁盘重新加载名单（不重新下载） |
+| `reload` | 从磁盘重新加载名单（不重新下载；刷新进行中会被拒绝） |
 | `mode log\|reject` | 运行期切换策略（重启后回到配置值） |
 | `on` / `off` | 运行期启用/关闭（重启后回到配置值） |
 
@@ -117,6 +117,7 @@ SA 配置键全名 = `wayzer.security.freeProxyGuard.<键名>`（`sa config get/
 
 - 首行版本标记、`# updated=` 毫秒时间戳、`# sources=` 各来源计数；其余每行一个 IPv4。
 - 写入使用临时文件 + `Files.move(REPLACE_EXISTING)` 原子替换，读取失败不会覆盖旧文件。
+- 停用或卸载脚本会中止进行中的刷新（不写盘），并清空内存名单；再次启用时从磁盘重新加载。
 
 ## 8. 边界与风险
 
