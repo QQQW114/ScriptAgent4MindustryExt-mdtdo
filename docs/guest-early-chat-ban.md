@@ -20,7 +20,7 @@
      - 短文本连发：`shortTextWindowMillis`（默认 30 秒）内，去除空白后字数不超过 `shortTextMaxLength`（默认 2）的消息达到 `shortTextCount`（默认 6）条。
    命中后先丢弃本条输入（`OnChat.received = true`），再执行封禁；每次进服只尝试一次封禁。
 4. 封禁：调用 `SecurityGuard.manualBanIp` 写入安全风控的 IP 封禁表（键 `security.ipBan.*`，跨重启保留），并立即踢出同 IP 的在线玩家。
-5. 豁免：原生 admin（`player.admin`）；已登录/自动登录玩家；`securityGuard` 忽略的本地/内网 IP；`securityGuard` 总开关关闭时无法封禁（只写日志）。
+5. 豁免与范围：原生 admin（`player.admin`）两条规则都跳过；规则一（游客速发言）只判定未登录游客，规则二（观察窗口）对所有非管理员玩家生效；`securityGuard` 忽略的本地/内网 IP 不封禁；`securityGuard` 总开关关闭时无法封禁（只写日志）。
 6. 清理：玩家离开与换图（`ResetEvent`）清理进服计时与已命中记录。脚本热重载后已在线的玩家没有计时记录，不会被补判。
 
 ## 3. 配置项
