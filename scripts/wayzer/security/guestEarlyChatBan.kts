@@ -8,13 +8,18 @@ package wayzer.security
 import cf.wayzer.scriptAgent.Event
 import cf.wayzer.scriptAgent.events.ScriptDisableEvent
 import coreLibrary.lib.PermissionApi
+import coreMindustry.MenuBuilder
 import coreMindustry.UtilNextChat.OnChat
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import wayzer.VoteEvent
 import wayzer.lib.MdtStorage
 import wayzer.lib.PlayerData
+import mindustry.gen.Groups
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 
 name = "游客进服速发言IP封禁"
 
@@ -44,6 +49,18 @@ private val observationMillis by config.key(210_000L, "进服后观察窗口(ms)
 private val spamWindowMillis by config.key(2_000L, "游客连发判定：统计时间窗(ms)")
 private val spamCount by config.key(3, "游客连发判定：时间窗内消息条数达到该值即封禁（默认超过2条）")
 private val maxChars by config.key(10, "游客发言长度判定：单条超过该字数即封禁（观察窗口内、监控期之后生效）")
+private val humanCheckEnabled by config.key(true, "游客进服后是否弹窗真人验证（关闭后不弹窗）")
+private val humanCheckDelayMillis by config.key(30_000L, "游客进服多少毫秒后弹窗真人验证(ms)")
+private val humanCheckTimeoutMillis by config.key(20_000L, "弹窗后等待点击确认的时长(ms)，超时按人机踢出")
+private val humanCheckTitle by config.key("[gold]真人验证", "真人验证弹窗标题")
+private val humanCheckMessage by config.key(
+    "[cyan]检测到你是未登录游客。\n[white]如果你是真人，请点击下方按钮完成验证；\n[yellow]{seconds} 秒内未确认将判定为人机/脚本并断开连接。",
+    "真人验证弹窗正文（支持 {seconds} 超时秒数占位符）"
+)
+private val humanCheckKickText by config.key(
+    "[red]未在规定时间内完成真人验证，判定为人机/脚本，已断开连接。",
+    "真人验证超时踢出提示"
+)
 
 /** 持久化开关：与 config 的 enabled 分离，供投票/管理指令在运行期切换。 */
 private val ENABLED_SETTING_KEY = "security.guestEarlyChatBan.enabled"
@@ -109,6 +126,46 @@ private val chatCommandNames = setOf("t", "a")
 
 private val joinedAt = ConcurrentHashMap<String, Long>()
 private val handledUuids = ConcurrentHashMap.newKeySet<String>()
+
+/** 真人验证的待办任务；按 uuid 跟踪，离开/换图/关闭脚本时取消。 */
+private val humanCheckJobs = ConcurrentHashMap<String, Job>()
+private val humanCheckKicked = AtomicInteger()
+
+private fun cancelAllHumanChecks() {
+    humanCheckJobs.values.forEach { it.cancel() }
+    humanCheckJobs.clear()
+}
+
+/** 游客进服弹窗：延迟后弹出“我是真人”，超时未确认即踢出。 */
+private fun scheduleHumanCheck(player: Player) {
+    val uuid = player.uuid()
+    humanCheckJobs.remove(uuid)?.cancel()
+    val job = launch(Dispatchers.game) {
+        delay(humanCheckDelayMillis.coerceAtLeast(0))
+        if (!Groups.player.contains(player)) return@launch
+        if (!runtimeEnabled || !humanCheckEnabled) return@launch
+        if (PlayerData[player].authed || player.admin) return@launch
+        val confirmed = runCatching {
+            MenuBuilder<Boolean>(humanCheckTitle) {
+                msg = humanCheckMessage.with(
+                    "seconds" to (humanCheckTimeoutMillis / 1000).coerceAtLeast(1),
+                    "player" to player,
+                ).toPlayer(player)
+                option("[green]我是真人") { true }
+                option("[red]关闭") { false }
+            }.sendTo(player, humanCheckTimeoutMillis.coerceAtLeast(1000).toInt())
+        }.onFailure {
+            logger.warning("[游客速发言] 真人验证弹窗异常（玩家=${PlayerData[player].name} UUID=$uuid）：${it.message}")
+        }.getOrNull()
+        if (confirmed != true && Groups.player.contains(player)) {
+            humanCheckKicked.incrementAndGet()
+            logger.warning("[游客速发言] 真人验证未通过，踢出玩家=${PlayerData[player].name} UUID=$uuid")
+            player.kick(humanCheckKickText.with("player" to player).toPlayer(player), 0)
+        }
+    }
+    humanCheckJobs[uuid] = job
+    job.invokeOnCompletion { humanCheckJobs.remove(uuid, job) }
+}
 
 /** 观察窗口内的聊天样本：只保留归一化文本与时间，离开/换图/命中封禁后清理。 */
 private data class ChatSample(val at: Long)
@@ -180,9 +237,12 @@ private fun banAndLog(player: Player, uuid: String, reason: String) {
 }
 
 listen<EventType.PlayerJoin> {
-    val uuid = it.player.uuid()
+    val player = it.player
+    val uuid = player.uuid()
     joinedAt[uuid] = System.currentTimeMillis()
     forgetSamples(uuid)
+    if (runtimeEnabled && humanCheckEnabled && !PlayerData[player].authed && !player.admin)
+        scheduleHumanCheck(player)
 }
 
 listen<EventType.PlayerLeave> {
@@ -190,11 +250,13 @@ listen<EventType.PlayerLeave> {
     joinedAt.remove(uuid)
     handledUuids.remove(uuid)
     forgetSamples(uuid)
+    humanCheckJobs.remove(uuid)?.cancel()
 }
 
 listen<EventType.ResetEvent> {
     joinedAt.clear()
     handledUuids.clear()
+    cancelAllHumanChecks()
     synchronized(sampleLock) { chatSamples.clear() }
 }
 
@@ -249,6 +311,7 @@ command("guestchatban", "管理指令：查看或开关游客进服速发言IP�
                 "[white]游客判定窗口：[yellow]${windowSeconds()}秒[]；观察窗口：[yellow]${observationSeconds()}秒[]；命中封禁时长：[yellow]${banMinutes.coerceAtLeast(1)}分钟[]\n" +
                 "[white]连发规则：[yellow]${spamWindowMillis / 1000}秒内超过 ${spamCount.coerceAtLeast(2) - 1} 条[]；" +
                 "长文本规则：[yellow]单条超过 ${maxChars} 字[]\n" +
+                "真人验证：[yellow]${if (humanCheckEnabled) "开启（进服 ${humanCheckDelayMillis / 1000} 秒后弹窗，${humanCheckTimeoutMillis / 1000} 秒未确认踢出，本次已踢 ${humanCheckKicked.get()} 人）" else "关闭"}[]\n" +
                 "[white]计时中的在线玩家：[yellow]${joinedAt.size}[]；已命中：[yellow]${handledUuids.size}[]\n" +
                 "[gray]只判定游客（未登录/未自动登录）的普通聊天与 /t、/a 聊天指令；登录/注册/帮助等指令不参与。\n" +
                 "[gray]封禁记录沿用安全风控体系，可在 /banips 查看、/unbanip 解除。").with()
@@ -296,6 +359,7 @@ private suspend fun startGuestChatBanVote(starter: Player): Boolean {
 listenTo<ScriptDisableEvent> {
     // 注销脚本时移除挂在全局 /vote 上的子命令，避免禁用后仍能触发投票。
     VoteEvent.VoteCommands.removeAll(script)
+    cancelAllHumanChecks()
 }
 
 PermissionApi.registerDefault("wayzer.vote.guestChatBan")

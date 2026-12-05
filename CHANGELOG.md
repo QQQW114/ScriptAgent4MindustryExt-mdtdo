@@ -5,6 +5,7 @@
 
 ## Unreleased
 
+- **游客真人验证弹窗**：游客进服 30 秒后弹窗要求点击确认真人，20 秒内未确认即判定为人机并踢出（不写 IP 封禁）；已登录/自动登录/admin 不弹窗；延迟、超时、开关、标题与文案均可用 `wayzer.security.guestEarlyChatBan.humanCheck*` 配置，`/guestchatban status` 同步展示；规则一（90 秒内发言即封）优先级高于弹窗。
 - **游客进服速发言 IP 封禁强化**：游客判定窗口 5 秒 → 90 秒；监控期后（90~210 秒）对游客检测连发（2 秒内超过 2 条）与长文本（单条超过 10 字），命中直接封禁来源 IP；阈值均可用 `wayzer.security.guestEarlyChatBan.*` 调整。
 - **免费代理 IP 封禁**：新增 `wayzer/security/freeProxyGuard.kts` 与 `/proxyguard`，每日从 Proxifly、ProxyScrape、monosans、TheSpeedX、ShiftyTR、clarketm、hookzof、proxy-list.download、Geonode、ProxyDB、free-proxy-list.net 拉取免费代理 IP，连接握手期拒绝；名单整体轮换并落盘 `scripts/data/freeproxy/active.txt`，刷新失败保留旧名单，支持 `log` 观察、手动刷新与分页查看。
 - **游客进服速发言 IP 封禁**：新增 `wayzer/security/guestEarlyChatBan.kts`，未登录游客进服 5 秒内发言即封禁来源 IP 并踢出（发言不广播），封禁复用安全风控记录（`/banips` 可查、`/unbanip` 解除），附 `/guestchatban` 状态指令；新增可投票运行期开关（`/guestchatban [status|on|off|toggle]`、`/vote guestchatban`、管理员技能 Admin 页「开启/关闭」按钮，状态持久化到 `MdtStorage`，关闭后不拦截不封禁）。

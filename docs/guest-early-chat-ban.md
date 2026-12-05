@@ -18,6 +18,9 @@
      - 连发：`spamWindowMillis`（默认 2 秒）内消息条数超过 `spamCount - 1`（默认 3 条，即超过 2 条）；
      - 长文本：单条消息去除空白后字数超过 `maxChars`（默认 10 字）。
    命中后先丢弃本条输入（`OnChat.received = true`），再执行封禁；每次进服只尝试一次封禁。
+3. 真人验证（游客）：游客进服 `humanCheckDelayMillis`（默认 30000ms，即 30 秒）后弹出“真人验证”菜单，`humanCheckTimeoutMillis`（默认 20000ms，即 20 秒）内未点击“我是真人”或点了“关闭”，即判定为人机/脚本并直接踢出（不写 IP 封禁）。已登录、自动登录、原生 admin 不弹窗。
+   - 弹窗等待期（进服第 30~50 秒）与规则一（90 秒内发言即封）存在时间重叠，**规则一优先**：游客在弹窗期间发言仍按规则一立即封禁并踢出，随后弹窗因玩家离开被取消；两者默认行为互不改变。
+   - 踢出只断开连接，不落 `/banips`；需要人工处置时以日志中的 UUID/IP 为准。
 4. 封禁：调用 `SecurityGuard.manualBanIp` 写入安全风控的 IP 封禁表（键 `security.ipBan.*`，跨重启保留），并立即踢出同 IP 的在线玩家。
 5. 豁免与范围：原生 admin（`player.admin`）与其他非游客（已登录/自动登录）都跳过判定；两条规则都只作用于未登录游客；`securityGuard` 忽略的本地/内网 IP 不封禁；`securityGuard` 总开关关闭时无法封禁（只写日志）。
 6. 清理：玩家离开与换图（`ResetEvent`）清理进服计时与已命中记录。脚本热重载后已在线的玩家没有计时记录，不会被补判。
@@ -35,12 +38,18 @@ SA 配置键全名 = `wayzer.security.guestEarlyChatBan.<键名>`（`sa config g
 | `spamWindowMillis` | `2000` | 连发统计时间窗（毫秒） |
 | `spamCount` | `3` | 连发：时间窗内消息条数达到该值即封禁（默认超过 2 条） |
 | `maxChars` | `10` | 长文本：单条去除空白后字数超过该值即封禁 |
+| `humanCheckEnabled` | `true` | 游客进服是否弹窗真人验证（关闭后不弹窗、也不踢人） |
+| `humanCheckDelayMillis` | `30000` | 进服后多少毫秒弹窗（默认第 30 秒） |
+| `humanCheckTimeoutMillis` | `20000` | 弹窗后等待点击确认的时长，超时踢出（默认 20 秒） |
+| `humanCheckTitle` | `[gold]真人验证` | 弹窗标题 |
+| `humanCheckMessage` | 见脚本默认值 | 弹窗正文，支持 `{seconds}` 占位符（超时秒数） |
+| `humanCheckKickText` | `[red]未在规定时间内完成真人验证……` | 超时踢出提示文案 |
 
 ## 4. 开关、指令与投票
 
 运行期开关与 `enabled` 配置分离：开关状态持久化在 `MdtStorage` 的 `security.guestEarlyChatBan.enabled` 键（`mdt_settings` 表），重启后保留；数据库读不到时回退到 `enabled` 配置。关闭后聊天监听直接返回，不丢弃消息、不封禁、不踢人，等同未启用。
 
-`/guestchatban [status|on|off|toggle]`（别名 `/游客速发言`、`/速发言封禁`；权限 `wayzer.admin.security`，与 `/security` 相同）：不带参数或 `status` 输出当前开关、判定窗口、封禁时长、计时中的在线玩家数与本次启动以来已命中数；`on`/`off`/`toggle` 切换开关并持久化。
+`/guestchatban [status|on|off|toggle]`（别名 `/游客速发言`、`/速发言封禁`；权限 `wayzer.admin.security`，与 `/security` 相同）：不带参数或 `status` 输出当前开关、判定窗口、封禁时长、真人验证开关与延迟/超时、计时中的在线玩家数与本次启动以来已命中与真人验证踢出数；`on`/`off`/`toggle` 切换开关并持久化。
 
 `/vote guestchatban`（别名 `/vote 游客速发言封禁`、`/vote 速发言封禁投票`）：投票通过（默认 50%）后开启开关，与指令写入同一状态。投票沿用仓库既有规则：只作用于其他玩家的投票禁止游客发起，投票权仅限已登录玩家。
 
