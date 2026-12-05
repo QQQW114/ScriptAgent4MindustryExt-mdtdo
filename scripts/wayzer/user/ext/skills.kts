@@ -1024,6 +1024,8 @@ onEnable {
         SkillMenuEntry("removenoskill", "解除noskill限制", SkillMenuCategory.Admin, "管理员技能：移除当前地图 @noSkills 标签", "/skill removenoskill"),
         SkillMenuEntry("puremodeon", "开启本局纯净模式", SkillMenuCategory.Admin, "管理员技能：立即禁用当前局普通技能与3级技能", "/skill puremodeon"),
         SkillMenuEntry("puremodeoff", "关闭本局纯净模式", SkillMenuCategory.Admin, "管理员技能：关闭当前局纯净模式并保留地图原有技能限制", "/skill puremodeoff"),
+        SkillMenuEntry("guestchatbanon", "开启游客速发言封禁", SkillMenuCategory.Admin, "管理员技能：开启游客进服速发言IP封禁（游客进服5秒内发言即封IP并踢出同IP在线玩家）", "/guestchatban on"),
+        SkillMenuEntry("guestchatbanoff", "关闭游客速发言封禁", SkillMenuCategory.Admin, "管理员技能：关闭游客进服速发言IP封禁；关闭后不再拦截或封禁任何聊天", "/guestchatban off"),
     ).forEach { SkillMenuRegistry.register(it) }
     skillScaleLoopEnabled = true
     launch(Dispatchers.IO) {
@@ -1045,7 +1047,8 @@ onDisable {
         "summonpoly", "summonunloader", "illuminator", "basicdefense", "extinguish", "disarm", "fortune", "sourcelottery", "coreshard", "corezone", "flying", "landing", "runfaster", "boundmega", "laststand", "rocket",
         "decisivesquad", "anvilsquad", "hammersquad", "blitz", "antiarmor", "pddcut", "disaster", "redlightgreenlight",
         "gaokao", "firetruck", "omg", "standarddefense", "missilevolley", "supplyitem", "randommaga", "nuke", "refreshskills", "tietie", "examtime", "godmenu", "source", "ecore", "invincible", "freeskillcost", "doublemdcreward", "killallunits", "infinitefire",
-        "wallkillerpro", "daoshengyi", "powersource", "floodon", "floodoff", "lordon", "lordoff", "addnoskill", "removenoskill", "puremodeon", "puremodeoff"
+        "wallkillerpro", "daoshengyi", "powersource", "floodon", "floodoff", "lordon", "lordoff", "addnoskill", "removenoskill", "puremodeon", "puremodeoff",
+        "guestchatbanon", "guestchatbanoff"
     ).forEach { SkillMenuRegistry.unregister(it) }
 }
 

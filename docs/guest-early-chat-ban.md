@@ -21,13 +21,19 @@ SA 配置键全名 = `wayzer.security.guestEarlyChatBan.<键名>`（`sa config g
 
 | 键名 | 默认值 | 说明 |
 | --- | --- | --- |
-| `enabled` | `true` | 总开关 |
+| `enabled` | `true` | 默认开关；仅当数据库中没有持久化开关值时生效 |
 | `joinWindowMillis` | `5000` | 进服后多少毫秒内发言判定为刷屏机器人 |
 | `banMinutes` | `1440` | 命中后的 IP 封禁时长（分钟），不足 1 分钟按 1 分钟处理 |
 
-## 4. 指令
+## 4. 开关、指令与投票
 
-`/guestchatban`（别名 `/游客速发言`、`/速发言封禁`；权限 `wayzer.admin.security`，与 `/security` 相同）：输出当前开关、判定窗口、封禁时长、计时中的在线玩家数与本次启动以来已命中数，不修改任何配置。
+运行期开关与 `enabled` 配置分离：开关状态持久化在 `MdtStorage` 的 `security.guestEarlyChatBan.enabled` 键（`mdt_settings` 表），重启后保留；数据库读不到时回退到 `enabled` 配置。关闭后聊天监听直接返回，不丢弃消息、不封禁、不踢人，等同未启用。
+
+`/guestchatban [status|on|off|toggle]`（别名 `/游客速发言`、`/速发言封禁`；权限 `wayzer.admin.security`，与 `/security` 相同）：不带参数或 `status` 输出当前开关、判定窗口、封禁时长、计时中的在线玩家数与本次启动以来已命中数；`on`/`off`/`toggle` 切换开关并持久化。
+
+`/vote guestchatban`（别名 `/vote 游客速发言封禁`、`/vote 速发言封禁投票`）：投票通过（默认 50%）后开启开关，与指令写入同一状态。投票沿用仓库既有规则：只作用于其他玩家的投票禁止游客发起，投票权仅限已登录玩家。
+
+管理员技能菜单 `Admin` 页新增「开启游客速发言封禁」「关闭游客速发言封禁」两个按钮，点击分别执行 `/guestchatban on` 与 `/guestchatban off`，与投票共用同一开关。
 
 ## 5. 与其他 IP 封禁系统的关系
 
@@ -42,6 +48,7 @@ SA 配置键全名 = `wayzer.security.guestEarlyChatBan.<键名>`（`sa config g
 3. 封禁目标是 `con.address`：IPv6 按字符串原样封禁；服务器前置 TCP 代理会改写客户端地址，封禁将落到代理地址上。
 4. 数据库不可写时 `manualBanIp` 抛错：本条发言仍被丢弃，只写告警日志、不踢人。
 5. 只覆盖客户端聊天输入路径（`SendChatMessageCallPacket`，含普通聊天与 `/t`、`/a`）；地图脚本或服务端直接调用 `Call.sendMessage` 不经过本规则。
+6. 开关在启动时异步读取，读取完成前不拦截聊天；持久化写入失败只记告警，当前运行期的开关状态仍然立即生效。
 
 ## 相关文档
 
