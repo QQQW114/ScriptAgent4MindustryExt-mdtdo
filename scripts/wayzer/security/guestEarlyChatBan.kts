@@ -38,7 +38,7 @@ private val joinWindowMillis by config.key(5_000L, "进服后多少毫秒内发�
 private val banMinutes by config.key(1440L, "命中后IP封禁时长(分钟)，不足1分钟按1分钟处理")
 
 /** 持久化开关：与 config 的 enabled 分离，供投票/管理指令在运行期切换。 */
-private const val ENABLED_SETTING_KEY = "security.guestEarlyChatBan.enabled"
+private val ENABLED_SETTING_KEY = "security.guestEarlyChatBan.enabled"
 
 private val toggleLock = Any()
 
@@ -216,7 +216,7 @@ private suspend fun startGuestChatBanVote(starter: Player): Boolean {
         thisScript,
         starter,
         voteDesc = "开启游客进服速发言IP封禁".with(),
-        extDesc = "[yellow]通过后，游客进服 ${windowSeconds()} 秒内发言将被封禁 IP 并踢出同 IP 在线玩家。".with(),
+        extDesc = "[yellow]通过后，游客进服 ${windowSeconds()} 秒内发言将被封禁 IP 并踢出同 IP 在线玩家。",
         canVote = { PlayerData[it].authed },
         // 该投票的封禁落在其他玩家身上：与仓库既有规则一致，禁止游客发起。
         guestForbidden = true,
