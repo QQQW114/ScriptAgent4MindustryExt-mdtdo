@@ -5,6 +5,7 @@
 
 ## Unreleased
 
+- **游客进服速发言 IP 封禁**：新增 `wayzer/security/guestEarlyChatBan.kts`，未登录游客进服 5 秒内发言即封禁来源 IP 并踢出（发言不广播），封禁复用安全风控记录（`/banips` 可查、`/unbanip` 解除），附 `/guestchatban` 状态指令。
 - **IP 段封禁**：新增 `wayzer/security/ipRangeBan.kts` 与 `/iprange`，连接握手期按 CIDR 网段拒绝入服，默认内置 `175.167.129/131/139/145/155.0/24` 五段；玩家侧只显示“此IP已被封禁”，管理侧支持增删/到期/原因/分页列表、严格 IPv4/CIDR 与时长校验、加载状态与配置热更新（写库成功才生效，失败回执并保留上一次快照；加载/reload 读取失败按退避在后台重试）；新增 `remove <cidr> temp` 仅内存临时放行（数据库不可写的解封逃生口，重启/reload 失效），宽网段 add 回执高亮覆盖地址数。
 - **安全/经济/门户综合加固**：修复账号/游客封禁绕过与 `/unbanX` 通配符误删、删号与 `/emailbind reset` 邮箱/QQ 索引残留、全仓 `.with()` 占位符注入、MDC/红包并发原子锁与 `/rank` SQL 过滤、`@e[guest=false]`/`/tp NaN`/方括号解析、登录与改密 PBKDF2 异步化，以及 `stats-web` 防慢包/静态白名单/去 URL token 与 `email-service` POST 发信/降权。
 - **全服菜单 MenuV3 升级与资源同步更新器**：整合 `/help`、`/maps`、`/vote tutorial`、玩家信息、账号、技能、排行榜、称号与商店菜单至 MenuV3，新增 `updater/update-assets.ps1` / `.bat` 支持同步 `assets/` 贴图与音效资源。

@@ -82,6 +82,7 @@ MDT DO 是一套完整的 Mindustry 专服产品，统一维护游戏服务端�
 | 安全风控与反刷 | `scripts/wayzer/security/securityGuard.kts`、`security/banIpCommands.kts`、`forceObAutoCleaner.kts` | [security-guard.md](security-guard.md) |
 | IP 准入风控（机房/VPN/Tor） | `scripts/wayzer/security/ipAccessGuard.kts` | [ip-access-guard.md](ip-access-guard.md) |
 | IP 段封禁（CIDR 网段） | `scripts/wayzer/security/ipRangeBan.kts` | [ip-range-ban.md](ip-range-ban.md) |
+| 游客进服速发言 IP 封禁 | `scripts/wayzer/security/guestEarlyChatBan.kts` | [guest-early-chat-ban.md](guest-early-chat-ban.md) |
 | DOS 黑名单 IP 白名单 | `scripts/wayzer/security/dosWhitelist.kts` | [dos-ip-whitelist.md](dos-ip-whitelist.md) |
 | 批量框选拆除监控 | `scripts/wayzer/ext/idleBreakGuard.kts` | [idleBreakGuard.md](idleBreakGuard.md) |
 | 逻辑绘图/显示器管控 | `scripts/wayzer/security/logicDrawGuard.kts` | [logic-draw-guard.md](logic-draw-guard.md) |
