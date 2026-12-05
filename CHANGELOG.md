@@ -5,6 +5,7 @@
 
 ## Unreleased
 
+- **游客进服速发言 IP 封禁强化**：游客判定窗口 5 秒 → 90 秒；新增 210 秒观察窗口，对所有非管理员玩家检测刷屏（10 秒 10 条）、连发相同文本（5 次）、短文本连发（30 秒 6 条、每条第 ≤2 字），任一命中直接封禁来源 IP；阈值与窗口均可通过 `wayzer.security.guestEarlyChatBan.*` 调整。
 - **免费代理 IP 封禁**：新增 `wayzer/security/freeProxyGuard.kts` 与 `/proxyguard`，每日从 Proxifly、ProxyScrape、monosans、TheSpeedX、ShiftyTR、clarketm、hookzof、proxy-list.download、Geonode、ProxyDB、free-proxy-list.net 拉取免费代理 IP，连接握手期拒绝；名单整体轮换并落盘 `scripts/data/freeproxy/active.txt`，刷新失败保留旧名单，支持 `log` 观察、手动刷新与分页查看。
 - **游客进服速发言 IP 封禁**：新增 `wayzer/security/guestEarlyChatBan.kts`，未登录游客进服 5 秒内发言即封禁来源 IP 并踢出（发言不广播），封禁复用安全风控记录（`/banips` 可查、`/unbanip` 解除），附 `/guestchatban` 状态指令；新增可投票运行期开关（`/guestchatban [status|on|off|toggle]`、`/vote guestchatban`、管理员技能 Admin 页「开启/关闭」按钮，状态持久化到 `MdtStorage`，关闭后不拦截不封禁）。
 - **IP 段封禁**：新增 `wayzer/security/ipRangeBan.kts` 与 `/iprange`，连接握手期按 CIDR 网段拒绝入服，默认内置 `175.167.129/131/139/145/155.0/24` 五段；玩家侧只显示“此IP已被封禁”，管理侧支持增删/到期/原因/分页列表、严格 IPv4/CIDR 与时长校验、加载状态与配置热更新（写库成功才生效，失败回执并保留上一次快照；加载/reload 读取失败按退避在后台重试）；新增 `remove <cidr> temp` 仅内存临时放行（数据库不可写的解封逃生口，重启/reload 失效），宽网段 add 回执高亮覆盖地址数。
