@@ -5,6 +5,7 @@
 
 ## Unreleased
 
+- **游客投票准入**：新增 `wayzer/security/guestVoteGuard.kts`，未登录游客不能发起或参与 `/vote` 服务器投票（不收弹窗、不计票、`/vote` 直接提示登录）；登录账号后立即恢复，新手投票教程改为规则科普与登录引导。
 - **游客监控时间可调**：新增 `/guestchatban window <秒>`（1~180 秒，瞬时生效，超限/非法值报错且不改原值）与管理技能菜单「游客监控时间(1~180秒)」按钮；游客总监控时长固定 300 秒（5 分钟），不提供修改入口。
 - **游客真人验证弹窗**：游客进服 30 秒后弹窗要求点击确认真人，20 秒内未确认即判定为人机并踢出（不写 IP 封禁）；已登录/自动登录/admin 不弹窗；延迟、超时、开关、标题与文案均可用 `wayzer.security.guestEarlyChatBan.humanCheck*` 配置，`/guestchatban status` 同步展示；规则一（90 秒内发言即封）优先级高于弹窗。
 - **进服提示名字折叠**：新增 `wayzer/ext/joinNameDisplay.kts`，进服欢迎与离开提示里的游客（未登录、无账号名）名字折叠为 3 位短 UID，已登录玩家保持原名字；不影响聊天/TAB/排行榜，可用 `wayzer.ext.joinNameDisplay.*` 调整（关闭、展示完整 UUID、自定义游客标签）。

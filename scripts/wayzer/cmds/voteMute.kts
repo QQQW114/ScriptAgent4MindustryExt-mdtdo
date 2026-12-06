@@ -144,6 +144,7 @@ private suspend fun startMuteVote(starter: Player, target: Player, requestedMinu
  *   避免自救投票反向解掉管理员处罚（若为管理员层级以下玩家施加，提示可用 /punishreport 检举）；
  * - 自救入口：`ignoreStartBan = true`（即使被禁止发起投票也可用），
  *   `bypassDenyVote = { it == player }`（本人可投自己，不受强制观战/教程等 deny predicate 影响）；
+ *   游客在命令入口由 guestVoteGuard 的 startBlocker 先行拦截，不会创建该自救投票；
  * - 阈值沿用 VoteEvent 默认（50% 同意、fastSuccess），通过后调用 playerMute.unmutePlayer 解禁；
  *   玩家投票期间离线时按投票前捕获的 uid 兜底（liftMuteByUids）。
  */
@@ -202,7 +203,12 @@ onEnable {
     ) {
         aliases = listOf("解除禁言", "解禁")
         body {
-            startQuitMuteVote(player!!)
+            val starter = player!!
+            // 自助投票同样要求登录账号：游客先拿到 guestVoteGuard 的登录提示，不创建 VoteEvent。
+            if (!PlayerData[starter].authed) {
+                VoteEvent.startBlockReason(starter)?.let { returnReply(it.with()) }
+            }
+            startQuitMuteVote(starter)
         }
     }
     VoteEvent.VoteCommands += CommandInfo(script, "mute", "[red]投票禁言玩家[gray]（需50%同意，最多3天；非管理员层级最多1天）") {

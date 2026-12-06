@@ -78,7 +78,7 @@
 - `wayzer/ext/playerMute.kts` 与 `wayzer/ext/playerBuildBan.kts`：提供人工处罚类的禁言/禁建。玩家信息面板执行时可填写分钟数作为临时限制，留空表示永久；临时禁言/临时禁建仅内存保存，重启后失效。
 - `wayzer/reGrief/trafficMonitor.kts`：提供估算上行数据，安全风控只读取其预算与平均上行。
 - `wayzer/map/serverPressure*.kts`：负责 TPS/上行压力下的游戏性能措施；安全风控只负责玩家行为层面的限制。
-- `wayzer/vote.lib.kt`：已改为同 IP 投票只计一票，并在投票失败后共享同 IP 发起冷却；游客失败冷却更长。
+- `wayzer/vote.lib.kt`：同 IP 投票只计一票，并在投票失败后共享同 IP 发起冷却；游客发起/参与投票由 [guest-vote-guard.md](guest-vote-guard.md) 统一拒绝。
 - `wayzer/security/forceObAutoCleaner.kts`：在线人数达到或超过阈值时，除清理投票/管理强制观战玩家外，也会清理已登录同IP多账号，只保留一个账号以释放玩家位。
 
 ## 注意事项
