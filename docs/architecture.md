@@ -62,6 +62,7 @@ MDT DO 是一套完整的 Mindustry 专服产品，统一维护游戏服务端�
 | 模块 | 主要脚本路径 | 权威领域文档 |
 |---|---|---|
 | 账号与认证 | `scripts/wayzer/user/account*.kts`、`serverFeatureSettings.kts` | [account-system.md](account-system.md) |
+| 已绑定未登录进服踢出 | `scripts/wayzer/user/accountLoginGate.kts` | [account-login-gate.md](account-login-gate.md) |
 | QQ 邮箱绑定（主服） | `scripts/wayzer/user/emailBind.kts`、`emailOnboarding.kts`、`accountMigrate.kts` | [account-email-binding.md](account-email-binding.md) |
 | 邮箱发信服务（主服） | `email-service/` | [email-service.md](email-service.md) / [../email-service/README.md](../email-service/README.md) |
 | 信任、资历与 MDC 经济 | `scripts/wayzer/user/trust*.kts`、`seniority*.kts`、`playerTitle.kts` | [trust-system.md](trust-system.md) |

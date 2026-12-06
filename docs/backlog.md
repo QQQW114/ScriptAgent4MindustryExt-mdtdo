@@ -30,6 +30,8 @@
     连接期 `reject(playerMessage)` → `con.kick("拒绝入服: …")` 的玩家侧文案与“不进服、不占在线位”表现待真实公网 IP 实连确认（开发服 `ignoreLocalIp=true` 时本机回环永远被忽略，覆盖不到该链路）。
 11. **游客进服锁定投票（`/vote guestLock` / `/vote guestLockOff`）实连确认**  
     90% 通过后的握手拒绝、在线游客立即踢出、70% 解除投票、`/guestlock off` 提前解除，以及重启后未到期限制继续生效，待真实多人环境验证。
+12. **已绑定未登录进服踢出（`/boundlogin`）真实客户端确认**  
+    已绑定设备换机或清 USID 后进服 60 秒未登录被踢、新游客不提示、登录或 `/logout` 后免踢、`/boundlogin seconds` 调整窗口与重启后保留，待真实客户端与多账号环境确认。
 
 ---
 

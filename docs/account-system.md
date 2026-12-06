@@ -12,6 +12,7 @@
   - **主服 MDT DO（`main` 分支）**：已移除旧 4 位 `/captcha` 注册验证码；注册与老号补绑均通过 QQ 邮箱验证码完成（详见 [account-email-binding.md](account-email-binding.md)），入服 10 秒后若无其他弹窗会显示注册/绑定引导；管理员可用 `/registerrequirement <0~72|on|off>` 配置注册前累计在线小时数（默认 1 小时，0=关闭）。
   - **分服 MDC DO（`mdc-do` 分支）**：不启用邮箱绑定与 `email-service`，直接输入 QQ 号与密码完成 `/register` 注册（无 `/captcha`），入服不弹绑定引导。
 - **自动登录**：仅校验游戏 UUID + USID，不校验 IP，避免玩家切换网络后频繁重新登录；管理员 `/setpassword` 重置密码时会吊销该账号名下所有设备的自动登录绑定并让当前在线会话安全退出登录态（不踢出服务器，需用新密码重新 `/login`），玩家本人 `/changepassword` 保留本机绑定并吊销其他设备的自动登录。
+- **进服登录窗口**：设备 UUID 已绑定账号但本次未登录（含无法自动登录）的玩家，进服 60 秒内未完成登录会被踢出；从未绑定账号的新游客不受影响。管理员可用 `/boundlogin [status|on|off|seconds <秒>]` 开关与调整窗口，详见 [account-login-gate.md](account-login-gate.md)。
 - **密码安全**：使用 JDK `PBKDF2WithHmacSHA256` + 随机盐（120000 迭代）哈希存储，不保存明文；手动 `/login` 无需验证码。
 - **已绑定默认等级**：注册并登录后进入已绑定玩家默认等级下限（默认 `1`，同时作用于信任与资历等级，4 级管理员可通过 `/defaultboundlevel 1|2|3` 调整，只升不降）。
 - **MDC 经济账户化**：

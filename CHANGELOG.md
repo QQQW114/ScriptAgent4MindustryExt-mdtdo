@@ -5,6 +5,7 @@
 
 ## Unreleased
 
+- **已绑定未登录进服踢出**：新增 `wayzer/user/accountLoginGate.kts`，设备 UUID 已绑定账号但本次未登录（含无法自动登录）的玩家进服 60 秒内未登录即被踢出；从未绑定账号的新游客不提示、不计时、不受影响，已登录/自动登录玩家与原生 admin 豁免。新增 `/boundlogin [status|on|off|seconds <秒>]`（权限 `wayzer.admin.account`），开关与窗口时长跨重启保留，详见 `docs/account-login-gate.md`。
 - **游客进服锁定投票**：新增 `/vote guestLock`（90% 赞成，默认锁定 60 分钟），通过后拒绝未登录游客连接并立即踢出在线游客，到期自动解除；锁定期间可发起 `/vote guestLockOff`（70% 赞成）提前解除；新增 `/guestlock [status|on [分钟]|off]` 供管理员查看与提前解除，限制跨重启保留。
 - **游客投票准入**：新增 `wayzer/security/guestVoteGuard.kts`，未登录游客不能发起或参与 `/vote` 服务器投票（不收弹窗、不计票、`/vote` 直接提示登录）；登录账号后立即恢复，新手投票教程改为规则科普与登录引导。
 - **游客监控时间可调**：新增 `/guestchatban window <秒>`（1~180 秒，瞬时生效，超限/非法值报错且不改原值）与管理技能菜单「游客监控时间(1~180秒)」按钮；游客总监控时长固定 300 秒（5 分钟），不提供修改入口。
