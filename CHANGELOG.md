@@ -5,6 +5,10 @@
 
 ## Unreleased
 
+- **游客监控时间可调**：新增 `/guestchatban window <秒>`（1~180 秒，瞬时生效，超限/非法值报错且不改原值）与管理技能菜单「游客监控时间(1~180秒)」按钮；游客总监控时长固定 300 秒（5 分钟），不提供修改入口。
+- **游客真人验证弹窗**：游客进服 30 秒后弹窗要求点击确认真人，20 秒内未确认即判定为人机并踢出（不写 IP 封禁）；已登录/自动登录/admin 不弹窗；延迟、超时、开关、标题与文案均可用 `wayzer.security.guestEarlyChatBan.humanCheck*` 配置，`/guestchatban status` 同步展示；规则一（90 秒内发言即封）优先级高于弹窗。
+- **进服提示名字折叠**：新增 `wayzer/ext/joinNameDisplay.kts`，进服欢迎与离开提示里的游客（未登录、无账号名）名字折叠为 3 位短 UID，已登录玩家保持原名字；不影响聊天/TAB/排行榜，可用 `wayzer.ext.joinNameDisplay.*` 调整（关闭、展示完整 UUID、自定义游客标签）。
+- **游客进服速发言 IP 封禁强化**：游客判定窗口 5 秒 → 90 秒；监控期后（90~210 秒）对游客检测连发（2 秒内超过 2 条）与长文本（单条超过 10 字），命中直接封禁来源 IP；阈值均可用 `wayzer.security.guestEarlyChatBan.*` 调整。
 - **免费代理 IP 封禁**：新增 `wayzer/security/freeProxyGuard.kts` 与 `/proxyguard`，每日从 Proxifly、ProxyScrape、monosans、TheSpeedX、ShiftyTR、clarketm、hookzof、proxy-list.download、Geonode、ProxyDB、free-proxy-list.net 拉取免费代理 IP，连接握手期拒绝；名单整体轮换并落盘 `scripts/data/freeproxy/active.txt`，刷新失败保留旧名单，支持 `log` 观察、手动刷新与分页查看。
 - **游客进服速发言 IP 封禁**：新增 `wayzer/security/guestEarlyChatBan.kts`，未登录游客进服 5 秒内发言即封禁来源 IP 并踢出（发言不广播），封禁复用安全风控记录（`/banips` 可查、`/unbanip` 解除），附 `/guestchatban` 状态指令；新增可投票运行期开关（`/guestchatban [status|on|off|toggle]`、`/vote guestchatban`、管理员技能 Admin 页「开启/关闭」按钮，状态持久化到 `MdtStorage`，关闭后不拦截不封禁）。
 - **IP 段封禁**：新增 `wayzer/security/ipRangeBan.kts` 与 `/iprange`，连接握手期按 CIDR 网段拒绝入服，默认内置 `175.167.129/131/139/145/155.0/24` 五段；玩家侧只显示“此IP已被封禁”，管理侧支持增删/到期/原因/分页列表、严格 IPv4/CIDR 与时长校验、加载状态与配置热更新（写库成功才生效，失败回执并保留上一次快照；加载/reload 读取失败按退避在后台重试）；新增 `remove <cidr> temp` 仅内存临时放行（数据库不可写的解封逃生口，重启/reload 失效），宽网段 add 回执高亮覆盖地址数。

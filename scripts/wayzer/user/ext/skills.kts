@@ -1026,6 +1026,7 @@ onEnable {
         SkillMenuEntry("puremodeoff", "关闭本局纯净模式", SkillMenuCategory.Admin, "管理员技能：关闭当前局纯净模式并保留地图原有技能限制", "/skill puremodeoff"),
         SkillMenuEntry("guestchatbanon", "开启游客速发言封禁", SkillMenuCategory.Admin, "管理员技能：开启游客进服速发言IP封禁（游客进服5秒内发言即封IP并踢出同IP在线玩家）", "/guestchatban on"),
         SkillMenuEntry("guestchatbanoff", "关闭游客速发言封禁", SkillMenuCategory.Admin, "管理员技能：关闭游客进服速发言IP封禁；关闭后不再拦截或封禁任何聊天", "/guestchatban off"),
+        SkillMenuEntry("guestchattime", "游客监控时间(1~180秒)", SkillMenuCategory.Admin, "管理员技能：调整游客进服速发言监控窗口，改完立即生效；总监控时长固定300秒", "/guestchatban window"),
     ).forEach { SkillMenuRegistry.register(it) }
     skillScaleLoopEnabled = true
     launch(Dispatchers.IO) {
@@ -1048,7 +1049,7 @@ onDisable {
         "decisivesquad", "anvilsquad", "hammersquad", "blitz", "antiarmor", "pddcut", "disaster", "redlightgreenlight",
         "gaokao", "firetruck", "omg", "standarddefense", "missilevolley", "supplyitem", "randommaga", "nuke", "refreshskills", "tietie", "examtime", "godmenu", "source", "ecore", "invincible", "freeskillcost", "doublemdcreward", "killallunits", "infinitefire",
         "wallkillerpro", "daoshengyi", "powersource", "floodon", "floodoff", "lordon", "lordoff", "addnoskill", "removenoskill", "puremodeon", "puremodeoff",
-        "guestchatbanon", "guestchatbanoff"
+        "guestchatbanon", "guestchatbanoff", "guestchattime"
     ).forEach { SkillMenuRegistry.unregister(it) }
 }
 
