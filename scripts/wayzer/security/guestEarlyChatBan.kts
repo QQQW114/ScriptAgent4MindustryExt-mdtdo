@@ -33,8 +33,8 @@ name = "游客进服速发言IP封禁"
  * - “发言”= 普通公屏聊天，以及 /t、/a 两个聊天通道指令；
  *   /login、/register、/help 等正常指令不参与判定，避免误封正在登录的新玩家。
  * - 计时起点为 PlayerJoin（玩家真正进入服务器）：
- *   · 规则一：游客在 joinWindowMillis（默认 90 秒）内任一条发言即命中；
- *   · 规则二：游客在监控期之后、observationMillis（默认 210 秒）观察窗口之内，
+ *   · 规则一：游客在 joinWindowMillis（默认 90 秒，可用 /guestchatban window 在 1~180 秒内调整）内任一条发言即命中；
+ *   · 规则二：游客在监控期之后、总监控时长（固定 300 秒 = 5 分钟）之内，
  *     短时间连发（默认 2 秒内超过 2 条）或单条发言过长（默认超过 10 字）即封禁。
  *
  * 封禁复用 securityGuard 的 IP 封禁体系（落盘 security.ipBan.*，
@@ -43,9 +43,15 @@ name = "游客进服速发言IP封禁"
 private val securityGuard = contextScript<SecurityGuard>()
 
 private val enabled by config.key(true, "是否启用游客进服速发言IP封禁（数据库无持久化开关时作为默认值）")
-private val joinWindowMillis by config.key(90_000L, "游客进服后多少毫秒内发言即判定为刷屏机器人(ms)")
+private val joinWindowKey = config.key(
+    "joinWindowMillis", 90_000L,
+    "游客进服后多少毫秒内发言即判定为刷屏机器人(ms)；可用 /guestchatban window 在 1~180 秒内调整"
+) {}
+private val joinWindowMillis get() = joinWindowKey.get().coerceIn(1_000L, 180_000L)
 private val banMinutes by config.key(1440L, "命中后IP封禁时长(分钟)，不足1分钟按1分钟处理")
-private val observationMillis by config.key(210_000L, "进服后观察窗口(ms)：仅游客，窗口内检测连发与发言过长，命中即封禁IP")
+
+/** 游客发言总监控时长：固定 5 分钟，不提供配置项，也没有任何指令入口可以修改。 */
+private val OBSERVATION_MILLIS = 300_000L
 private val spamWindowMillis by config.key(2_000L, "游客连发判定：统计时间窗(ms)")
 private val spamCount by config.key(3, "游客连发判定：时间窗内消息条数达到该值即封禁（默认超过2条）")
 private val maxChars by config.key(10, "游客发言长度判定：单条超过该字数即封禁（观察窗口内、监控期之后生效）")
@@ -189,7 +195,7 @@ private fun describe(text: String): String =
 
 private fun windowSeconds(): Long = (joinWindowMillis / 1000).coerceAtLeast(1)
 
-private fun observationSeconds(): Long = (observationMillis / 1000).coerceAtLeast(1)
+private fun observationSeconds(): Long = (OBSERVATION_MILLIS / 1000).coerceAtLeast(1)
 
 private fun shortLength(text: String): Int =
     text.trim().replace(Regex("\\s+"), "").length
@@ -272,7 +278,7 @@ listenTo<OnChat>(Event.Priority.Intercept) {
     val joined = joinedAt[uuid] ?: return@listenTo
     val now = System.currentTimeMillis()
     val elapsed = now - joined
-    if (elapsed < 0 || elapsed > observationMillis) {
+    if (elapsed < 0 || elapsed > OBSERVATION_MILLIS) {
         forgetSamples(uuid)
         return@listenTo
     }
@@ -287,7 +293,7 @@ listenTo<OnChat>(Event.Priority.Intercept) {
         return@listenTo
     }
 
-    // 规则二：仅游客。监控期（默认 90 秒）之后、观察窗口（默认 210 秒）之内，
+    // 规则二：仅游客。监控期（默认 90 秒，可调）之后、总监控时长（固定 300 秒）之内，
     // 短时间连发或单条发言过长 → 直接封禁。
     if (data.authed) return@listenTo
     if (uuid in handledUuids) return@listenTo
@@ -301,14 +307,36 @@ listenTo<OnChat>(Event.Priority.Intercept) {
     )
 }
 
+/** 指令/菜单共用的成功回显：新值 + 当前生效范围。 */
+private fun windowAppliedText(seconds: Long): String =
+    "[green]游客监控时间已设为 [yellow]${seconds}秒[]（立即生效）。\n" +
+            "[gray]生效范围：游客进服后 [yellow]1~${seconds}秒[] 内发言即封禁；" +
+            "总监控时长固定 [yellow]${observationSeconds()}秒[]（5 分钟），不受该设置影响。"
+
+/** 不带参数时弹出的预设选择菜单：预设值直接生效，其余秒数仍走指令。 */
+private suspend fun pickJoinWindow(player: Player) {
+    val current = windowSeconds()
+    val picked = MenuBuilder<String>("游客发言监控时间") {
+        msg = ("[white]当前监控时间：[yellow]${current}秒[]\n" +
+                "[gray]选择预设值立即生效；其他任意整数秒（1~180）请聊天输入 [white]/guestchatban window <秒>[]。").with().toPlayer(player)
+        listOf(30L, 60L, 90L, 120L, 150L, 180L).forEach { s ->
+            option(if (s == current) "[green]${s}秒（当前）[]" else "${s}秒") { s.toString() }
+        }
+    }.sendTo(player, 60_000)?.toLongOrNull() ?: return
+    joinWindowKey.set(picked * 1000L)
+    logger.info("[游客速发言] 监控时间已由 ${player.name} 通过菜单调整为 ${picked} 秒")
+    player.sendMessage(windowAppliedText(picked).with().toPlayer(player))
+}
+
 command("guestchatban", "管理指令：查看或开关游客进服速发言IP封禁") {
-    usage = "[status|on|off|toggle]"
+    usage = "[status|on|off|toggle|window <秒>]"
     aliases = listOf("游客速发言", "速发言封禁")
     requirePermission("wayzer.admin.security")
     body {
         fun statusText() = ("[cyan]游客进服速发言IP封禁\n" +
                 "[white]状态：${if (runtimeEnabled) "[green]开启[]" else "[red]关闭[]"}\n" +
-                "[white]游客判定窗口：[yellow]${windowSeconds()}秒[]；观察窗口：[yellow]${observationSeconds()}秒[]；命中封禁时长：[yellow]${banMinutes.coerceAtLeast(1)}分钟[]\n" +
+                "[white]游客监控时间：[yellow]${windowSeconds()}秒[]（/guestchatban window <1~180> 调整，改完立即生效）\n" +
+                "[white]总监控时长：[yellow]${observationSeconds()}秒[]（固定，不可修改）；命中封禁时长：[yellow]${banMinutes.coerceAtLeast(1)}分钟[]\n" +
                 "[white]连发规则：[yellow]${spamWindowMillis / 1000}秒内超过 ${spamCount.coerceAtLeast(2) - 1} 条[]；" +
                 "长文本规则：[yellow]单条超过 ${maxChars} 字[]\n" +
                 "真人验证：[yellow]${if (humanCheckEnabled) "开启（进服 ${humanCheckDelayMillis / 1000} 秒后弹窗，${humanCheckTimeoutMillis / 1000} 秒未确认踢出，本次已踢 ${humanCheckKicked.get()} 人）" else "关闭"}[]\n" +
@@ -331,7 +359,22 @@ command("guestchatban", "管理指令：查看或开关游客进服速发言IP�
                 reply((if (next) "[green]游客进服速发言IP封禁已开启（已持久化）。"
                 else "[yellow]游客进服速发言IP封禁已关闭（已持久化）。").with())
             }
-            else -> returnReply("[red]用法：/guestchatban [status|on|off|toggle]".with())
+            "window", "time", "监控时间", "窗口" -> {
+                val raw = arg.getOrNull(1)?.trim()
+                if (raw.isNullOrEmpty()) {
+                    if (player == null) returnReply("[red]用法：/guestchatban window <秒>（整数秒，范围 1~180）".with())
+                    pickJoinWindow(player!!)
+                    return@body
+                }
+                val seconds = raw.toLongOrNull()
+                    ?: returnReply("[red]监控时间必须是整数秒（范围 1~180，上限 180s），例如：/guestchatban window 60".with())
+                if (seconds < 1L || seconds > 180L)
+                    returnReply("[red]监控时间需在 1~180 秒之间（上限 180s，填 180 允许），当前值未改动。".with())
+                joinWindowKey.set(seconds * 1000L)
+                logger.info("[游客速发言] 监控时间已由 ${player?.name ?: "控制台"} 调整为 ${seconds} 秒")
+                reply(windowAppliedText(seconds).with())
+            }
+            else -> returnReply("[red]用法：/guestchatban [status|on|off|toggle|window <秒>]".with())
         }
     }
 }
