@@ -159,7 +159,7 @@ private val playerHelpEntries = listOf(
 
 private val voteHelpEntries = listOf(
     HelpEntryDef("vote", "投票入口", "打开投票指令列表；多数投票需50%同意，特殊投票会单独标注", "/vote"),
-    HelpEntryDef("votetutorial", "新手投票教程", "游客必读：介绍 /vote ob·quitob、/punishreport 检举、输入 1/0/.、/votednd 免打扰；投票需登录账号，完成教程可了解规则", "/votetutorial"),
+    HelpEntryDef("votetutorial", "新手投票教程", "未完成教程前不能参与或发起投票；已登录且未完成的玩家进服自动弹出，游客不弹窗且没有投票权（需先登录）；介绍 /vote ob·quitob、/punishreport 检举、输入 1/0/.、/votednd 免打扰", "/votetutorial"),
     HelpEntryDef("vote", "投降/结束", "投票投降或结束当前局", "/vote gameOver"),
     HelpEntryDef("vote", "投票换图", "换图投票（默认51%，带 @map[...] 80%）", "/vote map"),
     HelpEntryDef("vote", "下次自动轮换", "下轮换图（默认51%，带 @map[...] 80%）", "/vote nextmap"),
