@@ -28,9 +28,10 @@ private val promptDelaySeconds by config.key(10, "进入服务器后等待多久
 private fun accountIdOf(player: Player): Int? =
     PlayerData[player].id.substringAfter("account:", "").toIntOrNull()
 
-/** 玩家当前是否有任何弹窗/输入框（MenuV3、旧式 MenuBuilder、textInput）——有则不打扰。 */
+/** 玩家当前是否有任何弹窗/输入框（MenuV4、MenuV3、旧式 MenuBuilder、textInput）——有则不打扰。 */
 private fun hasOpenPopup(player: Player): Boolean =
-    MenuV3.isAnyMenuOpen(player) ||
+    MenuV4.isAnyMenuOpen(player) ||
+        MenuV3.isAnyMenuOpen(player) ||
         MenuBuilder.isAnyMenuOpen(player) ||
         with(textInput) { hasActiveTextInput(player) }
 

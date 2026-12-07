@@ -19,6 +19,11 @@ listen<EventType.MenuOptionChooseEvent> {
     }
 }
 
+listen<EventType.PlayerLeave> {
+    MenuV4.closeAll(it.player)
+    MenuV4Textures.onPlayerLeave(it.player)
+}
+
 suspend fun <T : Any> sendMenuBuilder(
     player: Player,
     timeoutMillis: Int,

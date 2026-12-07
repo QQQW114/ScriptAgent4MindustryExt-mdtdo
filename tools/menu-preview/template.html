@@ -108,9 +108,11 @@
     justify-content: center;
   }
   .mdt-dialog.fill-parent .mdt-cont {
-    flex: 1 1 auto;
+    flex: 1 1 0;
     min-height: 0;
     width: 100%;
+    overflow: hidden;
+    justify-content: flex-start;
   }
 
   .mdt-buttons-bar {
@@ -937,15 +939,28 @@
       if (opts.disabled) btn.classList.add('is-disabled');
 
       // Apply official 9-patch matching Styles.java (overlay so 50px button retains authentic ~46px text height)
-      if (styleName === 'defaultt' || styleName === 'togglet') {
+      if (styleName === 'defaultt' || styleName === 'togglet' || styleName === 'defaulti') {
         const p = opts.disabled ? patches.buttonDisabled : (opts.checked ? patches.buttonDown : patches.button);
         if (p) applyNinePatchBgOverlay(btn, p, scl);
         else btn.classList.add('fallback-bevel');
-      } else if (styleName === 'flatBordert' || styleName === 'squareTogglet') {
+      } else if (styleName === 'flatBordert' || styleName === 'squareTogglet' || styleName === 'squarei') {
         if (patches.pane) applyNinePatchBgOverlay(btn, patches.pane, scl);
         else btn.classList.add('fallback-bevel');
+      } else if (styleName === 'grayt' || styleName === 'graySquarei' || styleName === 'grayTogglei') {
+        btn.style.background = opts.checked ? '#454545' : '#252525';
+        btn.style.border = '1px solid #3c3c3c';
+      } else if (styleName === 'clearNonei' || styleName === 'emptyi' || styleName === 'emptyTogglei' || styleName === 'cleart' || styleName === 'nonet') {
+        btn.style.background = opts.checked ? 'rgba(255,211,127,0.18)' : 'transparent';
+        btn.style.border = opts.checked ? '1px solid #ffd37f' : 'none';
+      } else if (styleName === 'cleari' || styleName === 'clearTogglei' || styleName === 'clearTogglet') {
+        btn.style.background = opts.checked ? 'rgba(255,211,127,0.22)' : 'rgba(0,0,0,0.6)';
+        btn.style.border = opts.checked ? '1px solid #ffd37f' : '1px solid rgba(255,255,255,0.12)';
+      } else if (styleName === 'squareTogglei') {
+        btn.style.background = opts.checked ? '#454545' : '#000000';
+        btn.style.border = opts.checked ? '2px solid #ffd37f' : '1px solid #3c3c3c';
       } else if (styleName === 'flatTogglet' && opts.checked) {
         if (patches.flatDown) applyNinePatchBgOverlay(btn, patches.flatDown, scl);
+        else { btn.style.background = '#3a3a3a'; btn.style.borderBottom = '2px solid #ffd37f'; }
       }
 
       if (opts.icon) {
@@ -955,7 +970,7 @@
         iconSpan.style.width = (32 * scl) + 'px';
         iconSpan.style.height = (32 * scl) + 'px';
         iconSpan.style.fontSize = (24 * scl) + 'px';
-        iconSpan.style.marginRight = (6 * scl) + 'px';
+        iconSpan.style.marginRight = text ? ((6 * scl) + 'px') : '0px';
         const baseName = opts.icon.endsWith('Small') ? opts.icon.slice(0, -5) : opts.icon;
         if (glyph && hasIconTtf) {
           iconSpan.textContent = glyph;
@@ -1082,6 +1097,27 @@
     } else if (frame.kind === 'menuBuilder') {
       // Exact Menus.menuBuilder + BaseDialog + UiTreeBuilder
       const rootAst = parseMsui(frame.msui || '');
+      if (Array.isArray(frame.updates) && frame.updates.length > 0) {
+        function findNodeById(containerNode, targetId) {
+          for (const entry of containerNode.entries || []) {
+            if (!entry.isNode) continue;
+            const child = entry.value;
+            if (getProp(child, 'id', null) === targetId) return child;
+            const nested = findNodeById(child, targetId);
+            if (nested) return nested;
+          }
+          return null;
+        }
+        for (const upd of frame.updates) {
+          if (!upd || !upd.tableId) continue;
+          const target = findNodeById(rootAst, upd.tableId);
+          if (target) {
+            const parsedUpd = parseMsui(upd.msui || '');
+            const keptProps = target.entries.filter(e => !e.isNode && e.key !== 'row');
+            target.entries = [...keptProps, ...parsedUpd.entries];
+          }
+        }
+      }
       const fillScreen = frame.fillScreen !== false;
 
       dialogEl = document.createElement('div');
@@ -1173,7 +1209,12 @@
           cellEl.classList.add('fill-x');
         }
         if (p.grow || p.growY || p.expand || p.expandY) {
+          cellEl.classList.add('grow-y');
           cellEl.style.flexGrow = '1';
+          cellEl.style.minHeight = '0';
+          cellEl.style.height = '100%';
+          el.style.minHeight = '0';
+          if (hVal === null) el.style.height = '100%';
         }
         if (p.align) {
           cellEl.style.justifyContent = mapAlignJustify(p.align);
@@ -1203,21 +1244,37 @@
         switch (node.type) {
           case 'table': {
             const t = document.createElement('div');
-            t.className = 'mdt-table';
+            const isWrap = !!getProp(node, 'wrap', false);
+            t.className = isWrap ? 'mdt-table mdt-wrap-table' : 'mdt-table';
             const bg = getProp(node, 'background', null);
             if (bg) applyTableBg(t, bg);
             const margin = getProp(node, 'margin', null);
             if (typeof margin === 'number') t.style.padding = (margin * scl) + 'px';
             const align = getProp(node, 'align', null);
-            if (align) t.style.alignItems = mapAlignJustify(align);
-            buildIntoTable(t, node.entries);
+            if (isWrap) {
+              t.style.display = 'flex';
+              t.style.flexDirection = 'row';
+              t.style.flexWrap = 'wrap';
+              t.style.alignContent = 'flex-start';
+              t.style.alignItems = 'center';
+              t.style.justifyContent = align ? mapAlignJustify(align) : 'center';
+              buildIntoWrapTable(t, node.entries);
+            } else {
+              if (align) t.style.alignItems = mapAlignJustify(align);
+              buildIntoTable(t, node.entries);
+            }
             return t;
           }
           case 'pane': {
             const outer = document.createElement('div');
             outer.className = 'mdt-pane-outer';
+            const pStyle = getProp(node, 'style', 'defaultPane');
+            if (pStyle) outer.dataset.paneStyle = pStyle;
             const scroll = document.createElement('div');
             scroll.className = 'mdt-pane-scroll';
+            if (pStyle === 'horizontalPane') {
+              scroll.style.overflowX = 'auto';
+            }
             const inner = document.createElement('div');
             inner.className = 'mdt-table';
             inner.style.width = '100%';
@@ -1281,7 +1338,7 @@
             const icon = getProp(node, 'icon', '');
             return createButtonEl('', {
               icon,
-              style: getProp(node, 'style', 'defaultt'),
+              style: getProp(node, 'style', 'defaulti'),
               checked: !!getProp(node, 'checked', false),
               disabled: !!getProp(node, 'disabled', false),
               source: 'imageButton:' + icon,
@@ -1289,10 +1346,27 @@
           }
           case 'buttonTable': {
             const btn = document.createElement('div');
-            btn.className = 'mdt-btn';
-            applyNinePatchPaddingZero(btn, patches.button, scl);
+            const bStyle = getProp(node, 'style', 'defaultt');
+            const checked = !!getProp(node, 'checked', false);
+            const disabled = !!getProp(node, 'disabled', false);
+            btn.className = 'mdt-btn style-' + bStyle + (checked ? ' is-checked' : '') + (disabled ? ' is-disabled' : '');
+            if (bStyle === 'grayt') {
+              btn.style.background = checked ? '#454545' : '#252525';
+              btn.style.border = checked ? '2px solid #ffd37f' : '1px solid #3c3c3c';
+            } else if (bStyle === 'flatBordert' || bStyle === 'squareTogglet') {
+              if (patches.pane) applyNinePatchBgOverlay(btn, patches.pane, scl);
+              else { btn.style.background = '#1a1a22'; btn.style.border = '1px solid #4a4a55'; }
+            } else if (bStyle === 'cleart') {
+              btn.style.background = 'rgba(0,0,0,0.45)';
+              btn.style.border = '1px solid rgba(255,255,255,0.12)';
+            } else {
+              applyNinePatchPaddingZero(btn, patches.button, scl);
+            }
+            const margin = getProp(node, 'margin', null);
             const inner = document.createElement('div');
             inner.className = 'mdt-table';
+            inner.style.width = '100%';
+            if (typeof margin === 'number') inner.style.padding = (margin * scl) + 'px';
             buildIntoTable(inner, node.entries);
             btn.appendChild(inner);
             return btn;
@@ -1364,6 +1438,16 @@
               img.style.imageRendering = 'pixelated';
               return img;
             }
+            if (reg.startsWith('net-')) {
+              const ph = document.createElement('div');
+              ph.className = 'mdt-image-placeholder';
+              ph.style.background = 'linear-gradient(135deg, #1b2a34 0%, #243b42 50%, #1c242c 100%)';
+              ph.style.border = '1px solid #4a6b78';
+              ph.style.color = '#9fd3e6';
+              ph.style.fontSize = Math.max(10, Math.round(12 * scl)) + 'px';
+              ph.textContent = reg.slice(4);
+              return ph;
+            }
             lintCtx.missingIcons.push({ name: reg, context: 'image.region' });
             const ph = document.createElement('div');
             ph.className = 'mdt-image-placeholder';
@@ -1377,6 +1461,36 @@
           }
           default:
             return null;
+        }
+      }
+
+      function buildIntoWrapTable(tableEl, entries) {
+        const defaults = [];
+        for (const e of entries) {
+          if (e.key === 'row') continue;
+          if (e.isNode) {
+            const node = e.value;
+            if (node.type === 'defaults') {
+              for (const de of node.entries) defaults.push(de);
+              continue;
+            }
+            const cond = getProp(node, 'condition', null);
+            if (cond && !evalCondition(cond, vw, vh, scl)) continue;
+
+            const mergedProps = [...defaults, ...node.entries.filter(x => !x.isNode)];
+            const el = buildNodeEl(node, mergedProps);
+            if (!el) continue;
+
+            const cell = document.createElement('div');
+            cell.className = 'mdt-cell';
+            applyCellProps(cell, el, mergedProps);
+            cell.appendChild(el);
+            tableEl.appendChild(cell);
+          } else {
+            if (e.key === 'background') applyTableBg(tableEl, e.value);
+            else if (e.key === 'margin' && typeof e.value === 'number') tableEl.style.padding = (e.value * scl) + 'px';
+            else if (e.key === 'align') tableEl.style.justifyContent = mapAlignJustify(e.value);
+          }
         }
       }
 
@@ -1414,11 +1528,25 @@
             cell.className = 'mdt-cell';
             applyCellProps(cell, el, mergedProps);
             cell.appendChild(el);
-            ensureRow().appendChild(cell);
+            const rowEl = ensureRow();
+            if (cell.classList.contains('grow-y')) {
+              rowEl.style.flex = '1 1 0';
+              rowEl.style.minHeight = '0';
+              rowEl.style.overflow = 'hidden';
+              rowEl.style.alignItems = 'stretch';
+            }
+            rowEl.appendChild(cell);
           } else {
             if (e.key === 'background') applyTableBg(tableEl, e.value);
             else if (e.key === 'margin' && typeof e.value === 'number') tableEl.style.padding = (e.value * scl) + 'px';
-            else if (e.key === 'align') tableEl.style.alignItems = mapAlignJustify(e.value);
+            else if (e.key === 'align') {
+              if (e.value === 'top' || e.value === 'topLeft' || e.value === 'topRight') {
+                tableEl.style.justifyContent = 'flex-start';
+              } else if (e.value === 'bottom' || e.value === 'bottomLeft' || e.value === 'bottomRight') {
+                tableEl.style.justifyContent = 'flex-end';
+              }
+              tableEl.style.alignItems = mapAlignJustify(e.value);
+            }
           }
         }
       }
