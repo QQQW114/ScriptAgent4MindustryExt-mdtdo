@@ -5,6 +5,7 @@
 
 ## Unreleased
 
+- **带参数换图投票门槛调整**：`/vote map` 与 `/vote nextmap` 带 DP/标签参数时的通过门槛由 80% 下调至 65%（无参保持 51%）；为支持运行中免停服热更新，暂不修改 `vote.lib.kt` 核心库中的静态帮助括号文案。
 - **一键游客全封闭锁定与防御收口**：移除并归档 5 个攻防临时防御脚本（`ipRangeBan`/`freeProxyGuard`/`guestEarlyChatBan`/`guestEntryLock`/`guestVoteGuard`），保留 `joinNameDisplay.kts` 并改为仅折叠名字超原版上限 75% 的游客；新增 `wayzer/security/guestLockdown.kts`（`/guestlock` + `/security` 一键按钮）并将 `MenuV3`/`MenuV2`/`UtilTextInput` 全面接入 `IMenuOpenGuard`，开启后剥夺未登录游客全部游玩、发言、注册、投票与非登录菜单能力。
 - **账号防 UUID 冒充升级与审计加固**：保持信任 USID 并在自动登录时刷新 `lastIp`；已绑定 UUID 遇到 USID 不匹配且跨 `/24` IP 跳跃时在连接入口隔离为独立游客会话，且认证态封禁与离线 IP 解析与游客 UUID 解耦；同步采纳安全审计修复（`rpcService` 单机进程内直连关闭 RMI 网络监听、`/forceUpdate` 仅控制台、`/load` 路径校验、点歌/像素画 SSRF 防护、外部图屏蔽特权简介标签与 `@pure`/`@noSkills` 防关闭、`/bindemail` 跨 QQ 迁移加密码校验、游戏内登录按 QQ 退避且换图不清零、`stats-web` 历史事件检索预算防 503 与 `HEAD`/`429` 修复）。
 - **修复地图参数/标签 DP 回档消失**：回档（`SaveProvider`）时跳过原地图简介标签覆盖、在 `MapLoadFinishedEvent` 以最终 `rules.tags` 刷新 DP 策略，并优先接管存档内已载入的 DP 资产（`adoptServerCpIfLoadedInWorld`），避免二次重载清场删掉存档中的 DP 建筑、单位、物品与规则。

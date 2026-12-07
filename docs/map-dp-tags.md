@@ -53,7 +53,7 @@
 - **`nodp=true` / `dp=none` / `dp=off`**：本局显式禁用外部 DP；若目标地图自身简介或 `.msav` 内嵌规则已带 `@nodp` / `@dp=off|none|false|0`，则拒绝通过 `dp=` 附加 DP。
 - **地图标签开关**：统一由中立注册表 `coreMindustry/lib/mapTags.kt`（`MapTagRegistry`）做大小写不敏感解析与同义词分组，支持 `标签=true|false`、`标签`（启用）与 `!标签`（禁用）：
   - `@pure`（纯净模式）、`@Unlimited`（无限资源）、`@flood` / `@floodV2`（洪水模式，禁用时同时移除两者）、`@hybrid`（杂交模式）、`@noSkills`（仅禁普通/2级/商店技能）及后续新增的 `mapScript/tags/` 脚本。
-- **投票门槛**：`/vote map` 与 `/vote nextmap` 不带参数或 `@map[]` 为空时保持 **51%** 同意；带任意 DP 或标签参数时提高至 **80%** 同意。
+- **投票门槛**：`/vote map` 与 `/vote nextmap` 不带参数或 `@map[]` 为空时保持 **51%** 同意；带任意 DP 或标签参数时提高至 **65%** 同意。
 
 ## 注意
 

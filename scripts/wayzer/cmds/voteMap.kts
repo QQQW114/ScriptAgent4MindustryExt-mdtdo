@@ -12,7 +12,7 @@ import wayzer.map.MapFilter
 private val mapFilter = contextScript<MapFilter>()
 
 private fun mapVoteRequireNum(all: Int, withOptions: Boolean = false): Int {
-    val percent = if (withOptions) 80 else 51
+    val percent = if (withOptions) 65 else 51
     return ((all.coerceAtLeast(1) * percent) + 99) / 100
 }
 

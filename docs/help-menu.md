@@ -64,11 +64,11 @@ mdtserver/config/scripts/coreMindustry/menu.kts
 - `/playerinfo`、`/pinfo`：打开玩家信息/交互面板。直接强制未登录游客观战由信任2级提高到3级；非管理员成功操作后默认120秒冷却，且只能解除自己通过面板施加的记录。
 - `/music`、`/点歌`、`/bgm`：服务器点歌菜单；`/music vote <网易云歌曲/DJ ID或分享链接>` 或直接输入ID/链接会发起60秒点歌投票，点歌投票期间会阻止其他普通投票发起；玩家像标准投票一样直接在聊天发送单个 `1` / `.` / `0` 表示同意/中立/拒绝（也兼容 `/music yes|neutral|no`）。只有同意者进入排队同步队列，同步完成后才播放。点歌冷却的同意率只按已经明确表态的玩家计算，未表态玩家单独显示但不进入分母。`/music stop` 停止自己的当前音乐；3++可使用 `/music stopall|cancel` 停止全服音乐/取消投票，仅4级/admin可 `/music limit size|duration|cache <值>` 修改限制。
 - `/tipadmin`：管理 Tips 内容。
-- `/vote nextmap <地图ID> [@map[...]]`：无参需51%同意，带 DP/标签参数需80%同意；投票通过后在下一次自动轮换地图时换到指定地图并应用所选启动参数；期间手动换图不会清空该计划。
+- `/vote nextmap <地图ID> [@map[...]]`：无参需51%同意，带 DP/标签参数需65%同意；投票通过后在下一次自动轮换地图时换到指定地图并应用所选启动参数；期间手动换图不会清空该计划。
 - `/vote perf`、`/vote xperf`：投票开启/关闭保守/实验性性能优化。
 - `/vote pause`、`/vote resume`：投票暂停/继续当前游戏。
 - `/vote gameOver`、`/vote rollback`、`/vote skipWave`、`/vote clear`、`/vote text`：常用基础投票入口。
-- `/vote map <地图ID> [@map[dp=...,unlimited=true,pure=false]]`：无参/空块需51%同意（5赞/5反不通过，需超过半数），带 DP 或标签参数需80%同意；采用 Minecraft 风格 `@map[...]`（别名 `@opt[...]`）指定本局外部 DP（编号/文件名，含空格可加引号）与地图标签开关（`pure`/`unlimited`/`flood`/`hybrid`/`noSkills` 等，支持 `!标签` 取反，详见 `docs/map-dp-tags.md`）。
+- `/vote map <地图ID> [@map[dp=...,unlimited=true,pure=false]]`：无参/空块需51%同意（5赞/5反不通过，需超过半数），带 DP 或标签参数需65%同意；采用 Minecraft 风格 `@map[...]`（别名 `@opt[...]`）指定本局外部 DP（编号/文件名，含空格可加引号）与地图标签开关（`pure`/`unlimited`/`flood`/`hybrid`/`noSkills` 等，支持 `!标签` 取反，详见 `docs/map-dp-tags.md`）。
 - `/vote pauseWave [秒数]`、`/vote setWave <波次>`、`/vote resumeWave`：投票暂停波次（70%同意）、调整当前波次或取消暂停波次；PVP 模式禁用波次控制。
 - `/vote cp load <文件名|编号>`、`/vote cp unload <文件名|编号|all>`：投票加载/热重载或卸载 `scripts/external-cp/` 下的外部 JSON/HJSON/JSON5 CP 或 v159 Data Assets ZIP，加载/卸载均需 70% 同意；超过慢同步阈值的大文件会拉长分批同步间隔而非直接拒绝。
 - `/vote reactor <on|off|status>`：投票开启/关闭反应堆爆炸或查看当前状态。
