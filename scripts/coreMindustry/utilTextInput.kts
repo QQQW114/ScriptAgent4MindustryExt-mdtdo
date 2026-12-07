@@ -24,8 +24,13 @@ suspend fun textInput(
     default: String = "",
     lengthLimit: Int = Int.MAX_VALUE,
     isNumeric: Boolean = false,
-    timeoutMillis: Int = 60_000
+    timeoutMillis: Int = 60_000,
+    allowDuringGuestLock: Boolean = false
 ): String? {
+    IMenuOpenGuard.checkBlocked(player, title, message, false, allowDuringGuestLock)?.let { reason ->
+        if (reason.isNotBlank()) player.sendMessage(reason)
+        return null
+    }
     val id = Random.nextInt(Int.MIN_VALUE, 0)
     val key = player.uuid()
     activeTextInputs.merge(key, 1, Int::plus)

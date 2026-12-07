@@ -240,6 +240,7 @@ private val adminHelpEntries = listOf(
     HelpEntryDef("doswhitelist", "[cyan]DOS白名单", "管理 DOS 反作弊误拉黑白名单：大NAT出口被内核标记为潜在DOS攻击时自动解除（支持单IP与/8-/32 CIDR）", "/doswhitelist"),
     HelpEntryDef("ipaccess", "[cyan]IP准入", "拒绝机房/数据中心/VPN/Tor 出口入服：命中即拒绝连接，支持白名单与数据更新（/ipaccess）", "/ipaccess"),
     HelpEntryDef("ipaccesstoggle", "[cyan]IP准入开关", "一键开启/关闭机房/VPN/Tor 准入风控（持久化生效）"),
+    HelpEntryDef("guestlock", "[red]游客一键锁定", "3++/4级：一键剥夺未登录游客全部游玩/发言/注册/投票/非登录菜单权限（/guestlock on|off|status）", "/guestlock"),
     HelpEntryDef("recentplayers", "[cyan]最近玩家", "查看最近1000名玩家（每页25条、支持搜索）并打开离线管理面板"),
     HelpEntryDef("votestartban", "[red]禁止发起投票", "3++/4级：禁止指定玩家发起投票（玩家信息菜单也可快速操作）"),
     HelpEntryDef("voteunban", "[red]解除禁止投票", "解除指定玩家的禁止发起投票状态"),

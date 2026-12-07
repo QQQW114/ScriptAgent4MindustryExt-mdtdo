@@ -5,8 +5,11 @@
 
 package wayzer
 
+import arc.Core
 import mindustry.net.Packets
 import mindustry.net.Packets.ConnectPacket
+import java.security.MessageDigest
+import java.util.Base64
 
 name = "WayZer Mindustry Plugin"
 /**
@@ -43,13 +46,88 @@ name = "WayZer Mindustry Plugin"
  * TODO: (ext/special/builderRobot)
  */
 
+private val connectIpv4Regex = Regex("""\d{1,3}(?:\.\d{1,3}){3}""")
+
+private fun normalizeConnectIp(raw: String?): String =
+    raw?.let { connectIpv4Regex.find(it)?.value ?: it.trim().substringBefore('%') }
+        ?.takeIf { it.isNotBlank() }
+        ?: "unknown"
+
+private fun isLocalOrPrivateConnectIp(ip: String): Boolean {
+    if (ip == "unknown" || ip == "localhost" || ip == "0:0:0:0:0:0:0:1" || ip == "::1") return true
+    val parts = ip.split(".").mapNotNull { it.toIntOrNull() }
+    if (parts.size != 4) return ip.startsWith("steam:")
+    val a = parts[0]
+    val b = parts[1]
+    return a == 10 ||
+            a == 127 ||
+            (a == 172 && b in 16..31) ||
+            (a == 192 && b == 168) ||
+            (a == 169 && b == 254)
+}
+
+/**
+ * 判定连接来源 IP 相对历史登录 IP 是否发生跳跃：
+ * - 任一方为缺失/本机/内网地址时视为未跳跃（兼容本机调试与历史无 IP 记录）；
+ * - IPv4 按 /24 网段比对，容忍同一运营商/同城宽带的小幅 IP 浮动；跨 /24 视为 IP 跳跃。
+ */
+private fun isIpJumped(lastIpRaw: String?, currentIpRaw: String): Boolean {
+    val lastIp = normalizeConnectIp(lastIpRaw)
+    val currentIp = normalizeConnectIp(currentIpRaw)
+    if (isLocalOrPrivateConnectIp(lastIp) || isLocalOrPrivateConnectIp(currentIp)) return false
+    val lastParts = lastIp.split(".").mapNotNull { it.toIntOrNull() }
+    val curParts = currentIp.split(".").mapNotNull { it.toIntOrNull() }
+    if (lastParts.size == 4 && curParts.size == 4) {
+        return lastParts[0] != curParts[0] || lastParts[1] != curParts[1] || lastParts[2] != curParts[2]
+    }
+    return lastIp != currentIp
+}
+
+/**
+ * 为跨 /24 跳跃且 USID 不匹配的疑似 UUID 冒充连接生成确定性隔离游客 UUID（标准 24 位 Base64 格式）。
+ * 不触碰原主人 UUID，后续所有原生踢出冷却、封禁与插件风控均只落在此隔离会话标识与来源 IP 上。
+ */
+private fun deriveIsolatedGuestUuid(usid: String, ip: String): String {
+    val digest = MessageDigest.getInstance("SHA-256")
+        .digest("mdt-isolated-guest:$usid:$ip".toByteArray(Charsets.UTF_8))
+    return Base64.getEncoder().encodeToString(digest.copyOf(16))
+}
+
 listenPacket2ServerAsync<ConnectPacket> { con, packet ->
     if (con.address.startsWith("steam:")) {
         packet.uuid = con.address.substring("steam:".length)
     }
 
-    if (Groups.player.any { pp -> pp.uuid() == packet.uuid }) {
-        con.kick(Packets.KickReason.idInUse)
+    val rawIp = normalizeConnectIp(con.address)
+    val binding = runCatching { MdtStorage.getDeviceBindingInfo(packet.uuid) }.getOrNull()
+    val trustedUsid = binding != null && !binding.lastUsid.isNullOrBlank() && binding.lastUsid == packet.usid
+    if (binding != null && !trustedUsid && isIpJumped(binding.lastIp, rawIp)) {
+        val claimedUuid = packet.uuid
+        val isolatedUuid = deriveIsolatedGuestUuid(packet.usid, rawIp)
+        packet.uuid = isolatedUuid
+        logger.warning(
+            "[防UUID冒充] 已绑定UUID跨网段跳跃且USID不匹配，已忽略原UUID并隔离为独立游客会话: " +
+                "claimedUuid=$claimedUuid accountId=${binding.accountId} lastIp=${binding.lastIp} " +
+                "currentIp=$rawIp isolatedUuid=$isolatedUuid"
+        )
+    }
+
+    val sameUuidOnline = Groups.player.find { pp -> pp.uuid() == packet.uuid }
+    if (sameUuidOnline != null) {
+        if (trustedUsid && !PlayerData[sameUuidOnline].authed) {
+            logger.warning(
+                "[防UUID冒充] 可信USID原主人连入，踢出未登录占坑会话: " +
+                    "uuid=${packet.uuid} occupantIp=${sameUuidOnline.con?.address} ownerIp=$rawIp"
+            )
+            Core.app.post {
+                if (Groups.player.contains(sameUuidOnline)) {
+                    sameUuidOnline.kick("[yellow]账号原设备已登录，当前未登录会话已断开。", 0L)
+                }
+            }
+            con.kick("[yellow]正在清理占用你UUID的未登录会话，请 2 秒后重新连接。", 0L)
+            return@listenPacket2ServerAsync false
+        }
+        con.kick(Packets.KickReason.idInUse, 0L)
         return@listenPacket2ServerAsync false
     }
     PlayerData.clearPreOnline(packet.usid)
@@ -62,7 +140,7 @@ listenPacket2ServerAsync<ConnectPacket> { con, packet ->
     if (event.cancelled) {
         PlayerData.clearPreOnline(packet.usid)
         if (!con.kicked)
-            con.kick("[red]拒绝入服: ${event.reason}")
+            con.kick("[red]拒绝入服: ${event.reason}", 0L)
     }
     !event.cancelled
 }

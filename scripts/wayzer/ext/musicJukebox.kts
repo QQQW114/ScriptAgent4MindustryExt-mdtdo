@@ -670,9 +670,43 @@ private fun syncAndPlay(track: MusicTrack, players: List<Player>, operator: Stri
     cleanupIdleTransientMusicAssets()
 }
 
+private fun isBlockedSsrfAddress(addr: java.net.InetAddress): Boolean {
+    if (addr.isAnyLocalAddress || addr.isLoopbackAddress || addr.isLinkLocalAddress ||
+        addr.isSiteLocalAddress || addr.isMulticastAddress
+    ) return true
+    val bytes = addr.address
+    if (bytes.size == 4) {
+        val b0 = bytes[0].toInt() and 0xFF
+        val b1 = bytes[1].toInt() and 0xFF
+        if (b0 == 0 || b0 == 10 || b0 == 127) return true
+        if (b0 == 100 && b1 in 64..127) return true
+        if (b0 == 169 && b1 == 254) return true
+        if (b0 == 172 && b1 in 16..31) return true
+        if (b0 == 192 && b1 == 168) return true
+    } else if (bytes.size == 16) {
+        val first = bytes[0].toInt() and 0xFF
+        if ((first and 0xFE) == 0xFC) return true
+    }
+    return false
+}
+
+private fun validateExternalHttpUrl(rawUrl: String): URL {
+    val parsed = URI(rawUrl).toURL()
+    val scheme = parsed.protocol.lowercase()
+    if (scheme != "http" && scheme != "https") error("不支持的协议: $scheme")
+    val host = parsed.host?.trim().orEmpty()
+    if (host.isEmpty() || host.equals("localhost", ignoreCase = true)) error("禁止访问本机地址")
+    val addrs = java.net.InetAddress.getAllByName(host)
+    if (addrs.isEmpty() || addrs.any(::isBlockedSsrfAddress)) {
+        error("禁止访问内网或回环地址: $host")
+    }
+    return parsed
+}
+
 private fun httpConnection(url: String, method: String = "GET", redirect: Int = 0): HttpURLConnection {
     if (redirect > 6) error("HTTP重定向过多")
-    val conn = URI(url).toURL().openConnection() as HttpURLConnection
+    val safeUrl = validateExternalHttpUrl(url)
+    val conn = safeUrl.openConnection() as HttpURLConnection
     conn.instanceFollowRedirects = false
     conn.requestMethod = method
     conn.connectTimeout = httpConnectTimeoutMillis
@@ -683,7 +717,7 @@ private fun httpConnection(url: String, method: String = "GET", redirect: Int = 
     if (code in 300..399) {
         val location = conn.getHeaderField("Location") ?: error("HTTP $code 缺少 Location")
         conn.disconnect()
-        val next = URL(URL(url), location).toString()
+        val next = URL(safeUrl, location).toString()
         return httpConnection(next, method, redirect + 1)
     }
     return conn

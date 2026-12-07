@@ -81,7 +81,11 @@ class PlayerData(val name: String, val uuid: String, val ids: Set<String> = muta
         fun onLeave(player: Player) {
             val data = get(player)
             online.remove(player)
-            history.put(player.uuid(), data)
+            val existing = history.getIfPresent(player.uuid())
+            // 不允许未登录游客覆写同 UUID 下已登录账号的历史缓存，防止冒充者离线污染离线查询与封禁解析。
+            if (existing == null || data.authed || !existing.authed) {
+                history.put(player.uuid(), data)
+            }
             data.player = null
         }
 

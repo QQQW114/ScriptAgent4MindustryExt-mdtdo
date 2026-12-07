@@ -555,7 +555,7 @@ private suspend fun showAchievementMenu(player: Player) {
 // 口径：**内容与原聊天菜单逐字一致**，只换渲染方式；布局交给 MenuV3（不要自己算宽度）。
 // 观感：不铺满屏幕（原版会把对话框 pack 后居中）；**不用滚动区域**——整页一次渲染出来 + 翻页，
 // 因为 ScrollPane 右侧滚动条会占掉宽度，让滚动范围内的按钮与外面的按钮左右不对称。
-private val ACHIEVEMENT_PAGE_WIDTH = 440f
+private val ACHIEVEMENT_PAGE_WIDTH = 600f
 // 超时：原来 60 秒太短（成就页会被人开着看），适当拉高；玩家没有任何操作才会自动关。
 private val ACHIEVEMENT_PAGE_TIMEOUT_SECONDS = 300
 
@@ -574,40 +574,72 @@ private suspend fun showAchievementPage(player: Player) {
     val canAdminEntry = canAdmin || with(trustLevel) { isTrustAdmin(player) }
 
     MenuV3(player) {
-        title = "[yellow]成就系统"
-        msg = """
-            |[cyan]完成进度：[white]$completedCount/${defs.size}
-            |[gray]点击已完成成就可向全服展示；隐藏成就未完成前不显示名字和奖励。
-        """.trimMargin()
-
-        // 保守口径：靠中、不铺满整屏；内容宽度比默认 520 略窄
         fillScreen = false
         wrapInPane = false
         rootWidth = ACHIEVEMENT_PAGE_WIDTH
+        optionHeight = 48f
+        cellPad = 3f
 
-        if (canAdminEntry) {
-            option("[yellow]成就管理\n[gray]添加/删除/编辑自定义成就") {
-                close()
-                showAchievementAdminMenu(player)
+        var selectedPage by stateKey(1, keyPrefix = "achievementPage")
+        val perPage = 6
+        val totalPages = ((defs.size + perPage - 1) / perPage).coerceAtLeast(1)
+        val curPage = selectedPage.coerceIn(1, totalPages)
+        selectedPage = curPage
+        val pageItems = defs.drop((curPage - 1) * perPage).take(perPage)
+
+        title = "成就系统"
+        panel("achHeaderCard", background = "pane-solid", margin = 8f) {
+            label(
+                """
+                    |[gold]完成进度：[white]$completedCount / ${defs.size}  [gray]|  [lightgray]第 $curPage/$totalPages 页
+                    |[lightgray]点击已完成成就可向全服展示；隐藏成就未完成前不显示名字与奖励。
+                """.trimMargin(),
+                align = "center",
+                wrap = true,
+            )
+        }
+        accentBar("#ffd37f", 3f)
+
+        pageItems.forEach { item ->
+            option(optionText(completed, item)) { showAchievement(uid, player, item) }
+        }
+        repeat((perPage - pageItems.size).coerceAtLeast(0)) { space() }
+
+        column(3) {
+            option(if (curPage > 1) "[cyan]◀ 上一页" else "[gray]上一页") {
+                if (curPage > 1) {
+                    selectedPage = curPage - 1
+                    refresh()
+                }
+            }
+            option("[white]第 $curPage / $totalPages 页") { refresh() }
+            option(if (curPage < totalPages) "[cyan]下一页 ▶" else "[gray]下一页") {
+                if (curPage < totalPages) {
+                    selectedPage = curPage + 1
+                    refresh()
+                }
             }
         }
 
-        // 整页渲染（每页 6 条）+ 末尾翻页，不放进滚动区域
-        renderPaged(defs, initialPage = 1, prePage = 6) { item ->
-            option(optionText(completed, item)) { showAchievement(uid, player, item) }
-        }
-
-        // 返回上一页（从 MDT帮助 等入口进入时才有）；退出统一用原版对话框自带的"返回"大按钮
-        // （`Menus.menuBuilder` 无条件 addCloseButton，服务端去不掉，故此处不再重复放"关闭"）
         val navBack = MenuNav.peek(player)
-        if (navBack != null) {
-            option("返回上一菜单") {
-                val navTarget = MenuNav.take(player)
-                // 先关掉当前菜单，避免旧对话框留在屏幕上与新菜单叠加（2026-09-19 用户反馈）
-                close()
-                navTarget?.let { target ->
-                    runCatching { target.action() }.onFailure {
-                        logger.warning("成就系统返回上一页失败: ${it.message}")
+        val footerCols = (if (canAdminEntry) 1 else 0) + (if (navBack != null) 1 else 0)
+        if (footerCols > 0) {
+            column(footerCols) {
+                if (canAdminEntry) {
+                    option("[gold]成就管理", icon = "edit") {
+                        close()
+                        showAchievementAdminMenu(player)
+                    }
+                }
+                if (navBack != null) {
+                    option("返回上一页", icon = "left") {
+                        val navTarget = MenuNav.take(player)
+                        close()
+                        navTarget?.let { target ->
+                            runCatching { target.action() }.onFailure {
+                                logger.warning("成就系统返回上一页失败: ${it.message}")
+                            }
+                        }
                     }
                 }
             }

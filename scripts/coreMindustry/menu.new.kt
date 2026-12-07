@@ -60,6 +60,10 @@ open class MenuV2(
     @MenuBuilderDsl
     var msg = ""
 
+    /** 游客一键锁定时是否允许未登录玩家打开此菜单（仅限账号登录入口）。 */
+    @MenuBuilderDsl
+    var allowDuringGuestLock = false
+
     val sessionState = mutableMapOf<String, Any?>()
     @MenuBuilderDsl
     inline fun <reified T : Any?> stateKey(
@@ -160,6 +164,11 @@ open class MenuV2(
             menu.clear(); callback.clear()
             build()
         }
+        IMenuOpenGuard.checkBlocked(player, title, msg, followup, allowDuringGuestLock)?.let { reason ->
+            if (reason.isNotBlank()) player.sendMessage(reason)
+            closed = true
+            return this
+        }
         while (menu.isNotEmpty() && menu.last().isEmpty()) menu.removeAt(menu.lastIndex)
         if (menu.isEmpty()) error("Menu is Empty")
         val options = menu.map { it.toTypedArray() }.toTypedArray()
@@ -172,6 +181,7 @@ open class MenuV2(
 
     suspend fun await() {
         while (true) {
+            if (closed) return
             val callback = script.nextEvent<MenuChooseEvent> { it.player == player && it.menuId == _menuId }.value
                 .let { callback.getOrNull(it) } ?: onCancel
             try {
@@ -186,6 +196,7 @@ open class MenuV2(
     /** @param chooseTimeout note this is only timeout for player select, not timeout for this function (due to callback and refresh)*/
     suspend fun awaitWithTimeout(chooseTimeout: Duration = 60.seconds) {
         while (true) {
+            if (closed) return
             val callback = withTimeoutOrNull(chooseTimeout) {
                 script.nextEvent<MenuChooseEvent> { it.player == player && it.menuId == _menuId }.value
             }?.let { callback.getOrNull(it) } ?: onCancel

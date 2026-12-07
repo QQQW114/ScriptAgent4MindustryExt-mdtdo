@@ -30,13 +30,14 @@ fun voteMap(player: Player, map: MapInfo) = voteMap(player, map, MapLaunchOption
 fun voteMap(player: Player, map: MapInfo, options: MapLaunchOptions) {
     launch(Dispatchers.game) {
         if (!ensureMapAllowedForVote(player, map)) return@launch
+        val allowSingle = options.isEmpty || map.provider.isTrustedLocal
         val event = VoteEvent(
             this, player,
             "换图([green]{nextMap.id}[]: [green]{nextMap.name}[yellow]|[green]{nextMap.mode}[])".with("nextMap" to map),
             extDesc = "[white]地图作者: [lightgrey]${stripColors(map.author)}[][]\n" +
                     "[white]地图简介: [lightgrey]${truncate(stripColors(map.description), 100, "...")}[][]" +
                     options.describeLines(),
-            supportSingle = true,
+            supportSingle = allowSingle,
             requireNum = { all -> mapVoteRequireNum(all, !options.isEmpty) },
         )
         if (!event.awaitResult()) return@launch
@@ -58,6 +59,7 @@ fun voteNextAutoMap(player: Player, map: MapInfo, options: MapLaunchOptions) {
             return@launch
         }
         val pending = MapManager.getPendingAutoRotateMap()
+        val allowSingle = options.isEmpty || map.provider.isTrustedLocal
         val event = VoteEvent(
             this, player,
             "下次自动轮换地图([green]{nextMap.id}[]: [green]{nextMap.name}[yellow]|[green]{nextMap.mode}[])".with("nextMap" to map),
@@ -71,7 +73,7 @@ fun voteNextAutoMap(player: Player, map: MapInfo, options: MapLaunchOptions) {
                     append("\n[yellow]当前已有计划：${pending.target.id} ${stripColors(pending.target.name)}，通过后会被本次投票覆盖。")
                 }
             },
-            supportSingle = true,
+            supportSingle = allowSingle,
             requireNum = { all -> mapVoteRequireNum(all, !options.isEmpty) },
         )
         if (!event.awaitResult()) return@launch

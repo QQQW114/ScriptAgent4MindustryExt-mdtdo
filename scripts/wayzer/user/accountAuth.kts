@@ -34,6 +34,9 @@ private val QQ_MAX_LENGTH = 12
 private val PASSWORD_MAX_LENGTH = 64
 private val LOGIN_FAIL_LIMIT = 5
 private val LOGIN_BLOCK_MILLIS = 60_000L
+private val LOGIN_QQ_FAIL_THRESHOLD = 5
+private val LOGIN_QQ_MAX_BLOCK_MILLIS = 180_000L
+private val LOGIN_FAIL_DECAY_MILLIS = 15 * 60_000L
 private val REGISTER_ONLINE_HOURS_KEY = "serverFeatures.registrationOnlineRequirementHours"
 
 private val minPasswordLength by config.key(6, "账号密码最小长度")
@@ -41,6 +44,7 @@ private val sessionOnlineCacheMaxEntries by config.key(5_000, "本次启动注�
 
 private data class LoginFailState(
     var count: Int = 0,
+    var totalFails: Int = 0,
     var blockedUntil: Long = 0,
     var lastFailAt: Long = 0,
 )
@@ -119,7 +123,7 @@ private fun loginFailKeys(player: Player): List<String> =
 
 private fun pruneLoginFailures(now: Long = System.currentTimeMillis()) {
     loginFails.entries.removeIf { (_, state) ->
-        state.blockedUntil <= now && now - state.lastFailAt > 10 * 60_000L
+        state.blockedUntil <= now && now - state.lastFailAt > LOGIN_FAIL_DECAY_MILLIS
     }
 }
 
@@ -196,45 +200,78 @@ private fun registrationOnlineRequirementError(player: Player): String? {
             registrationOnlineStatusText(player)
 }
 
-private fun checkLoginCooldown(player: Player): Boolean {
+private fun checkLoginCooldown(player: Player, targetQq: String? = null): Boolean {
     val now = System.currentTimeMillis()
     pruneLoginFailures(now)
-    loginFailKeys(player).forEach { key ->
+    val keys = buildList {
+        addAll(loginFailKeys(player))
+        targetQq?.takeIf { it.isNotBlank() }?.let { add("qq:$it") }
+    }
+    keys.forEach { key ->
         val state = loginFails[key] ?: return@forEach
         if (state.blockedUntil > now) {
             val left = ((state.blockedUntil - now) / 1000).coerceAtLeast(1)
-            player.sendMessage("[red]登录失败次数过多，请 ${left}s 后再试")
+            val reason = if (key.startsWith("qq:")) "目标账号登录尝试过于频繁" else "登录失败次数过多"
+            player.sendMessage("[red]$reason，请 ${left}s 后再试")
             return false
         }
-        if (now - state.lastFailAt > 10 * 60_000L) {
+        if (now - state.lastFailAt > LOGIN_FAIL_DECAY_MILLIS) {
             loginFails.remove(key)
         }
     }
     return true
 }
 
-private fun recordLoginFailure(player: Player) {
+private fun recordLoginFailure(player: Player, targetQq: String? = null) {
     val now = System.currentTimeMillis()
     pruneLoginFailures(now)
-    var blocked = false
+    var blockedSeconds = 0L
     loginFailKeys(player).forEach { key ->
         val state = loginFails.getOrPut(key) { LoginFailState() }
-        if (now - state.lastFailAt > 10 * 60_000L) state.count = 0
+        if (now - state.lastFailAt > LOGIN_FAIL_DECAY_MILLIS) {
+            state.count = 0
+            state.totalFails = 0
+        }
         state.count += 1
+        state.totalFails += 1
         state.lastFailAt = now
         if (state.count >= LOGIN_FAIL_LIMIT) {
             state.blockedUntil = now + LOGIN_BLOCK_MILLIS
             state.count = 0
-            blocked = true
+            blockedSeconds = maxOf(blockedSeconds, LOGIN_BLOCK_MILLIS / 1000L)
         }
     }
-    if (blocked) {
-        player.sendMessage("[red]登录失败次数过多，账号登录已临时冷却 60 秒")
+    val cleanQq = targetQq?.trim()?.takeIf { it.isNotEmpty() }
+    if (cleanQq != null) {
+        val qqKey = "qq:$cleanQq"
+        val state = loginFails.getOrPut(qqKey) { LoginFailState() }
+        if (now - state.lastFailAt > LOGIN_FAIL_DECAY_MILLIS) {
+            state.count = 0
+            state.totalFails = 0
+        }
+        state.count += 1
+        state.totalFails += 1
+        state.lastFailAt = now
+        if (state.count >= LOGIN_QQ_FAIL_THRESHOLD) {
+            val step = ((state.totalFails / LOGIN_QQ_FAIL_THRESHOLD).coerceAtLeast(1) - 1).coerceAtMost(3)
+            val blockMs = (30_000L shl step).coerceAtMost(LOGIN_QQ_MAX_BLOCK_MILLIS)
+            state.blockedUntil = now + blockMs
+            state.count = 0
+            blockedSeconds = maxOf(blockedSeconds, blockMs / 1000L)
+            logger.warning(
+                "[账号防爆破] 目标QQ $cleanQq 连续登录失败累计 ${state.totalFails} 次，" +
+                        "已触发 ${blockMs / 1000}s 账号级退避；来源 ip=${playerIp(player)} uuid=${player.uuid()}"
+            )
+        }
+    }
+    if (blockedSeconds > 0L) {
+        player.sendMessage("[red]登录失败次数过多，账号登录已临时冷却 ${blockedSeconds} 秒")
     }
 }
 
-private fun clearLoginFailure(player: Player) {
+private fun clearLoginFailure(player: Player, targetQq: String? = null) {
     loginFailKeys(player).forEach { loginFails.remove(it) }
+    targetQq?.trim()?.takeIf { it.isNotEmpty() }?.let { loginFails.remove("qq:$it") }
 }
 
 private fun currentAccount(player: Player): MdtStorage.AccountRecord? {
@@ -451,25 +488,50 @@ private suspend fun finishLogin(
                     " 当前账号余额：[gold]${migratedMdc.targetCurrent} MDC"
         )
     }
-    clearLoginFailure(player)
+    clearLoginFailure(player, account.qq)
     return true
 }
 
-private suspend fun askQq(player: Player, title: String, message: String = "请输入 QQ 号"): String? {
+private suspend fun askQq(
+    player: Player,
+    title: String,
+    message: String = "请输入 QQ 号",
+    allowDuringGuestLock: Boolean = false,
+): String? {
     val qqMaxLength = QQ_MAX_LENGTH
     val input = with(textInput) {
-        textInput(player, title, message, lengthLimit = qqMaxLength, isNumeric = true, timeoutMillis = 60_000)
+        textInput(
+            player,
+            title,
+            message,
+            lengthLimit = qqMaxLength,
+            isNumeric = true,
+            timeoutMillis = 60_000,
+            allowDuringGuestLock = allowDuringGuestLock,
+        )
     } ?: return null
     return normalizeQq(input).also {
         if (it == null) player.sendMessage("[red]QQ号格式不正确，需要 ${QQ_MIN_LENGTH}-${QQ_MAX_LENGTH} 位数字")
     }
 }
 
-private suspend fun askPassword(player: Player, title: String, message: String): String? {
+private suspend fun askPassword(
+    player: Player,
+    title: String,
+    message: String,
+    allowDuringGuestLock: Boolean = false,
+): String? {
     val passwordMaxLength = PASSWORD_MAX_LENGTH
     // 注册/登录输入放宽到 180 秒，避免玩家在密码框里思考时被 60 秒超时打断。
     return with(textInput) {
-        textInput(player, title, message, lengthLimit = passwordMaxLength, timeoutMillis = 180_000)
+        textInput(
+            player,
+            title,
+            message,
+            lengthLimit = passwordMaxLength,
+            timeoutMillis = 180_000,
+            allowDuringGuestLock = allowDuringGuestLock,
+        )
     }?.trim()?.takeIf { it.isNotEmpty() }
 }
 
@@ -494,11 +556,15 @@ private suspend fun askNewPasswordTwice(player: Player, title: String): String? 
 suspend fun openAccountMenu(player: Player) {
     val account = reconcileAuthedAccount(player, notifyIfReset = true)
     val authed = account != null && PlayerData[player].authed
-    val registerRequirementText = if (registrationOnlineRequirementEnabled())
+    val guestLocked = !authed && MdtStorage.guestLockdownEnabled
+    val registerRequirementText = if (guestLocked)
+        "[yellow]当前已开启游客锁定，仅开放已有账号登录，暂不开放新账号注册。"
+    else if (registrationOnlineRequirementEnabled())
         "注册前需本次启动累计在线满 ${registrationOnlineRequirementHours()} 小时（管理员可调，0=关闭）。"
     else
         "管理员已关闭注册在线时长要求，可直接注册。"
     MenuV3(player) {
+        allowDuringGuestLock = true
         fillScreen = false
         wrapInPane = false
         rootWidth = 580f
@@ -519,19 +585,28 @@ suspend fun openAccountMenu(player: Player) {
             )
         }
         accentBar(if (authed) "#84f491" else "#5ce1e6", 3f)
-        panel("accountRegisterTip", background = "pane-solid", margin = 6f) {
-            label("[yellow]注册提示：\n$registerWarning", align = "center", wrap = true)
+        if (!guestLocked) {
+            panel("accountRegisterTip", background = "pane-solid", margin = 6f) {
+                label("[yellow]注册提示：\n$registerWarning", align = "center", wrap = true)
+            }
         }
 
         if (!authed) {
-            column(2) {
+            if (guestLocked) {
                 option("[green]登录账号", icon = "ok") {
                     close()
                     launch(Dispatchers.game) { loginFlow(player) }
                 }
-                option("[cyan]注册账号", icon = "add") {
-                    close()
-                    launch(Dispatchers.game) { registerFlow(player) }
+            } else {
+                column(2) {
+                    option("[green]登录账号", icon = "ok") {
+                        close()
+                        launch(Dispatchers.game) { loginFlow(player) }
+                    }
+                    option("[cyan]注册账号", icon = "add") {
+                        close()
+                        launch(Dispatchers.game) { registerFlow(player) }
+                    }
                 }
             }
         } else {
@@ -586,6 +661,10 @@ private suspend fun showRegisterWelcome(player: Player) {
 }
 
 suspend fun registerFlow(player: Player) {
+    if (MdtStorage.guestLockdownEnabled) {
+        player.sendMessage("[red]服务器已开启游客锁定，暂不开放新账号注册；已有账号请使用 [gold]/login[] 登录。")
+        return
+    }
     val flowKey = player.uuid()
     if (activeAuthFlows.putIfAbsent(flowKey, true) != null) {
         player.sendMessage("[yellow]你已有一个正在进行的账号操作，请先完成或取消当前弹窗")
@@ -651,14 +730,20 @@ suspend fun loginFlow(player: Player) {
         }
         if (!checkLoginCooldown(player)) return
 
-        val qq = askQq(player, "登录账号") ?: return
-        val password = askPassword(player, "登录账号", "请输入账号密码。\n不要把密码或账号发到聊天栏(废话)。") ?: return
+        val qq = askQq(player, "登录账号", allowDuringGuestLock = true) ?: return
+        if (!checkLoginCooldown(player, qq)) return
+        val password = askPassword(
+            player,
+            "登录账号",
+            "请输入账号密码。\n不要把密码或账号发到聊天栏(废话)。",
+            allowDuringGuestLock = true,
+        ) ?: return
         if (!Groups.player.contains(player) || player.con == null) return
         if (reconcileAuthedAccount(player) != null) {
             player.sendMessage("[yellow]你已经登录账号")
             return
         }
-        if (!checkLoginCooldown(player)) return
+        if (!checkLoginCooldown(player, qq)) return
         val account = withContext(Dispatchers.IO) { MdtStorage.findAccountByQq(qq) }
         val passwordOk = if (account != null) {
             withContext(Dispatchers.Default) {
@@ -666,7 +751,7 @@ suspend fun loginFlow(player: Player) {
             }
         } else false
         if (account == null || !passwordOk) {
-            recordLoginFailure(player)
+            recordLoginFailure(player, qq)
             player.sendMessage("[red]账号或密码错误")
             return
         }
@@ -963,7 +1048,7 @@ suspend fun logoutAccountFlow(player: Player) {
 listenTo<ConnectAsyncEvent> {
     val data = PlayerData.forAuth(packet)
     if (data.authed) return@listenTo
-    val record = MdtStorage.autoLoginByDevice(packet.uuid, packet.usid) ?: return@listenTo
+    val record = MdtStorage.autoLoginByDevice(packet.uuid, packet.usid, normalizeIp(con.address)) ?: return@listenTo
     if (record.account.status == "normal") {
         val onlineHolder = PlayerData.findOnlineById(record.subjectUid)
         if (onlineHolder != null && onlineHolder.uuid() != packet.uuid) return@listenTo
@@ -1040,7 +1125,8 @@ listen<EventType.PlayerLeave> {
 }
 
 listen<EventType.ResetEvent> {
-    loginFails.clear()
+    // 不清空登录失败与退避记录，防止攻击者借换图重置冷却；仅按 TTL 清理过期条目。
+    pruneLoginFailures()
 }
 
 onEnable {

@@ -78,6 +78,9 @@ open class MenuV3(
     var title = ""
     @MenuBuilderDsl
     var msg = ""
+    /** 游客一键锁定时是否允许未登录玩家打开此菜单（仅限账号登录入口）。 */
+    @MenuBuilderDsl
+    var allowDuringGuestLock = false
     @MenuBuilderDsl
     var columnPreRow = 1
 
@@ -447,6 +450,12 @@ open class MenuV3(
             build()
         }
 
+        IMenuOpenGuard.checkBlocked(player, title, msg, false, allowDuringGuestLock)?.let { reason ->
+            if (reason.isNotBlank()) player.sendMessage(reason)
+            closed = true
+            return this
+        }
+
         // 路由说明（2026-09-13 改动）：
         // v160 的 `Menus.registerMenuBuilder` 只往 `menuBuilderListeners` 数组尾部追加、**从不移除**，
         // 返回的下标就是回调 id。参考实现是"每个 MenuV3 实例注册一次"，会话结束后监听器仍被数组强引用，
@@ -543,6 +552,7 @@ open class MenuV3(
         }
 
     suspend fun await() {
+        if (closed) return
         closedSignal = CompletableDeferred()
         try {
             closedSignal!!.await()
@@ -552,6 +562,7 @@ open class MenuV3(
     }
 
     suspend fun awaitWithTimeout(chooseTimeout: Duration = 60.seconds) {
+        if (closed) return
         closedSignal = CompletableDeferred()
         try {
             withTimeoutOrNull(chooseTimeout) { closedSignal!!.await() }

@@ -480,11 +480,13 @@ fun markRiskIp(ipRaw: String?, reason: String, operatorPlayer: Player? = null): 
 fun markRiskIpForPlayer(player: Player, reason: String, operatorPlayer: Player? = null): Boolean =
     markRiskIp(player.con?.address, reason, operatorPlayer)
 
-private fun storedIpForPlayerData(data: PlayerData): String? =
-    (data.ids + data.id).asSequence()
-        .mapNotNull { uid -> MdtStorage.getSubjectLastIp(uid) }
-        .map { normalizeIp(it) }
-        .firstOrNull { !shouldIgnoreIp(it) }
+private fun storedIpForPlayerData(data: PlayerData): String? {
+    // 未登录游客绝不回退查数据库里的历史账号/UUID IP，防止冒充他人 UUID 离线后误将原主人 IP 标记为风险 IP。
+    if (!data.authed) return null
+    return MdtStorage.getSubjectLastIp(data.id)
+        ?.let { normalizeIp(it) }
+        ?.takeIf { !shouldIgnoreIp(it) }
+}
 
 fun markRiskIpForPlayerData(data: PlayerData, reason: String, operatorPlayer: Player? = null): Boolean {
     data.player?.let { player ->

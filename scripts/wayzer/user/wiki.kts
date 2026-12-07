@@ -34,15 +34,46 @@ private val WIKI_TRASH_INDEX_KEY = "wiki.trash.index"
 private val WIKI_PROTECTED_IDS_KEY = "wiki.protectedIds"
 private val WIKI_SEEDED_KEY = "wiki.seeded.v1"
 private val WIKI_PAGE_PREFIX = "wiki.page."
-private val WIKI_LIST_PAGE_SIZE = 6
+private val WIKI_LIST_PAGE_SIZE = 5
 private val WIKI_TEXT_PAGE_CHARS = 850
 private val WIKI_MAX_ID_LENGTH = 32
 private val WIKI_MAX_TITLE_LENGTH = 60
 private val WIKI_MAX_BODY_LENGTH = 6000
 private val WIKI_MENU_TIMEOUT_MILLIS = 30 * 60_000
-// 菜单版式（2026-09-13 MenuV3 接入）：内容限宽、正文区高度；阅读区滚动条只影响正文，不影响按钮
-private val WIKI_MENU_WIDTH = 780f
-private val WIKI_READ_PANE_HEIGHT = 400f
+// 菜单版式（统一 V3 阅读档）：内容限宽 720f、正文滚动区 300f，阅读区滚动条只影响正文不影响按钮
+private val WIKI_MENU_WIDTH = 680f
+private val WIKI_READ_PANE_HEIGHT = 300f
+private val WIKI_SCALE_MIN_PCT = 60
+private val WIKI_SCALE_MAX_PCT = 130
+private val WIKI_SCALE_STEP_PCT = 5
+private val WIKI_SCALE_DEFAULT_PCT = 100
+private val wikiScaleCache = ConcurrentHashMap<String, Int>()
+
+private suspend fun wikiScalePct(player: Player): Int {
+    val uid = PlayerData[player].id
+    wikiScaleCache[uid]?.let { return it }
+    val loaded = runCatching { withContext(Dispatchers.IO) { MdtStorage.getForumScalePct(uid) } }.getOrNull()
+        ?.coerceIn(WIKI_SCALE_MIN_PCT, WIKI_SCALE_MAX_PCT)
+        ?: WIKI_SCALE_DEFAULT_PCT
+    wikiScaleCache[uid] = loaded
+    return loaded
+}
+
+private suspend fun wikiUiScale(player: Player): Float =
+    MenuV3.defaultScale(player) * (wikiScalePct(player) / 100f)
+
+private suspend fun changeWikiScale(player: Player, deltaPct: Int) {
+    val uid = PlayerData[player].id
+    val next = (wikiScalePct(player) + deltaPct).coerceIn(WIKI_SCALE_MIN_PCT, WIKI_SCALE_MAX_PCT)
+    wikiScaleCache[uid] = next
+    launch(Dispatchers.IO) { runCatching { MdtStorage.setForumScalePct(uid, next) } }
+}
+
+private fun resetWikiScale(player: Player) {
+    val uid = PlayerData[player].id
+    wikiScaleCache[uid] = WIKI_SCALE_DEFAULT_PCT
+    launch(Dispatchers.IO) { runCatching { MdtStorage.setForumScalePct(uid, WIKI_SCALE_DEFAULT_PCT) } }
+}
 private val WIKI_EDIT_INPUT_TIMEOUT_MILLIS = 30 * 60_000
 private val WIKI_HISTORY_LIMIT = 10
 private val WIKI_DELETE_DAILY_LIMIT = 2
@@ -499,49 +530,83 @@ private suspend fun openWikiIndex(player: Player, initialPage: Int = 1) {
     var selectedPage = initialPage
 
     MenuV3(player) {
-        // 阅读/列表类页面：内容按 rootWidth 限宽居中，对话框按内容 pack（不铺满窗口）
+        // 统一 V3 阅读档：限宽 720f 居中，支持玩家个性化缩放（与帖子系统共享）
         fillScreen = false
         wrapInPane = false
         rootWidth = WIKI_MENU_WIDTH
+        optionHeight = 46f
+        cellPad = 3f
+        val scalePct = wikiScalePct(player)
+        uiScale = wikiUiScale(player)
 
         val pageData = db { listWikiSummariesPagedCached(selectedPage, WIKI_LIST_PAGE_SIZE) }
         if (!wikiEnabled()) {
-            title = "Wiki已关闭"
-            msg = "[yellow]Wiki系统已被关闭，请联系管理员。"
+            title = "Wiki 已关闭"
+            panel("wikiClosedCard", background = "pane-solid", margin = 10f) {
+                label("[yellow]Wiki 系统已被关闭，请联系管理员。", align = "center", wrap = true)
+            }
         } else {
             selectedPage = pageData.page
             val totalPage = pageData.totalPage
             val pageItems = pageData.items
 
-            title = "Wiki列表"
-            msg = if (pageData.total == 0) {
-                "[yellow]当前暂无Wiki页面。"
-            } else {
-                "[cyan]点击条目查看内容。\n[gray]列表仅加载当前页摘要，不预读正文。"
+            title = "Wiki 百科"
+            panel("wikiIndexHeader", background = "pane-solid", margin = 8f) {
+                val tip = if (pageData.total == 0) {
+                    "[yellow]当前暂无 Wiki 页面。"
+                } else {
+                    "[cyan]服务器规则与玩法百科  [gray]|  [lightgray]共 ${pageData.total} 篇 · 点击条目开始阅读"
+                }
+                label(tip, align = "center", wrap = true)
             }
+            accentBar("#5ce1e6", 3f)
 
             pageItems.forEach { item ->
-                option("[gold]${item.title}\n[gray]${item.preview}") { openWikiPage(player, item.id) }
+                val shortPreview = compactLine(item.preview, 40)
+                option("[gold]${item.title}[]\n[lightgray]$shortPreview", icon = "book") {
+                    openWikiPage(player, item.id)
+                }
             }
             repeat(WIKI_LIST_PAGE_SIZE - pageItems.size) { space() }
 
             column(3) {
-                option("<-") { selectedPage = (selectedPage - 1).coerceAtLeast(1); refresh() }
-                option("$selectedPage/$totalPage") { refresh() }
-                option("->") { selectedPage = (selectedPage + 1).coerceAtMost(totalPage); refresh() }
+                option(if (selectedPage > 1) "[cyan]◀ 上一页" else "[gray]上一页") {
+                    if (selectedPage > 1) {
+                        selectedPage -= 1
+                        refresh()
+                    }
+                }
+                option("[white]第 $selectedPage / $totalPage 页") { refresh() }
+                option(if (selectedPage < totalPage) "[cyan]下一页 ▶" else "[gray]下一页") {
+                    if (selectedPage < totalPage) {
+                        selectedPage += 1
+                        refresh()
+                    }
+                }
             }
-            if (manager) option("管理Wiki") { close(); openWikiManageMenu(player) }
-            // 返回上一页（从 MDT帮助 等入口进入时才有）；退出统一用原版对话框自带的"返回"大按钮
-            // （`Menus.menuBuilder` 无条件 addCloseButton，服务端去不掉，故此处不再重复放"关闭"）
+
+            // 阅读比例调节条（与帖子系统共享偏好）
+            column(4) {
+                option("缩小 −") { changeWikiScale(player, -WIKI_SCALE_STEP_PCT); refresh() }
+                option("[lightgray]阅读缩放 $scalePct%") { refresh() }
+                option("放大 ＋") { changeWikiScale(player, WIKI_SCALE_STEP_PCT); refresh() }
+                option("重置") { resetWikiScale(player); refresh() }
+            }
+
             val navBack = MenuNav.peek(player)
-            if (navBack != null) {
-                option("返回上一菜单") {
-                    val navTarget = MenuNav.take(player)
-                    // 先关掉当前菜单，避免旧对话框留在屏幕上与新菜单叠加（2026-09-19 用户反馈）
-                    close()
-                    navTarget?.let { target ->
-                        runCatching { target.action() }.onFailure {
-                            logger.warning("Wiki返回上一页失败: ${it.message}")
+            val footerCols = (if (manager) 1 else 0) + (if (navBack != null) 1 else 0)
+            if (footerCols > 0) {
+                column(footerCols) {
+                    if (manager) option("[gold]管理 Wiki", icon = "edit") { close(); openWikiManageMenu(player) }
+                    if (navBack != null) {
+                        option("返回上一页", icon = "left") {
+                            val navTarget = MenuNav.take(player)
+                            close()
+                            navTarget?.let { target ->
+                                runCatching { target.action() }.onFailure {
+                                    logger.warning("Wiki返回上一页失败: ${it.message}")
+                                }
+                            }
                         }
                     }
                 }
@@ -569,38 +634,61 @@ private suspend fun openWikiPage(player: Player, id: String, initialPage: Int = 
         fillScreen = false
         wrapInPane = false
         rootWidth = WIKI_MENU_WIDTH
+        optionHeight = 46f
+        cellPad = 3f
+        uiScale = wikiUiScale(player)
 
         if (!wikiEnabled()) {
-            title = "Wiki已关闭"
-            msg = "[yellow]Wiki系统已被关闭，请联系管理员。"
+            title = "Wiki 已关闭"
+            panel("wikiClosedCard", background = "pane-solid", margin = 10f) {
+                label("[yellow]Wiki 系统已被关闭，请联系管理员。", align = "center", wrap = true)
+            }
         } else {
             selectedPage = selectedPage.coerceIn(1, bodyPages.size)
             title = page.title
-            msg = """
-                |[gray]Wiki ID: [white]${page.id}[]  [gray]页数: [white]$selectedPage/${bodyPages.size}
-                |${if (protected) "[red]保护锁：[white]已开启，仅4级/admin可编辑或删除" else "[gray]保护锁：未开启"}
-            """.trimMargin()
-            // 阅读区：**只有正文**放进滚动区域（滚动条不会挤压下面的按钮宽度），左对齐 + 自动换行
+
+            panel("wikiMetaCard", background = "pane-solid", margin = 8f) {
+                val lockText = if (protected) "[red]已锁定（仅4级可改）[]" else "[green]正常开放[]"
+                val authorPart = if (page.updatedBy.isNotBlank()) "  [gray]|  [cyan]更新：[white]${page.updatedBy}" else ""
+                label(
+                    "[cyan]ID：[white]${page.id}$authorPart  [gray]|  [cyan]第 [white]$selectedPage/${bodyPages.size}[cyan] 页  [gray]|  [cyan]保护：$lockText",
+                    align = "center",
+                    wrap = true,
+                )
+            }
+            accentBar("#5ce1e6", 3f)
+
+            // 阅读正文区：独立滚动容器 + 左对齐自动换行
             pane("wikiBody", WIKI_READ_PANE_HEIGHT) {
-                label(bodyPages[selectedPage - 1], align = "left", wrap = true)
+                panel("wikiBodyPaper", background = "pane-solid", margin = 10f) {
+                    label(bodyPages[selectedPage - 1], align = "left", wrap = true)
+                }
             }
 
             column(3) {
-                option("<-") { selectedPage = (selectedPage - 1).coerceAtLeast(1); refresh() }
-                option("$selectedPage/${bodyPages.size}") { refresh() }
-                option("->") { selectedPage = (selectedPage + 1).coerceAtMost(bodyPages.size); refresh() }
+                option(if (selectedPage > 1) "[cyan]◀ 上一页" else "[gray]上一页") {
+                    if (selectedPage > 1) {
+                        selectedPage -= 1
+                        refresh()
+                    }
+                }
+                option("[white]第 $selectedPage / ${bodyPages.size} 页") { refresh() }
+                option(if (selectedPage < bodyPages.size) "[cyan]下一页 ▶" else "[gray]下一页") {
+                    if (selectedPage < bodyPages.size) {
+                        selectedPage += 1
+                        refresh()
+                    }
+                }
             }
             column(3) {
-                option("返回列表") { openWikiIndex(player) }
-                // 旧式菜单（MenuBuilder/Call.menu）不会顶掉服务端对话框：必须先 close()，
-                // 否则新菜单与当前对话框同屏，旧菜单自带的"返回"会变成多余按钮（2026-09-19 用户实测）
-                option("最近修改") { close(); openWikiHistoryMenu(player, page.id) }
-                option("分享到聊天") { shareWikiPageToChat(player, page.id) }
+                option("返回列表", icon = "left") { openWikiIndex(player) }
+                option("[lightgray]最近修改", icon = "list") { close(); openWikiHistoryMenu(player, page.id) }
+                option("[cyan]分享到聊天", icon = "chat") { shareWikiPageToChat(player, page.id) }
             }
             if (canEdit || adminWiki) {
-                column(2) {
-                    if (canEdit) option("编辑此页") { close(); openWikiEditMenu(player, page.id) }
-                    if (adminWiki) option(if (protected) "解除保护锁（4）" else "设置保护锁（4）") {
+                column(if (canEdit && adminWiki) 2 else 1) {
+                    if (canEdit) option("[gold]编辑此页", icon = "edit") { close(); openWikiEditMenu(player, page.id) }
+                    if (adminWiki) option(if (protected) "[green]解除保护锁" else "[orange]设置保护锁", icon = if (protected) "lockOpen" else "lock") {
                         if (!ensureWikiEnabled(player)) return@option
                         if (db { setWikiProtected(page.id, !protected) }) {
                             player.sendMessage(if (protected) "[green]已解除Wiki保护锁" else "[green]已设置Wiki保护锁，4级以下不可编辑/删除")
@@ -639,10 +727,21 @@ private suspend fun openWikiFormatHelp(player: Player, backId: String? = null) {
         fillScreen = false
         wrapInPane = false
         rootWidth = WIKI_MENU_WIDTH
-        title = "Wiki格式帮助"
-        msg = MdtTextFormat.helpText
-        if (backId != null) option("返回编辑") { close(); openWikiEditMenu(player, backId) }
-        option("返回Wiki列表") { openWikiIndex(player) }
+        optionHeight = 46f
+        cellPad = 3f
+        uiScale = wikiUiScale(player)
+
+        title = "Wiki 排版格式帮助"
+        accentBar("#5ce1e6", 3f)
+        pane("wikiFormatPane", WIKI_READ_PANE_HEIGHT) {
+            panel("wikiFormatPaper", background = "pane-solid", margin = 10f) {
+                label(MdtTextFormat.helpText, align = "left", wrap = true)
+            }
+        }
+        column(if (backId != null) 2 else 1) {
+            if (backId != null) option("[gold]返回编辑", icon = "edit") { close(); openWikiEditMenu(player, backId) }
+            option("返回 Wiki 列表", icon = "left") { openWikiIndex(player) }
+        }
     }.send().awaitWithTimeout(WIKI_MENU_TIMEOUT_MILLIS.milliseconds)
 }
 
@@ -661,14 +760,24 @@ private suspend fun openWikiHistoryMenu(player: Player, id: String) {
         fillScreen = false
         wrapInPane = false
         rootWidth = WIKI_MENU_WIDTH
-        title = "Wiki最近修改：${page.title}"
-        msg = """
-            |[cyan]仅记录最近${WIKI_HISTORY_LIMIT}次新增/编辑。
-            |
-            |$historyText
-        """.trimMargin()
-        option("返回此页") { openWikiPage(player, page.id) }
-        if (canEdit) option("编辑此页") { close(); openWikiEditMenu(player, page.id) }
+        optionHeight = 46f
+        cellPad = 3f
+        uiScale = wikiUiScale(player)
+
+        title = "最近修改：${page.title}"
+        panel("wikiHistoryTip", background = "pane-solid", margin = 6f) {
+            label("[cyan]仅记录最近 ${WIKI_HISTORY_LIMIT} 次新增/编辑", align = "center", wrap = true)
+        }
+        accentBar("#5ce1e6", 3f)
+        pane("wikiHistoryPane", 280f) {
+            panel("wikiHistoryPaper", background = "pane-solid", margin = 10f) {
+                label(historyText, align = "left", wrap = true)
+            }
+        }
+        column(if (canEdit) 2 else 1) {
+            option("返回此页", icon = "left") { openWikiPage(player, page.id) }
+            if (canEdit) option("[gold]编辑此页", icon = "edit") { close(); openWikiEditMenu(player, page.id) }
+        }
     }.send().awaitWithTimeout(WIKI_MENU_TIMEOUT_MILLIS.milliseconds)
 }
 

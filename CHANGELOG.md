@@ -5,6 +5,9 @@
 
 ## Unreleased
 
+- **一键游客全封闭锁定与防御收口**：移除并归档 5 个攻防临时防御脚本（`ipRangeBan`/`freeProxyGuard`/`guestEarlyChatBan`/`guestEntryLock`/`guestVoteGuard`），保留 `joinNameDisplay.kts` 并改为仅折叠名字超原版上限 75% 的游客；新增 `wayzer/security/guestLockdown.kts`（`/guestlock` + `/security` 一键按钮）并将 `MenuV3`/`MenuV2`/`UtilTextInput` 全面接入 `IMenuOpenGuard`，开启后剥夺未登录游客全部游玩、发言、注册、投票与非登录菜单能力。
+- **账号防 UUID 冒充升级与审计加固**：保持信任 USID 并在自动登录时刷新 `lastIp`；已绑定 UUID 遇到 USID 不匹配且跨 `/24` IP 跳跃时在连接入口隔离为独立游客会话，且认证态封禁与离线 IP 解析与游客 UUID 解耦；同步采纳安全审计修复（`rpcService` 单机进程内直连关闭 RMI 网络监听、`/forceUpdate` 仅控制台、`/load` 路径校验、点歌/像素画 SSRF 防护、外部图屏蔽特权简介标签与 `@pure`/`@noSkills` 防关闭、`/bindemail` 跨 QQ 迁移加密码校验、游戏内登录按 QQ 退避且换图不清零、`stats-web` 历史事件检索预算防 503 与 `HEAD`/`429` 修复）。
+- **修复地图参数/标签 DP 回档消失**：回档（`SaveProvider`）时跳过原地图简介标签覆盖、在 `MapLoadFinishedEvent` 以最终 `rules.tags` 刷新 DP 策略，并优先接管存档内已载入的 DP 资产（`adoptServerCpIfLoadedInWorld`），避免二次重载清场删掉存档中的 DP 建筑、单位、物品与规则。
 - **安全/经济/门户综合加固**：修复账号/游客封禁绕过与 `/unbanX` 通配符误删、删号与 `/emailbind reset` 邮箱/QQ 索引残留、全仓 `.with()` 占位符注入、MDC/红包并发原子锁与 `/rank` SQL 过滤、`@e[guest=false]`/`/tp NaN`/方括号解析、登录与改密 PBKDF2 异步化，以及 `stats-web` 防慢包/静态白名单/去 URL token 与 `email-service` POST 发信/降权。
 - **全服菜单 MenuV3 升级与资源同步更新器**：整合 `/help`、`/maps`、`/vote tutorial`、玩家信息、账号、技能、排行榜、称号与商店菜单至 MenuV3，新增 `updater/update-assets.ps1` / `.bat` 支持同步 `assets/` 贴图与音效资源。
 - **IP 准入风控**：新增 `wayzer/security/ipAccessGuard.kts` 与 `/ipaccess`，连接握手期按机房/数据中心、VPN、Tor、Cloudflare 四类 CIDR 名单拒绝入服；名单异步加载为内存区间表（握手零 IO），支持白名单、`log` 观察模式与运行时下载更新。

@@ -61,6 +61,16 @@ object MdtStorage {
     @Volatile
     var activeBanEnforcer: (suspend (mindustry.gen.Player, Collection<String>) -> Boolean)? = null
 
+    /** 由 wayzer/security/guestLockdown 维护的游客一键锁定实时状态（内存 O(1) 可读）。 */
+    @Volatile
+    var guestLockdownEnabled: Boolean = false
+
+    data class DeviceBindingInfo(
+        val accountId: Int,
+        val lastUsid: String?,
+        val lastIp: String?,
+    )
+
     data class ReputationCounts(
         val receivedLikes: Int = 0,
         val receivedDislikes: Int = 0,
@@ -990,13 +1000,39 @@ object MdtStorage {
         subjectUid
     }
 
-    fun autoLoginByDevice(gameUuid: String, usid: String): AutoLoginRecord? = transaction {
+    fun getDeviceBindingInfo(gameUuid: String): DeviceBindingInfo? = transaction {
+        val row = PlayerSubjects.selectAll().where { PlayerSubjects.id eq gameUuid }.firstOrNull()
+            ?: return@transaction null
+        val accountId = row[PlayerSubjects.account]?.value ?: return@transaction null
+        DeviceBindingInfo(
+            accountId = accountId,
+            lastUsid = row[PlayerSubjects.lastUsid],
+            lastIp = row[PlayerSubjects.lastIp],
+        )
+    }
+
+    fun autoLoginByDevice(gameUuid: String, usid: String, ip: String? = null): AutoLoginRecord? = transaction {
         val row = PlayerSubjects.selectAll().where { PlayerSubjects.id eq gameUuid }.firstOrNull() ?: return@transaction null
         val accountId = row[PlayerSubjects.account]?.value ?: return@transaction null
         // 自动登录只检查游戏 UUID + USID，不再检查 IP，避免玩家网络变化后频繁重新登录。
         if (row[PlayerSubjects.lastUsid] != usid) return@transaction null
         val account = findAccountByIdInTx(accountId) ?: return@transaction null
-        AutoLoginRecord(account, accountSubjectUid(accountId))
+        val subjectUid = accountSubjectUid(accountId)
+        val cleanIp = ip?.trim()?.takeIf { it.isNotEmpty() && it != "unknown" }
+        if (account.status == "normal" && cleanIp != null && row[PlayerSubjects.lastIp] != cleanIp) {
+            val loginAt = now()
+            PlayerSubjects.update({ PlayerSubjects.id eq gameUuid }) {
+                it[lastIp] = cleanIp
+                it[lastLoginAt] = loginAt
+                it[updatedAt] = loginAt
+            }
+            PlayerSubjects.update({ PlayerSubjects.id eq subjectUid }) {
+                it[lastIp] = cleanIp
+                it[lastLoginAt] = loginAt
+                it[updatedAt] = loginAt
+            }
+        }
+        AutoLoginRecord(account, subjectUid)
     }
 
     fun logoutDevice(gameUuid: String): Boolean = transaction {

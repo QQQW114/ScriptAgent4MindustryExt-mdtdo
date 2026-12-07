@@ -1,6 +1,6 @@
 # MDT 安全风控系统
 
-对应脚本：`mdtserver/config/scripts/wayzer/security/securityGuard.kts`
+对应脚本：`mdtserver/config/scripts/wayzer/security/securityGuard.kts`、`mdtserver/config/scripts/wayzer/security/guestLockdown.kts`
 
 ## 目标
 
@@ -12,7 +12,7 @@
 - 聊天/指令限速。
   - 未登录玩家：仍按 IP 使用较低阈值，默认 `5/5s`。
   - 已登录玩家：按玩家 UUID 使用更高阈值，默认 `20/5s`，避免同 IP 正常玩家互相误伤。
-- 菜单打开限速，基于 `coreMindustry/menu.lib.kt` 的 `IMenuOpenGuard` 拦截所有菜单。
+- 菜单打开限速，基于 `coreMindustry/menu.lib.kt` 的 `IMenuOpenGuard` 统一拦截 `MenuBuilder`、`MenuV2`、`MenuV3` 与 `UtilTextInput`。
   - 未绑定玩家：仍按 IP 使用较低阈值，默认 `8/5s`，用于挡机器人快速刷菜单。
   - 已绑定玩家：切换为按玩家 UUID 计数，默认 `40/10s`，避免同 IP 正常玩家互相误伤。
   - `/help`/指令类菜单：已绑定玩家额外放宽倍率，默认 `x3`，快速翻页通常不会触发；只有持续反复刷才会拦截。
@@ -32,7 +32,10 @@
 - 增强风控模式：只允许已登录且能自动登录的玩家进服；未登录玩家无法进服，且已在服的未登录玩家会被强制观战。
 - 结合上行估算：默认不再由上行超预算自动进入安全风控，避免和 `serverPressure`/性能优化系统重复触发；如确实需要，可通过脚本配置 `trafficAutoSecurityEnabled=true` 开启。
 - 风控/增强风控会在随机时间后自动解除，不广播，只写日志，并私聊通知在线4级/admin。
-- `/help` 管理指令分区已加入“安全风控”。
+- **一键游客全封闭锁定（`wayzer/security/guestLockdown.kts`）**：
+  - 仅 3++ 协管、4 级管理、原生 admin 与控制台可通过 `/guestlock [on|off|status]` 或 `/security` 菜单顶部按钮一键开关，开关持久化至 `MdtSettings`。
+  - 开启后，未登录游客（`!PlayerData.authed`）立即被强制观战无法游玩，拦截公屏、`/t`、`/a`、`/r` 与一切非白名单指令（含 `/register`），拦截登录流程以外的全部 `MenuBuilder` / `MenuV2` / `MenuV3` / `UtilTextInput` 菜单弹窗，并禁止发起或参与任何投票（含自救投票）；仅保留 `/login` 与 `/account` 里的登录入口，登录成功后自动解除全部限制。
+- `/help` 管理指令分区已加入“安全风控”与“游客一键锁定”。
 
 ## 指令
 

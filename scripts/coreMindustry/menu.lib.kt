@@ -21,15 +21,6 @@ data class MenuChooseEvent(
     companion object : Event.Handler()
 }
 
-interface IMenuOpenGuard {
-    /**
-     * @return null 表示允许打开菜单；非空字符串表示拒绝打开，并将该字符串提示给玩家。
-     */
-    fun menuBlockReason(player: Player, title: String, msg: String, followup: Boolean): String?
-
-    companion object : ServiceRegistry<IMenuOpenGuard>()
-}
-
 @Suppress("unused", "MemberVisibilityCanBePrivate")
 open class MenuBuilder<T : Any>(
     open val followup: Boolean,
@@ -75,6 +66,10 @@ open class MenuBuilder<T : Any>(
     @MenuBuilderDsl
     var msg = ""
 
+    /** 游客一键锁定时是否允许未登录玩家打开此菜单（仅限账号登录入口）。 */
+    @MenuBuilderDsl
+    var allowDuringGuestLock = false
+
     protected open suspend fun build() {
         block()
     }
@@ -117,8 +112,8 @@ open class MenuBuilder<T : Any>(
         menu.clear();callback.clear()
         newRow();build()
 
-        IMenuOpenGuard.getOrNull()?.menuBlockReason(player, title, msg, followup)?.let {
-            player.sendMessage(it)
+        IMenuOpenGuard.checkBlocked(player, title, msg, followup, allowDuringGuestLock)?.let {
+            if (it.isNotBlank()) player.sendMessage(it)
             return null
         }
 

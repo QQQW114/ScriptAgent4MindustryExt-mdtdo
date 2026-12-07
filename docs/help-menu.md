@@ -103,7 +103,8 @@ mdtserver/config/scripts/coreMindustry/menu.kts
 - `/perf`、`/xperf`：3+级/管理员管理性能优化。
 - `/traffic`、`/pressure`、`/tickwatchdog`、`/gamepause`：查看上行/压力、主线程卡顿诊断、设置 TPS 压力阈值与管理暂停状态。
 - `/ipguard`、`/ipregion`：IP防熊管理与玩家地区查询。
-- `/security`：安全风控管理，查看/设置风控模式、IP封禁、聊天/菜单/连接限速状态；3++协管与4级/admin完全相同（完全开放：普通/增强风控、重置、手动封禁/解封IP、今日游客观战开关等全部可用）。
+- `/security`：安全风控管理，查看/设置风控模式、一键游客锁定、IP封禁、聊天/菜单/连接限速状态；3++协管与4级/admin完全相同（完全开放：游客一键锁定、普通/增强风控、重置、手动封禁/解封IP、今日游客观战开关等全部可用）。
+- `/guestlock [on|off|status]`（别名 `游客锁定`/`游客封锁`/`guestlockdown`）：**3++/4级/控制台**一键全封闭锁定游客——开启后未登录游客被强制观战，禁止发言、注册、投票及登录外一切菜单，仅保留 `/login` 与 `/account` 登录入口，登录后自动解除。
 - `/doswhitelist`（别名 `dos白名单`/`ip白名单`/`doswl`）：**4级/admin**维护「DOS 反DOS误拉黑」受信任 IP 白名单——大NAT出口被内核标记为潜在DOS攻击时自动解除；
   子命令 `list`｜`add <ip或CIDR> [备注]`｜`remove <序号或ip>`｜`clear confirm`｜`status`｜`check <ip>`；支持单 IPv4 与 `/8`~/32 CIDR（IPv6 精确匹配）；
   **只解除 DOS 黑名单**，不解 ban/不影响其它风控；白名单 IP 会绕过内核反 DOS，请只对可信大NAT/机房出口配置（详见 `dos-ip-whitelist.md`）。

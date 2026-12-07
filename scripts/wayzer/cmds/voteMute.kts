@@ -202,7 +202,11 @@ onEnable {
     ) {
         aliases = listOf("解除禁言", "解禁")
         body {
-            startQuitMuteVote(player!!)
+            val starter = player!!
+            if (!PlayerData[starter].authed) {
+                VoteEvent.startBlockReason(starter)?.let { returnReply(it.with()) }
+            }
+            startQuitMuteVote(starter)
         }
     }
     VoteEvent.VoteCommands += CommandInfo(script, "mute", "[red]投票禁言玩家[gray]（需50%同意，最多3天；非管理员层级最多1天）") {

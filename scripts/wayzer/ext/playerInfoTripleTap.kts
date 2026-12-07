@@ -1406,10 +1406,9 @@ suspend fun resolveOfflinePlayerIpTarget(input: String): OfflinePlayerIpTarget? 
     if (hit == null && !looksLikeRecentSubjectUid(keyword)) return null
     return withContext(Dispatchers.IO) {
         if (hit != null) {
-            // uid 规范化：游客 UUID 若已绑定账号，尽量换成账号主体；查询失败时退回原 uid。
-            val normalizedUid = runCatching { normalizeRecentPlayerUid(hit.uid) }.getOrDefault(hit.uid)
+            // 保留本次最近记录的实际主体 uid：未登录游客不按 UUID 反查绑定账号，防止冒充者借原主人等级逃避管理或串号。
             OfflinePlayerIpTarget(
-                uid = normalizedUid,
+                uid = hit.uid,
                 uuid = hit.uuid,
                 name = hit.name,
                 ip = hit.ip,

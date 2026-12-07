@@ -327,6 +327,9 @@ onEnable {
         aliases = listOf("quob", "解除观战", "退出观战")
         body {
             val player = player!!
+            if (!PlayerData[player].authed) {
+                VoteEvent.startBlockReason(player)?.let { returnReply(it.with()) }
+            }
             val (reason, time) = forceObInfo(player)
                 ?: returnReply("[yellow]你未被限制游戏，无需解除".with())
             val delta = Duration.between(time, Instant.now())

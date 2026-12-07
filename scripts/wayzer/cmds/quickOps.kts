@@ -112,24 +112,43 @@ suspend fun openQuickOpsMenu(player: Player) {
         title = "协管快捷操作"
         fillScreen = false
         wrapInPane = false
-        rootWidth = 560f
-        msg = """
-            |[cyan]以下是当前可用的全部投票项，点击即[white]直接执行[cyan]（无需发起投票、无需他人同意）。
-            |[gray]执行路径与玩家手打 /vote 子指令完全一致，权限照常校验。
-            |[gray]标有 [orange][参数][gray] 的条目需要在指令里补参数，菜单内不会空参数执行。
-            |[gray]当前身份：${with(trustLevel) { getTrustLevelDisplayCode(viewerUid, player) }}
-            |[gray]共 ${visible.size} 项，每页 8 项。
-        """.trimMargin()
+        rootWidth = 600f
+        optionHeight = 46f
+        cellPad = 3f
+
+        var selectedPage by stateKey(1, keyPrefix = "quickOpsPage")
+        val perPage = 6
+        val totalPages = ((visible.size + perPage - 1) / perPage).coerceAtLeast(1)
+        val curPage = selectedPage.coerceIn(1, totalPages)
+        selectedPage = curPage
+        val pageItems = visible.drop((curPage - 1) * perPage).take(perPage)
+
+        panel("quickOpsHeader", background = "pane-solid", margin = 8f) {
+            label(
+                """
+                    |[red]协管快捷执行[]  [gray]|  [cyan]身份：[white]${with(trustLevel) { getTrustLevelDisplayCode(viewerUid, player) }}  [gray]|  [lightgray]共 ${visible.size} 项
+                    |[lightgray]点击投票项免投票直接执行；标有 [orange][参数][lightgray] 的条目需在聊天补参数。
+                """.trimMargin(),
+                align = "center",
+                wrap = true,
+            )
+        }
+        accentBar("#ff6b6b", 3f)
 
         if (visible.isEmpty()) {
-            option("（当前没有可用的投票项）") { }
+            panel("quickOpsEmpty", background = "pane-solid", margin = 10f) {
+                label("[yellow]当前没有可用的投票项。", align = "center", wrap = true)
+            }
         } else {
-            renderPaged(visible, prePage = 8, key = "quickops") { command ->
+            pageItems.forEach { command ->
                 option(buildString {
-                    append(command.name)
+                    append("[white]${command.name}[]")
                     val desc = command.description.toString()
-                    if (desc.isNotBlank()) append("[gray] · $desc")
-                    if (needsArgument(command)) append("[orange] [参数]")
+                    if (desc.isNotBlank()) {
+                        val shortDesc = if (desc.length > 26) desc.take(26) + "…" else desc
+                        append(" [lightgray]· $shortDesc")
+                    }
+                    if (needsArgument(command)) append(" [orange][参数]")
                 }) {
                     if (needsArgument(command)) {
                         player.sendMessage(
@@ -137,11 +156,32 @@ suspend fun openQuickOpsMenu(player: Player) {
                         )
                         return@option
                     }
+                    close()
                     executeQuickCommand(player, command)
                 }
             }
+            repeat((perPage - pageItems.size).coerceAtLeast(0)) { space() }
+
+            column(3) {
+                option(if (curPage > 1) "[cyan]◀ 上一页" else "[gray]上一页") {
+                    if (curPage > 1) {
+                        selectedPage = curPage - 1
+                        refresh()
+                    }
+                }
+                option("[white]第 $curPage / $totalPages 页") { refresh() }
+                option(if (curPage < totalPages) "[cyan]下一页 ▶" else "[gray]下一页") {
+                    if (curPage < totalPages) {
+                        selectedPage = curPage + 1
+                        refresh()
+                    }
+                }
+            }
         }
-        option("查看 /vote 完整列表") { RootCommands.handleInput("/vote", player, "/") }
+        option("[cyan]查看 /vote 完整列表", icon = "list") {
+            close()
+            launch(Dispatchers.game) { RootCommands.handleInput("/vote", player, "/") }
+        }
     }.send().awaitWithTimeout(90.seconds)
 }
 

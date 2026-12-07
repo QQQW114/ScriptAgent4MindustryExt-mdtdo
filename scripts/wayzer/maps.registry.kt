@@ -39,6 +39,9 @@ data class MapInfo(
 }
 
 abstract class MapProvider {
+    /** 是否为服务端本地可信地图源（外部公网资源站覆盖为 false，用于限制简介特权标签与单人带参换图）。 */
+    open val isTrustedLocal: Boolean = true
+
     abstract suspend fun searchMaps(search: String? = null): Collection<MapInfo>
     /**@param id may not exist in getMaps*/
     open suspend fun findById(id: Int, reply: ((PlaceHoldString) -> Unit)? = null): MapInfo? =
