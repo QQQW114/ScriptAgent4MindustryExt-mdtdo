@@ -60,10 +60,13 @@
 1. **加载时机**：地图标签的自动加载发生在 `MapLoadFinishedEvent`（世界已经载入之后），不是地图解析之前。
    如果地图本身依赖某个DP的方块/单位才能正常载入，请改用地图脚本的 `mapPatches`/内置DP，或先手动加载该DP再换图。
 2. 换图参数在 `MapChangeEvent` 与 `WorldLoadBeginEvent`（`SaveVersion.readRules` 之后、`WorldLoadEvent` 之前）同步到 `state.rules.tags`，因此移除地图自带标签（如 `pure=false`）或在已有地图脚本的地图上追加标签（如 `unlimited=true`）均会按最终标签生效，换图后自动恢复。
-3. 地图脚本加载与DP标签互不影响：`@pure`、`@Unlimited`、`@floodV2` 等地图脚本标签可同时存在。
-4. 本功能只影响外部CP（`scripts/external-cp/`）加载；不会删除任何DP文件，也不会修改地图存档。
-5. 相关日志：
+3. **回档恢复（`SaveProvider`）**：自动存档与投票存档会保留最终 `rules.tags`（含 `@map[dp=...]`）及已加载的 DP 数据资产；回档时跳过原地图简介的静态标签覆盖，并在 `MapLoadFinishedEvent` 优先直接接管存档内已载入的 DP 资产（不触发二次动态内容重载与清场），保留存档中的 DP 建筑、单位、物品与规则；若存档缺失对应 DP 资产则自动回退补载。
+4. 地图脚本加载与DP标签互不影响：`@pure`、`@Unlimited`、`@floodV2` 等地图脚本标签可同时存在。
+5. 本功能只影响外部CP（`scripts/external-cp/`）加载；不会删除任何DP文件，也不会修改地图存档。
+6. 相关日志：
    - `换图启动参数已应用: map=...`
    - `地图标签加载DP成功/失败 target=...`
+   - `地图标签从存档接管DP成功 target=...`
+   - `地图标签回档补载DP成功/失败 target=...`
    - `地图标签禁止DP...`
    - 游戏内 `/externalcp list` 会显示本局策略。

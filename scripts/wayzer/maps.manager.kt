@@ -138,11 +138,17 @@ object MapManager {
     }
 
     suspend fun loadMapSync(info: MapInfo, map: Map, options: MapLaunchOptions = MapLaunchOptions.EMPTY): Boolean {
+        val isSaveLoad = info.provider == MapRegistry.SaveProvider
         val event = MapChangeEvent(info, map, launchOptions = options).apply {
-            rules.idInTag = info.id
-            applyDescriptionTags(rules, map.description())
-            if (info.description != map.description()) {
-                applyDescriptionTags(rules, info.description)
+            if (!isSaveLoad || info.id >= 0) {
+                rules.idInTag = info.id
+            }
+            // 回档（SaveProvider）以存档内 rules.tags 为准，避免原地图简介中的静态标签覆盖本局 @map[...] 参数。
+            if (!isSaveLoad) {
+                applyDescriptionTags(rules, map.description())
+                if (info.description != map.description()) {
+                    applyDescriptionTags(rules, info.description)
+                }
             }
             if (!options.isEmpty) {
                 val effective = if (options.dpTargets.isNotEmpty() && MapTagRegistry.rulesForbidDp(rules.tags)) {
@@ -182,7 +188,9 @@ object MapManager {
                     // back after loading as a final display-state guard.
                     Vars.state.map = map
                 }
-                restoreModeFlags(info, event.rules, Vars.state.rules)
+                if (!isSaveLoad) {
+                    restoreModeFlags(info, event.rules, Vars.state.rules)
+                }
                 mergeRuleTags(event.rules, Vars.state.rules)
                 if (!event.effectiveLaunchOptions.isEmpty) {
                     event.effectiveLaunchOptions.applyTo(Vars.state.rules)

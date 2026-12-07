@@ -1486,6 +1486,104 @@ fun loadServerCp(target: String, operator: String): String {
 }
 
 /**
+ * 回档（SaveProvider）恢复外部 DP：
+ * 若目标外部 DP 的资产已随存档的 patches 段加载进 Vars.state.data，则直接接管登记到
+ * loadedExternalCps（并借由读取原包顺带补齐本地缺失的 assetCache），不触发
+ * prepareForDataAssetReload 与 DataManager.load，从而保留存档内全部 DP 建筑、单位、物品与规则。
+ *
+ * 返回 Pair(true, message) 表示已接管或已登记；Pair(false, "") 表示当前世界未完整载入该 DP，
+ * 调用方应回退到 loadServerCp 执行常规加载。
+ */
+fun adoptServerCpIfLoadedInWorld(target: String, operator: String): Pair<Boolean, String> {
+    if (cpMutationInProgress) return false to ""
+    cpMutationInProgress = true
+    return try {
+        val cp = resolveExternalCpFile(target) ?: return false to ""
+        mapDpPolicyError(cp)?.let { return false to it }
+        val key = fileKey(cp.name)
+        loadedExternalCps[key]?.let { existing ->
+            return true to "[green]外部CP已在当前局生效：[gold]${existing.displayName}"
+        }
+
+        val currentAssets = Vars.state.data.allAssets.toList()
+        if (currentAssets.isEmpty()) return false to ""
+
+        val readResult = runCatching { readExternalCpPatch(cp) }.getOrNull() ?: return false to ""
+        if (readResult.assets.isEmpty()) return false to ""
+
+        val byFullPath = linkedMapOf<String, MutableList<DataAsset>>()
+        val patchesByContent = linkedMapOf<String, MutableList<PatchAsset>>()
+        val byNameKey = linkedMapOf<String, MutableList<DataAsset>>()
+        currentAssets.forEach { asset ->
+            byFullPath.getOrPut(asset.getFullPath().lowercase(Locale.ROOT)) { mutableListOf() }.add(asset)
+            if (asset is PatchAsset) {
+                patchesByContent.getOrPut(asset.patch) { mutableListOf() }.add(asset)
+            }
+            dataAssetNameKey(asset)?.let { nameKey ->
+                byNameKey.getOrPut(nameKey) { mutableListOf() }.add(asset)
+            }
+        }
+
+        val alreadyClaimed = IdentityHashMap<DataAsset, Boolean>()
+        loadedExternalCps.values.forEach { record ->
+            record.assets.forEach { alreadyClaimed[it] = true }
+        }
+        val ownedSeen = IdentityHashMap<DataAsset, Boolean>()
+        val ownedAssets = mutableListOf<DataAsset>()
+        var directMatches = 0
+
+        for (expected in readResult.assets) {
+            val fullPathKey = expected.getFullPath().lowercase(Locale.ROOT)
+            val fullPathCandidates = byFullPath[fullPathKey]
+            val fullPathMatch = fullPathCandidates?.firstOrNull { !alreadyClaimed.containsKey(it) }
+                ?: fullPathCandidates?.firstOrNull()
+            val patchMatch = if (fullPathMatch == null && expected is PatchAsset) {
+                val patchCandidates = patchesByContent[expected.patch]
+                patchCandidates?.firstOrNull { !alreadyClaimed.containsKey(it) } ?: patchCandidates?.firstOrNull()
+            } else null
+            val nameMatch = if (fullPathMatch == null && patchMatch == null && expected !is PatchAsset) {
+                dataAssetNameKey(expected)?.let { nameKey ->
+                    val nameCandidates = byNameKey[nameKey]
+                    nameCandidates?.firstOrNull { !alreadyClaimed.containsKey(it) } ?: nameCandidates?.firstOrNull()
+                }
+            } else null
+
+            val matched = fullPathMatch ?: patchMatch ?: nameMatch ?: return false to ""
+            if (!matched.isAlwaysEmbedded && !matched.isCached) return false to ""
+
+            val isServerAsset = matched.path.startsWith("server-assets/", ignoreCase = true)
+            if ((fullPathMatch != null || patchMatch != null) && !isServerAsset) {
+                directMatches++
+            }
+            if (!isServerAsset && !alreadyClaimed.containsKey(matched) && ownedSeen.put(matched, true) == null) {
+                ownedAssets += matched
+            }
+        }
+
+        if (directMatches <= 0) return false to ""
+
+        loadedExternalCps[key] = LoadedExternalCp(
+            fileName = cp.name,
+            displayName = cp.displayName,
+            assets = ownedAssets,
+            preview = readResult.preview,
+            parseMode = readResult.parseMode,
+            assetSummary = readResult.assetSummary,
+            loadedAt = Instant.now(),
+            operator = operator,
+            warnings = readResult.warnings,
+        )
+        logger.info(
+            "外部CP已从存档接管登记: ${cp.name} by $operator parse=${readResult.parseMode} " +
+                "assets=${readResult.assetSummary} owned=${ownedAssets.size}"
+        )
+        true to "[green]外部CP已从存档恢复：[gold]${cp.displayName}[]\n[gray]已直接接管存档内既有数据资产，保留全部 DP 建筑、单位与物品。"
+    } finally {
+        cpMutationInProgress = false
+    }
+}
+
+/**
  * 控制台调试入口：**异步**加载、立刻返回，不阻塞主线程。
  *
  * 为什么要单独一个函数：控制台的 `js` 在主线程上**同步**执行，而 CP/DP 加载需要在 game 线程上

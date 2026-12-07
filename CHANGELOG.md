@@ -5,6 +5,7 @@
 
 ## Unreleased
 
+- **修复地图参数/标签 DP 回档消失**：回档（`SaveProvider`）时跳过原地图简介标签覆盖、在 `MapLoadFinishedEvent` 以最终 `rules.tags` 刷新 DP 策略，并优先接管存档内已载入的 DP 资产（`adoptServerCpIfLoadedInWorld`），避免二次重载清场删掉存档中的 DP 建筑、单位、物品与规则。
 - **游客进服锁定投票**：新增 `/vote guestLock`（90% 赞成，默认锁定 60 分钟），通过后拒绝未登录游客连接并立即踢出在线游客，到期自动解除；锁定期间可发起 `/vote guestLockOff`（70% 赞成）提前解除；新增 `/guestlock [status|on [分钟]|off]` 供管理员查看与提前解除，限制跨重启保留。
 - **游客投票准入**：新增 `wayzer/security/guestVoteGuard.kts`，未登录游客不能发起或参与 `/vote` 服务器投票（不收弹窗、不计票、`/vote` 直接提示登录）；登录账号后立即恢复，新手投票教程改为规则科普与登录引导。
 - **游客监控时间可调**：新增 `/guestchatban window <秒>`（1~180 秒，瞬时生效，超限/非法值报错且不改原值）与管理技能菜单「游客监控时间(1~180秒)」按钮；游客总监控时长固定 300 秒（5 分钟），不提供修改入口。
