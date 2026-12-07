@@ -118,6 +118,8 @@ private fun setResourceProxyPort(port: Int, type: String? = null) {
 }
 
 MapRegistry.register(this, object : MapProvider() {
+    override val isTrustedLocal: Boolean = false
+
     val searchCache = CacheBuilder.newBuilder()
         .expireAfterWrite(Duration.ofHours(1))
         .build<String, List<MapInfo>>()!!

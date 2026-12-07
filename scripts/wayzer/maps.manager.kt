@@ -145,9 +145,10 @@ object MapManager {
             }
             // 回档（SaveProvider）以存档内 rules.tags 为准，避免原地图简介中的静态标签覆盖本局 @map[...] 参数。
             if (!isSaveLoad) {
-                applyDescriptionTags(rules, map.description())
+                val trustedLocal = info.provider.isTrustedLocal
+                applyDescriptionTags(rules, map.description(), trustedLocal)
                 if (info.description != map.description()) {
-                    applyDescriptionTags(rules, info.description)
+                    applyDescriptionTags(rules, info.description, trustedLocal)
                 }
             }
             if (!options.isEmpty) {
@@ -281,10 +282,23 @@ object MapManager {
 
     private val mapTagRegex = Regex("\\[(@[a-zA-Z0-9]+)(=[^=\\]]+)?]")
 
-    private fun applyDescriptionTags(rules: Rules, description: String) {
+    // 仅本地可信地图允许在简介中声明的特权标签；外部资源站地图中出现时直接剥离，防止刷币、拉脚本或强加外部 DP。
+    private val externalBlockedDescriptionTags = setOf(
+        "@doublemdcreward",
+        "@mapscript",
+        "@dp",
+        "@cp",
+    )
+
+    private fun applyDescriptionTags(rules: Rules, description: String, trustedLocal: Boolean = true) {
         mapTagRegex.findAll(description).forEach {
+            val tagKey = it.groupValues[1]
+            if (!trustedLocal && tagKey.lowercase() in externalBlockedDescriptionTags) {
+                thisContextScript().logger.warning("外部资源站地图尝试通过简介注入特权标签 $tagKey，已拦截。")
+                return@forEach
+            }
             val value = it.groupValues[2].takeIf(String::isNotEmpty) ?: "true"
-            rules.tags.put(it.groupValues[1], value.removePrefix("="))
+            rules.tags.put(tagKey, value.removePrefix("="))
         }
     }
 

@@ -3,6 +3,7 @@
 @file:Depends("wayzer/user/seniorityLevel", "资历等级（仅清理旧版锁定快照）")
 @file:Depends("wayzer/user/trustPoint", "MDC")
 @file:Depends("wayzer/user/accountMigrate", "老账号补绑自动迁移 QQ")
+@file:Depends("wayzer/user/accountPassword", "跨 QQ 迁移密码校验")
 @file:Depends("coreMindustry/utilTextInput", "邮箱/验证码输入")
 
 package wayzer.user
@@ -29,6 +30,7 @@ private val trustLevel = contextScript<wayzer.user.TrustLevel>()
 private val seniorityLevel = contextScript<wayzer.user.SeniorityLevel>()
 private val trustPoint = contextScript<wayzer.user.TrustPoint>()
 private val accountMigrate = contextScript<wayzer.user.AccountMigrate>()
+private val passwordTool = contextScript<wayzer.user.AccountPassword>()
 private val textInput = contextScript<UtilTextInput>()
 
 private val emailServiceUrl by config.key("http://127.0.0.1:40150/send", "邮箱验证码服务地址")
@@ -509,8 +511,27 @@ private suspend fun bindExisting(player: Player) {
             return
         }
         player.sendMessage(
-            "[yellow]检测到新邮箱 QQ（[white]$qq[yellow]）与当前账号原 QQ（[white]$oldQq[yellow]）不同：验证通过后将自动把本账号的登录 QQ 迁移为 [white]$qq[yellow]，密码与所有账号数据保持不变。".with()
+            "[yellow]检测到新邮箱 QQ（[white]$qq[yellow]）与当前账号原 QQ（[white]$oldQq[yellow]）不同：验证通过后将自动把本账号的登录 QQ 迁移为 [white]$qq[yellow]，密码与所有账号数据保持不变；迁移前需先校验当前账号密码。".with()
         )
+        val currentPassword = with(textInput) {
+            textInput(
+                player,
+                "跨 QQ 迁移安全确认",
+                "检测到邮箱 QQ（$qq）与原账号 QQ（$oldQq）不同。\n请输入当前账号密码以确认本人操作：",
+                lengthLimit = 64,
+                timeoutMillis = effectiveEmailInputTimeoutSeconds * 1000,
+            )
+        }?.trim()?.takeIf { it.isNotEmpty() } ?: run {
+            player.sendMessage("[yellow]已取消邮箱绑定与跨 QQ 迁移".with())
+            return
+        }
+        val pwdOk = withContext(Dispatchers.Default) {
+            with(passwordTool) { verifyPassword(currentPassword, account.passwordHash) }
+        }
+        if (!pwdOk) {
+            player.sendMessage("[red]当前账号密码错误，已拒绝跨 QQ 迁移；请确认密码后重试。".with())
+            return
+        }
     }
 
     if (!verifyEmailCode(player, email, "bind")) return

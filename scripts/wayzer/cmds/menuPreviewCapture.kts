@@ -402,6 +402,18 @@ command("menupreview", "控制台调试：虚拟玩家抓取真实菜单数据�
         if (outPath.isBlank()) {
             returnReply("MENUPREVIEW_ERR reason=missing_out_path".with())
         }
+        val outCanonical = runCatching { java.io.File(outPath).canonicalFile.toPath().normalize() }.getOrNull()
+        val allowedRoots = listOf(
+            java.io.File(".scratch").canonicalFile.toPath().normalize(),
+            java.io.File("..", ".scratch").canonicalFile.toPath().normalize(),
+            java.io.File("config", "menu-preview").canonicalFile.toPath().normalize(),
+        )
+        if (outCanonical == null ||
+            !outCanonical.toString().endsWith(".json", ignoreCase = true) ||
+            allowedRoots.none { outCanonical.startsWith(it) }
+        ) {
+            returnReply("MENUPREVIEW_ERR reason=out_path_not_allowed".with())
+        }
         if (role !in setOf("guest", "level1", "admin4")) {
             returnReply("MENUPREVIEW_ERR reason=invalid_role_$role".with())
         }

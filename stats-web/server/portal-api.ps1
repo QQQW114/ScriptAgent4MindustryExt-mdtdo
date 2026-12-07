@@ -499,6 +499,32 @@ function Handle-PortalApiLogsTail {
 # 认证
 # ---------------------------------------------------------------------------
 
+$script:PortalLogin429LogState = New-Object 'System.Collections.Hashtable'
+
+function Write-PortalLogin429AggregatedLog {
+    param([System.Collections.IDictionary]$Config, [string]$ClientIp, [string]$Stage, [int]$RetryAfter)
+    $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    $key = "$ClientIp|$Stage"
+    $state = $script:PortalLogin429LogState[$key]
+    if ($null -eq $state) {
+        $state = @{ lastLogSec = $now; suppressed = 0 }
+        $script:PortalLogin429LogState[$key] = $state
+        Write-PortalLog -Config $Config -Level "WARN" -Message ("登录限流拦截 429：ip={0} stage={1} retryAfter={2}s" -f $ClientIp, $Stage, $RetryAfter)
+        return
+    }
+    if (($now - [long]$state.lastLogSec) -ge 60) {
+        $sup = [int]$state.suppressed
+        $state.lastLogSec = $now
+        $state.suppressed = 0
+        Write-PortalLog -Config $Config -Level "WARN" -Message ("登录限流拦截 429：ip={0} stage={1} retryAfter={2}s（过去窗口内额外折叠 {3} 次）" -f $ClientIp, $Stage, $RetryAfter, $sup)
+    } else {
+        $state.suppressed = [int]$state.suppressed + 1
+    }
+    if ($script:PortalLogin429LogState.Count -gt 512) {
+        $script:PortalLogin429LogState.Clear()
+    }
+}
+
 function Handle-PortalApiLogin {
     param($Context, [System.Collections.IDictionary]$Config, [string]$ClientIp)
     $now = Get-PortalNowMillis
@@ -509,6 +535,7 @@ function Handle-PortalApiLogin {
     # 1) 全局节奏闸门（常态 120ms/次、慢速 5s/次；无阻塞，只比较时间戳）。
     $gate = Get-PortalGlobalLoginGate -Config $Config -Now $now
     if ([int]$gate.retryAfter -gt 0) {
+        Write-PortalLogin429AggregatedLog -Config $Config -ClientIp $ClientIp -Stage "global_gate" -RetryAfter ([int]$gate.retryAfter)
         Send-PortalApiErrorRetry -Context $Context -StatusCode 429 -Code "RATE_LIMITED" `
             -Message $throttleMessage -RetryAfterSeconds ([int]$gate.retryAfter) `
             -Extra ([ordered]@{ retryAfter = [int]$gate.retryAfter })
@@ -517,6 +544,7 @@ function Handle-PortalApiLogin {
     # 2) per-IP 硬锁（默认关闭：rateLimit.ipHardLockFailures=0，避免同 NAT 下攻击者锁死管理员）。
     if (Test-PortalLoginBlocked -Config $Config -ClientIp $ClientIp) {
         $ra = [Math]::Max(1, (Get-PortalInt $Config.rateLimit.loginWindowMinutes 5 1 1440) * 60)
+        Write-PortalLogin429AggregatedLog -Config $Config -ClientIp $ClientIp -Stage "ip_lock" -RetryAfter $ra
         Send-PortalApiErrorRetry -Context $Context -StatusCode 429 -Code "RATE_LIMITED" `
             -Message $throttleMessage -RetryAfterSeconds $ra `
             -Extra ([ordered]@{ retryAfter = $ra })
@@ -551,6 +579,7 @@ function Handle-PortalApiLogin {
         $backoff = Test-PortalLoginBackoff -Config $Config -UserName $username -Now $now
         if ([bool]$backoff.blocked) {
             # 退避中：不累加个人退避延迟，但仍计入全局失败数以确保全局慢速模式生效。
+            Write-PortalLogin429AggregatedLog -Config $Config -ClientIp $ClientIp -Stage "user_backoff" -RetryAfter ([int]$backoff.retryAfter)
             Send-PortalApiErrorRetry -Context $Context -StatusCode 429 -Code "RATE_LIMITED" `
                 -Message $throttleMessage -RetryAfterSeconds ([int]$backoff.retryAfter) `
                 -Extra ([ordered]@{ retryAfter = [int]$backoff.retryAfter })

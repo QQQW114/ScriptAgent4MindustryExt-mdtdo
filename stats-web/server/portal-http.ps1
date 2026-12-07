@@ -114,9 +114,10 @@ function Send-PortalResponseBytes {
         }
         throw
     }
-    # 2) 写响应体阶段：客户端提前断开是正常现象 → 静默忽略并计数
+    # 2) 写响应体阶段：客户端提前断开是正常现象 → 静默忽略并计数；HEAD 请求永不写响应体
     try {
-        if ($HeadOnly) {
+        $isHead = $HeadOnly -or ($null -ne $Context -and $null -ne $Context.Request -and $Context.Request.HttpMethod -eq "HEAD")
+        if ($isHead) {
             $response.ContentLength64 = 0
         } else {
             $response.ContentLength64 = $Body.Length

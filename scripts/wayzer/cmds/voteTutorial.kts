@@ -21,12 +21,10 @@ import java.util.concurrent.ConcurrentHashMap
 /**
  * 新手投票教程。
  *
- * 规则：
+ * 规则（2026-10-17 用户需求）：
  * - 游客（当前会话未登录账号）进服后延迟弹一次多步教程；已完成过（跨重启持久化）则不再弹；
- * - 教程负责规则科普与登录引导；游客的投票资格由独立的 `wayzer/security/guestVoteGuard.kts` 统一拒绝，
- *   登录账号前既不能发起也不能参与投票；游客在会话中登录成功后立即恢复投票权；
- * - 本脚本仍保留 [VoteEvent.registerDenyVotePredicate] 的“未完成教程”兜底：停用游客投票准入插件时，
- *   未完成教程的游客按原规则没有投票权，完成教程后恢复；
+ * - **未完成教程的游客没有投票权**：通过 [VoteEvent.registerDenyVotePredicate] 排除，既收不到投票弹窗，
+ *   投出的票也不计入，自己发起投票同样会被拦截；完成教程后立即恢复，无需重进；
  * - 任何玩家都可用 [VOTE_TUTORIAL_COMMAND]（别名 投票教程）重新打开教程复习；
  * - 教程中覆盖 `/vote ob`、`/vote quitob`、投票输入 `1/0/.`、`/votednd` 以及理性投票提醒。
  *
@@ -67,16 +65,15 @@ private val tutorialIntroText = """
     |
     |[white]投票是服务器公共事务的决定方式：换图、踢出捣乱玩家、暂停游戏等都会用到投票。
     |
-    |[yellow]投票资格由服务器策略控制：只有登录账号后才能参与投票。
+    |[yellow]如果不完成也可以玩，但你将没有投出票的权力。
     |
-    |[gray]完成本教程大约需要 1 分钟，可帮助你了解投票规则；请使用 [gold]/login[] 或 [gold]/register[] 登录账号。
+    |[gray]完成本教程大约需要 1 分钟，完成后即可参与投票。
     |[gray]之后随时可以输入 [gold]/votetutorial[] 重新查看本教程。
 """.trimMargin()
 
 private val tutorialCongratsText = """
-    |[green]恭喜，你已经完成了基本投票教程。
+    |[green]恭喜，你已经完成了基本投票教程，现在你可以参与投票了。
     |
-    |[gray]登录账号后即可参与投票；如果已经登录，直接参与即可。
     |[gray]如果以后再忘记规则，随时输入 [gold]/votetutorial[] 可以重新打开本教程。
     |[gray]另外，遇到投票时输入 [gold].[] 表示中立，中立票不计入赞成/反对，也是安全的表态方式。
 """.trimMargin()
@@ -100,8 +97,8 @@ private val tutorialPages = listOf(
             |[green]/vote quitob
             |
             |[gray]· 这个投票只作用于你自己，是自救入口；
-            |[gray]· 即使你被禁言，登录账号后也可以使用 /vote quitob。
-            |[gray]· 如果被禁言，登录账号后可用 [green]/vote quitMute[] 发起解除禁言投票（仅临时禁言；永久禁言需联系管理员）。
+            |[gray]· 即使你被禁言，也可以使用 /vote quitob。
+            |[gray]· 如果被禁言，可用 [green]/vote quitMute[] 发起解除禁言投票（仅临时禁言；永久禁言需联系管理员）。
         """.trimMargin()
     ),
     TutorialPage(
@@ -128,7 +125,7 @@ private val tutorialPages = listOf(
     TutorialPage(
         "[cyan]投票时输入什么",
         """
-            |[white]登录账号后，有人发起投票时，在聊天栏输入以下内容即可表态：
+            |[white]有人发起投票时，在聊天栏输入以下内容即可表态：
             |[green]1[] / [green]y[] / [green]赞成[]  →  同意
             |[red]0[] / [red]n[] / [red]反对[]  →  拒绝
             |[gray].[] / [gray]中立[]  →  中立
@@ -139,7 +136,7 @@ private val tutorialPages = listOf(
     TutorialPage(
         "[cyan]/votednd — 投票免打扰",
         """
-            |[white]登录账号后，如果你暂时不想参与任何投票，可以开启投票免打扰：
+            |[white]如果你暂时不想参与任何投票，可以开启投票免打扰：
             |[green]/votednd
             |
             |[gray]开启后，遇到投票会自动投出中立票，不再弹出投票窗口打扰你。
@@ -210,7 +207,7 @@ private suspend fun persistCompletedLoop() {
     }
 }
 
-/** 完成教程：写内存集合 + 异步持久化；投票资格由 guestVoteGuard / 教程兜底 predicate 实时判定。 */
+/** 完成教程：写内存集合 + 异步持久化 + 立即解除投票限制（deny predicate 实时读取内存集合）。 */
 private fun markTutorialCompleted(player: Player) {
     val data = runCatching { PlayerData[player] }.getOrNull() ?: return
     var changed = completedIdentities.add(data.uuid)
@@ -218,10 +215,7 @@ private fun markTutorialCompleted(player: Player) {
     // 已登录会话可能带多个历史主体 uid，全部登记，换主体/换设备后仍能识别为已完成。
     data.ids.forEach { if (completedIdentities.add(it)) changed = true }
     if (changed) persistSignal.trySend(Unit)
-    player.sendMessage(
-        (if (data.authed) "[green]投票教程已完成，你现在可以参与投票了。"
-        else "[green]投票教程已完成。登录账号后即可参与投票。").with()
-    )
+    player.sendMessage("[green]投票教程已完成，你现在可以参与投票了。".with())
     logger.info("玩家 ${player.plainName()} 完成了投票教程（游客=${!data.authed}）")
 }
 
@@ -333,7 +327,7 @@ listen<EventType.PlayerLeave> { event ->
     runCatching { tutorialShownThisSession.remove(event.player.uuid()) }
 }
 
-command(VOTE_TUTORIAL_COMMAND, "打开新手投票教程（了解规则；登录账号后才能投票）") {
+command(VOTE_TUTORIAL_COMMAND, "打开新手投票教程（游客完成后才能参与投票）") {
     aliases = listOf("投票教程", "votehelp")
     body {
         val target = player

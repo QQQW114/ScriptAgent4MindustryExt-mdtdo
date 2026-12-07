@@ -1002,7 +1002,8 @@ listen<EventType.WorldLoadBeginEvent> {
     state.map.tags.get("ContentsPatch")?.split(";")?.forEach { name ->
         if (name.isBlank()) return@forEach
         val patch = state.map.tags.get("CT@$name") ?: return@forEach
-        addPatch(name, patch)
+        runCatching { addPatch(name, patch) }
+            .onFailure { logger.warning("地图内嵌 ContentsPatch[$name] 加载失败，已忽略: ${it.message}") }
     }
 }
 

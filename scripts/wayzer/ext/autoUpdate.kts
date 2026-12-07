@@ -103,11 +103,18 @@ suspend fun update(version: String, url: String) {
     }
 }
 
-command("forceUpdate", "强制更新服务器版本") {
+command("forceUpdate", "强制更新服务器版本（仅本机控制台可用）") {
+    type = CommandType.Server
     requirePermission(dotId)
     usage = "<url>"
     body {
-        arg.firstOrNull()?.let { kotlin.runCatching { URL(it) }.getOrNull() } ?: replyUsage()
+        if (player != null) {
+            returnReply("[red]安全限制：forceUpdate 仅允许在服务器本机控制台执行。".with())
+        }
+        val parsed = arg.firstOrNull()?.let { kotlin.runCatching { URL(it) }.getOrNull() } ?: replyUsage()
+        if (parsed.protocol.lowercase() !in setOf("http", "https")) {
+            returnReply("[red]仅允许 http/https 下载地址".with())
+        }
         reply("[green]正在后台处理中".with())
         launch {
             try {

@@ -223,10 +223,17 @@ fun Player.kick(ban: PlayerBan) {
 suspend fun enforceActiveBanOnPlayer(player: Player, extraIds: Collection<String> = emptyList()): Boolean {
     val data = PlayerData[player]
     val candidateIds = linkedSetOf<String>().apply {
-        add(data.id)
-        addAll(data.ids)
-        add(player.uuid())
-        addAll(extraIds)
+        if (data.authed) {
+            // 已通过可信 USID 或密码完成认证的账号会话：仅校验账号主体与显式附加 ID，
+            // 忽略未登录游客态产生的纯 UUID 封禁，防止他人冒充 UUID 被封反噬原主人。
+            add(data.id)
+            addAll(extraIds)
+        } else {
+            add(data.id)
+            addAll(data.ids)
+            add(player.uuid())
+            addAll(extraIds)
+        }
     }.filter { it.isNotBlank() }
     val ban = withContext(Dispatchers.IO) {
         candidateIds.asSequence().mapNotNull { store.findNotEnd(it) }.firstOrNull()
@@ -272,7 +279,12 @@ suspend fun ban(player: PlayerData, time: Int, reason: String, operate: Player?)
     }
     Groups.player.filter { p ->
         val d = PlayerData[p]
-        d.id in player.ids || d.ids.any { it in player.ids }
+        if (player.authed) {
+            d.id == player.id || d.id in player.ids || d.ids.any { it in player.ids }
+        } else {
+            // 对未登录游客执行封禁时，绝不踢出已通过可信认证的在线账号原主人。
+            !d.authed && (d.id in player.ids || d.ids.any { it in player.ids })
+        }
     }.forEach {
         it.kick(ban)
         broadcast("[red] 管理员禁封了{target.name},原因: [yellow]{reason}".with("target" to it, "reason" to reason))

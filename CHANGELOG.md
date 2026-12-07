@@ -5,16 +5,9 @@
 
 ## Unreleased
 
+- **一键游客全封闭锁定与防御收口**：移除并归档 5 个攻防临时防御脚本（`ipRangeBan`/`freeProxyGuard`/`guestEarlyChatBan`/`guestEntryLock`/`guestVoteGuard`），保留 `joinNameDisplay.kts` 并改为仅折叠名字超原版上限 75% 的游客；新增 `wayzer/security/guestLockdown.kts`（`/guestlock` + `/security` 一键按钮）并将 `MenuV3`/`MenuV2`/`UtilTextInput` 全面接入 `IMenuOpenGuard`，开启后剥夺未登录游客全部游玩、发言、注册、投票与非登录菜单能力。
+- **账号防 UUID 冒充升级与审计加固**：保持信任 USID 并在自动登录时刷新 `lastIp`；已绑定 UUID 遇到 USID 不匹配且跨 `/24` IP 跳跃时在连接入口隔离为独立游客会话，且认证态封禁与离线 IP 解析与游客 UUID 解耦；同步采纳安全审计修复（`rpcService` 单机进程内直连关闭 RMI 网络监听、`/forceUpdate` 仅控制台、`/load` 路径校验、点歌/像素画 SSRF 防护、外部图屏蔽特权简介标签与 `@pure`/`@noSkills` 防关闭、`/bindemail` 跨 QQ 迁移加密码校验、游戏内登录按 QQ 退避且换图不清零、`stats-web` 历史事件检索预算防 503 与 `HEAD`/`429` 修复）。
 - **修复地图参数/标签 DP 回档消失**：回档（`SaveProvider`）时跳过原地图简介标签覆盖、在 `MapLoadFinishedEvent` 以最终 `rules.tags` 刷新 DP 策略，并优先接管存档内已载入的 DP 资产（`adoptServerCpIfLoadedInWorld`），避免二次重载清场删掉存档中的 DP 建筑、单位、物品与规则。
-- **游客进服锁定投票**：新增 `/vote guestLock`（90% 赞成，默认锁定 60 分钟），通过后拒绝未登录游客连接并立即踢出在线游客，到期自动解除；锁定期间可发起 `/vote guestLockOff`（70% 赞成）提前解除；新增 `/guestlock [status|on [分钟]|off]` 供管理员查看与提前解除，限制跨重启保留。
-- **游客投票准入**：新增 `wayzer/security/guestVoteGuard.kts`，未登录游客不能发起或参与 `/vote` 服务器投票（不收弹窗、不计票、`/vote` 直接提示登录）；登录账号后立即恢复，新手投票教程改为规则科普与登录引导。
-- **游客监控时间可调**：新增 `/guestchatban window <秒>`（1~180 秒，瞬时生效，超限/非法值报错且不改原值）与管理技能菜单「游客监控时间(1~180秒)」按钮；游客总监控时长固定 300 秒（5 分钟），不提供修改入口。
-- **游客真人验证弹窗**：游客进服 30 秒后弹窗要求点击确认真人，20 秒内未确认即判定为人机并踢出（不写 IP 封禁）；已登录/自动登录/admin 不弹窗；延迟、超时、开关、标题与文案均可用 `wayzer.security.guestEarlyChatBan.humanCheck*` 配置，`/guestchatban status` 同步展示；规则一（90 秒内发言即封）优先级高于弹窗。
-- **进服提示名字折叠**：新增 `wayzer/ext/joinNameDisplay.kts`，进服欢迎与离开提示里的游客（未登录、无账号名）名字折叠为 3 位短 UID，已登录玩家保持原名字；不影响聊天/TAB/排行榜，可用 `wayzer.ext.joinNameDisplay.*` 调整（关闭、展示完整 UUID、自定义游客标签）。
-- **游客进服速发言 IP 封禁强化**：游客判定窗口 5 秒 → 90 秒；监控期后（90~210 秒）对游客检测连发（2 秒内超过 2 条）与长文本（单条超过 10 字），命中直接封禁来源 IP；阈值均可用 `wayzer.security.guestEarlyChatBan.*` 调整。
-- **免费代理 IP 封禁**：新增 `wayzer/security/freeProxyGuard.kts` 与 `/proxyguard`，每日从 Proxifly、ProxyScrape、monosans、TheSpeedX、ShiftyTR、clarketm、hookzof、proxy-list.download、Geonode、ProxyDB、free-proxy-list.net 拉取免费代理 IP，连接握手期拒绝；名单整体轮换并落盘 `scripts/data/freeproxy/active.txt`，刷新失败保留旧名单，支持 `log` 观察、手动刷新与分页查看。
-- **游客进服速发言 IP 封禁**：新增 `wayzer/security/guestEarlyChatBan.kts`，未登录游客进服 5 秒内发言即封禁来源 IP 并踢出（发言不广播），封禁复用安全风控记录（`/banips` 可查、`/unbanip` 解除），附 `/guestchatban` 状态指令；新增可投票运行期开关（`/guestchatban [status|on|off|toggle]`、`/vote guestchatban`、管理员技能 Admin 页「开启/关闭」按钮，状态持久化到 `MdtStorage`，关闭后不拦截不封禁）。
-- **IP 段封禁**：新增 `wayzer/security/ipRangeBan.kts` 与 `/iprange`，连接握手期按 CIDR 网段拒绝入服，默认内置 `175.167.129/131/139/145/155.0/24` 五段；玩家侧只显示“此IP已被封禁”，管理侧支持增删/到期/原因/分页列表、严格 IPv4/CIDR 与时长校验、加载状态与配置热更新（写库成功才生效，失败回执并保留上一次快照；加载/reload 读取失败按退避在后台重试）；新增 `remove <cidr> temp` 仅内存临时放行（数据库不可写的解封逃生口，重启/reload 失效），宽网段 add 回执高亮覆盖地址数。
 - **安全/经济/门户综合加固**：修复账号/游客封禁绕过与 `/unbanX` 通配符误删、删号与 `/emailbind reset` 邮箱/QQ 索引残留、全仓 `.with()` 占位符注入、MDC/红包并发原子锁与 `/rank` SQL 过滤、`@e[guest=false]`/`/tp NaN`/方括号解析、登录与改密 PBKDF2 异步化，以及 `stats-web` 防慢包/静态白名单/去 URL token 与 `email-service` POST 发信/降权。
 - **全服菜单 MenuV3 升级与资源同步更新器**：整合 `/help`、`/maps`、`/vote tutorial`、玩家信息、账号、技能、排行榜、称号与商店菜单至 MenuV3，新增 `updater/update-assets.ps1` / `.bat` 支持同步 `assets/` 贴图与音效资源。
 - **IP 准入风控**：新增 `wayzer/security/ipAccessGuard.kts` 与 `/ipaccess`，连接握手期按机房/数据中心、VPN、Tor、Cloudflare 四类 CIDR 名单拒绝入服；名单异步加载为内存区间表（握手零 IO），支持白名单、`log` 观察模式与运行时下载更新。

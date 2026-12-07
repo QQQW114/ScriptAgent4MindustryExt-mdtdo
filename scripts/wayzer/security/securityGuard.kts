@@ -8,6 +8,7 @@
 @file:Depends("wayzer/reGrief/trafficMonitor", "上行流量估算")
 @file:Depends("wayzer/cmds/unitSelector", "统一单玩家查找与选择器护栏")
 @file:Depends("wayzer/security/ipAccessGuard", "IP准入风控开关")
+@file:Depends("wayzer/security/guestLockdown", "游客一键全封闭锁定")
 
 package wayzer.security
 
@@ -899,7 +900,7 @@ private fun securityStatusText(): String {
         |[white]IP封禁数: [yellow]${bans.size}[] / 风险IP数: [yellow]${riskIps.size}[] / 风控观战游客: [yellow]${synchronized(lock) { securitySpectatedGuests.size }}
         |[white]上行自动风控: [yellow]$trafficAutoSecurityEnabled[] / 普通风控限制新游客: [yellow]$guardRestrictNewGuests
         |[white]普通风控强制所有游客观战: [yellow]$guardForceGuestSpectate
-        |[white]今日游客观战投票: [yellow]${isGuestForceObTodayRaw()}
+        |[white]今日游客观战投票: [yellow]${isGuestForceObTodayRaw()}[] / 游客一键锁定: ${if (MdtStorage.guestLockdownEnabled) "[red]已开启" else "[green]已关闭"}
         |[white]游客聊天限速: [yellow]${chatLimit}/${chatWindowMillis / 1000}s[]，指令x$commandLimitMultiplier / 已登录聊天限速: [yellow]${authedChatLimit}/${authedChatWindowMillis / 1000}s[]，指令x$commandLimitMultiplier
         |[white]游客菜单限速: [yellow]${menuLimit}/${menuWindowMillis / 1000}s
         |[white]已绑定菜单限速: [yellow]${authedMenuLimit}/${authedMenuWindowMillis / 1000}s[] / Help额外倍率: [yellow]x$helpMenuLimitMultiplier
@@ -925,6 +926,7 @@ private fun spectatorDiagnosticsText(): String {
                 sources += "安全风控"
             }
         }
+        if (isGuest(p) && MdtStorage.guestLockdownEnabled) sources += "游客一键锁定"
         if (isGuest(p) && guestOb) sources += "今日游客观战"
         if (!PlayerData[p].authed && isAccountRiskIpActive(playerIp(p))) sources += "风险IP"
         if (sources.isEmpty()) {
@@ -950,11 +952,22 @@ private fun MenuBuilder<Unit>.securityMenuRow() {
 }
 
 private val ipAccessGuard = contextScript<IpAccessGuard>()
+private val guestLockdown = contextScript<GuestLockdown>()
 
 private suspend fun openSecurityMenu(player: Player) {
     val mode = activeMode()
+    val guestLocked = with(guestLockdown) { isGuestLockdownEnabled() }
     MenuBuilder<Unit>("MDT安全风控") {
-        msg = securityStatusText() + "\n[gray]普通风控：只限制风控后新进入的游客；增强风控：限制未登录连接并强制游客观战。"
+        msg = securityStatusText() + "\n[gray]游客一键锁定：开启后游客彻底禁止游玩/发言/注册/投票/非登录菜单；普通风控仅限新游客。"
+        option(if (guestLocked) "[green]关闭游客一键锁定 [red](已开启)" else "[red]开启游客一键锁定 [green](已关闭)") {
+            val next = with(guestLockdown) { setGuestLockdownEnabled(!guestLocked, player.plainName()) }
+            player.sendMessage(
+                if (next) "[red]已开启游客一键全封闭锁定：未登录游客现仅允许 /login 登录。"
+                else "[green]已关闭游客一键全封闭锁定。"
+            )
+            openSecurityMenu(player)
+        }
+        securityMenuRow()
         option("刷新") { openSecurityMenu(player) }
         option("查看文字状态") { player.sendMessage(securityStatusText()) }
         securityMenuRow()

@@ -53,6 +53,26 @@ fun BufferedImage.resize(maxSize: Int): BufferedImage {
     return scaled
 }
 
+private fun isBlockedPixelAddress(addr: java.net.InetAddress): Boolean {
+    if (addr.isAnyLocalAddress || addr.isLoopbackAddress || addr.isLinkLocalAddress ||
+        addr.isSiteLocalAddress || addr.isMulticastAddress
+    ) return true
+    val bytes = addr.address
+    if (bytes.size == 4) {
+        val b0 = bytes[0].toInt() and 0xFF
+        val b1 = bytes[1].toInt() and 0xFF
+        if (b0 == 0 || b0 == 10 || b0 == 127) return true
+        if (b0 == 100 && b1 in 64..127) return true
+        if (b0 == 169 && b1 == 254) return true
+        if (b0 == 172 && b1 in 16..31) return true
+        if (b0 == 192 && b1 == 168) return true
+    } else if (bytes.size == 16) {
+        val first = bytes[0].toInt() and 0xFF
+        if ((first and 0xFE) == 0xFC) return true
+    }
+    return false
+}
+
 command("pixel", "绘制像素画".with()) {
     usage = "[size=32] <url>"
     type = CommandType.Client
@@ -64,9 +84,31 @@ command("pixel", "绘制像素画".with()) {
         val url = kotlin.runCatching { URL(arg.last()) }.getOrElse {
             returnReply("[red]错误的URL: {error}".with("error" to it.message.orEmpty()))
         }
+        val scheme = url.protocol.lowercase()
+        if (scheme != "http" && scheme != "https") {
+            returnReply("[red]仅允许 http/https 图片链接".with())
+        }
+        val host = url.host?.trim().orEmpty()
+        if (host.isEmpty() || host.equals("localhost", ignoreCase = true)) {
+            returnReply("[red]禁止访问本机或非法主机地址".with())
+        }
         launch {
+            val blocked = withContext(Dispatchers.IO) {
+                runCatching {
+                    val addrs = java.net.InetAddress.getAllByName(host)
+                    addrs.isEmpty() || addrs.any(::isBlockedPixelAddress)
+                }.getOrDefault(true)
+            }
+            if (blocked) {
+                reply("[red]禁止访问内网、回环或不可解析的图片地址".with())
+                return@launch
+            }
             reply("[yellow]准备开始绘制".with())
             var img = withContext(Dispatchers.IO) { ImageIO.read(url) }
+                ?: run {
+                    reply("[red]读取图片失败，请检查链接是否为有效图片".with())
+                    return@launch
+                }
             reply("[yellow]原始图片尺寸{w}x{h}".with("w" to img.width, "h" to img.height))
             img = withContext(Dispatchers.Default) { img.resize(size) }
             reply("[yellow]缩放后比例{w}x{h}".with("w" to img.width, "h" to img.height))

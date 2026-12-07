@@ -68,6 +68,7 @@ object MapTagRegistry {
             canonicalTag = "@pure",
             scriptId = "mapScript/tags/pure",
             description = "纯净模式（禁用普通技能与3级技能）",
+            allowDisable = false,
         ),
         MapTagDefinition(
             canonicalTag = "@Unlimited",
@@ -90,6 +91,7 @@ object MapTagRegistry {
             scriptId = null,
             aliases = setOf("@noSkill"),
             description = "禁用普通/2级/商店技能（保留3级与管理技能）",
+            allowDisable = false,
         ),
     )
 
@@ -134,7 +136,8 @@ object MapTagRegistry {
         }
         val discoveredId = discoverTagScript(normalized.removePrefix("@")) ?: return null
         val scriptLeaf = discoveredId.removePrefix("mapScript/tags/")
-        return MapTagDefinition(canonicalTag = "@$scriptLeaf", scriptId = discoveredId)
+        // 未显式注册在白名单（builtInDefinitions / registerDynamic）的 mapScript/tags 脚本默认不可被玩家投票拉起。
+        return MapTagDefinition(canonicalTag = "@$scriptLeaf", scriptId = discoveredId, votable = false)
     }
 
     /** 查找标签关联的 `mapScript/tags/...` 脚本 ID（大小写不敏感）。 */

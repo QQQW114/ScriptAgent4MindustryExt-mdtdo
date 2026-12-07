@@ -159,7 +159,7 @@ private val playerHelpEntries = listOf(
 
 private val voteHelpEntries = listOf(
     HelpEntryDef("vote", "投票入口", "打开投票指令列表；多数投票需50%同意，特殊投票会单独标注", "/vote"),
-    HelpEntryDef("votetutorial", "新手投票教程", "游客必读：介绍 /vote ob·quitob、/punishreport 检举、输入 1/0/.、/votednd 免打扰；投票需登录账号，完成教程可了解规则", "/votetutorial"),
+    HelpEntryDef("votetutorial", "新手投票教程", "游客必读：介绍 /vote ob·quitob、/punishreport 检举、输入 1/0/.、/votednd 免打扰；完成教程后才能参与投票", "/votetutorial"),
     HelpEntryDef("vote", "投降/结束", "投票投降或结束当前局", "/vote gameOver"),
     HelpEntryDef("vote", "投票换图", "换图投票（默认51%，带 @map[...] 80%）", "/vote map"),
     HelpEntryDef("vote", "下次自动轮换", "下轮换图（默认51%，带 @map[...] 80%）", "/vote nextmap"),
@@ -237,11 +237,11 @@ private val adminHelpEntries = listOf(
     HelpEntryDef("banipuid", "[red]封禁玩家IP", "按玩家3位ID/UUID/账号UID/名字封禁其最近IP，离线玩家也支持"),
     HelpEntryDef("unbanip", "[red]解除IP封禁", "解除安全风控IP封禁"),
     HelpEntryDef("banips", "[cyan]IP封禁列表", "查看当前被封禁IP、UUID与玩家名"),
-    HelpEntryDef("iprange", "[red]IP段封禁", "按CIDR网段封禁（/8~/32），连接阶段直接拒绝；内置默认5个175.167网段，支持时长/原因/列表", "/iprange"),
     HelpEntryDef("banlist", "[cyan]统一封禁管理", "分页查看玩家/账号与IP封禁、原因、剩余时长并快速解封"),
     HelpEntryDef("doswhitelist", "[cyan]DOS白名单", "管理 DOS 反作弊误拉黑白名单：大NAT出口被内核标记为潜在DOS攻击时自动解除（支持单IP与/8-/32 CIDR）", "/doswhitelist"),
     HelpEntryDef("ipaccess", "[cyan]IP准入", "拒绝机房/数据中心/VPN/Tor 出口入服：命中即拒绝连接，支持白名单与数据更新（/ipaccess）", "/ipaccess"),
     HelpEntryDef("ipaccesstoggle", "[cyan]IP准入开关", "一键开启/关闭机房/VPN/Tor 准入风控（持久化生效）"),
+    HelpEntryDef("guestlock", "[red]游客一键锁定", "3++/4级：一键剥夺未登录游客全部游玩/发言/注册/投票/非登录菜单权限（/guestlock on|off|status）", "/guestlock"),
     HelpEntryDef("recentplayers", "[cyan]最近玩家", "查看最近1000名玩家（每页25条、支持搜索）并打开离线管理面板"),
     HelpEntryDef("votestartban", "[red]禁止发起投票", "3++/4级：禁止指定玩家发起投票（玩家信息菜单也可快速操作）"),
     HelpEntryDef("voteunban", "[red]解除禁止投票", "解除指定玩家的禁止发起投票状态"),

@@ -1,30 +1,23 @@
-# 进服提示名字折叠
+# 进服提示长名游客折叠
 
-## 目的
+> 实现文件：`scripts/wayzer/ext/joinNameDisplay.kts`、`scripts/wayzer/ext/welcomeMsg.kts`
 
-游客（未登录、没有账号名）进服时，进服欢迎/离开提示只展示其 UID，不展示自由填写的名字，降低冒充与撞名风险；已登录玩家保持原名字。
+## 行为口径
 
-「折叠」指：把提示模板里的名字替换为 UID，并非隐藏整条提示，也**不会**修改 `Player.name`，所以聊天、TAB、排行榜等位置的名字显示不受影响。
+- 仅作用于 `wayzer/ext/welcomeMsg.kts` 进服/退服公告中的 `{player.joinName}` 占位符，不修改 `Player.name`。
+- **已登录玩家**：始终展示原名字。
+- **未登录游客**：
+  - 取连接包原始名（不含称号/前后缀），按 Mindustry 原版名字上限 `Vars.maxNameLength`（40 UTF-8 字节）的 **75%**（默认 **30 UTF-8 字节**，约 10 个汉字或 30 个 ASCII 字符）判定；
+  - 去除颜色标签后的纯文本字节数 `> 30`，或原始名字字节数 `> 40` 时，折叠显示为 `[游客] <3位短ID>`；
+  - 未超过阈值的正常短名游客照常显示名字。
 
-## 规则
+## 配置项
 
-| 玩家 | 进服/离开提示展示 |
-|---|---|
-| 已登录（`PlayerData.authed == true`，有账号名） | 原名字（含称号、前缀、后缀） |
-| 未登录游客（`authed == false`） | `guestTag` + 3 位短 ID（`{player.shortID}` 同口径），默认 `[游客] 1oJX` |
+SA 配置前缀：`wayzer.ext.joinNameDisplay.`
 
-判定沿用 `PlayerData[player].authed`（`id != uuid`），与游客速发言封禁等模块一致；展示值只用于 `{player.joinName}` 占位符，由 `wayzer/ext/welcomeMsg.kts` 的进服与离开模板引用。
-
-## 配置
-
-| 键 | 默认 | 说明 |
+| 键名 | 默认值 | 说明 |
 |---|---|---|
-| `wayzer.ext.joinNameDisplay.enabled` | `true` | 关闭后进服提示一律显示原名字 |
-| `wayzer.ext.joinNameDisplay.showFullUid` | `false` | 游客展示完整 UUID（默认只展示 3 位短 ID） |
-| `wayzer.ext.joinNameDisplay.guestTag` | `[green][游客][]` | 游客 UID 前的颜色标签，留空则只显示 UID |
-
-## 已知限制
-
-- 只影响进服欢迎、离开提示；聊天、TAB、投票等其它位置仍显示原名。
-- `guestTag` 对所有游客生效，若不需要标签配成空字符串即可。
-- 关闭 `enabled` 后 `{player.joinName}` 回落为原名字，模板无需回改。
+| `enabled` | `true` | 是否启用进服提示超长名字游客折叠 |
+| `foldLengthRatio` | `0.75` | 相对 `Vars.maxNameLength`（40 字节）的折叠阈值比例 |
+| `showFullUid` | `false` | 折叠时是否展示完整 UUID（默认展示 3 位短 ID） |
+| `guestTag` | `[green][游客][]` | 折叠后短 ID 前的颜色标签 |

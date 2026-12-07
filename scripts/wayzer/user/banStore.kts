@@ -14,7 +14,6 @@ import org.jetbrains.exposed.sql.javatime.CurrentTimestamp
 import org.jetbrains.exposed.sql.javatime.timestamp
 import org.jetbrains.exposed.sql.transactions.transaction as exposedTransaction
 import java.security.MessageDigest
-import java.rmi.server.UnicastRemoteObject
 import java.time.Duration
 import java.time.Instant
 import java.util.logging.Logger
@@ -28,7 +27,7 @@ object Table : IntIdTable("PlayerBanV2") {
 }
 DBApi.registerTable(Table)
 
-object ServiceImpl : UnicastRemoteObject(), Ban.PlayerBanStore {
+object ServiceImpl : Ban.PlayerBanStore {
     private val slowDbWarnMs = 200L
     private val verySlowDbWarnMs = 1000L
     private val dbLogger = Logger.getLogger("wayzer.user.banStore")

@@ -113,11 +113,19 @@ function Get-PortalEventHistory {
 
     $typeNeedle = ""
     if ($Type -ne "") { $typeNeedle = '"type":"' + $Type + '"' }
+    # 若 keyword 不含 JSON 转义敏感字符，先对原始行做大小写不敏感预筛，避免全量 ConvertFrom-Json 阻塞单线程事件循环。
+    $canRawKeywordPrefilter = ($Keyword -ne "" -and $Keyword.IndexOfAny([char[]]@('\', '"', '<', '>', '&')) -lt 0)
+    $maxScanLines = Get-PortalInt $Config.events.historyMaxScanLines 15000 500 200000
+    $maxJsonParse = Get-PortalInt $Config.events.historyMaxJsonParse 2500 200 50000
+    $maxScanMs = Get-PortalInt $Config.events.historyMaxScanMs 1200 100 10000
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $items = New-Object System.Collections.ArrayList
     $names = New-Object System.Collections.ArrayList
     $stopAll = $false
+    $truncated = $false
     $scannedFiles = 0
     $scannedLines = 0
+    $parsedJsonLines = 0
     foreach ($fileInfo in $filesInfo.files) {
         if ($stopAll) { break }
         $text = Get-PortalEventFileText -Config $Config -Path ([string]$fileInfo.path)
@@ -126,6 +134,11 @@ function Get-PortalEventHistory {
         [void]$names.Add([string]$fileInfo.name)
         $lines = @($text -split "`n")
         for ($i = $lines.Count - 1; $i -ge 0; $i--) {
+            if ($scannedLines -ge $maxScanLines -or $parsedJsonLines -ge $maxJsonParse -or (($scannedLines -band 63) -eq 0 -and $sw.ElapsedMilliseconds -ge $maxScanMs)) {
+                $truncated = $true
+                $stopAll = $true
+                break
+            }
             $line = $lines[$i].Trim()
             if ($line -eq "") { continue }
             $scannedLines++
@@ -142,6 +155,8 @@ function Get-PortalEventHistory {
                 break
             }
             if ($typeNeedle -ne "" -and $line.IndexOf($typeNeedle, [System.StringComparison]::Ordinal) -lt 0) { continue }
+            if ($canRawKeywordPrefilter -and $line.IndexOf($Keyword, [System.StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
+            $parsedJsonLines++
             try { $obj = ConvertFrom-Json -InputObject $line -ErrorAction Stop } catch { continue }
             if ($null -eq $obj) { continue }
             $eventType = Get-PortalString (Get-PortalProp $obj "type" "system") "system"
@@ -173,6 +188,7 @@ function Get-PortalEventHistory {
     $data.files = @($names)
     $data.scannedFiles = $scannedFiles
     $data.scannedLines = $scannedLines
+    $data.truncated = $truncated
     if ($data.hasMore -and $items.Count -gt 0) {
         $data.nextCursor = [long]$items[$items.Count - 1].ts
     }

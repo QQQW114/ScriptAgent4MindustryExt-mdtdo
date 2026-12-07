@@ -19,6 +19,7 @@ import wayzer.lib.MdtStorage
 import java.io.File
 import java.util.UUID
 
+private val fileQueueEnabled by config.key(false, "是否启用文件队列轮询迁移（非维护期默认关闭，防文件写入劫持）")
 private val requestFile by config.key("config/stats/account-migrate-requests.jsonl", "迁移请求队列")
 private val resultFile by config.key("config/stats/account-migrate-results.jsonl", "迁移结果队列")
 
@@ -163,6 +164,7 @@ command("migrateaccount", "迁移账号用户名（仅改 username/QQ binding）
 }
 
 onEnable {
+    if (!fileQueueEnabled) return@onEnable
     launch(Dispatchers.IO) {
         while (true) {
             runCatching { processRequests() }.onFailure { Log.err("[accountMigrate] ${it.message}") }

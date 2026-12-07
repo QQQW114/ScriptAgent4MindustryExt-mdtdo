@@ -254,11 +254,20 @@ command("load", "管理指令: 加载存档") {
     usage = "<slot>"
     permission = "wayzer.maps.load"
     body {
-        val file = arg[0].let { saveDirectory.child("$it.$saveExtension") }
+        val slot = arg.firstOrNull()?.trim().orEmpty()
+        if (slot.isEmpty() || !Regex("^[a-zA-Z0-9_-]{1,64}$").matches(slot)) {
+            returnReply("[red]存档名格式非法：仅允许字母、数字、下划线与短横线".with())
+        }
+        val file = saveDirectory.child("$slot.$saveExtension")
+        val baseDir = saveDirectory.file().canonicalFile.toPath().normalize()
+        val resolved = file.file().canonicalFile.toPath().normalize()
+        if (!resolved.startsWith(baseDir)) {
+            returnReply("[red]存档路径越界，已拒绝加载".with())
+        }
         if (!file.exists() || !SaveIO.isSaveValid(file))
             returnReply("[red]存档不存在或者损坏".with())
         MapManager.loadSave(file)
-        broadcast("[green]强制加载存档{slot}".with("slot" to arg[0]))
+        broadcast("[green]强制加载存档{slot}".with("slot" to slot))
     }
 }
 

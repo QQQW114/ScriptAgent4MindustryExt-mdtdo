@@ -9,7 +9,6 @@ import mindustry.gen.Groups
 import wayzer.VoteEvent
 import wayzer.ext.PlayerMute
 import wayzer.ext.PlayerMute.PunishmentLiftedEvent
-import wayzer.lib.PlayerData
 import wayzer.map.BetterTeam
 import java.time.Duration
 import java.time.Instant
@@ -328,7 +327,6 @@ onEnable {
         aliases = listOf("quob", "解除观战", "退出观战")
         body {
             val player = player!!
-            // 自助投票同样要求登录账号：游客先拿到 guestVoteGuard 的登录提示，不创建 VoteEvent。
             if (!PlayerData[player].authed) {
                 VoteEvent.startBlockReason(player)?.let { returnReply(it.with()) }
             }

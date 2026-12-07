@@ -73,20 +73,14 @@ MDT DO 是一套完整的 Mindustry 专服产品，统一维护游戏服务端�
 | 成就系统 | `scripts/wayzer/user/achievement.kts` | [achievement-system.md](achievement-system.md) |
 | 帖子系统 | `scripts/wayzer/user/forumPosts.kts` | [forum-posts.md](forum-posts.md) |
 | Wiki 系统 | `scripts/wayzer/user/wiki.kts` | [wiki-system.md](wiki-system.md) |
-| 排行榜 / 私聊 / Tips / 介绍 / 地区语言 | `scripts/wayzer/user/leaderboard.kts`、`ext/privateMsg.kts`、`user/tips.kts`、`ext/serverDesc.kts`、`ext/regionWelcome.kts` | [leaderboard-system.md](leaderboard-system.md) · [private-message.md](private-message.md) · [tips-system.md](tips-system.md) · [server-description.md](server-description.md) · [region-welcome-language.md](region-welcome-language.md) |
+| 排行榜 / 私聊 / Tips / 介绍 / 地区语言 / 进服长名折叠 | `scripts/wayzer/user/leaderboard.kts`、`ext/privateMsg.kts`、`user/tips.kts`、`ext/serverDesc.kts`、`ext/regionWelcome.kts`、`ext/joinNameDisplay.kts` | [leaderboard-system.md](leaderboard-system.md) · [private-message.md](private-message.md) · [tips-system.md](tips-system.md) · [server-description.md](server-description.md) · [region-welcome-language.md](region-welcome-language.md) · [join-name-display.md](join-name-display.md) |
 
 ### 安全风控、性能、网络与地图玩法
 
 | 模块 | 主要脚本路径 | 权威领域文档 |
 |---|---|---|
-| 安全风控与反刷 | `scripts/wayzer/security/securityGuard.kts`、`security/banIpCommands.kts`、`forceObAutoCleaner.kts` | [security-guard.md](security-guard.md) |
-| 游客投票准入 | `scripts/wayzer/security/guestVoteGuard.kts` | [guest-vote-guard.md](guest-vote-guard.md) |
-| 游客进服锁定（投票） | `scripts/wayzer/security/guestEntryLock.kts` | [guest-entry-lock.md](guest-entry-lock.md) |
+| 安全风控、一键游客锁定与反刷 | `scripts/wayzer/security/securityGuard.kts`、`security/guestLockdown.kts`、`security/banIpCommands.kts`、`forceObAutoCleaner.kts` | [security-guard.md](security-guard.md) |
 | IP 准入风控（机房/VPN/Tor） | `scripts/wayzer/security/ipAccessGuard.kts` | [ip-access-guard.md](ip-access-guard.md) |
-| IP 免费代理封禁（握手拒绝） | `scripts/wayzer/security/freeProxyGuard.kts` | [free-proxy-guard.md](free-proxy-guard.md) |
-| IP 段封禁（CIDR 网段） | `scripts/wayzer/security/ipRangeBan.kts` | [ip-range-ban.md](ip-range-ban.md) |
-| 游客进服速发言 IP 封禁 | `scripts/wayzer/security/guestEarlyChatBan.kts` | [guest-early-chat-ban.md](guest-early-chat-ban.md) |
-| 进服提示名字折叠 | `scripts/wayzer/ext/joinNameDisplay.kts`、`ext/welcomeMsg.kts` | [join-name-display.md](join-name-display.md) |
 | DOS 黑名单 IP 白名单 | `scripts/wayzer/security/dosWhitelist.kts` | [dos-ip-whitelist.md](dos-ip-whitelist.md) |
 | 批量框选拆除监控 | `scripts/wayzer/ext/idleBreakGuard.kts` | [idleBreakGuard.md](idleBreakGuard.md) |
 | 逻辑绘图/显示器管控 | `scripts/wayzer/security/logicDrawGuard.kts` | [logic-draw-guard.md](logic-draw-guard.md) |
