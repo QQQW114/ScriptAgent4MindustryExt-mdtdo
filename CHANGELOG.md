@@ -5,6 +5,7 @@
 
 ## Unreleased
 
+- **MenuV4 原版能力最大化菜单框架与 `/maps` 升级**：新增 `coreMindustry/lib/menuV4.kt`、`menuV4Components.kt` 与 `menuV4Textures.kt`（完整支持官方 v160+ 全部 13 类 UI 节点、3 层原版叠窗、`menuBuilderUpdate` 局部热更新、`WrapTable` 自适应网格、实时数值 `Slider` 及 `sendTexture` 有界 LRU 贴图流），`/maps` 升级为全屏自适应地图浏览器（回车搜索、模式芯片、缩略图卡片墙、详情与高级筛选叠窗），并同步升级 `tools/menu-preview` 渲染器。
 - **带参数换图投票门槛调整**：`/vote map` 与 `/vote nextmap` 带 DP/标签参数时的通过门槛由 80% 下调至 65%（无参保持 51%）；为支持运行中免停服热更新，暂不修改 `vote.lib.kt` 核心库中的静态帮助括号文案。
 - **一键游客全封闭锁定与防御收口**：移除并归档 5 个攻防临时防御脚本（`ipRangeBan`/`freeProxyGuard`/`guestEarlyChatBan`/`guestEntryLock`/`guestVoteGuard`），保留 `joinNameDisplay.kts` 并改为仅折叠名字超原版上限 75% 的游客；新增 `wayzer/security/guestLockdown.kts`（`/guestlock` + `/security` 一键按钮）并将 `MenuV3`/`MenuV2`/`UtilTextInput` 全面接入 `IMenuOpenGuard`，开启后剥夺未登录游客全部游玩、发言、注册、投票与非登录菜单能力。
 - **账号防 UUID 冒充升级与审计加固**：保持信任 USID 并在自动登录时刷新 `lastIp`；已绑定 UUID 遇到 USID 不匹配且跨 `/24` IP 跳跃时在连接入口隔离为独立游客会话，且认证态封禁与离线 IP 解析与游客 UUID 解耦；同步采纳安全审计修复（`rpcService` 单机进程内直连关闭 RMI 网络监听、`/forceUpdate` 仅控制台、`/load` 路径校验、点歌/像素画 SSRF 防护、外部图屏蔽特权简介标签与 `@pure`/`@noSkills` 防关闭、`/bindemail` 跨 QQ 迁移加密码校验、游戏内登录按 QQ 退避且换图不清零、`stats-web` 历史事件检索预算防 503 与 `HEAD`/`429` 修复）。

@@ -492,10 +492,29 @@ async function main() {
 
   fs.mkdirSync(args.outDir, { recursive: true });
 
-  // Collect renderable frames
+  // Collect renderable frames (including composited MenuV4 menuBuilderUpdate states)
   const renderFrames = [];
+  const activeMenuBuilders = new Map();
   for (const f of snapshot.frames || []) {
-    if (RENDERABLE_KINDS.has(f.kind)) {
+    if (f.kind === 'menuBuilder') {
+      const state = { ...f, updates: [] };
+      activeMenuBuilders.set(f.id ?? 0, state);
+      renderFrames.push(state);
+    } else if (f.kind === 'menuBuilderUpdate') {
+      const base = activeMenuBuilders.get(f.id ?? 0);
+      if (base) {
+        const nextState = {
+          ...base,
+          seq: f.seq,
+          tMs: f.tMs,
+          updates: [...(base.updates || []), { tableId: f.tableId, msui: f.msui }],
+        };
+        activeMenuBuilders.set(f.id ?? 0, nextState);
+        renderFrames.push(nextState);
+      }
+    } else if (f.kind === 'hideMenuBuilder') {
+      activeMenuBuilders.delete(f.menuId ?? 0);
+    } else if (RENDERABLE_KINDS.has(f.kind)) {
       renderFrames.push(f);
     }
   }

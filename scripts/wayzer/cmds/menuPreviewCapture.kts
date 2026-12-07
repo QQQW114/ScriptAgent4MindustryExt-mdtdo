@@ -526,6 +526,14 @@ command("menupreview", "控制台调试：虚拟玩家抓取真实菜单数据�
                 is MenuBuilderUpdateCallPacket -> {
                     val seq = seqGen.incrementAndGet()
                     val msui = packet.builder?.let { UiDslWriter.write(it) } ?: ""
+                    val updatedButtons = extractV3Buttons(msui)
+                    val cur = openV3[packet.id]
+                    if (cur != null && updatedButtons.isNotEmpty()) {
+                        val merged = LinkedHashMap<String, V3ButtonRef>()
+                        cur.buttons.forEach { merged[it.id] = it }
+                        updatedButtons.forEach { merged[it.id] = it }
+                        openV3[packet.id] = cur.copy(buttons = merged.values.toList())
+                    }
                     lastMenuSeq = seq
                     frames.add(
                         CaptureFrame(
@@ -707,6 +715,8 @@ command("menupreview", "控制台调试：虚拟玩家抓取真实菜单数据�
             // 停止录包后再清理残留菜单与挂起协程，避免清理期发出的 Hide 包被误判为运行期异常关闭
             capturing.set(false)
             runCatching { MenuV3.closeAll(fakePlayer) }
+            runCatching { MenuV4.closeAll(fakePlayer) }
+            runCatching { MenuV4Textures.onPlayerLeave(fakePlayer) }
             openLegacy.keys.toList().forEach { mid ->
                 runCatching { Menus.menuChoose(fakePlayer, mid, -1) }
             }
@@ -749,7 +759,7 @@ command("menupreview", "控制台调试：虚拟玩家抓取真实菜单数据�
             outFile.writeText(snapshotJson, StandardCharsets.UTF_8)
         }
 
-        val menuFrameCount = frames.count { it.kind in setOf("menu", "followUpMenu", "menuBuilder", "textInput", "infoMessage") }
+        val menuFrameCount = frames.count { it.kind in setOf("menu", "followUpMenu", "menuBuilder", "menuBuilderUpdate", "textInput", "infoMessage") }
         reply("MENUPREVIEW_OK frames=${frames.size} menus=$menuFrameCount warnings=${warnings.size} out=${outFile.path}".with())
     }
 }
