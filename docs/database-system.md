@@ -39,7 +39,7 @@ SA 3.4 不应继续把数据库 Provider 放在 `DBApi.kts` 内的旧 `ServiceRe
 
 2026-08-01 将旧“服务器测试模式”进一步拆分为可独立停用的数据库业务功能。这里的“总开关”**不会物理关闭数据库连接**，而是统一暂停玩家可直接触发或会持续产生较多数据库访问的可选业务；账号登录、信任权限、封禁、禁言、IP 风控和性能保护始终保留，避免关闭数据库业务时同时失去安全与运维能力。
 
-当前可管理的九项业务：
+当前可管理的十项业务：
 
 - 在线时长自动记录；
 - 成就系统与自动检测；
@@ -49,13 +49,14 @@ SA 3.4 不应继续把数据库 Provider 放在 `DBApi.kts` 内的旧 `ServiceRe
 - 信任等级自动晋升/降级检测；
 - 资历等级自动晋升/调整检测；
 - 排行榜；
-- 玩家信息面板中的称号、在线时长、赞踩、认可、MDC 等数据库资料显示。
+- 玩家信息面板中的称号、在线时长、赞踩、认可、MDC 等数据库资料显示；
+- 游戏内邮件系统与后端计数型资产交换接口。
 
 持久化与兼容：
 
-- 总开关 `databaseBusinessFeaturesEnabled` 默认开启，使用 ScriptAgent `config.key` 落盘；它作为覆盖层，不改写九个子开关的原值，重新开启后恢复原先配置。
+- 总开关 `databaseBusinessFeaturesEnabled` 默认开启，使用 ScriptAgent `config.key` 落盘；它作为覆盖层，不改写十个子开关的原值，重新开启后恢复原先配置。
 - 子开关使用现有 `MdtSettings`，键名为 `serverFeatures.database.<feature>.enabled`，缺失时全部按 `true` 补齐。
-- 不新增表、列或 DDL；旧生产数据库可直接加载。已有成就、Wiki、排行榜来源数据、红包和最近玩家记录不会因关闭开关而删除。
+- 不新增非邮件类旧表 DDL；旧生产数据库可直接加载，邮件系统 6 张新表在首次接入时自动建表且禁用级联外键删除。已有成就、Wiki、排行榜来源数据、红包、邮件和最近玩家记录不会因关闭开关而删除。
 - 红包过期退款维护即使在“转账/红包”关闭时仍继续，避免已发红包的资金永久冻结。
 - 在线时长关闭时会先精确结算到切换时刻；停用期间不记录，也不会在重新开启后补记。管理员手动设置/增加在线时长不受影响。
 - 信任/资历开关只停止自动脏标记、批处理与周期复查；管理员手动检查、设置和锁定仍可使用。
@@ -74,8 +75,9 @@ SA 3.4 不应继续把数据库 Provider 放在 `DBApi.kts` 内的旧 `ServiceRe
 - `/senioritypromotiontoggle [on|off]`
 - `/leaderboardtoggle [on|off]`
 - `/playerprofilestats [on|off]`
+- `/mailtoggle [on|off]`
 
-`/serverfeatures` 菜单已增加数据库业务子菜单；上述根指令会被 `/help` 的权限过滤搜索自动索引。总开关与九个子开关默认均为开启。
+`/serverfeatures` 菜单已增加数据库业务子菜单；上述根指令会被 `/help` 的权限过滤搜索自动索引。总开关与十个子开关默认均为开启。
 
 ## 本轮新增/修改文件
 
@@ -137,7 +139,7 @@ SA 3.4 不应继续把数据库 Provider 放在 `DBApi.kts` 内的旧 `ServiceRe
 - `MdtSettings`
   - 保存小型全局设置，例如 `account.guestForceObDate`、风险IP `account.ipRisk.index` / `account.ipRisk.<ip>`、同IP小号提示最近身份 `account.ipLast.<ip>`、同IP踢出计数 `account.ipKick.<ip>`、最近玩家面板 `playerInfo.recentPlayers.v1`、`tips.items`、`tips.seeded.v1`、`trafficMonitor.budgetMbps`。
   - 服务器功能键：`serverFeatures.mdcSettlementMultiplier`、`serverFeatures.forumEnabled`、`serverFeatures.registrationOnlineRequirementEnabled`、`serverFeatures.socialActionsEnabled`、`serverFeatures.defaultBoundTrustLevel`。缺失键会按 `1/true/true/true/1` 安全默认值补齐。旧键 `defaultBoundTrustLevel` 保留不改，新语义为信任/资历共同下限；`serverFeatures.defaultBoundLevelSeniorityMigrated` 记录旧数据库是否已完成一次性资历补齐。
-  - 数据库业务子开关：`serverFeatures.database.playTimeRecording.enabled`、`achievement.enabled`、`wiki.enabled`、`mdcTransferAndRedPacket.enabled`、`recentPlayerRecording.enabled`、`trustPromotion.enabled`、`seniorityPromotion.enabled`、`leaderboard.enabled`、`playerProfileStats.enabled`；完整前缀均为 `serverFeatures.database.`，缺失时默认开启。
+  - 数据库业务子开关：`serverFeatures.database.playTimeRecording.enabled`、`achievement.enabled`、`wiki.enabled`、`mdcTransferAndRedPacket.enabled`、`recentPlayerRecording.enabled`、`trustPromotion.enabled`、`seniorityPromotion.enabled`、`leaderboard.enabled`、`playerProfileStats.enabled`、`mail.enabled`；完整前缀均为 `serverFeatures.database.`，缺失时默认开启。
   - `serverTestMode.enabled` 仅作为遗留兼容键保留；新脚本加载时强制写为 `false`，不再驱动任何账号或MDC逻辑。
 
 账号登录后，业务系统的主体 ID 会从未登录时的游戏 UUID 切换为 `account:<id>`；因此赞踩、MDC、资历/在线时长、称号、成就等数据都会挂在账号主体上。注册新账号成功时，会额外把该游客 UUID 在 `MdtTrustProfiles` 中已落库的当前/累计 MDC 合并到新账号主体，并清理来源 MDC，避免注册前游玩获得的 MDC 丢失。
@@ -261,6 +263,17 @@ SA 3.4 不应继续把数据库 Provider 放在 `DBApi.kts` 内的旧 `ServiceRe
 
 
 
+### 游戏内邮件
+
+详见 [mail-system.md](mail-system.md)。全部邮件表均禁用级联外键删除，保留操作快照与审计记录：
+
+- `MdtMail`：邮件主表（标题、正文、模板槽位、发信人快照、目标模式、单人 MDC、补发策略、截止时间、`status`、`deleted`）。
+- `MdtMailRecipient`：收件人与领取/阅读状态，以 `(mail_id, recipient_uid)` 唯一索引保证幂等领取与补发去重。
+- `MdtMailReward`：每封邮件的附加奖励明细（`MDC`、`LOTTERY_TICKET` 等）。
+- `MdtMailTicketLot`：邮件发放抽奖券批次表，继承原邮件截止时间并支持抽奖与资产划转时按 FEFO 顺序拆分核销。
+- `MdtMailAudit`：发送、撤回、领奖、登录补发、抽奖券消耗/回滚、双因子转正归档与计数型资产交换的完整审计表。
+- `MdtMailStaffCredentials`：未注册 `3++`/`4` 级管理员的 UUID+USID 双因子邮件凭据白名单。
+
 ### MDC红包
 
 - `MdtRedPackets`
@@ -311,6 +324,7 @@ SA 3.4 不应继续把数据库 Provider 放在 `DBApi.kts` 内的旧 `ServiceRe
 - `wayzer/ext/playerRandomForm.kts`
 - `wayzer/ext/playerMute.kts`
 - `wayzer/user/forumPosts.kts`
+- `wayzer/user/mailSystem.kts`
 
 ## 维护边界
 

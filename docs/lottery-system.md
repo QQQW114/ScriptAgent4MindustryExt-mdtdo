@@ -23,15 +23,15 @@
 
 | 入口 / 指令 | 权限 / 条件 | 说明 |
 |---|---|---|
-| `/lottery`、`/抽奖` | 已登录账号、资历 ≥ 2 级 | 打开抽奖大厅 MenuV3 界面 |
-| `/skill` 主菜单 `lottery_hall` | 已登录账号、资历 ≥ 2 级 | 通过 `SkillMainMenuRegistry` 注册为 `/skill` 顶层入口，与杂交菜单并列 |
+| `/lottery`、`/抽奖` | 已登录账号（资历 ≥ 2 级）或双因子认证 `staff:<uuid>`（`3++` / `4` 级） | 打开抽奖大厅 MenuV4 界面（支持消费邮件单抽免费券、永久券与 MDC） |
+| `/skill` 主菜单 `lottery_hall` | 同 `/lottery` 准入条件 | 通过 `SkillMainMenuRegistry` 注册为 `/skill` 顶层入口，与杂交菜单并列 |
 | `/lotteryadmin status` | `wayzer.admin.lottery` | 查看系统开关、地图状态、经济与双保底参数、全服共享池进度、协议技能数量、横幅/法阵贴图与并发计数（`48/12`） |
 | `/lotteryadmin toggle` | `wayzer.admin.lottery` | 运行时切换抽奖系统启停开关 |
 | `/lotteryadmin reload` | `wayzer.admin.lottery` | 重载外部轻幽默文案池、横幅贴图与 6 套法阵贴图（并刷新连接贴图世代） |
 
 ### 准入与地图限制
 
-- **账号与资历要求**：仅**已登录账号**且**资历 ≥ 2 级**（信任 4 级或管理员自动满足）的玩家可使用抽奖功能。
+- **账号与双因子准入**：默认面向**已登录账号**且**资历 ≥ 2 级**的玩家开放；同时向经 `TrustLevel.resolveMailActorIdentity` 双因子核验通过的未注册 `3++`/`4` 级管理员（`staff:<uuid>`，含在线原生 admin 与已绑定 `MdtMailStaffCredentials` 的 `3++` 协管）开放使用邮件券与 MDC 抽奖，未注册普通游客仍拒绝访问。`staff:<uuid>` 抽中协议技能时按规则自动折算为永久免费抽奖次数。
 - **禁用场景**：**PvP 模式**，以及地图规则带有 `@noSkills`、`@pure`、`@pureNoLevel3Skills` 任一标签时禁用抽奖。
 - **允许场景**：非 PvP 常规局、**沙盒（Sandbox）**与**编辑器（Editor）**模式下均正常启用。
 
@@ -41,7 +41,10 @@
 
 ### 消耗与 MDC 结算
 
-- **付费消耗与免费抽奖次数**：默认单抽 **50 MDC**、十连抽 **450 MDC**（十连 9 折，支持配置项调整）。通过传说/超越奖励或折算获得的**免费抽奖次数**持久化于 `MdtLotteryExtraState.freeTickets`，抽奖时优先自动抵扣（十连不足 10 次时按折后单价补差价）。
+- **付费消耗与抽奖券 FEFO 优先核销**：默认单抽 **50 MDC**、十连抽 **450 MDC**（十连 9 折，支持配置项调整）。单抽/十连在 `MdtStorage.inTransaction` 同事务加锁后按严格优先级扣费（任一条件不足整笔拒绝、零部分落盘）：
+  1. 优先消耗邮件系统发放的未过期 `MdtMailTicketLot` 单抽免费券，严格遵循 **FEFO（最早截止时间优先，永不过期批次置后，同截止时间按批次 ID 升序）**；
+  2. 不足部分消耗传说/超越奖励或折算获得的永久免费抽奖次数（`MdtLotteryExtraState.freeTickets`）；
+  3. 仍不足部分按十连 9 折比例扣减剩余抽数所需 `MDC`（每券等价抵扣 1 抽比例费用）。若扣费提交后、奖励落地前出现异常，系统将在 `NonCancellable` 事务内回补对应批次邮件券（记 `LOTTERY_TICKET_ROLLBACK` 审计）、永久券及 `MDC`。
 - **每日免费抽**：已登录且资历 ≥ 2 级玩家每日可免费抽取 **1 次**（按服务器本地日期 `00:00` 刷新），使用独立削弱概率池（史诗/传说/超越概率降至正常池 1/3）；**计入个人 80 抽与 300 抽保底，不计入全服 300 抽共享池**。
 - **MDC 产出与入账口径**：仅**稀有**档位产出 MDC；抽奖获得的 MDC 返还与折算补偿**仅增加当前 MDC，不增加累计 MDC**（`addCurrentTrustPoints`）。
 

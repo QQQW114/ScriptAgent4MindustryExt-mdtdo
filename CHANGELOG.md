@@ -5,6 +5,7 @@
 
 ## Unreleased
 
+- **游戏内邮件系统与抽奖券/资产原子交换（#42）**：新增 `wayzer/user/mailSystem.kts`（`/mail [admin]`、`/mailtoggle`、`/mailstaffbind`、`/mailstaffunbind` 与个人中心「游戏邮件」入口）及 `MdtStorage` 6 张禁用级联外键的邮件/审计/券批次/双因子凭证表；支持 4 级自由分段正文与 3++ 模板编辑、每日单人 500 MDC 行锁限额、300 条/批全服派发与「永久有效/截止前登录补发」互斥、已领不追回的撤回与审计、登录事件异步补发、`staff:<uuid>` 双因子直通与转正自动归档，并接入通用奖励注册表（`MDC` / `LOTTERY_TICKET`）、`/lottery` 同事务 FEFO 优先核销/异常回滚与 `3++` 计数型资产单向划转/双向原子互换后端接口，详见 `docs/mail-system.md`。
 - **MenuV4 原版能力最大化菜单框架与 `/maps` 升级**：新增 `coreMindustry/lib/menuV4.kt`、`menuV4Components.kt` 与 `menuV4Textures.kt`（完整支持官方 v160+ 全部 13 类 UI 节点、3 层原版叠窗、`menuBuilderUpdate` 局部热更新、`WrapTable` 自适应网格、实时数值 `Slider` 及 `sendTexture` 有界 LRU 贴图流），`/maps` 升级为全屏自适应地图浏览器（回车搜索、模式芯片、缩略图卡片墙、详情与高级筛选叠窗），并同步升级 `tools/menu-preview` 渲染器。
 - **带参数换图投票门槛调整**：`/vote map` 与 `/vote nextmap` 带 DP/标签参数时的通过门槛由 80% 下调至 65%（无参保持 51%）；为支持运行中免停服热更新，暂不修改 `vote.lib.kt` 核心库中的静态帮助括号文案。
 - **一键游客全封闭锁定与防御收口**：移除并归档 5 个攻防临时防御脚本（`ipRangeBan`/`freeProxyGuard`/`guestEarlyChatBan`/`guestEntryLock`/`guestVoteGuard`），保留 `joinNameDisplay.kts` 并改为仅折叠名字超原版上限 75% 的游客；新增 `wayzer/security/guestLockdown.kts`（`/guestlock` + `/security` 一键按钮）并将 `MenuV3`/`MenuV2`/`UtilTextInput` 全面接入 `IMenuOpenGuard`，开启后剥夺未登录游客全部游玩、发言、注册、投票与非登录菜单能力。

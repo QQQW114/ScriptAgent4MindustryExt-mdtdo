@@ -19,10 +19,10 @@
 
 ### 应该从 `main` 同步到 `mdc-do` 的内容
 
-- `scripts/**` 中的通用玩法、命令、地图标签、贴图资源、安全风控、性能保护、惩罚检举与 Bug 修复；
+- `scripts/**` 中的通用玩法、命令、地图标签、贴图资源、安全风控、性能保护、惩罚检举、游戏内邮件系统与后端计数型资产交换接口（`scripts/wayzer/user/mailSystem.kts` 与对应 `MdtStorage.kt` / `TrustSystemEvents.kt` / `DatabaseFeatureSettings.kt` 变更，不依赖 `email-service` 或邮箱绑定）与 Bug 修复；
 - `assets/**` 中的通用服务器贴图与小音效资源（`sounds/` 等）；
 - `stats-web/**` 门户 Web 的功能与安全加固；
-- `tools/**` 开发调试工具与通用文档（`AGENTS.md`、`CONTRIBUTING.md`、`CHANGELOG.md`、`docs/**` 中的通用文档）；
+- `tools/**` 开发调试工具与通用文档（`AGENTS.md`、`CONTRIBUTING.md`、`CHANGELOG.md`、`docs/**` 中的通用文档，含 `docs/mail-system.md`）；
 - `updater/**` 中除主服邮件更新脚本外的通用改进。
 
 ### 严禁同步到 `mdc-do` 的专属路径
