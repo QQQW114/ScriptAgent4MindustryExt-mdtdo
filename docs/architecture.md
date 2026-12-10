@@ -83,7 +83,7 @@ MDT DO 是一套完整的 Mindustry 专服产品，统一维护游戏服务端�
 | IP 准入风控（机房/VPN/Tor） | `scripts/wayzer/security/ipAccessGuard.kts` | [ip-access-guard.md](ip-access-guard.md) |
 | DOS 黑名单 IP 白名单 | `scripts/wayzer/security/dosWhitelist.kts` | [dos-ip-whitelist.md](dos-ip-whitelist.md) |
 | 批量框选拆除监控 | `scripts/wayzer/ext/idleBreakGuard.kts` | [idleBreakGuard.md](idleBreakGuard.md) |
-| 逻辑绘图/显示器管控 | `scripts/wayzer/security/logicDrawGuard.kts` | [logic-draw-guard.md](logic-draw-guard.md) |
+| 逻辑绘图/显示器管控 | `scripts/wayzer/map/logicDrawGuard.kts` | [logic-draw-guard.md](logic-draw-guard.md) |
 | 统一性能与压力保护 | `scripts/wayzer/map/performanceGuard*.kts`、`serverPressure*.kts`、`reGrief/trafficMonitor.kts` | [performance-guard.md](performance-guard.md) |
 | 网络同步与完整重同步 | `scripts/wayzer/reGrief/worldResyncCoordinator.kts`、`syncThrottle.kts`、`coreUnitRespawnCompat.kts` | [v159-network-sync.md](v159-network-sync.md) |
 | 外部 CP / Data Assets 热重载 | `scripts/wayzer/map/externalCpHotReload.kts`、`coreMindustry/contentsTweaker.kts` | [v159-data-assets-hot-reload.md](v159-data-assets-hot-reload.md) |
