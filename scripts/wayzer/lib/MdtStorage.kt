@@ -5857,4 +5857,282 @@ object MdtStorage {
         }
         return restoredTotal
     }
+
+    // Mail system P4 countable asset exchange (single-tx transfer / swap & EXCHANGE audit)
+    data class MailAssetExchangeResult(
+        val success: Boolean,
+        val code: String,
+        val message: String,
+        val assetType: String = "",
+        val amount: Int = 0,
+        val fromUid: String = "",
+        val toUid: String = "",
+        val auditId: Int? = null,
+        val fromBalanceAfter: Int = 0,
+        val toBalanceAfter: Int = 0,
+        val transferredLots: Int = 0,
+    )
+
+    data class MailAssetSwapResult(
+        val success: Boolean,
+        val code: String,
+        val message: String,
+        val auditId: Int? = null,
+        val sideAFromAfter: Int = 0,
+        val sideAToAfter: Int = 0,
+        val sideBFromAfter: Int = 0,
+        val sideBToAfter: Int = 0,
+        val transferredLotsA: Int = 0,
+        val transferredLotsB: Int = 0,
+    )
+
+    private data class AssetTransferStepOutcome(
+        val fromBalanceAfter: Int,
+        val toBalanceAfter: Int,
+        val transferredLots: Int,
+        val firstMailId: Int? = null,
+        val lotAuditSummary: String = "",
+    )
+
+    private fun isSupportedExchangeAssetType(assetType: String): Boolean =
+        assetType in setOf("MDC", "LOTTERY_TICKET")
+
+    private fun getCountableAssetBalanceInTx(uid: String, normalizedType: String, ts: Instant): Int = when (normalizedType) {
+        "MDC" -> getMailMdcCountInTx(uid)
+        "LOTTERY_TICKET" -> getMailTicketSummaryInTx(uid, ts).availableCount
+        else -> 0
+    }
+
+    fun getCountableAssetBalance(uid: String, assetType: String): Int {
+        val norm = assetType.trim().uppercase()
+        if (!isMailEligibleUid(uid) || !isSupportedExchangeAssetType(norm)) return 0
+        return transaction {
+            getCountableAssetBalanceInTx(uid, norm, now())
+        }
+    }
+
+    private fun transferCountableAssetInTx(
+        fromUid: String,
+        toUid: String,
+        normalizedType: String,
+        amount: Int,
+        actorName: String,
+        ts: Instant,
+    ): AssetTransferStepOutcome = when (normalizedType) {
+        "MDC" -> {
+            if (!debitMailMdcInTx(fromUid, amount)) {
+                error("Insufficient MDC during atomic exchange from=$fromUid amount=$amount")
+            }
+            val toAfter = addCurrentMailMdcInTx(toUid, amount)
+            val fromAfter = getMailMdcCountInTx(fromUid)
+            AssetTransferStepOutcome(fromAfter, toAfter, transferredLots = 0)
+        }
+        "LOTTERY_TICKET" -> {
+            val deductions = consumeMailTicketLotsFefoInTx(
+                ownerUid = fromUid,
+                maxCount = amount,
+                actorName = actorName,
+                reference = ts,
+                recordAudit = false,
+            )
+            val consumed = deductions.sumOf { it.usedCount }
+            if (consumed != amount) {
+                error("Insufficient active mail tickets during atomic exchange from=$fromUid need=$amount got=$consumed")
+            }
+            deductions.forEach { d ->
+                MailTicketLots.insert {
+                    it[ownerUid] = toUid
+                    it[MailTicketLots.mailId] = d.mailId
+                    it[totalCount] = d.usedCount
+                    it[remainingCount] = d.usedCount
+                    it[expiresAt] = d.expiresAt
+                    it[createdAt] = ts
+                }
+            }
+            val fromAfter = getMailTicketSummaryInTx(fromUid, ts).availableCount
+            val toAfter = getMailTicketSummaryInTx(toUid, ts).availableCount
+            val lotSummary = deductions.joinToString(";") { "${it.lotId}:${it.mailId}:${it.usedCount}" }
+            AssetTransferStepOutcome(
+                fromBalanceAfter = fromAfter,
+                toBalanceAfter = toAfter,
+                transferredLots = deductions.size,
+                firstMailId = deductions.singleOrNull()?.mailId,
+                lotAuditSummary = lotSummary,
+            )
+        }
+        else -> error("Unsupported countable asset type: $normalizedType")
+    }
+
+    fun exchangeCountableAsset(
+        actorUid: String,
+        actorName: String,
+        fromUid: String,
+        toUid: String,
+        assetType: String,
+        amount: Int,
+        reason: String = "",
+    ): MailAssetExchangeResult {
+        val normType = assetType.trim().uppercase()
+        if (!isSupportedExchangeAssetType(normType)) {
+            return MailAssetExchangeResult(false, "unsupported_asset", "不支持的计数型资产类型：$assetType")
+        }
+        if (amount <= 0) {
+            return MailAssetExchangeResult(false, "invalid_amount", "资产划转数量必须大于 0。", normType, amount, fromUid, toUid)
+        }
+        if (actorUid.isBlank()) {
+            return MailAssetExchangeResult(false, "invalid_actor", "操作者身份标识不能为空。", normType, amount, fromUid, toUid)
+        }
+        if (!isMailEligibleUid(fromUid) || !isMailEligibleUid(toUid)) {
+            return MailAssetExchangeResult(false, "invalid_uid", "源主体与目标主体均须为有效账号或受控管理主体。", normType, amount, fromUid, toUid)
+        }
+        if (fromUid == toUid) {
+            return MailAssetExchangeResult(false, "same_uid", "转出主体与接收主体不能相同。", normType, amount, fromUid, toUid)
+        }
+
+        val cleanActorName = actorName.trim().take(64).ifBlank { "未知管理" }
+        val cleanReason = reason.trim().take(120)
+        return transaction {
+            val ts = now()
+            listOf(fromUid, toUid).sorted().forEach { lockMailSubjectInTx(it, ts) }
+            val available = getCountableAssetBalanceInTx(fromUid, normType, ts)
+            if (available < amount) {
+                val targetBal = getCountableAssetBalanceInTx(toUid, normType, ts)
+                return@transaction MailAssetExchangeResult(
+                    success = false,
+                    code = "insufficient_balance",
+                    message = "转出主体 $normType 可用余量不足（当前 $available，需要 $amount）。",
+                    assetType = normType,
+                    amount = amount,
+                    fromUid = fromUid,
+                    toUid = toUid,
+                    fromBalanceAfter = available,
+                    toBalanceAfter = targetBal,
+                )
+            }
+            val xfer = transferCountableAssetInTx(fromUid, toUid, normType, amount, cleanActorName, ts)
+            val auditDetail = buildString {
+                append("mode=TRANSFER,type=").append(normType)
+                append(",from=").append(fromUid)
+                append(",to=").append(toUid)
+                append(",amount=").append(amount)
+                append(",fromAfter=").append(xfer.fromBalanceAfter)
+                append(",toAfter=").append(xfer.toBalanceAfter)
+                if (xfer.lotAuditSummary.isNotEmpty()) append(",lots=").append(xfer.lotAuditSummary)
+                if (cleanReason.isNotEmpty()) append(",reason=").append(cleanReason)
+            }
+            val auditId = appendMailAuditInTx(
+                action = "EXCHANGE",
+                actorUid = actorUid,
+                actorName = cleanActorName,
+                mailId = xfer.firstMailId,
+                targetUid = toUid,
+                detail = auditDetail,
+            )
+            MailAssetExchangeResult(
+                success = true,
+                code = "ok",
+                message = "资产划转成功：$normType x$amount ($fromUid -> $toUid)",
+                assetType = normType,
+                amount = amount,
+                fromUid = fromUid,
+                toUid = toUid,
+                auditId = auditId,
+                fromBalanceAfter = xfer.fromBalanceAfter,
+                toBalanceAfter = xfer.toBalanceAfter,
+                transferredLots = xfer.transferredLots,
+            )
+        }
+    }
+
+    fun swapCountableAssets(
+        actorUid: String,
+        actorName: String,
+        sideAUid: String,
+        assetTypeA: String,
+        amountA: Int,
+        sideBUid: String,
+        assetTypeB: String,
+        amountB: Int,
+        reason: String = "",
+    ): MailAssetSwapResult {
+        val normA = assetTypeA.trim().uppercase()
+        val normB = assetTypeB.trim().uppercase()
+        if (!isSupportedExchangeAssetType(normA) || !isSupportedExchangeAssetType(normB)) {
+            return MailAssetSwapResult(false, "unsupported_asset", "包含不支持的计数型资产类型：$assetTypeA / $assetTypeB")
+        }
+        if (amountA <= 0 || amountB <= 0) {
+            return MailAssetSwapResult(false, "invalid_amount", "互换双方的资产数量均须大于 0。")
+        }
+        if (actorUid.isBlank()) {
+            return MailAssetSwapResult(false, "invalid_actor", "操作者身份标识不能为空。")
+        }
+        if (!isMailEligibleUid(sideAUid) || !isMailEligibleUid(sideBUid)) {
+            return MailAssetSwapResult(false, "invalid_uid", "交换双方均须为有效账号或受控管理主体。")
+        }
+        if (sideAUid == sideBUid) {
+            return MailAssetSwapResult(false, "same_uid", "交换双方主体不能相同。")
+        }
+
+        val cleanActorName = actorName.trim().take(64).ifBlank { "未知管理" }
+        val cleanReason = reason.trim().take(120)
+        return transaction {
+            val ts = now()
+            listOf(sideAUid, sideBUid).sorted().forEach { lockMailSubjectInTx(it, ts) }
+            val availA = getCountableAssetBalanceInTx(sideAUid, normA, ts)
+            if (availA < amountA) {
+                return@transaction MailAssetSwapResult(
+                    success = false,
+                    code = "insufficient_balance",
+                    message = "主体 A($sideAUid) $normA 可用余量不足（当前 $availA，需要 $amountA）。",
+                    sideAFromAfter = availA,
+                )
+            }
+            val availB = getCountableAssetBalanceInTx(sideBUid, normB, ts)
+            if (availB < amountB) {
+                return@transaction MailAssetSwapResult(
+                    success = false,
+                    code = "insufficient_balance",
+                    message = "主体 B($sideBUid) $normB 可用余量不足（当前 $availB，需要 $amountB）。",
+                    sideAFromAfter = availA,
+                    sideBFromAfter = availB,
+                )
+            }
+
+            val stepA = transferCountableAssetInTx(sideAUid, sideBUid, normA, amountA, cleanActorName, ts)
+            val stepB = transferCountableAssetInTx(sideBUid, sideAUid, normB, amountB, cleanActorName, ts)
+            val sideAFromAfter = getCountableAssetBalanceInTx(sideAUid, normA, ts)
+            val sideAToAfter = getCountableAssetBalanceInTx(sideBUid, normA, ts)
+            val sideBFromAfter = getCountableAssetBalanceInTx(sideBUid, normB, ts)
+            val sideBToAfter = getCountableAssetBalanceInTx(sideAUid, normB, ts)
+
+            val auditDetail = buildString {
+                append("mode=SWAP")
+                append(",sideA=").append(sideAUid).append('(').append(normA).append(':').append(amountA).append(')')
+                append(",sideB=").append(sideBUid).append('(').append(normB).append(':').append(amountB).append(')')
+                if (stepA.lotAuditSummary.isNotEmpty()) append(",lotsA=").append(stepA.lotAuditSummary)
+                if (stepB.lotAuditSummary.isNotEmpty()) append(",lotsB=").append(stepB.lotAuditSummary)
+                if (cleanReason.isNotEmpty()) append(",reason=").append(cleanReason)
+            }
+            val auditId = appendMailAuditInTx(
+                action = "EXCHANGE",
+                actorUid = actorUid,
+                actorName = cleanActorName,
+                mailId = stepA.firstMailId ?: stepB.firstMailId,
+                targetUid = sideBUid,
+                detail = auditDetail,
+            )
+            MailAssetSwapResult(
+                success = true,
+                code = "ok",
+                message = "双向资产互换成功：$sideAUid($normA x$amountA) <-> $sideBUid($normB x$amountB)",
+                auditId = auditId,
+                sideAFromAfter = sideAFromAfter,
+                sideAToAfter = sideAToAfter,
+                sideBFromAfter = sideBFromAfter,
+                sideBToAfter = sideBToAfter,
+                transferredLotsA = stepA.transferredLots,
+                transferredLotsB = stepB.transferredLots,
+            )
+        }
+    }
 }

@@ -294,6 +294,43 @@ private val MAIL_REWARD_HANDLER_MAP: Map<String, MailRewardHandler> =
 
 private val SUPPORTED_MAIL_REWARD_TYPES: Set<String> = MAIL_REWARD_HANDLER_MAP.keys
 
+private data class MailExchangeAssetHandler(
+    val assetType: String,
+    val displayName: String,
+    val maxPerExchange: Int,
+    val postTransferSync: (
+        fromUid: String,
+        toUid: String,
+        deltaFrom: Int,
+        deltaTo: Int,
+        fromAfter: Int,
+        toAfter: Int,
+        reasonTag: String,
+    ) -> Unit = { _, _, _, _, _, _, _ -> },
+)
+
+private val MAIL_EXCHANGE_ASSET_HANDLERS: List<MailExchangeAssetHandler> = listOf(
+    MailExchangeAssetHandler(
+        assetType = "MDC",
+        displayName = "MDC",
+        maxPerExchange = 100_000,
+        postTransferSync = { fromUid, toUid, deltaFrom, deltaTo, fromAfter, toAfter, reasonTag ->
+            with(trustPoint) {
+                if (deltaFrom != 0) onMailCurrentMdcSync(fromUid, deltaFrom, fromAfter, reasonTag)
+                if (deltaTo != 0) onMailCurrentMdcSync(toUid, deltaTo, toAfter, reasonTag)
+            }
+        },
+    ),
+    MailExchangeAssetHandler(
+        assetType = "LOTTERY_TICKET",
+        displayName = "单抽免费券",
+        maxPerExchange = 999,
+    ),
+)
+
+private val MAIL_EXCHANGE_ASSET_HANDLER_MAP: Map<String, MailExchangeAssetHandler> =
+    MAIL_EXCHANGE_ASSET_HANDLERS.associateBy { it.assetType }
+
 private fun formatSingleReward(type: String, amount: Int, metaJson: String = ""): String =
     MAIL_REWARD_HANDLER_MAP[type.uppercase()]?.formatLabel?.invoke(amount, metaJson) ?: "$type x$amount"
 
@@ -2045,6 +2082,265 @@ listen<EventType.PlayerJoin> {
     if (PlayerData[p].authed) return@listen
     val identity = resolveMailIdentity(p) ?: return@listen
     checkMailOnLoginAsync(p, identity.subjectUid)
+}
+
+// ---------------------------------------------------------------------------
+// P4: 计数型资产交换后端原子接口（仅限 3++ 及以上权限调用，首版无 UI）
+// ---------------------------------------------------------------------------
+
+private fun isSystemOrPersistentAdmin3PlusPlus(operatorUid: String): Boolean {
+    if (operatorUid == "console" || operatorUid == "system") return true
+    if (!MdtStorage.isPersistentAccountUid(operatorUid)) return false
+    return with(trustLevel) {
+        getTrustLevelOrder(operatorUid) >= trustLevelOrder("3++")
+    }
+}
+
+private suspend fun executeExchangeInternal(
+    actorUid: String,
+    actorName: String,
+    fromUid: String,
+    toUid: String,
+    assetType: String,
+    amount: Int,
+    reason: String,
+): MdtStorage.MailAssetExchangeResult {
+    if (!isDatabaseFeatureEnabled(DatabaseFeature.Mail)) {
+        return MdtStorage.MailAssetExchangeResult(false, "feature_disabled", "游戏内邮件及资产交换功能已被管理员暂停。")
+    }
+    val normType = assetType.trim().uppercase()
+    val handler = MAIL_EXCHANGE_ASSET_HANDLER_MAP[normType]
+        ?: return MdtStorage.MailAssetExchangeResult(false, "unsupported_asset", "未注册的计数型资产类型：$assetType")
+    if (amount <= 0 || amount > handler.maxPerExchange) {
+        return MdtStorage.MailAssetExchangeResult(
+            false,
+            "invalid_amount",
+            "${handler.displayName} 单次划转数量须在 1~${handler.maxPerExchange} 之间。",
+            normType,
+            amount,
+            fromUid,
+            toUid,
+        )
+    }
+    val result = db {
+        MdtStorage.exchangeCountableAsset(
+            actorUid = actorUid,
+            actorName = actorName,
+            fromUid = fromUid,
+            toUid = toUid,
+            assetType = normType,
+            amount = amount,
+            reason = reason,
+        )
+    }
+    if (result.success) {
+        handler.postTransferSync(
+            fromUid,
+            toUid,
+            -amount,
+            amount,
+            result.fromBalanceAfter,
+            result.toBalanceAfter,
+            "Mail:exchange",
+        )
+    }
+    return result
+}
+
+private suspend fun executeSwapInternal(
+    actorUid: String,
+    actorName: String,
+    sideAUid: String,
+    assetTypeA: String,
+    amountA: Int,
+    sideBUid: String,
+    assetTypeB: String,
+    amountB: Int,
+    reason: String,
+): MdtStorage.MailAssetSwapResult {
+    if (!isDatabaseFeatureEnabled(DatabaseFeature.Mail)) {
+        return MdtStorage.MailAssetSwapResult(false, "feature_disabled", "游戏内邮件及资产交换功能已被管理员暂停。")
+    }
+    val normA = assetTypeA.trim().uppercase()
+    val normB = assetTypeB.trim().uppercase()
+    val handlerA = MAIL_EXCHANGE_ASSET_HANDLER_MAP[normA]
+        ?: return MdtStorage.MailAssetSwapResult(false, "unsupported_asset", "未注册的计数型资产类型：$assetTypeA")
+    val handlerB = MAIL_EXCHANGE_ASSET_HANDLER_MAP[normB]
+        ?: return MdtStorage.MailAssetSwapResult(false, "unsupported_asset", "未注册的计数型资产类型：$assetTypeB")
+    if (amountA <= 0 || amountA > handlerA.maxPerExchange || amountB <= 0 || amountB > handlerB.maxPerExchange) {
+        return MdtStorage.MailAssetSwapResult(false, "invalid_amount", "交换数量超出单次允许范围。")
+    }
+    val result = db {
+        MdtStorage.swapCountableAssets(
+            actorUid = actorUid,
+            actorName = actorName,
+            sideAUid = sideAUid,
+            assetTypeA = normA,
+            amountA = amountA,
+            sideBUid = sideBUid,
+            assetTypeB = normB,
+            amountB = amountB,
+            reason = reason,
+        )
+    }
+    if (result.success) {
+        if (normA == normB) {
+            handlerA.postTransferSync(
+                sideAUid,
+                sideBUid,
+                amountB - amountA,
+                amountA - amountB,
+                result.sideAFromAfter,
+                result.sideAToAfter,
+                "Mail:exchange",
+            )
+        } else {
+            handlerA.postTransferSync(
+                sideAUid,
+                sideBUid,
+                -amountA,
+                amountA,
+                result.sideAFromAfter,
+                result.sideAToAfter,
+                "Mail:exchange",
+            )
+            handlerB.postTransferSync(
+                sideBUid,
+                sideAUid,
+                -amountB,
+                amountB,
+                result.sideBFromAfter,
+                result.sideBToAfter,
+                "Mail:exchange",
+            )
+        }
+    }
+    return result
+}
+
+fun supportedCountableExchangeAssets(): Set<String> = MAIL_EXCHANGE_ASSET_HANDLER_MAP.keys
+
+fun canAccessCountableAssetExchange(player: Player): Boolean =
+    canManageMail(resolveMailIdentity(player))
+
+suspend fun getCountableAssetBalance(uid: String, assetType: String): Int = db {
+    MdtStorage.getCountableAssetBalance(uid, assetType)
+}
+
+suspend fun exchangeCountableAsset(
+    operator: Player,
+    fromUid: String,
+    toUid: String,
+    assetType: String,
+    amount: Int,
+    reason: String = "",
+): MdtStorage.MailAssetExchangeResult {
+    val identity = resolveMailIdentity(operator)
+    if (!canManageMail(identity)) {
+        return MdtStorage.MailAssetExchangeResult(
+            false,
+            "forbidden",
+            "权限不足：仅 3++ 及以上权限管理员可调用计数型资产交换接口。",
+        )
+    }
+    return executeExchangeInternal(
+        actorUid = identity!!.subjectUid,
+        actorName = plainPlayerDisplayName(operator),
+        fromUid = fromUid,
+        toUid = toUid,
+        assetType = assetType,
+        amount = amount,
+        reason = reason,
+    )
+}
+
+suspend fun exchangeCountableAssetByOperatorUid(
+    operatorUid: String,
+    operatorName: String,
+    fromUid: String,
+    toUid: String,
+    assetType: String,
+    amount: Int,
+    reason: String = "",
+): MdtStorage.MailAssetExchangeResult {
+    if (!isSystemOrPersistentAdmin3PlusPlus(operatorUid)) {
+        return MdtStorage.MailAssetExchangeResult(
+            false,
+            "forbidden",
+            "权限不足：仅 console/system 或 3++ 及以上正式账号主体可调用计数型资产交换接口。",
+        )
+    }
+    return executeExchangeInternal(
+        actorUid = operatorUid,
+        actorName = operatorName.ifBlank { operatorUid },
+        fromUid = fromUid,
+        toUid = toUid,
+        assetType = assetType,
+        amount = amount,
+        reason = reason,
+    )
+}
+
+suspend fun swapCountableAssets(
+    operator: Player,
+    sideAUid: String,
+    assetTypeA: String,
+    amountA: Int,
+    sideBUid: String,
+    assetTypeB: String,
+    amountB: Int,
+    reason: String = "",
+): MdtStorage.MailAssetSwapResult {
+    val identity = resolveMailIdentity(operator)
+    if (!canManageMail(identity)) {
+        return MdtStorage.MailAssetSwapResult(
+            false,
+            "forbidden",
+            "权限不足：仅 3++ 及以上权限管理员可调用计数型资产交换接口。",
+        )
+    }
+    return executeSwapInternal(
+        actorUid = identity!!.subjectUid,
+        actorName = plainPlayerDisplayName(operator),
+        sideAUid = sideAUid,
+        assetTypeA = assetTypeA,
+        amountA = amountA,
+        sideBUid = sideBUid,
+        assetTypeB = assetTypeB,
+        amountB = amountB,
+        reason = reason,
+    )
+}
+
+suspend fun swapCountableAssetsByOperatorUid(
+    operatorUid: String,
+    operatorName: String,
+    sideAUid: String,
+    assetTypeA: String,
+    amountA: Int,
+    sideBUid: String,
+    assetTypeB: String,
+    amountB: Int,
+    reason: String = "",
+): MdtStorage.MailAssetSwapResult {
+    if (!isSystemOrPersistentAdmin3PlusPlus(operatorUid)) {
+        return MdtStorage.MailAssetSwapResult(
+            false,
+            "forbidden",
+            "权限不足：仅 console/system 或 3++ 及以上正式账号主体可调用计数型资产交换接口。",
+        )
+    }
+    return executeSwapInternal(
+        actorUid = operatorUid,
+        actorName = operatorName.ifBlank { operatorUid },
+        sideAUid = sideAUid,
+        assetTypeA = assetTypeA,
+        amountA = amountA,
+        sideBUid = sideBUid,
+        assetTypeB = assetTypeB,
+        amountB = amountB,
+        reason = reason,
+    )
 }
 
 command("mail", "打开游戏内邮件系统") {

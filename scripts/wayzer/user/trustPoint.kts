@@ -196,6 +196,7 @@ private fun mdcChangeReason(desc: String, amount: Int): String {
         fixed.startsWith("RedPacket:send") -> "红包发送"
         fixed.startsWith("RedPacket:grab") -> "红包领取"
         fixed.startsWith("RedPacket:return") -> "红包退回"
+        fixed.startsWith("Mail:exchange") -> if (amount >= 0) "资产交换转入" else "资产交换转出"
         fixed.startsWith("Mail:") -> if (amount >= 0) "邮件奖励" else "邮件系统消耗"
         else -> fixed.take(24)
     }
