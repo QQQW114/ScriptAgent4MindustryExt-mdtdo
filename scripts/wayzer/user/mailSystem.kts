@@ -229,20 +229,88 @@ private fun getOrCreateDraft(identity: TrustLevel.MailActorIdentity): MailDraft 
     return draft
 }
 
-private fun formatSingleReward(type: String, amount: Int): String = when (type.uppercase()) {
-    "MDC" -> "$amount MDC"
-    "LOTTERY_TICKET" -> "单抽免费券 x$amount"
-    else -> "$type x$amount"
-}
+private data class MailRewardValidationContext(
+    val actor: TrustLevel.MailActorIdentity,
+    val remainingDailyMdc: Int,
+)
+
+private data class MailRewardClaimSummary(
+    val grantedMdc: Int,
+    val newMdcBalance: Int,
+    val grantedTickets: Int,
+)
+
+private data class MailRewardHandler(
+    val rewardType: String,
+    val displayName: String,
+    val formatLabel: (amount: Int, metaJson: String) -> String,
+    val formatDeadlineNote: (amount: Int, claimDeadline: Instant?) -> String? = { _, _ -> null },
+    val validate: (amount: Int, metaJson: String, ctx: MailRewardValidationContext) -> String?,
+    val postClaimSync: (actor: TrustLevel.MailActorIdentity, mailId: Int, summary: MailRewardClaimSummary) -> Unit = { _, _, _ -> },
+)
+
+private val MAIL_REWARD_HANDLERS: List<MailRewardHandler> = listOf(
+    MailRewardHandler(
+        rewardType = "MDC",
+        displayName = "MDC",
+        formatLabel = { amount, _ -> "$amount MDC" },
+        validate = { amount, _, ctx ->
+            when {
+                amount < 0 || amount > MdtStorage.DAILY_MAIL_MDC_LIMIT ->
+                    "单人 MDC 额度必须在 0~${MdtStorage.DAILY_MAIL_MDC_LIMIT} 之间。"
+                amount > ctx.remainingDailyMdc ->
+                    "今日个人剩余 MDC 额度不足（剩余 ${ctx.remainingDailyMdc} / ${MdtStorage.DAILY_MAIL_MDC_LIMIT}）。"
+                else -> null
+            }
+        },
+        postClaimSync = { actor, mailId, summary ->
+            if (summary.grantedMdc > 0) {
+                with(trustPoint) {
+                    onMailMdcClaimed(actor.subjectUid, summary.grantedMdc, summary.newMdcBalance, mailId)
+                }
+            }
+        },
+    ),
+    MailRewardHandler(
+        rewardType = "LOTTERY_TICKET",
+        displayName = "单抽免费券",
+        formatLabel = { amount, _ -> "单抽免费券 x$amount" },
+        formatDeadlineNote = { _, claimDeadline ->
+            if (claimDeadline != null) "有效期同截止时间 (${MAIL_SHORT_TIME_FORMATTER.format(claimDeadline)})"
+            else "永久有效"
+        },
+        validate = { amount, _, _ ->
+            if (amount < 0 || amount > MAIL_MAX_TICKET_AMOUNT) {
+                "单抽免费券数量必须在 0~$MAIL_MAX_TICKET_AMOUNT 之间。"
+            } else {
+                null
+            }
+        },
+    ),
+)
+
+private val MAIL_REWARD_HANDLER_MAP: Map<String, MailRewardHandler> =
+    MAIL_REWARD_HANDLERS.associateBy { it.rewardType }
+
+private val SUPPORTED_MAIL_REWARD_TYPES: Set<String> = MAIL_REWARD_HANDLER_MAP.keys
+
+private fun formatSingleReward(type: String, amount: Int, metaJson: String = ""): String =
+    MAIL_REWARD_HANDLER_MAP[type.uppercase()]?.formatLabel?.invoke(amount, metaJson) ?: "$type x$amount"
 
 private fun formatRewardsInline(rewards: List<MdtStorage.MailRewardSpec>): String {
     if (rewards.isEmpty()) return "无附加奖励"
-    return rewards.joinToString("、") { formatSingleReward(it.rewardType, it.amount) }
+    return rewards.joinToString("、") { formatSingleReward(it.rewardType, it.amount, it.metaJson) }
 }
 
-private fun formatRewardsBlock(rewards: List<MdtStorage.MailRewardSpec>): String {
+private fun formatRewardsBlock(rewards: List<MdtStorage.MailRewardSpec>, claimDeadline: Instant? = null): String {
     if (rewards.isEmpty()) return "[gray]• 无附加奖励[]"
-    return rewards.joinToString("\n") { "[gold]•[] [white]${formatSingleReward(it.rewardType, it.amount)}[]" }
+    return rewards.joinToString("\n") { spec ->
+        val handler = MAIL_REWARD_HANDLER_MAP[spec.rewardType.uppercase()]
+        val label = handler?.formatLabel?.invoke(spec.amount, spec.metaJson) ?: "${spec.rewardType} x${spec.amount}"
+        val deadlineNote = handler?.formatDeadlineNote?.invoke(spec.amount, claimDeadline)
+        if (deadlineNote != null) "[gold]•[] [white]$label[] [gray]（$deadlineNote）[]"
+        else "[gold]•[] [white]$label[]"
+    }
 }
 
 private fun signatureText(senderName: String, senderMode: String): String {
@@ -278,9 +346,9 @@ private fun renderMailBody(
             if (compMode == "CUSTOM" && customComp.isNotBlank()) {
                 append(MdtTextFormat.render(customComp)).append("\n")
                 append("[yellow]【系统核验真实附件清单】[]\n")
-                append(formatRewardsBlock(rewards))
+                append(formatRewardsBlock(rewards, claimDeadline))
             } else {
-                append(formatRewardsBlock(rewards))
+                append(formatRewardsBlock(rewards, claimDeadline))
             }
         }
     } else {
@@ -288,7 +356,7 @@ private fun renderMailBody(
         buildString {
             append(bodyRendered)
             append("\n\n[cyan]附件清单：[]\n")
-            append(formatRewardsBlock(rewards))
+            append(formatRewardsBlock(rewards, claimDeadline))
         }
     }
     val deadlineText = deadlineHint
@@ -411,14 +479,14 @@ private fun validateDraftForSend(
     if (draft.backfillPolicy == "ALLOWED" && draft.expiryPreset == MailExpiryPreset.PERMANENT) {
         return "允许登录补发与永久有效硬性互斥，请先关闭补发或设定截止期限。"
     }
-    if (draft.mdcAmount < 0 || draft.mdcAmount > MdtStorage.DAILY_MAIL_MDC_LIMIT) {
-        return "单人 MDC 额度必须在 0~${MdtStorage.DAILY_MAIL_MDC_LIMIT} 之间。"
+    if (draft.mdcAmount < 0 || draft.lotteryTickets < 0) {
+        return "奖励数量不能为负数。"
     }
-    if (draft.mdcAmount > remainingDailyMdc) {
-        return "今日个人剩余 MDC 额度不足（剩余 $remainingDailyMdc / ${MdtStorage.DAILY_MAIL_MDC_LIMIT}）。"
-    }
-    if (draft.lotteryTickets < 0 || draft.lotteryTickets > MAIL_MAX_TICKET_AMOUNT) {
-        return "单抽免费券数量必须在 0~$MAIL_MAX_TICKET_AMOUNT 之间。"
+    val validationCtx = MailRewardValidationContext(identity, remainingDailyMdc)
+    for (spec in draft.buildRewards()) {
+        val handler = MAIL_REWARD_HANDLER_MAP[spec.rewardType.uppercase()]
+            ?: return "包含未注册的奖励类型：${spec.rewardType}"
+        handler.validate(spec.amount, spec.metaJson, validationCtx)?.let { return it }
     }
     return null
 }
@@ -475,6 +543,7 @@ private suspend fun openPlayerInbox(player: Player, initialFilter: String = "ALL
         var filter by state(initialFilter)
         var page by state(initialPage.coerceAtLeast(1))
         val stats = db { MdtStorage.getPlayerInboxStats(actor.subjectUid) }
+        val ticketSummary = db { MdtStorage.getMailTicketSummary(actor.subjectUid) }
         var listData = db { MdtStorage.listPlayerInboxPaged(actor.subjectUid, filter, (page - 1) * MAIL_INBOX_PAGE_SIZE, MAIL_INBOX_PAGE_SIZE) }
         val total = listData.second
         val totalPages = ((total + MAIL_INBOX_PAGE_SIZE - 1) / MAIL_INBOX_PAGE_SIZE).coerceAtLeast(1)
@@ -581,6 +650,18 @@ private suspend fun openPlayerInbox(player: Player, initialFilter: String = "ALL
                         )
                     }
                     row()
+                    table(background = MenuV4Theme.SURFACE_TOOLBAR, margin = 6f, cell = { growX(); padBottom(6f) }) {
+                        val ticketHintText = if (ticketSummary.availableCount > 0) {
+                            val expiryPart = ticketSummary.earliestExpiresAt?.let {
+                                " · 最早 ${MAIL_SHORT_TIME_FORMATTER.format(it)} 失效"
+                            } ?: " · 永久有效"
+                            "[cyan]可用邮件抽奖券：[][green]${ticketSummary.availableCount} 张[] [gray](共 ${ticketSummary.lotCount} 批$expiryPart，/lottery 自动优先核销)[]"
+                        } else {
+                            "[cyan]可用邮件抽奖券：[][gray]0 张（领券后在 /lottery 自动按最早到期顺序优先核销）[]"
+                        }
+                        label(text = ticketHintText, align = "left", wrap = true, cell = { growX() })
+                    }
+                    row()
                     filterChipBar(
                         chips = chips,
                         selectedKeys = setOf(filter),
@@ -671,11 +752,21 @@ private suspend fun openPlayerMailDetailModal(
                         mailId = mailId,
                         recipientUid = actor.subjectUid,
                         actorName = plainPlayerDisplayName(player),
+                        supportedRewardTypes = SUPPORTED_MAIL_REWARD_TYPES,
                     )
                 }
                 if (res.success) {
-                    if (res.grantedMdc > 0) {
-                        with(trustPoint) { onMailMdcClaimed(actor.subjectUid, res.grantedMdc, res.newMdcBalance, mailId) }
+                    val claimSummary = MailRewardClaimSummary(
+                        grantedMdc = res.grantedMdc,
+                        newMdcBalance = res.newMdcBalance,
+                        grantedTickets = res.grantedTickets,
+                    )
+                    val claimedTypes = item?.mail?.rewards
+                        ?.map { it.rewardType.uppercase() }
+                        ?.distinct()
+                        .orEmpty()
+                    claimedTypes.forEach { rewardType ->
+                        MAIL_REWARD_HANDLER_MAP[rewardType]?.postClaimSync?.invoke(actor, mailId, claimSummary)
                     }
                     MenuV4Toast.info(player, res.message, 4f)
                 } else {

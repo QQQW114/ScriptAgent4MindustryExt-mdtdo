@@ -292,6 +292,30 @@ fun addMailMdcPoints(uid: String, amount: Int, desc: String = "Mail:reward"): In
 fun spendMailMdcPoints(uid: String, amount: Int, desc: String = "Mail:spend"): Boolean =
     spendTrustPointsInternal(uid, amount, desc, allowMailStaff = true)
 
+fun addCurrentMailMdcPoints(uid: String, amount: Int, desc: String = "Mail:reward"): Int {
+    if (amount == 0 || !isMailMdcEligibleUid(uid)) return getMailMdcPoints(uid)
+    val oldPoints = getCachedMailMdcPoints(uid)
+    val newPoints = MdtStorage.addCurrentMailMdcPoints(uid, amount)
+    setCachedTrustPoints(uid, newPoints)
+    notifyMdcChanged(uid, newPoints - oldPoints, desc, newPoints)
+    emitTrustPointChanged(uid)
+    return newPoints
+}
+
+fun onMailMdcSpent(uid: String, spentAmount: Int, newCurrentPoints: Int, desc: String = "Lottery:draw") {
+    if (!isMailMdcEligibleUid(uid) || spentAmount <= 0) return
+    setCachedTrustPoints(uid, newCurrentPoints)
+    notifyMdcChanged(uid, -spentAmount, desc, newCurrentPoints)
+    emitTrustPointChanged(uid)
+}
+
+fun onMailCurrentMdcSync(uid: String, deltaAmount: Int, newCurrentPoints: Int, desc: String = "Lottery:reward") {
+    if (!isMailMdcEligibleUid(uid) || deltaAmount == 0) return
+    setCachedTrustPoints(uid, newCurrentPoints)
+    notifyMdcChanged(uid, deltaAmount, desc, newCurrentPoints)
+    emitTrustPointChanged(uid)
+}
+
 /**
  * 供邮件领奖单事务落库后同步刷新内存 MDC 缓存并触发晋升/变更事件。
  */

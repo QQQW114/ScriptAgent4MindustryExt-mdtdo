@@ -2786,11 +2786,20 @@ object MdtStorage {
         result
     }
 
-    private fun addCurrentTrustPointsInTx(uid: String, amount: Int): Int =
-        adjustCurrentTrustPointsInTx(uid, amount, countTowardTotal = false)
+    private fun addCurrentTrustPointsInTx(
+        uid: String,
+        amount: Int,
+        allowStaffSubject: Boolean = false,
+    ): Int = adjustCurrentTrustPointsInTx(uid, amount, countTowardTotal = false, allowStaffSubject = allowStaffSubject)
 
     fun addCurrentTrustPoints(uid: String, amount: Int): Int = transaction {
         addCurrentTrustPointsInTx(uid, amount)
+    }
+
+    fun addCurrentMailMdcPoints(uid: String, amount: Int): Int = transaction {
+        if (!isMailEligibleUid(uid)) return@transaction 0
+        if (amount == 0) return@transaction getTrustPointCountsInternal(uid, allowStaffSubject = true).current
+        addCurrentTrustPointsInTx(uid, amount, allowStaffSubject = true)
     }
 
     private fun debitCurrentTrustPointsInTx(
@@ -5496,7 +5505,7 @@ object MdtStorage {
         mailId: Int,
         recipientUid: String,
         actorName: String,
-        supportedRewardTypes: Set<String> = setOf("MDC"),
+        supportedRewardTypes: Set<String> = setOf("MDC", "LOTTERY_TICKET"),
     ): MailClaimResult = transaction {
         if (!isMailEligibleUid(recipientUid)) {
             return@transaction MailClaimResult(false, "guest", "请先注册并登录账号后再领取邮件。")
@@ -5566,10 +5575,21 @@ object MdtStorage {
         }
 
         val mdcTotal = rewards.filter { it.rewardType.equals("MDC", ignoreCase = true) }.sumOf { it.amount.coerceAtLeast(0) }
+        val ticketTotal = rewards.filter { it.rewardType.equals("LOTTERY_TICKET", ignoreCase = true) }.sumOf { it.amount.coerceAtLeast(0) }
         val newBalance = if (mdcTotal > 0) {
             addTrustPointsInTx(recipientUid, mdcTotal, allowStaffSubject = true)
         } else {
             getTrustPointCountsInternal(recipientUid, allowStaffSubject = true).current
+        }
+        if (ticketTotal > 0) {
+            MailTicketLots.insert {
+                it[ownerUid] = recipientUid
+                it[MailTicketLots.mailId] = mailId
+                it[totalCount] = ticketTotal
+                it[remainingCount] = ticketTotal
+                it[expiresAt] = deadline
+                it[createdAt] = ts
+            }
         }
 
         appendMailAuditInTx(
@@ -5577,10 +5597,24 @@ object MdtStorage {
             actorUid = recipientUid,
             actorName = actorName,
             mailId = mailId,
-            detail = "mdc=$mdcTotal",
+            detail = "mdc=$mdcTotal,tickets=$ticketTotal",
         )
-        val msg = if (mdcTotal > 0) "领取成功！获得 $mdcTotal MDC（当前余额：$newBalance MDC）" else "已确认查收。"
-        MailClaimResult(true, "ok", msg, grantedMdc = mdcTotal, newMdcBalance = newBalance)
+        val parts = buildList {
+            if (mdcTotal > 0) add("$mdcTotal MDC（当前余额：$newBalance MDC）")
+            if (ticketTotal > 0) {
+                val expNote = deadline?.let { "，有效期同邮件截止时间" } ?: ""
+                add("单抽免费券 x$ticketTotal$expNote")
+            }
+        }
+        val msg = if (parts.isEmpty()) "已确认查收。" else "领取成功！获得 ${parts.joinToString("、")}"
+        MailClaimResult(
+            success = true,
+            code = "ok",
+            message = msg,
+            grantedMdc = mdcTotal,
+            newMdcBalance = newBalance,
+            grantedTickets = ticketTotal,
+        )
     }
 
     fun hideExpiredOrClaimedRecipientMail(mailId: Int, recipientUid: String): Boolean = transaction {
@@ -5655,5 +5689,172 @@ object MdtStorage {
         }
         val claimableCount = countPlayerClaimableInTx(recipientUid, ts)
         MailBackfillResult(backfilledCount = backfilledCount, claimableCount = claimableCount)
+    }
+
+    // Mail system P3 ticket lots, FEFO consumption & atomic transaction helpers
+    data class MailTicketSummary(
+        val availableCount: Int = 0,
+        val earliestExpiresAt: Instant? = null,
+        val lotCount: Int = 0,
+    )
+
+    data class MailTicketLotDeduction(
+        val lotId: Int,
+        val mailId: Int,
+        val usedCount: Int,
+        val expiresAt: Instant?,
+    )
+
+    fun <T> inTransaction(block: Transaction.() -> T): T = transaction(block)
+
+    fun lockMailSubjectInTx(uid: String, ts: Instant = now()) {
+        if (!isMailEligibleUid(uid)) return
+        ensureTrustProfile(uid)
+        TrustProfiles.update({ TrustProfiles.id eq uid }) {
+            it[updatedAt] = ts
+        }
+    }
+
+    fun getMailMdcCountInTx(uid: String): Int =
+        getTrustPointCountsInternal(uid, allowStaffSubject = true).current
+
+    fun debitMailMdcInTx(uid: String, amount: Int): Boolean =
+        debitCurrentTrustPointsInTx(uid, amount, allowStaffSubject = true)
+
+    fun addCurrentMailMdcInTx(uid: String, amount: Int): Int {
+        if (!isMailEligibleUid(uid)) return 0
+        if (amount == 0) return getTrustPointCountsInternal(uid, allowStaffSubject = true).current
+        return addCurrentTrustPointsInTx(uid, amount, allowStaffSubject = true)
+    }
+
+    fun getMailTicketSummaryInTx(ownerUid: String, reference: Instant = now()): MailTicketSummary {
+        if (!isMailEligibleUid(ownerUid)) return MailTicketSummary()
+        val rows = MailTicketLots.select(
+            MailTicketLots.remainingCount,
+            MailTicketLots.expiresAt,
+        ).where {
+            (MailTicketLots.ownerUid eq ownerUid) and
+                (MailTicketLots.remainingCount greater 0) and
+                (MailTicketLots.expiresAt.isNull() or (MailTicketLots.expiresAt greater reference))
+        }.toList()
+        if (rows.isEmpty()) return MailTicketSummary()
+        var total = 0
+        var earliest: Instant? = null
+        rows.forEach { row ->
+            total += row[MailTicketLots.remainingCount].coerceAtLeast(0)
+            val exp = row[MailTicketLots.expiresAt]
+            if (exp != null && (earliest == null || exp.isBefore(earliest))) {
+                earliest = exp
+            }
+        }
+        return MailTicketSummary(
+            availableCount = total,
+            earliestExpiresAt = earliest,
+            lotCount = rows.size,
+        )
+    }
+
+    fun getMailTicketSummary(ownerUid: String, reference: Instant = now()): MailTicketSummary = transaction {
+        getMailTicketSummaryInTx(ownerUid, reference)
+    }
+
+    fun consumeMailTicketLotsFefoInTx(
+        ownerUid: String,
+        maxCount: Int,
+        actorName: String,
+        reference: Instant = now(),
+        recordAudit: Boolean = true,
+        auditDetailNote: String = "lottery_draw",
+    ): List<MailTicketLotDeduction> {
+        if (maxCount <= 0 || !isMailEligibleUid(ownerUid)) return emptyList()
+        val activeLots = MailTicketLots.selectAll()
+            .where {
+                (MailTicketLots.ownerUid eq ownerUid) and
+                    (MailTicketLots.remainingCount greater 0) and
+                    (MailTicketLots.expiresAt.isNull() or (MailTicketLots.expiresAt greater reference))
+            }
+            .toList()
+            .sortedWith(
+                compareBy<ResultRow>(
+                    { it[MailTicketLots.expiresAt] == null },
+                    { it[MailTicketLots.expiresAt] },
+                    { it[MailTicketLots.id].value },
+                )
+            )
+        if (activeLots.isEmpty()) return emptyList()
+        var need = maxCount
+        val deductions = mutableListOf<MailTicketLotDeduction>()
+        for (row in activeLots) {
+            if (need <= 0) break
+            val lotId = row[MailTicketLots.id].value
+            val rem = row[MailTicketLots.remainingCount]
+            val take = minOf(need, rem)
+            if (take <= 0) continue
+            val updated = MailTicketLots.update({
+                (MailTicketLots.id eq lotId) and (MailTicketLots.remainingCount greaterEq take)
+            }) {
+                with(SqlExpressionBuilder) {
+                    it.update(remainingCount, remainingCount - take)
+                }
+            }
+            if (updated != 1) {
+                error("Concurrent MailTicketLot modification for lotId=$lotId")
+            }
+            deductions += MailTicketLotDeduction(
+                lotId = lotId,
+                mailId = row[MailTicketLots.mailId],
+                usedCount = take,
+                expiresAt = row[MailTicketLots.expiresAt],
+            )
+            need -= take
+        }
+        if (recordAudit && deductions.isNotEmpty()) {
+            val totalUsed = deductions.sumOf { it.usedCount }
+            appendMailAuditInTx(
+                action = "LOTTERY_TICKET_USE",
+                actorUid = ownerUid,
+                actorName = actorName,
+                mailId = deductions.singleOrNull()?.mailId,
+                detail = "used=$totalUsed,note=$auditDetailNote,lots=${deductions.joinToString(";") { "${it.lotId}:${it.mailId}:${it.usedCount}" }}",
+            )
+        }
+        return deductions
+    }
+
+    fun restoreMailTicketLotsInTx(
+        ownerUid: String,
+        deductions: List<MailTicketLotDeduction>,
+        actorName: String,
+        reason: String = "lottery_rollback",
+    ): Int {
+        if (deductions.isEmpty() || !isMailEligibleUid(ownerUid)) return 0
+        var restoredTotal = 0
+        deductions.forEach { d ->
+            if (d.usedCount <= 0) return@forEach
+            val curRow = MailTicketLots.select(MailTicketLots.remainingCount, MailTicketLots.totalCount)
+                .where { (MailTicketLots.id eq d.lotId) and (MailTicketLots.ownerUid eq ownerUid) }
+                .firstOrNull()
+                ?: return@forEach
+            val curRem = curRow[MailTicketLots.remainingCount]
+            val maxCap = curRow[MailTicketLots.totalCount]
+            val nextRem = (curRem + d.usedCount).coerceAtMost(maxCap)
+            val added = (nextRem - curRem).coerceAtLeast(0)
+            if (added > 0) {
+                MailTicketLots.update({ (MailTicketLots.id eq d.lotId) and (MailTicketLots.ownerUid eq ownerUid) }) {
+                    it[remainingCount] = nextRem
+                }
+                restoredTotal += added
+            }
+        }
+        if (restoredTotal > 0) {
+            appendMailAuditInTx(
+                action = "LOTTERY_TICKET_ROLLBACK",
+                actorUid = ownerUid,
+                actorName = actorName,
+                mailId = deductions.singleOrNull()?.mailId,
+                detail = "restored=$restoredTotal,reason=$reason,lots=${deductions.joinToString(";") { "${it.lotId}:${it.mailId}:${it.usedCount}" }}",
+            )
+        }
+        return restoredTotal
     }
 }
