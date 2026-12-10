@@ -236,6 +236,10 @@
     z-index: 0;
     image-rendering: pixelated;
   }
+  .mdt-btn > :not(.mdt-btn-bg) {
+    position: relative;
+    z-index: 1;
+  }
   .mdt-btn-icon {
     position: relative;
     z-index: 1;
@@ -879,7 +883,8 @@
   }
 
   async function renderMenu(config) {
-    const { frame, viewport, debug, bundle, iconCodes, knownUiSprites, captureWarnings, assetFlags } = config;
+    const { frame, viewport, debug, bundle, iconCodes, knownUiSprites, captureWarnings, assetFlags, capturedTextures } = config;
+    const streamedTexMap = capturedTextures || {};
     const hasIconTtf = !!(assetFlags && assetFlags.iconTtf);
     const hasUiSprites = !!(assetFlags && assetFlags.uiSprites);
     const scl = viewport.scl || 1.0;
@@ -912,6 +917,12 @@
 
     const lintCtx = {
       invalidColorTags: [],
+      markupOnPlainFonts: [],
+      nonAsciiOnTechFonts: [],
+      imageButtonStyleWipes: [],
+      wrapTablesInPane: [],
+      unconstrainedButtonTables: [],
+      unstreamedNetTextures: [],
       v3RootIgnoredProps: [],
       v3DuplicateClose: [],
       v3WrapInPaneWithPack: false,
@@ -924,10 +935,23 @@
     const iconcAll = (iconCodes && iconCodes.iconc) || {};
     const spriteSet = new Set(knownUiSprites || []);
 
+    function contentRegionToIconcKey(name) {
+      if (!name) return null;
+      const m = /^(unit|item|status|block|liquid)-(.+?)(?:-full|-ui)?$/.exec(name);
+      if (!m) return null;
+      const prefix = m[1];
+      const camel = m[2].split('-').map(p => p ? p[0].toUpperCase() + p.slice(1) : '').join('');
+      return prefix + camel;
+    }
+
     function lookupIconChar(name) {
       if (!name) return null;
       if (Object.prototype.hasOwnProperty.call(uiIcons, name)) return String.fromCharCode(uiIcons[name]);
       if (Object.prototype.hasOwnProperty.call(iconcAll, name)) return String.fromCharCode(iconcAll[name]);
+      const contentKey = contentRegionToIconcKey(name);
+      if (contentKey && Object.prototype.hasOwnProperty.call(iconcAll, contentKey)) {
+        return String.fromCharCode(iconcAll[contentKey]);
+      }
       return null;
     }
 
@@ -1208,11 +1232,15 @@
         if (p.fill || p.fillX) {
           cellEl.classList.add('fill-x');
         }
+        if (p.fill || p.fillY) {
+          cellEl.style.alignSelf = 'stretch';
+          if (hVal === null) el.style.height = '100%';
+        }
         if (p.grow || p.growY || p.expand || p.expandY) {
           cellEl.classList.add('grow-y');
-          cellEl.style.flexGrow = '1';
+          // cellEl lives inside horizontal .mdt-table-row; vertical expansion maps to stretch, not horizontal flexGrow.
+          cellEl.style.alignSelf = 'stretch';
           cellEl.style.minHeight = '0';
-          cellEl.style.height = '100%';
           el.style.minHeight = '0';
           if (hVal === null) el.style.height = '100%';
         }
@@ -1240,6 +1268,8 @@
         }
       }
 
+      let paneDepth = 0;
+
       function buildNodeEl(node, cellProps) {
         switch (node.type) {
           case 'table': {
@@ -1252,9 +1282,17 @@
             if (typeof margin === 'number') t.style.padding = (margin * scl) + 'px';
             const align = getProp(node, 'align', null);
             if (isWrap) {
+              const hasExplicitW = getProp(node, 'width', null) != null;
               t.style.display = 'flex';
               t.style.flexDirection = 'row';
-              t.style.flexWrap = 'wrap';
+              if (paneDepth > 0 && !hasExplicitW) {
+                // Real Arc ScrollPane leaves disableX=false and queries WrapTable.getPrefWidth() (= single horizontal strip)
+                lintCtx.wrapTablesInPane.push({ id: getProp(node, 'id', '') || '' });
+                t.style.flexWrap = 'nowrap';
+                t.style.width = 'max-content';
+              } else {
+                t.style.flexWrap = 'wrap';
+              }
               t.style.alignContent = 'flex-start';
               t.style.alignItems = 'center';
               t.style.justifyContent = align ? mapAlignJustify(align) : 'center';
@@ -1269,16 +1307,26 @@
             const outer = document.createElement('div');
             outer.className = 'mdt-pane-outer';
             const pStyle = getProp(node, 'style', 'defaultPane');
+            const pAlign = getProp(node, 'align', null);
             if (pStyle) outer.dataset.paneStyle = pStyle;
             const scroll = document.createElement('div');
             scroll.className = 'mdt-pane-scroll';
-            if (pStyle === 'horizontalPane') {
-              scroll.style.overflowX = 'auto';
-            }
+            scroll.style.overflowX = 'auto';
             const inner = document.createElement('div');
             inner.className = 'mdt-table';
-            inner.style.width = '100%';
-            buildIntoTable(inner, node.entries);
+            inner.style.minWidth = '100%';
+            inner.style.minHeight = '100%';
+            inner.style.width = 'max-content';
+            // Real Arc ScrollPane expands inner table to at least viewport height, defaulting to vertical center unless align=top/bottom.
+            if (pAlign && /top/i.test(pAlign)) inner.style.justifyContent = 'flex-start';
+            else if (pAlign && /bot/i.test(pAlign)) inner.style.justifyContent = 'flex-end';
+            else inner.style.justifyContent = 'center';
+            paneDepth++;
+            try {
+              buildIntoTable(inner, node.entries);
+            } finally {
+              paneDepth--;
+            }
             scroll.appendChild(inner);
             outer.appendChild(scroll);
             outer.dataset.isPane = 'true';
@@ -1289,14 +1337,32 @@
             const st = document.createElement('div');
             st.style.position = 'relative';
             st.style.display = 'grid';
+            st.style.placeItems = 'center';
             for (const e of node.entries) {
               if (!e.isNode) continue;
               const cond = getProp(e.value, 'condition', null);
               if (cond && !evalCondition(cond, vw, vh, scl)) continue;
               const childEl = buildNodeEl(e.value, e.value.entries);
               if (childEl) {
-                childEl.style.gridArea = '1 / 1';
-                st.appendChild(childEl);
+                const cWrap = document.createElement('div');
+                cWrap.style.gridArea = '1 / 1';
+                cWrap.style.display = 'flex';
+                cWrap.style.minWidth = '0';
+                cWrap.style.minHeight = '0';
+                const cFill = getProp(e.value, 'fill', false) || getProp(e.value, 'grow', false);
+                const cAlign = String(getProp(e.value, 'align', '') || '').toLowerCase();
+                if (cFill) {
+                  cWrap.style.width = '100%';
+                  cWrap.style.height = '100%';
+                  cWrap.style.alignSelf = 'stretch';
+                  cWrap.style.justifySelf = 'stretch';
+                } else {
+                  cWrap.style.alignItems = cAlign.includes('bot') ? 'flex-end' : (cAlign.includes('top') ? 'flex-start' : 'center');
+                  cWrap.style.justifyContent = cAlign.includes('left') ? 'flex-start' : (cAlign.includes('right') ? 'flex-end' : 'center');
+                }
+                applyCellProps(cWrap, childEl, e.value.entries);
+                cWrap.appendChild(childEl);
+                st.appendChild(cWrap);
               }
             }
             return st;
@@ -1317,6 +1383,19 @@
               lbl.style.textShadow = `-1px -1px 0 #3f3f3f, 1px -1px 0 #3f3f3f, -1px 1px 0 #3f3f3f, 1px 1px 0 #3f3f3f`;
             }
             const text = getProp(node, 'text', '');
+            if (style === 'monoLabel' || style === 'techLabel') {
+              // Real Mindustry (mindustry/core/UI.java) only sets markupEnabled=true on Fonts.def and Fonts.outline.
+              const resolved = resolveBundleText(text, bundle);
+              const unescaped = resolved.replace(/\[\[/g, '');
+              if (/\[(?:#[0-9a-fA-F]{2,8}|[a-zA-Z][a-zA-Z0-9_]{0,23}|)]/.test(unescaped)) {
+                lintCtx.markupOnPlainFonts.push({ style, sample: resolved.slice(0, 48) });
+              }
+              if (style === 'techLabel' && /[^\x00-\x7F]/.test(resolved)) {
+                lintCtx.nonAsciiOnTechFonts.push({ style, sample: resolved.slice(0, 48) });
+              }
+              lbl.textContent = resolved;
+              return lbl;
+            }
             lbl.appendChild(renderMarkup(text, '#ffffff', bundle, lintCtx, 'label'));
             return lbl;
           }
@@ -1336,9 +1415,15 @@
           }
           case 'imageButton': {
             const icon = getProp(node, 'icon', '');
+            const rawStyle = getProp(node, 'style', null);
+            const wiped = !!(icon && rawStyle);
+            if (wiped) {
+              // Real Mindustry UiTreeBuilder.java calls new ImageButton(drawable) then btn.setStyle(style), clearing imageUp to null.
+              lintCtx.imageButtonStyleWipes.push({ icon, style: rawStyle });
+            }
             return createButtonEl('', {
-              icon,
-              style: getProp(node, 'style', 'defaulti'),
+              icon: wiped ? '' : icon,
+              style: rawStyle || 'defaulti',
               checked: !!getProp(node, 'checked', false),
               disabled: !!getProp(node, 'disabled', false),
               source: 'imageButton:' + icon,
@@ -1347,18 +1432,38 @@
           case 'buttonTable': {
             const btn = document.createElement('div');
             const bStyle = getProp(node, 'style', 'defaultt');
+            const hasWidthBound = Array.isArray(cellProps) && cellProps.some(
+              e => !e.isNode && (e.key === 'minWidth' || e.key === 'maxWidth' || e.key === 'width' || e.key === 'size')
+            );
+            if (!hasWidthBound) {
+              lintCtx.unconstrainedButtonTables.push({ id: getProp(node, 'id', '') || '', style: bStyle });
+            }
             const checked = !!getProp(node, 'checked', false);
             const disabled = !!getProp(node, 'disabled', false);
             btn.className = 'mdt-btn style-' + bStyle + (checked ? ' is-checked' : '') + (disabled ? ' is-disabled' : '');
-            if (bStyle === 'grayt') {
+            if (bStyle === 'grayt' || bStyle === 'graySquarei' || bStyle === 'grayTogglei') {
               btn.style.background = checked ? '#454545' : '#252525';
               btn.style.border = checked ? '2px solid #ffd37f' : '1px solid #3c3c3c';
-            } else if (bStyle === 'flatBordert' || bStyle === 'squareTogglet') {
+            } else if (bStyle === 'flatBordert' || bStyle === 'squareTogglet' || bStyle === 'squarei') {
               if (patches.pane) applyNinePatchBgOverlay(btn, patches.pane, scl);
               else { btn.style.background = '#1a1a22'; btn.style.border = '1px solid #4a4a55'; }
-            } else if (bStyle === 'cleart') {
-              btn.style.background = 'rgba(0,0,0,0.45)';
-              btn.style.border = '1px solid rgba(255,255,255,0.12)';
+            } else if (bStyle === 'flatTogglet' || bStyle === 'flatToggleMenut' || bStyle === 'fullTogglet') {
+              if (checked) {
+                btn.style.background = '#33363f';
+                btn.style.border = '2px solid #ffd37f';
+              } else {
+                btn.style.background = '#181a20';
+                btn.style.border = '1px solid transparent';
+              }
+            } else if (bStyle === 'clearNonei' || bStyle === 'emptyi' || bStyle === 'emptyTogglei' || bStyle === 'nonet') {
+              btn.style.background = checked ? 'rgba(255,211,127,0.18)' : 'transparent';
+              btn.style.border = checked ? '1px solid #ffd37f' : 'none';
+            } else if (bStyle === 'squareTogglei') {
+              btn.style.background = checked ? '#454545' : '#000000';
+              btn.style.border = checked ? '2px solid #ffd37f' : '1px solid #3c3c3c';
+            } else if (bStyle === 'cleart' || bStyle === 'cleari' || bStyle === 'clearTogglei' || bStyle === 'clearTogglet') {
+              btn.style.background = checked ? 'rgba(255,211,127,0.22)' : 'rgba(0,0,0,0.45)';
+              btn.style.border = checked ? '1px solid #ffd37f' : '1px solid rgba(255,255,255,0.12)';
             } else {
               applyNinePatchPaddingZero(btn, patches.button, scl);
             }
@@ -1366,6 +1471,7 @@
             const inner = document.createElement('div');
             inner.className = 'mdt-table';
             inner.style.width = '100%';
+            inner.style.height = '100%';
             if (typeof margin === 'number') inner.style.padding = (margin * scl) + 'px';
             buildIntoTable(inner, node.entries);
             btn.appendChild(inner);
@@ -1423,11 +1529,30 @@
           }
           case 'image': {
             const reg = getProp(node, 'region', getProp(node, 'icon', 'error'));
-            const glyph = lookupIconChar(reg);
+            if (reg === 'whiteui') {
+              const bar = document.createElement('div');
+              const rawColor = getProp(node, 'color', '#ffffff');
+              const cssColor = typeof rawColor === 'string'
+                ? (rawColor.startsWith('#') ? rawColor : (NAMED_COLORS[rawColor] || rawColor))
+                : '#ffffff';
+              bar.style.background = cssColor;
+              bar.style.width = '100%';
+              bar.style.height = '100%';
+              bar.style.display = 'block';
+              return bar;
+            }
+            const phFallback = getProp(node, 'placeholder', null);
+            const isContentSprite = !!(contentRegionToIconcKey(reg));
+            const isSmallUi = reg.endsWith('Small');
+            const glyph = lookupIconChar(reg) || (!reg.startsWith('net-') && phFallback ? lookupIconChar(phFallback) : null);
             if (glyph) {
               const span = document.createElement('div');
               span.className = 'mdt-btn-icon';
-              span.style.fontSize = (32 * scl) + 'px';
+              // Content atlas sprites scale to cell.size(); Icon.icons ignore cell.size() (18sp Small / 30sp base).
+              const reqSize = Number(getProp(node, 'size', getProp(node, 'width', getProp(node, 'height', 0)))) || 0;
+              const rawPx = isContentSprite && reqSize > 0 ? reqSize : (isSmallUi ? 18 : 30);
+              span.style.fontSize = (rawPx * scl) + 'px';
+              span.style.lineHeight = '1';
               span.textContent = glyph;
               return span;
             }
@@ -1439,14 +1564,54 @@
               return img;
             }
             if (reg.startsWith('net-')) {
-              const ph = document.createElement('div');
-              ph.className = 'mdt-image-placeholder';
-              ph.style.background = 'linear-gradient(135deg, #1b2a34 0%, #243b42 50%, #1c242c 100%)';
-              ph.style.border = '1px solid #4a6b78';
-              ph.style.color = '#9fd3e6';
-              ph.style.fontSize = Math.max(10, Math.round(12 * scl)) + 'px';
-              ph.textContent = reg.slice(4);
-              return ph;
+              const scaling = getProp(node, 'scaling', 'fit');
+              const fitMap = { fit: 'contain', fill: 'cover', stretch: 'fill', none: 'none' };
+              const texInfo = streamedTexMap[reg];
+              if (texInfo && texInfo.file) {
+                const img = document.createElement('img');
+                const base = String(texInfo.file).split(/[\\/]/).pop();
+                img.src = '/capture-textures/' + encodeURIComponent(base);
+                img.style.objectFit = fitMap[scaling] || 'contain';
+                img.style.imageRendering = 'pixelated';
+                img.style.width = '100%';
+                img.style.height = '100%';
+                return img;
+              }
+              const placeholderName = getProp(node, 'placeholder', 'nomap');
+              lintCtx.unstreamedNetTextures.push({ name: reg, placeholder: placeholderName });
+              const wrap = document.createElement('div');
+              wrap.style.position = 'relative';
+              wrap.style.width = '100%';
+              wrap.style.height = '100%';
+              wrap.style.display = 'flex';
+              wrap.style.alignItems = 'center';
+              wrap.style.justifyContent = 'center';
+              if (spriteSet.has(placeholderName)) {
+                const img = document.createElement('img');
+                img.src = '/assets/ui/' + placeholderName + '.png';
+                img.style.objectFit = fitMap[scaling] || 'contain';
+                img.style.imageRendering = 'pixelated';
+                img.style.width = '100%';
+                img.style.height = '100%';
+                wrap.appendChild(img);
+              } else {
+                wrap.className = 'mdt-image-placeholder';
+                wrap.textContent = placeholderName;
+              }
+              if (debug) {
+                const tag = document.createElement('div');
+                tag.textContent = 'NO STREAM';
+                tag.style.position = 'absolute';
+                tag.style.bottom = '2px';
+                tag.style.right = '2px';
+                tag.style.padding = '1px 4px';
+                tag.style.background = 'rgba(246,183,60,0.88)';
+                tag.style.color = '#111';
+                tag.style.fontSize = Math.max(8, Math.round(10 * scl)) + 'px';
+                tag.style.fontWeight = '700';
+                wrap.appendChild(tag);
+              }
+              return wrap;
             }
             lintCtx.missingIcons.push({ name: reg, context: 'image.region' });
             const ph = document.createElement('div');
@@ -1530,9 +1695,14 @@
             cell.appendChild(el);
             const rowEl = ensureRow();
             if (cell.classList.contains('grow-y')) {
-              rowEl.style.flex = '1 1 0';
-              rowEl.style.minHeight = '0';
-              rowEl.style.overflow = 'hidden';
+              const hasPane = el.dataset.isPane === 'true' || !!(el.querySelector && el.querySelector('[data-is-pane="true"]'));
+              if (hasPane) {
+                rowEl.style.flex = '1 1 0';
+                rowEl.style.minHeight = '0';
+                rowEl.style.overflow = 'hidden';
+              } else {
+                rowEl.style.flex = '1 0 auto';
+              }
               rowEl.style.alignItems = 'stretch';
             }
             rowEl.appendChild(cell);
@@ -1658,6 +1828,14 @@
     }
 
     await document.fonts.ready;
+    // Wait for captured texture stream PNGs / UI sprites before layout metrics & screenshot
+    const pendingImgs = Array.from(mount.querySelectorAll('img')).filter(img => !img.complete);
+    if (pendingImgs.length > 0) {
+      await Promise.race([
+        Promise.all(pendingImgs.map(img => new Promise(res => { img.onload = res; img.onerror = res; }))),
+        new Promise(res => setTimeout(res, 2000)),
+      ]);
+    }
     // Let layout settle one frame
     await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
 
@@ -1671,6 +1849,12 @@
       clippedButtons: [],
       scrollPanes: [],
       invalidColorTags: lintCtx.invalidColorTags,
+      markupOnPlainFonts: lintCtx.markupOnPlainFonts,
+      nonAsciiOnTechFonts: lintCtx.nonAsciiOnTechFonts,
+      imageButtonStyleWipes: lintCtx.imageButtonStyleWipes,
+      wrapTablesInPane: lintCtx.wrapTablesInPane,
+      unconstrainedButtonTables: lintCtx.unconstrainedButtonTables,
+      unstreamedNetTextures: lintCtx.unstreamedNetTextures,
       v3RootIgnoredProps: lintCtx.v3RootIgnoredProps,
       v3DuplicateClose: lintCtx.v3DuplicateClose,
       v3WrapInPaneWithPack: lintCtx.v3WrapInPaneWithPack,
@@ -1722,12 +1906,15 @@
         if (!scroll) return;
         const pr = paneOuter.getBoundingClientRect();
         const hiddenPx = Math.max(0, Math.round(scroll.scrollHeight - paneOuter.clientHeight));
+        const hiddenX = Math.max(0, Math.round(scroll.scrollWidth - scroll.clientWidth));
         metrics.scrollPanes.push({
           index: idx,
           id: paneOuter.dataset.paneId || '',
+          style: paneOuter.dataset.paneStyle || '',
           clientHeight: Math.round(paneOuter.clientHeight),
           scrollHeight: Math.round(scroll.scrollHeight),
           hiddenPx,
+          hiddenX,
           rect: { x: Math.round(pr.left), y: Math.round(pr.top), w: Math.round(pr.width), h: Math.round(pr.height) },
         });
       });
@@ -1740,6 +1927,12 @@
         (metrics.overflowY > 0 ? 1 : 0) +
         metrics.clippedButtons.length +
         metrics.invalidColorTags.length +
+        metrics.markupOnPlainFonts.length +
+        metrics.nonAsciiOnTechFonts.length +
+        metrics.imageButtonStyleWipes.length +
+        metrics.wrapTablesInPane.length +
+        metrics.scrollPanes.filter(sp => (sp.hiddenX || 0) > 4 && sp.style !== 'horizontalPane').length +
+        metrics.unstreamedNetTextures.length +
         metrics.v3DuplicateClose.length +
         metrics.v3RootIgnoredProps.length +
         (metrics.v3WrapInPaneWithPack ? 1 : 0) +
@@ -1758,6 +1951,13 @@
       ];
       if (metrics.clippedButtons.length) lines.push(`<span class="dbg-badge-warn">Button Clip: ${metrics.clippedButtons.length}</span>`);
       if (metrics.invalidColorTags.length) lines.push(`<span class="dbg-badge-err">Bad Color Tags: ${metrics.invalidColorTags.map(x => x.tag).slice(0, 4).join(', ')}</span>`);
+      if (metrics.markupOnPlainFonts.length) lines.push(`<span class="dbg-badge-err">Plain Font Markup: ${metrics.markupOnPlainFonts.length}</span>`);
+      if (metrics.nonAsciiOnTechFonts.length) lines.push(`<span class="dbg-badge-err">Tech Font Non-ASCII: ${metrics.nonAsciiOnTechFonts.length}</span>`);
+      if (metrics.imageButtonStyleWipes.length) lines.push(`<span class="dbg-badge-err">ImageButton Style Wipes Icon: ${metrics.imageButtonStyleWipes.length}</span>`);
+      if (metrics.wrapTablesInPane.length) lines.push(`<span class="dbg-badge-err">WrapTable In ScrollPane: ${metrics.wrapTablesInPane.length}</span>`);
+      if ((metrics.unconstrainedButtonTables || []).length) lines.push(`<span class="dbg-badge-warn">Unconstrained buttonTable: ${metrics.unconstrainedButtonTables.length}</span>`);
+      if (metrics.scrollPanes.some(sp => (sp.hiddenX || 0) > 4 && sp.style !== 'horizontalPane')) lines.push(`<span class="dbg-badge-warn">ScrollPane Horizontal Overflow</span>`);
+      if (metrics.unstreamedNetTextures.length) lines.push(`<span class="dbg-badge-warn">Unstreamed net-tex: ${metrics.unstreamedNetTextures.length}</span>`);
       if (metrics.v3DuplicateClose.length) lines.push(`<span class="dbg-badge-warn">V3 Duplicate Close: ${metrics.v3DuplicateClose.join(', ')} (+ native @back)</span>`);
       if (metrics.v3WrapInPaneWithPack) lines.push(`<span class="dbg-badge-warn">V3 wrapInPane=true with fillScreen=false</span>`);
       hud.innerHTML = lines.join('<br>');

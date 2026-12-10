@@ -57,6 +57,7 @@
     currentView: 'resume',
     statusTimer: null,
     feedTimer: null,
+    leaderboardRequest: 0,
     history: {
       open: false,
       range: '1h',
@@ -79,6 +80,7 @@
       'statWave', 'statTps', 'statTpsSub', 'statTpsBar', 'statUptime', 'statUptimeSub', 'statEnabled', 'statEnabledSub',
       'statNet', 'statNetSub', 'netSpark',
       'statusError', 'dailyChart', 'hourlyChart', 'dailyRange', 'hourlyDate',
+      'leaderboardCategory', 'leaderboardStatus', 'leaderboardTable', 'leaderboardValueLabel', 'leaderboardRows',
       'feedFilters', 'feedList', 'feedStatePill', 'feedPauseBtn', 'feedJumpBtn', 'feedJumpFab', 'feedCount',
       'feedPollInfo', 'feedRefreshLink', 'feedNotice', 'feedAvailableNote', 'feedDot', 'feedHistoryBtn',
       'historyOverlay', 'historyPill', 'historyCloseBtn', 'historyRangeSeg', 'historyTypeSelect', 'historyKeyword',
@@ -320,6 +322,41 @@
       height: 250,
       emptyText: '暂无今日 24 小时趋势数据',
       ariaLabel: '今日 24 小时在线趋势'
+    });
+  }
+
+  function loadLeaderboard() {
+    var select = el.leaderboardCategory;
+    var category = select.value;
+    var request = ++state.leaderboardRequest;
+    el.leaderboardStatus.textContent = '正在加载排行榜…';
+    el.leaderboardStatus.hidden = false;
+    el.leaderboardTable.hidden = true;
+    return Api.leaderboards(category, 10).then(function (data) {
+      if (request !== state.leaderboardRequest) return;
+      if (!data || data.available !== true) {
+        el.leaderboardStatus.textContent = '排行榜暂不可用';
+        return;
+      }
+      if (!data.rows.length) {
+        el.leaderboardStatus.textContent = '该榜单暂无数据';
+        return;
+      }
+
+      el.leaderboardValueLabel.textContent = select.options[select.selectedIndex].textContent;
+      el.leaderboardRows.textContent = '';
+      data.rows.forEach(function (row) {
+        var tr = el.leaderboardRows.insertRow();
+        tr.insertCell().textContent = U.fmtInt(row.rank);
+        tr.insertCell().textContent = row.displayName;
+        var value = tr.insertCell();
+        value.className = 'num';
+        value.textContent = category === 'playtime' ? U.fmtDuration(row.value * 60) : U.fmtInt(row.value);
+      });
+      el.leaderboardStatus.hidden = true;
+      el.leaderboardTable.hidden = false;
+    }).catch(function () {
+      if (request === state.leaderboardRequest) el.leaderboardStatus.textContent = '排行榜暂不可用';
     });
   }
 
@@ -1014,6 +1051,7 @@
         if (btn) switchView(btn.getAttribute('data-view'));
       });
     }
+    el.leaderboardCategory.addEventListener('change', loadLeaderboard);
     state.statusTimer = setInterval(function () {
       if (!document.hidden) loadStatus().catch(function () { /* 静默，错误已展示 */ });
     }, STATUS_MS);
@@ -1037,6 +1075,7 @@
     switchView('resume');
 
     Api.ready().then(function () {
+      loadLeaderboard();
       loadStatus().then(function (st) {
         if (!st.motd) renderMotd(SITE.motd);
       }).catch(function () { /* 已提示 */ });

@@ -18,12 +18,12 @@
         "desc": "V1 MenuBuilder：/help -> 玩家指令列表（含分页）"
       },
       {
-        "name": "maps-v2",
+        "name": "maps-v4",
         "command": "/maps",
         "role": "admin4",
         "mobile": false,
         "clicks": "",
-        "desc": "V2 MenuV2：/maps 地图列表"
+        "desc": "V4 MenuV4：/maps 地图浏览器（含实时缩略图流）"
       },
       {
         "name": "achievements-v3",
@@ -108,6 +108,32 @@
         "desc": "V3：协管快捷操作 + 翻页"
       }
     ],
+    "v4": [
+      {
+        "name": "maps-v4-default",
+        "command": "/maps",
+        "role": "admin4",
+        "mobile": false,
+        "clicks": "",
+        "desc": "V4：/maps 默认列表（含外部资源站缩略图）"
+      },
+      {
+        "name": "maps-v4-detail",
+        "command": "/maps",
+        "role": "admin4",
+        "mobile": false,
+        "clicks": "id:map_card_1",
+        "desc": "V4：/maps 地图详情 MODAL 叠窗"
+      },
+      {
+        "name": "maps-v4-internal",
+        "command": "/maps @internal",
+        "role": "admin4",
+        "mobile": false,
+        "clicks": "next",
+        "desc": "V4：/maps 内置图与局部翻页"
+      }
+    ],
     "v2": [
       {
         "name": "help-root-guest",
@@ -124,14 +150,6 @@
         "mobile": false,
         "clicks": "text:玩家指令,next",
         "desc": "V1/旧管线：/help -> 玩家指令 + 翻页"
-      },
-      {
-        "name": "maps-v2",
-        "command": "/maps",
-        "role": "admin4",
-        "mobile": false,
-        "clicks": "next",
-        "desc": "V2：/maps + 翻页"
       },
       {
         "name": "vote-list-v1",

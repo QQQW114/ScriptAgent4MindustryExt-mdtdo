@@ -432,6 +432,10 @@
     isMock: mockEnabled,
     request: request,
 
+    leaderboards: function (category, limit) {
+      return request('GET', '/api/public/leaderboards', { query: { category: category, limit: limit }, timeout: 8000 });
+    },
+
     /** 服务器状态：优先新 API，失败回退旧 /server-status.json。 */
     status: function () {
       return request('GET', '/api/status', { timeout: 10000 }).then(function (data) {

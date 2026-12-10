@@ -52,12 +52,12 @@ object MenuV4Theme {
     const val WIDTH_CONFIRM = 460f
     const val WIDTH_CONFIRM_COMPACT = 390f
 
-    // 响应式断点（对应 UiTreeBuilder.evalCondition 的 width = sceneWidth / Scl.scl(1f)）
+    // 响应式断点（对应 UiTreeBuilder.evalCondition 的 width/height = sceneDim / Scl.scl(1f)）
     const val BP_WIDE = 1120
     const val BP_COMPACT_MODAL = 560
     const val BP_COMPACT_CONFIRM = 480
     const val BP_NARROW_PHONE = 640
-    const val BP_SHORT_SCREEN = 780
+    const val BP_SHORT_SCREEN = 640
 
     // 舒展触控尺寸与留白节奏
     const val ROW_HEIGHT = 50f
@@ -67,6 +67,12 @@ object MenuV4Theme {
     const val FIELD_HEIGHT = 42f
     const val ROW_GAP = 6f
     const val SECTION_GAP = 10f
+
+    // 手机横屏紧凑模式尺寸（保持舒适可点区域的同时回收纵向冗余）
+    const val ROW_HEIGHT_LANDSCAPE = 44f
+    const val CHIP_HEIGHT_LANDSCAPE = 34f
+    const val FIELD_HEIGHT_LANDSCAPE = 38f
+    const val PAGER_HEIGHT_LANDSCAPE = 36f
 
     private val COLOR_MARKUP_REGEX = Regex("\\[(?:#[0-9a-fA-F]{2,8}|[a-zA-Z][a-zA-Z0-9_]{0,23}|)]")
 

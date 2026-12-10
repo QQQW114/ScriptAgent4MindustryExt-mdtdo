@@ -193,6 +193,7 @@ function Start-PortalServer {
         throw
     }
     Show-PortalBanner -Config $Config -Prefix $prefix
+    Initialize-PortalLeaderboards -Config $Config
     Write-PortalLog -Config $Config -Level "INFO" -Message ("门户已启动：{0}（config={1}）" -f $prefix, (Get-PortalString $Config.configPath "(默认配置)"))
     $contextAsync = $listener.BeginGetContext($null, $null)
     try {
@@ -201,8 +202,9 @@ function Start-PortalServer {
             try { Receive-PortalConsoleResponses -Config $Config } catch { }
             try { Update-PortalBandwidthIfDue -Config $Config } catch { }
             try { Invoke-PortalDownloadPump } catch { }
+            Invoke-PortalLeaderboardPump
             $waitMs = 500
-            if ($script:PortalDownloadActive.Count -gt 0) { $waitMs = 25 }
+            if ($script:PortalDownloadActive.Count -gt 0 -or $script:PortalLeaderboardPending.Count -gt 0) { $waitMs = 25 }
             $gotRequest = $false
             try {
                 $gotRequest = $contextAsync.AsyncWaitHandle.WaitOne($waitMs)
@@ -241,6 +243,7 @@ function Start-PortalServer {
         try { Write-PortalLog -Config $Config -Level "INFO" -Message "门户正在停止..." } catch { }
         try { Close-PortalDownloads -Config $Config } catch { }
         try { Close-PortalConsolePending -Config $Config } catch { }
+        Close-PortalLeaderboards
         try { $listener.Stop() } catch { }
         try { $listener.Close() } catch { }
         Write-Host ""

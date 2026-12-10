@@ -1,43 +1,34 @@
 # MDT 数据库/持久化说明
 
-## 当前结论
+## 数据库连接
 
-本项目已迁移到 ScriptAgent 3.4 的标准 `Services` 数据库体系：
+游戏服通过 `coreLibrary/DBConnector.kts` 建立 HikariCP 5.1.0 连接池。`coreLib.db.DBApi` 位于 `coreLibrary/db/lib/DBApi.kt`，负责按 Exposed 表定义初始化和升级表结构，并通过 ScriptAgent 3.4 的全局 `Services` 提供连接。停服或禁用连接器时关闭连接池。驱动与连接池由连接器自己的类加载器加载，公共 `coreLibrary/db` 模块只提供 Exposed 和数据库服务接口。
 
-- 数据库 API 模块：`coreLibrary/db/lib/DBApi.kt`，包名 `coreLib.db.DBApi`
-- 默认连接器：`coreLibrary/DBConnector.kts`
-- 默认落盘位置：`mdtserver/config/scripts/data/h2DB.db`
-- 默认数据库：H2 文件数据库
-- 可切换 PostgreSQL：通过 `DBConnector.kts` 配置 `driverMaven/driver/url/user/password`
+在服务端的 `config/scripts/data/config.conf` 中配置 `coreLibrary/DBConnector`。PostgreSQL 使用 `jdbc:postgresql://127.0.0.1:5432/<库名>`、该游戏服专用 `user` 与 `password`。`driverMaven` 为 `org.postgresql:postgresql:42.7.5`，`driver` 为 `org.postgresql.Driver`。连接器按 JDBC URL 识别默认驱动，可按需显式指定。`preserveKeywordCasing` 默认开启。切换库、更新驱动或调整池参数时完整重启服务端。
 
-SA 3.4 不应继续把数据库 Provider 放在 `DBApi.kts` 内的旧 `ServiceRegistry` 对象中。新版本按模块/脚本使用隔离类加载器，同名 kts 对象可能在不同依赖脚本中各生成一份：连接器向其中一份 `provide`，业务脚本却从另一份读取，最终持续报 `No Provider for coreLibrary.DBApi.DB`。当前实现将 DB API 放入独立模块库，并使用 SA 3.4 的全局 `Services.get<Database>()` / `Services.provide(db)`。
+| 连接池设置 | 默认值 |
+|---|---:|
+| `poolMaximumPoolSize` | 10 个连接 |
+| `poolMinimumIdle` | 2 个连接 |
+| `poolConnectionTimeoutMs` | 5,000 毫秒 |
+| `poolIdleTimeoutMs` | 600,000 毫秒 |
+| `poolMaxLifetimeMs` | 1,800,000 毫秒 |
+| `poolLeakDetectionThresholdMs` | 10,000 毫秒，设为 0 关闭 |
 
-`coreLibrary/db` 公共 API 模块只允许包含 Exposed，不得导入 H2 驱动。H2 JDBC 驱动仅由 `coreLibrary/DBConnector.kts` 动态加载，并通过 `Database.connect { DriverManager.getConnection(...) }` 创建连接；WayZer 业务模块只依赖 `coreLibrary/db`，不依赖具体连接器。原因是 `coreLibrary/extApi/KVStore` 另有独立的 `h2-mvstore` 版本：若公共 DB 模块或 WayZer 业务依赖链暴露 H2，`wayzer/user/lang` 会同时看到两个 ClassLoader 中的 `org.h2.mvstore.MVMap`，玩家进入时触发 `LinkageError: loader constraint violation`。
+H2 文件模式使用 `com.h2database:h2:2.0.206` 与 `org.h2.Driver`，默认 `jdbc:h2:H2DB_PATH` 指向 `config/scripts/data/h2DB.db`，磁盘文件为 `h2DB.db.mv.db`。缺失的 H2 参数会补上 `MODE=MySQL`、`DB_CLOSE_DELAY=-1`、`DB_CLOSE_ON_EXIT=FALSE`。MySQL 兼容模式供 Exposed 的 `insertIgnore` 使用。报表日期分组、批量更新和封禁索引需同时支持 PostgreSQL 与 H2。
 
-本轮不迁移旧 `@Savable` 数据；相关 MDT 自定义系统直接切换到新表。
+仅 H2 文件模式默认在启动时及之后每 5 分钟通过 `Dispatchers.IO` 执行 `SELECT 1` 预热。管理员可用 `/diskwarmup [status|on|off|now|interval <1~1440>]` 调整，权限为 `coreLibrary.admin.diskWarmup`，默认 `@admin`。对应设置是 `h2DiskWarmupEnabled` 与 `h2KeepAliveMinutes`。
 
-## H2 文件数据库卡顿/冷启动处理
+## 线程与缓存
 
-2026-07-01 新服 watchdog 日志显示，频繁“聊天正常但世界/单位短暂停住，恢复后玩家被拉回”的卡顿并非地图逻辑或单位逻辑，而是游戏主线程在 H2 MVStore 文件同步/关闭阶段阻塞：`FileChannelImpl.force` -> `FileStore.sync` -> `MVStore.compactFile/closeStore` -> `JdbcConnection.close`。同一时间慢事务日志出现 `getSetting cost=32129ms thread=HeadlessApplication`、`getMuteReason cost=3382ms thread=HeadlessApplication`，说明只要仍有数据库访问落在游戏线程，就会被新 VPS 的慢 fsync 放大成全服卡顿。
-
-处理：
-
-- `coreLibrary/DBConnector.kts` 的默认 H2 URL 改为 `jdbc:h2:H2DB_PATH;DB_CLOSE_DELAY=-1;DB_CLOSE_ON_EXIT=FALSE`。
-- 若旧配置仍写着 `jdbc:h2:H2DB_PATH`，脚本会在运行时自动为 H2 URL 补上缺失的 `DB_CLOSE_DELAY=-1` 与 `DB_CLOSE_ON_EXIT=FALSE`；PostgreSQL 等其它 JDBC URL 不受影响。
-- `DB_CLOSE_DELAY=-1` 让 H2 文件库在最后一个连接关闭后仍保持打开，避免每个事务结束都触发数据库关闭、同步、压缩。
-- `DB_CLOSE_ON_EXIT=FALSE` 避免 JVM 退出钩子再次执行 H2 关闭压缩；正常运行期间数据仍按事务提交落盘。
-- H2 启动预热与周期保活默认开启，每 5 分钟在 `Dispatchers.IO` 执行一次轻量 `SELECT 1`，用于降低部分云服/VPS 磁盘或块存储休眠后首次访问的唤醒卡顿。
-- 管理指令 `/diskwarmup [status|on|off|now|interval <1~1440>]` 可在运行中查看、启停、立即预热或调整间隔；权限 `coreLibrary.admin.diskWarmup`，默认 `@admin`。开关与间隔分别持久化为 `h2DiskWarmupEnabled` / `h2KeepAliveMinutes`。
-- 预热只是针对云服磁盘休眠的运维补丁，不是 TPS 优化器；它不会关闭数据库连接，也不能修复本身已很慢的磁盘。自动与手动预热有原子互斥，不会并发叠加查询。
-
-注意：H2 URL/驱动等连接参数需要**完整重启服务端**后生效；`/diskwarmup` 只动态控制已创建 H2 连接上的预热循环。若重启后仍持续出现多秒级慢事务：
-
-1. 如果日志集中在 `thread=HeadlessApplication`，继续把对应调用迁移到 `Dispatchers.IO`、缓存或批量写入。
-2. 如果所有线程上的数据库操作都稳定 5-10 秒以上，优先检查 VPS 磁盘 IO、杀毒/网盘同步、虚拟化块存储空闲唤醒；长期方案是迁移到 PostgreSQL。
+- 业务脚本通过 `Dispatchers.IO` 或异步写入队列访问数据库。`HeadlessApplication` 上的事件、占位符和渲染只读内存缓存。缓存未命中时异步预加载，玩家消息、界面、组和地图操作回游戏线程执行。
+- 共享缓存使用有界、线程安全的 Guava 缓存，按场景设置过期时间、预加载和失效。玩家离服时清理会话状态。菜单切换时可以批量读取快照。
+- `MdtStorage` 与封禁存储记录 `[数据库][主线程违规]` 和调用栈。业务事务耗时达到 200 毫秒时记录调用函数、线程与耗时，达到 1,000 毫秒标记为严重慢事务。
+- `DBApi.registerTable(*MdtStorage.tables())` 由 `wayzer/mdtDatabase.kts` 调用。核心存储 `.kt` 变更使用 `pwsh -NoProfile -File tools/mdt-dev.ps1 verify -Mode cold -ClearCache` 清缓存冷启动。
 
 ## 数据库业务功能总开关
 
-2026-08-01 将旧“服务器测试模式”进一步拆分为可独立停用的数据库业务功能。这里的“总开关”**不会物理关闭数据库连接**，而是统一暂停玩家可直接触发或会持续产生较多数据库访问的可选业务；账号登录、信任权限、封禁、禁言、IP 风控和性能保护始终保留，避免关闭数据库业务时同时失去安全与运维能力。
+数据库业务总开关控制可选游戏功能。数据库连接、账号登录、信任权限、封禁、禁言、IP 风控和性能保护始终启用。
 
 当前可管理的十项业务：
 
@@ -52,11 +43,11 @@ SA 3.4 不应继续把数据库 Provider 放在 `DBApi.kts` 内的旧 `ServiceRe
 - 玩家信息面板中的称号、在线时长、赞踩、认可、MDC 等数据库资料显示；
 - 游戏内邮件系统与后端计数型资产交换接口。
 
-持久化与兼容：
+持久化与切换规则
 
 - 总开关 `databaseBusinessFeaturesEnabled` 默认开启，使用 ScriptAgent `config.key` 落盘；它作为覆盖层，不改写十个子开关的原值，重新开启后恢复原先配置。
 - 子开关使用现有 `MdtSettings`，键名为 `serverFeatures.database.<feature>.enabled`，缺失时全部按 `true` 补齐。
-- 不新增非邮件类旧表 DDL；旧生产数据库可直接加载，邮件系统 6 张新表在首次接入时自动建表且禁用级联外键删除。已有成就、Wiki、排行榜来源数据、红包、邮件和最近玩家记录不会因关闭开关而删除。
+- 成就、Wiki、排行榜来源数据、红包、邮件和最近玩家记录独立于业务开关保留；邮件系统 6 张新表均禁用级联外键删除。
 - 红包过期退款维护即使在“转账/红包”关闭时仍继续，避免已发红包的资金永久冻结。
 - 在线时长关闭时会先精确结算到切换时刻；停用期间不记录，也不会在重新开启后补记。管理员手动设置/增加在线时长不受影响。
 - 信任/资历开关只停止自动脏标记、批处理与周期复查；管理员手动检查、设置和锁定仍可使用。
@@ -79,48 +70,6 @@ SA 3.4 不应继续把数据库 Provider 放在 `DBApi.kts` 内的旧 `ServiceRe
 
 `/serverfeatures` 菜单已增加数据库业务子菜单；上述根指令会被 `/help` 的权限过滤搜索自动索引。总开关与十个子开关默认均为开启。
 
-## 本轮新增/修改文件
-
-- `mdtserver/config/scripts/wayzer/lib/MdtStorage.kt`
-  - MDT 自定义系统的数据库表定义与读写函数。
-  - 只做存储层，不放业务规则。
-  - 已加入慢事务日志：单次事务超过 `200ms` 输出函数名/线程/耗时，超过 `1000ms` 标记为严重慢事务。
-- `mdtserver/config/scripts/wayzer/mdtDatabase.kts`
-  - 依赖 `coreLibrary/db`。
-  - 调用 `DBApi.registerTable(*MdtStorage.tables())` 注册 MDT 表。
-- `mdtserver/config/scripts/wayzer/module.kts`
-  - 依赖 `coreLibrary/DBConnector`，确保数据库模块与连接器进入 WayZer 业务依赖链。
-- `mdtserver/config/scripts/wayzer/user/accountAuth.kts`
-  - 使用账号表完成注册/登录/改密/自动登录，并按服务器设置执行注册在线要求与已绑定默认信任/资历等级下限。
-- `mdtserver/config/scripts/wayzer/user/serverFeatureSettings.kts`
-  - 缓存并管理服务器功能设置；所有状态写入现有 `MdtSettings`，不新增表或列。
-- `mdtserver/config/scripts/wayzer/lib/DatabaseFeatureSettings.kt`
-  - 定义九项数据库业务枚举、稳定服务接口和运行时状态变更事件。
-- `mdtserver/config/scripts/wayzer/user/databaseFeatureSettings.kts`
-  - 加载总开关与九个子开关、提供状态服务并广播有效状态变化；不负责具体业务规则。
-- `mdtserver/config/scripts/wayzer/lib/ServerFeatureSettings.kt`
-  - 向帖子、账号、口碑、认可、信任和结算脚本提供稳定的跨脚本设置接口。
-- `mdtserver/config/scripts/wayzer/user/accountGuestControl.kts`
-  - 使用 `MdtSettings` 保存“今日未登录玩家强制观战”的日期。
-- `mdtserver/config/scripts/wayzer/user/accountIpGuard.kts`
-  - 使用 `MdtSettings` 保存风险IP索引/到期时间；`MdtIpAccountBindings` 仅保留旧版绑定清理兼容。
-- `mdtserver/config/scripts/wayzer/user/shopCore.kts`
-  - 使用商店购买统计表记录玩家购买次数。
-- `mdtserver/config/scripts/wayzer/user/titleShop.kts`
-  - 使用称号商店商品表保存可动态修改的商品配置。
-- `mdtserver/config/scripts/wayzer/user/skillShop.kts`
-  - 使用玩家技能表保存已购买/解锁的商店技能。
-- `mdtserver/config/scripts/wayzer/user/forumPosts.kts`
-  - 使用帖子表和评论表保存玩家交流内容。
-- `mdtserver/config/scripts/wayzer/user/tips.kts`
-  - 使用 `MdtSettings` 保存 Tips 列表与默认导入标记。
-- `mdtserver/config/scripts/wayzer/map/performanceGuard.kts`
-  - 使用 `MdtSettings` 保存性能优化模式。
-- `mdtserver/config/scripts/wayzer/map/performanceGuardExperimental.kts`
-  - 使用 `MdtSettings` 保存实验性性能优化的前置模式、处理器关闭记录和兜底换图绕过标记。
-- `mdtserver/config/scripts/wayzer/reGrief/trafficMonitor.kts`
-  - 使用 `MdtSettings` 保存实验性上行预算。
-
 ## 现有表分组
 
 ### 账号/绑定
@@ -128,21 +77,25 @@ SA 3.4 不应继续把数据库 Provider 放在 `DBApi.kts` 内的旧 `ServiceRe
 - `MdtAccounts`
   - QQ 账号名、密码哈希、账号状态、创建时间、最近登录时间。
 - `MdtAccountBindings`
-  - 当前保存 QQ 绑定记录；后续可扩展其他绑定类型。
+  - 保存 QQ 绑定记录，按账号 ID 索引。
 - `MdtPlayerSubjects`
-  - 保存游戏 UUID 与账号主体 `account:<id>` 的映射。
+  - 保存游戏 UUID 与账号主体 `account:<id>` 的映射，按账号 ID 索引。
   - 记录最近名字、IP、USID、登录时间。
-  - 表版本已提升到 `2`，用于补充账号系统所需字段。
 - `MdtIpAccountBindings`
   - 旧版 `1IP=1账号` 绑定表；当前不再作为硬限制，只用于兼容清理与排查。
   - 记录最近名字、UUID、USID、首次绑定时间、最近出现时间。
+- `MdtIpLastIdentities`
+  - 保存每个 IP 对应的最近一次身份及时间，用于同 IP 进服提示。`expires_at` 带索引，记录保留 30 天，在账号 IP 风控脚本启动时及之后每 6 小时清理。
+- `MdtPlayerLangs`
+  - 保存账号语言偏好。游客语言只保留在当前会话内存。
 - `MdtSettings`
-  - 保存小型全局设置，例如 `account.guestForceObDate`、风险IP `account.ipRisk.index` / `account.ipRisk.<ip>`、同IP小号提示最近身份 `account.ipLast.<ip>`、同IP踢出计数 `account.ipKick.<ip>`、最近玩家面板 `playerInfo.recentPlayers.v1`、`tips.items`、`tips.seeded.v1`、`trafficMonitor.budgetMbps`。
-  - 服务器功能键：`serverFeatures.mdcSettlementMultiplier`、`serverFeatures.forumEnabled`、`serverFeatures.registrationOnlineRequirementEnabled`、`serverFeatures.socialActionsEnabled`、`serverFeatures.defaultBoundTrustLevel`。缺失键会按 `1/true/true/true/1` 安全默认值补齐。旧键 `defaultBoundTrustLevel` 保留不改，新语义为信任/资历共同下限；`serverFeatures.defaultBoundLevelSeniorityMigrated` 记录旧数据库是否已完成一次性资历补齐。
-  - 数据库业务子开关：`serverFeatures.database.playTimeRecording.enabled`、`achievement.enabled`、`wiki.enabled`、`mdcTransferAndRedPacket.enabled`、`recentPlayerRecording.enabled`、`trustPromotion.enabled`、`seniorityPromotion.enabled`、`leaderboard.enabled`、`playerProfileStats.enabled`、`mail.enabled`；完整前缀均为 `serverFeatures.database.`，缺失时默认开启。
-  - `serverTestMode.enabled` 仅作为遗留兼容键保留；新脚本加载时强制写为 `false`，不再驱动任何账号或MDC逻辑。
+  - 保存功能开关、邮箱绑定及奖励、小型全局状态和有界快照。风险 IP 仍使用 `account.ipRisk.index`、`account.ipRisk.<ip>` 与 `account.ipKick.<ip>`。`playerInfo.recentPlayers.v1` 至多保留 1,000 条最近玩家记录。
+  - 服务器功能键包括 `serverFeatures.mdcSettlementMultiplier`、`serverFeatures.forumEnabled`、`serverFeatures.registrationOnlineRequirementHours`、`serverFeatures.socialActionsEnabled`、`serverFeatures.defaultBoundTrustLevel`。默认值分别为 `1`、`true`、`1`、`true` 和 `1`。默认绑定等级同时作为信任与资历下限。
+  - 数据库业务子开关统一使用 `serverFeatures.database.<feature>.enabled`（涵盖 `playTimeRecording`、`achievement`、`wiki`、`mdcTransferAndRedPacket`、`recentPlayerRecording`、`trustPromotion`、`seniorityPromotion`、`leaderboard`、`playerProfileStats`、`mail`），缺失时默认开启。多键读取使用批量查询，多键写入在单一事务中批量更新。
+- `MdtKvExpirable`
+  - 保存验证码发送限流、邮箱引导关闭记录、Wiki 和帖子删除频控，以及检举冷却。读取仅返回未过期记录，`expires_at` 带索引。存储层提供按到期时间删除的接口，目前没有定时调用。
 
-账号登录后，业务系统的主体 ID 会从未登录时的游戏 UUID 切换为 `account:<id>`；因此赞踩、MDC、资历/在线时长、称号、成就等数据都会挂在账号主体上。注册新账号成功时，会额外把该游客 UUID 在 `MdtTrustProfiles` 中已落库的当前/累计 MDC 合并到新账号主体，并清理来源 MDC，避免注册前游玩获得的 MDC 丢失。
+账号登录后，持久化主体为 `account:<正整数 ID>`。信任和 MDC、资历、成就、随机形态、赞踩与认可汇总、称号、购买记录、技能、界面偏好与语言按账号持久化。游客玩法状态留在会话内存，封禁、禁言和 IP 风控保留必要的设备标识。历史设备 UUID 残留 MDC 只在确认该设备原先就绑定同一账号时并回该账号。
 
 默认绑定等级批量调整复用 `MdtAccounts`、`MdtTrustProfiles` 与 `MdtSeniorityProfiles`：
 
@@ -198,7 +151,7 @@ SA 3.4 不应继续把数据库 Provider 放在 `DBApi.kts` 内的旧 `ServiceRe
   - 被赞、被踩、送出赞、送出踩总数。
 - `MdtReputationDaily`
   - 每日每个发起者对每个目标的赞/踩计数。
-  - 用于每日额度限制。
+  - 用于每日额度限制，按目标与日期建立索引。
 
 ### 认可
 
@@ -235,20 +188,24 @@ SA 3.4 不应继续把数据库 Provider 放在 `DBApi.kts` 内的旧 `ServiceRe
 - `MdtCustomAchievements`
   - 保存管理员自定义成就定义：名称、启用/隐藏状态、条件类型/条件值、MDC奖励、称号奖励。
 
-### 随机形态/禁言
+### 随机形态与处罚
 
-- `MdtRandomForms`
-- `MdtMutedPlayers`
+- `MdtRandomForms` 保存账号当前形态及每日奖励日期。
+- `MdtMutedPlayers` 保存禁言对象、理由及处理人。
+- `PlayerBanV2` 保存封禁记录，按结束时间索引。`PlayerBanIds` 关联封禁记录与目标 ID、短 ID，两种目标均按等值索引查询。
+- `MdtPunishmentReports` 保存被检举对象的累计次数、限制到期与投票发起限制到期。检举冷却存入 `MdtKvExpirable`。
 
-### 帖子
+### Wiki 与帖子
+
+- `MdtWikiPages` 保存词条 ID、标题、正文、预览、历史、更新人、保护状态、删除元数据和排序。删除状态带索引。更新或删除词条时按词条失效缓存。
 
 - `MdtForumSections`
   - 保存帖子分区 code、显示名、介绍、排序和启用状态。
 - `MdtForumPosts`
   - 保存帖子所属分区、作者、标题、正文、置顶状态、评论数、从帖子入口产生的作者赞踩成功点击数、创建/更新时间。
-  - 表版本已提升到 `2`，用于补充帖子分区字段 `section_code`。
+  - 按状态、置顶与 ID 以及作者与创建时间建立索引。
 - `MdtForumComments`
-  - 保存帖子评论。
+  - 保存帖子评论，按帖子与状态建立索引。
 - `MdtForumAuthorStats`
   - 保存玩家历史累计发帖数，用于“首次发贴”等成就和后续排行/统计扩展。
 
@@ -260,8 +217,6 @@ SA 3.4 不应继续把数据库 Provider 放在 `DBApi.kts` 内的旧 `ServiceRe
 - `forum.stats.initialized.v1`：发帖统计初始化标记。
 - `forum.lockedPostIds`：被锁定、不会被自动清理的帖子 ID 列表。
 - `forum.postChangeHistory`：最近 10 条玩家修改/删除帖子记录。
-
-
 
 ### 游戏内邮件
 
@@ -278,26 +233,24 @@ SA 3.4 不应继续把数据库 Provider 放在 `DBApi.kts` 内的旧 `ServiceRe
 
 - `MdtRedPackets`
   - 红包主体：发包者、总额、剩余额度、总份数、剩余份数、留言、状态、创建/过期时间。
+  - 按状态与过期时间以及发送者建立索引。
 - `MdtRedPacketClaims`
   - 抢红包记录：红包 ID、领取者主体、领取者名字、领取MDC、领取时间。
+  - 红包与领取者设联合唯一约束，领取者另有索引。
 
-红包逻辑只改变“当前MDC”，不会增加“累计MDC”。过期红包的剩余MDC会退回发包者当前MDC。
+玩家红包在账号之间划拨当前 MDC，过期未领部分退回发包者。系统红包由系统发放，领取计入当前与累计 MDC。余额扣减、红包余量和领取记录由数据库条件更新与事务保护。
 
 红包抢完结算时会广播领取者列表与手气王排行；未登录游客不能抢红包，需要先登录或注册。
 
 ### 服务器状态统计
 
 - `MdtStatsPlayers`
-  - 服务器状态统计的“去重玩家登记表”：主键 = 统计主体（登录玩家 `account:<id>`，游客为设备 UUID）。
-  - `cur_level`：主体最后一次进入时的等级（用于累计等级分布增量维护与自愈）。
-  - `last_join_date` / `first_seen_date`：最后一次进入日期 / 首次进入日期。
-  - 只做**主键查询/插入**判断“新主体/今日已计数/等级变化”，**绝不做全表 COUNT**。
-- `MdtSettings` 键（全部为增量累计，见 `docs/server-status-stats.md`）：
-  - `serverStats.enabled`：统计开关；
-  - `serverStats.date`：当前统计日期（跨天重置今日三项）；
-  - `serverStats.totalPlayers` / `serverStats.totalFlow` / `serverStats.totalMdcGranted`；
-  - `serverStats.todayPlayers` / `serverStats.todayFlow` / `serverStats.todayMdcGranted`；
-  - `serverStats.rank0` / `serverStats.rank1` / `serverStats.rank2` / `serverStats.rank3` / `serverStats.rank3plus`。
+  - 以账号主体为主键记录首次、最近进入日期和当前等级，用于累计人数和等级分布。按 `last_join_date` 索引裁剪超出活跃保留窗口的历史游客记录。
+- `MdtStatsActivePlayers`
+  - 按日期与账号主体记录每日活跃明细。游客当日去重留在内存，进服、聊天和在线时长可以计入匿名汇总。默认保留 90 天，由 `activeKeepDays` 配置。
+- `MdtStatsDaily` 默认保留 400 天，由 `dailyKeepDays` 配置。`MdtStatsHourly` 保留 14 天。
+
+统计脚本在启动和跨天时裁剪明细。社区报表在数据库按日期聚合帖子与评论。实时快照及跨重启累积值的详细口径见 [服务器状态统计](server-status-stats.md)。
 
 ### 性能优化
 
@@ -310,25 +263,29 @@ SA 3.4 不应继续把数据库 Provider 放在 `DBApi.kts` 内的旧 `ServiceRe
 - `serverPressure.tpsThresholds`：管理员在游戏内设置的 TPS 压力阈值，格式为 `L1,L2,L3,L4,恢复`。
 - `trafficMonitor.budgetMbps`：实验性上行预算，默认 18 Mbps。
 
-## 已切换为数据库持久化的脚本
+## H2 与 MVStore 离线迁移
 
-- `wayzer/user/trustLevel.kts`
-- `wayzer/user/trustPoint.kts`
-- `wayzer/ext/playerReputation.kts`
-- `wayzer/ext/playerRecognition.kts`
-- `wayzer/user/playerTitle.kts`
-- `wayzer/user/achievement.kts`
-- `wayzer/user/shopCore.kts`
-- `wayzer/user/titleShop.kts`
-- `wayzer/user/skillShop.kts`
-- `wayzer/ext/playerRandomForm.kts`
-- `wayzer/ext/playerMute.kts`
-- `wayzer/user/forumPosts.kts`
-- `wayzer/user/mailSystem.kts`
+使用 `tools/db-migration/Invoke-MdtPgMigration.ps1`。需要 JDK 21 和 H2 `2.0.206`、PostgreSQL JDBC `42.7.5`、MVStore `2.3.232` 三个 JAR。默认从 `mdtserver/libs` 读取，可用 `-LibDir` 指定依赖目录。使用停服冷备的 `h2DB.db.mv.db` 与 `kvStore.mv` 副本作为只读输入。
+
+1. 让新版游戏服使用目标 PostgreSQL 空库冷启动，按 Exposed 定义建表，再停服。迁移保留 `TableVersion` 与初始化锁表，替换目标库的初始化业务记录。目标库已有账号等业务记录时，工具拒绝重复导入。
+2. 运行迁移命令。JDBC URL 填主机、端口和库名，用户名用 `-Username`。密码从当前进程的 `PGPASSWORD` 读取，或由命令交互输入。
+3. 保持目标库停服，使用同一参数加 `-VerifyOnly` 复核。`-AsOf` 是迁移清洗基准，格式为 ISO 8601 时间戳。第一次运行可省略，复核时传入迁移输出中的同一个基准时间。
+4. 核验通过后用目标库冷启动。继续保留原 H2、MVStore 和连接配置的停服备份。已成功提交的导入如需回退，停服后恢复原数据库连接配置及对应备份，再重启。
+
+```powershell
+$cutoff = [DateTime]::UtcNow.ToString('o')
+pwsh -NoProfile -File tools/db-migration/Invoke-MdtPgMigration.ps1 `
+    -H2File backup/h2DB.db.mv.db -KvFile backup/kvStore.mv `
+    -JdbcUrl 'jdbc:postgresql://127.0.0.1:5432/mdtdo' -Username mdtdo_app -AsOf $cutoff
+```
+
+- 离线清洗保留截止时间前 30 天的同 IP 身份、90 天的活跃明细、400 天的每日汇总及 14 天的小时汇总。超出 90 天的历史游客登记和无有效账号归属的成长资料会剔除。
+- Wiki 和检举记录分别转换成结构化表，未过期的限流键进入 `MdtKvExpirable`。有效账号的 `langSettings` 进入 `MdtPlayerLangs`，封禁目标与短 ID 重建到 `PlayerBanIds`。未匹配外键的处理计数列入清洗输出。
+- 写入、逐行核验和自增序列重置由一次事务完成，失败时回滚。工具核对表行数与内容、账号积分合计及每张自增表的序列，并验证账号与帖子可取得下一个 ID。验证临时行会回滚。报告只输出数量、汇总及失败位置。
 
 ## 维护边界
 
-- 业务规则仍放在各功能脚本里，不要把晋升、成就、赞踩限制等规则塞进 `MdtStorage.kt`。
-- 新系统需要持久化时，优先在 `MdtStorage.kt` 增加表和小型读写函数，再由对应业务脚本调用；仅少量全局开关优先复用 `MdtSettings`，避免无必要 DDL。
-- 如果需要排行榜/统计，优先使用结构化表，不建议把新核心数据塞进字符串 KV。
-- 旧 `@Savable` 数据本轮不迁移；账号系统也不迁移旧外部统一登录数据。如果未来需要迁移，另写一次性迁移脚本，不和业务脚本混在一起。
+- 功能脚本负责晋升、成就、赞踩限制等业务规则，存储层负责表和事务。`MdtSettings` 用于小型全局设置，结构化业务数据使用独立表。排行榜以联表和 SQL 聚合读取批量结果。
+- 新增游戏内邮件、背包或玩家股票交易时，各业务使用独立表。按账号、对象 ID、状态和时间等实际查询条件建立索引，同一个业务单号用唯一约束做幂等控制。
+- 涉及 MDC、物品或持仓的业务应将流水与当前余额分开存储。扣款使用数据库条件更新，例如 `UPDATE ... SET balance = balance - :cost WHERE ... AND balance >= :cost`，以受影响行数判断成功。在同一个事务中扣减余额并写入唯一单号流水，重复单号不得再次扣款。
+- 门户使用专用 `web_readonly` 角色查询公开排行榜视图，见 [门户 Web](web-portal.md)。
