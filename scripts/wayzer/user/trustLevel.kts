@@ -157,6 +157,67 @@ fun isTrustAdmin(player: Player): Boolean = hasTrustLevel(player, "4")
 fun isPluginAdmin(player: Player): Boolean = getTrustLevelCode(player) == "3++"
 fun isPluginAdminOrHigher(player: Player): Boolean = hasTrustLevel(player, "3++")
 
+data class MailActorIdentity(
+    val subjectUid: String,
+    val trustLevelCode: String,
+    val isStaffTemp: Boolean,
+)
+
+private val mailStaffCredCache = ConcurrentHashMap<String, MdtStorage.MailStaffCredentialRecord>()
+
+fun invalidateMailStaffCache(uuid: String) {
+    mailStaffCredCache.remove(uuid)
+}
+
+/**
+ * 邮件/领奖/抽奖专用双因子身份解析：
+ * - 已登录账号 (account:<id>) 直接使用账号主体与现行信任等级；
+ * - 未登录普通游客一律返回 null（绝不降级普通游客拦截）；
+ * - 未注册 4 级 (player.admin == true) 与显式登记 UUID+USID 的未注册 3++ 级，
+ *   在线验证 UUID + USID 同时匹配后授予受控临时主体 staff:<uuid>。
+ */
+fun resolveMailActorIdentity(player: Player): MailActorIdentity? {
+    val uid = PlayerData[player].id
+    if (isSessionAuthed(player) && MdtStorage.isPersistentAccountUid(uid)) {
+        return MailActorIdentity(uid, getTrustLevelCode(uid, player), isStaffTemp = false)
+    }
+    if (player.admin) {
+        return MailActorIdentity(MdtStorage.staffSubjectUid(player.uuid()), "4", isStaffTemp = true)
+    }
+    val cred = mailStaffCredCache[player.uuid()] ?: return null
+    if (!cred.enabled) return null
+    if (cred.usid != player.usid()) return null
+    if (cred.levelCode !in setOf("3++", "4")) return null
+    return MailActorIdentity(MdtStorage.staffSubjectUid(player.uuid()), cred.levelCode, isStaffTemp = true)
+}
+
+suspend fun bindMailStaffCredential(
+    uuid: String,
+    usid: String,
+    levelCode: String,
+    boundByUid: String,
+    boundByName: String,
+): MdtStorage.MailStaffCredentialRecord? = withContext(Dispatchers.IO) {
+    val saved = MdtStorage.upsertMailStaffCredential(uuid, usid, levelCode, boundByUid, boundByName)
+    if (saved != null) {
+        mailStaffCredCache[saved.uuid] = saved
+    }
+    saved
+}
+
+suspend fun unbindMailStaffCredential(
+    uuid: String,
+    actorUid: String,
+    actorName: String,
+    reason: String = "manual",
+): Boolean = withContext(Dispatchers.IO) {
+    val removed = MdtStorage.disableMailStaffCredential(uuid, actorUid, actorName, reason)
+    if (removed) {
+        mailStaffCredCache.remove(uuid)
+    }
+    removed
+}
+
 /**
  * 分层玩家管理边界：3+ 只能处理低于 3+，3++ 可处理低于 3++，4 级保留全局管理。
  */
@@ -477,6 +538,71 @@ command("setadmin", "管理指令：设置/取消玩家原生管理员") {
             if (admin) "[green]你已被设置为原生管理员，等级显示为 [yellow]$levelText"
             else "[yellow]你的原生管理员已被取消，当前等级显示为 [yellow]$levelText"
         )
+    }
+}
+
+onEnable {
+    launch(Dispatchers.IO) {
+        runCatching { MdtStorage.listEnabledMailStaffCredentials() }
+            .onSuccess { list ->
+                mailStaffCredCache.clear()
+                list.forEach { mailStaffCredCache[it.uuid] = it }
+            }
+            .onFailure { logger.warning("[MailStaff] 加载双因子凭据缓存失败: ${it.message}") }
+    }
+}
+
+command("mailstaffbind", "管理指令：为未注册3++/4级管理员绑定邮件双因子凭证(UUID+USID)") {
+    usage = "<在线玩家/3位id/#id> [3++|4]"
+    aliases = listOf("邮件协管绑定")
+    permission = "wayzer.admin.trustLevel"
+    body {
+        if (!canSetLevel(player)) {
+            returnReply("[red]权限不足：只有4级用户或控制台可以绑定邮件双因子凭证".with())
+        }
+        if (arg.isEmpty()) replyUsage()
+        val target = resolveOnlineLevelTarget(arg[0])
+            ?: returnReply("[red]未找到在线玩家；绑定双因子凭证需要读取在线玩家的 UUID 与 USID".with())
+        val levelCode = normalizeLevelCode(arg.getOrNull(1) ?: "3++")
+        if (levelCode !in setOf("3++", "4")) {
+            returnReply("[red]仅支持绑定 3++ 或 4 级未注册管理员凭证".with())
+        }
+        val actorUid = player?.let { PlayerData[it].id } ?: "console"
+        val actorName = player?.name ?: "console"
+        val saved = bindMailStaffCredential(
+            uuid = target.uuid(),
+            usid = target.usid(),
+            levelCode = levelCode!!,
+            boundByUid = actorUid,
+            boundByName = actorName,
+        )
+        if (saved == null) {
+            reply("[red]绑定失败：UUID/USID 无效".with())
+        } else {
+            reply("[green]已为 [white]{name}[green] 绑定未注册邮件双因子凭证（等级：[yellow]{level}[green]）".with("name" to target.name, "level" to saved.levelCode))
+            target.sendMessage("[green]管理员已为你绑定未注册邮件双因子凭证（等级：[yellow]${saved.levelCode}[green]），可使用 /mail 功能。")
+        }
+    }
+}
+
+command("mailstaffunbind", "管理指令：解除未注册管理员邮件双因子凭证") {
+    usage = "<在线玩家/3位id/#id/uuid>"
+    aliases = listOf("邮件协管解绑")
+    permission = "wayzer.admin.trustLevel"
+    body {
+        if (!canSetLevel(player)) {
+            returnReply("[red]权限不足：只有4级用户或控制台可以解绑邮件双因子凭证".with())
+        }
+        if (arg.isEmpty()) replyUsage()
+        val targetUuid = resolveOnlineLevelTarget(arg[0])?.uuid() ?: arg[0].trim()
+        val actorUid = player?.let { PlayerData[it].id } ?: "console"
+        val actorName = player?.name ?: "console"
+        val ok = unbindMailStaffCredential(targetUuid, actorUid, actorName)
+        if (ok) {
+            reply("[green]已解除 [white]{uuid}[green] 的未注册邮件双因子凭证".with("uuid" to targetUuid))
+        } else {
+            reply("[yellow]未找到启用的双因子凭证：{uuid}".with("uuid" to targetUuid))
+        }
     }
 }
 
