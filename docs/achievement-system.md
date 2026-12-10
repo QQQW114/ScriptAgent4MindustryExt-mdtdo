@@ -116,6 +116,14 @@ xxxx完成了隐藏成就：xxx！
 | `solution_agency` | 解决方案机构 | 隐藏 | 收到赞 `>=100` 且被认可 `>=20` | `200` MDC + 称号奖励 |
 | `children_day` | 儿童节！ | 普通 | `6月1日` 登录/触发检测 | `20` MDC |
 | `new_year` | 元旦快乐 | 普通 | `1月1日` 登录/触发检测 | 称号奖励 |
+| `playtime_10h` | 日积月累 | 普通 | 累计在线 `>=10` 小时 | `20` MDC |
+| `playtime_50h` | 常驻基建狂 | 普通 | 累计在线 `>=50` 小时 | `60` MDC + 称号奖励 |
+| `first_redpacket_sent` | 慷慨散财 | 普通 | 发出 `>=1` 个个人红包 | `5` MDC |
+| `redpacket_generous` | 大红大紫 | 普通 | 发出个人红包总额 `>=500` MDC | `30` MDC + 称号奖励 |
+| `redpacket_claimer_10` | 抢包达人 | 普通 | 累计抢红包 `>=10` 次 | `15` MDC |
+| `random_form_first` | 百变星君 | 普通 | 变换随机形态至少 1 次 | `5` MDC |
+| `protocol_collector` | 协议觉醒 | 普通 | 解锁 `>=1` 项协议技能 | `30` MDC |
+| `title_collector_5` | 名号响亮 | 普通 | 拥有 `>=5` 个不同称号 | `25` MDC |
 | `seed_user` | 种子用户 | 特殊 | 仅管理员授予 | `10` MDC + 称号奖励 |
 | `contributor` | 贡献者 | 特殊 | 仅管理员授予 | 称号奖励 |
 

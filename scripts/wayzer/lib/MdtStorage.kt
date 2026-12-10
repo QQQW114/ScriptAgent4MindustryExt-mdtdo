@@ -9,31 +9,44 @@ import org.jetbrains.exposed.dao.id.EntityID
 import org.jetbrains.exposed.dao.id.IdTable
 import org.jetbrains.exposed.dao.id.IntIdTable
 import org.jetbrains.exposed.sql.Column
+import org.jetbrains.exposed.sql.JoinType
 import org.jetbrains.exposed.sql.ResultRow
+import org.jetbrains.exposed.sql.SchemaUtils
 import org.jetbrains.exposed.sql.SortOrder
 import org.jetbrains.exposed.sql.SqlExpressionBuilder
 import org.jetbrains.exposed.sql.SqlExpressionBuilder.eq
+import org.jetbrains.exposed.sql.SqlExpressionBuilder.greater
 import org.jetbrains.exposed.sql.SqlExpressionBuilder.greaterEq
 import org.jetbrains.exposed.sql.SqlExpressionBuilder.inList
+import org.jetbrains.exposed.sql.SqlExpressionBuilder.isNull
 import org.jetbrains.exposed.sql.SqlExpressionBuilder.less
 import org.jetbrains.exposed.sql.SqlExpressionBuilder.like
 import org.jetbrains.exposed.sql.SqlExpressionBuilder.neq
 import org.jetbrains.exposed.sql.Table
 import org.jetbrains.exposed.sql.Transaction
+import org.jetbrains.exposed.sql.alias
 import org.jetbrains.exposed.sql.and
+import org.jetbrains.exposed.sql.batchInsert
+import org.jetbrains.exposed.sql.batchUpsert
 import org.jetbrains.exposed.sql.count
 import org.jetbrains.exposed.sql.deleteWhere
 import org.jetbrains.exposed.sql.insert
 import org.jetbrains.exposed.sql.insertAndGetId
+import org.jetbrains.exposed.sql.insertIgnore
 import org.jetbrains.exposed.sql.javatime.CurrentTimestamp
+import org.jetbrains.exposed.sql.javatime.date
 import org.jetbrains.exposed.sql.javatime.timestamp
+import org.jetbrains.exposed.sql.not
 import org.jetbrains.exposed.sql.or
 import org.jetbrains.exposed.sql.selectAll
+import org.jetbrains.exposed.sql.sum
+import org.jetbrains.exposed.sql.transactions.TransactionManager
 import org.jetbrains.exposed.sql.transactions.transaction as exposedTransaction
 import org.jetbrains.exposed.sql.update
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
+import java.time.temporal.ChronoUnit
 import java.util.logging.Logger
 import kotlin.random.Random
 
@@ -55,6 +68,8 @@ object MdtStorage {
     private const val VERY_SLOW_DB_TRANSACTION_WARN_MS = 1000L
     private const val RECENT_REPUTATION_DAYS = 7L
     private const val KEEP_REPUTATION_DAILY_DAYS = 14L
+    const val STATS_ACTIVE_PLAYERS_KEEP_DAYS_DEFAULT = 90L
+    const val IP_LAST_IDENTITY_KEEP_DAYS = 30L
     private val dbLogger = Logger.getLogger("wayzer.lib.MdtStorage")
 
     /** 由 wayzer/user/ban 注册，供 accountAuth 登录前执行封禁拦截，避免 accountAuth -> ban -> securityGuard -> accountAuth 循环依赖。 */
@@ -112,6 +127,12 @@ object MdtStorage {
         val forumPosts: Int = 0,
         val trustLevelCode: String? = null,
         val seniorityLevelCode: String? = null,
+        val ownedTitlesCount: Int = 0,
+        val ownedProtocolsCount: Int = 0,
+        val sentRedPacketsCount: Int = 0,
+        val sentRedPacketsAmount: Int = 0,
+        val claimedRedPacketsCount: Int = 0,
+        val hasUsedRandomForm: Boolean = false,
     )
 
     data class CustomAchievementRecord(
@@ -279,6 +300,11 @@ object MdtStorage {
         val value: Int,
     )
 
+    data class LeaderboardSelfRank(
+        val rank: Int?,
+        val value: Int,
+    )
+
     data class IpAccountBindingRecord(
         val ip: String,
         val accountId: Int,
@@ -304,7 +330,8 @@ object MdtStorage {
         val lastLoginAt = timestamp("last_login_at").nullable()
     }
 
-    object AccountBindings : IntIdTable("MdtAccountBindings") {
+    object AccountBindings : IntIdTable("MdtAccountBindings"), WithUpgrade {
+        override val version: Int = 2
         val account = reference("account_id", Accounts)
         val type = varchar("binding_type", 32)
         val identifier = varchar("identifier", 128)
@@ -312,11 +339,13 @@ object MdtStorage {
         val createdAt = timestamp("created_at").defaultExpression(CurrentTimestamp)
         val lastSeenAt = timestamp("last_seen_at").nullable()
         val unique = uniqueIndex(type, identifier)
+        val accountIdx = index(isUnique = false, account)
     }
 
     object PlayerSubjects : IdTable<String>("MdtPlayerSubjects"), WithUpgrade {
         // v2: 为账号系统补充 account/last_ip/last_usid/last_login_at 等字段。
-        override val version: Int = 2
+        // v3: 为 account_id 补齐二级索引。
+        override val version: Int = 3
         override val id: Column<EntityID<String>> = varchar("subject_uid", UID_LENGTH).entityId()
         override val primaryKey: PrimaryKey = PrimaryKey(id)
         val account = optReference("account_id", Accounts)
@@ -326,9 +355,12 @@ object MdtStorage {
         val lastLoginAt = timestamp("last_login_at").nullable()
         val createdAt = timestamp("created_at").defaultExpression(CurrentTimestamp)
         val updatedAt = timestamp("updated_at").defaultExpression(CurrentTimestamp)
+        val accountIdx = index(isUnique = false, account)
     }
 
-    object TrustProfiles : IdTable<String>("MdtTrustProfiles") {
+    object TrustProfiles : IdTable<String>("MdtTrustProfiles"), WithUpgrade {
+        // v2: 清理历史遗留的无用列 custom_title_tokens。
+        override val version: Int = 2
         override val id: Column<EntityID<String>> = varchar("subject_uid", UID_LENGTH).entityId()
         override val primaryKey: PrimaryKey = PrimaryKey(id)
         val manualLevelCode = varchar("manual_level_code", 8).nullable()
@@ -336,6 +368,18 @@ object MdtStorage {
         val currentPoints = integer("current_points").default(0)
         val totalPoints = integer("total_points").default(0)
         val updatedAt = timestamp("updated_at").defaultExpression(CurrentTimestamp)
+
+        override fun onUpgrade(oldVersion: Int) {
+            SchemaUtils.createMissingTablesAndColumns(this)
+            if (oldVersion in 1 until 2) {
+                val sql = if (DBApi.isPostgreSql()) {
+                    "ALTER TABLE mdttrustprofiles DROP COLUMN IF EXISTS custom_title_tokens"
+                } else {
+                    "ALTER TABLE MDTTRUSTPROFILES DROP COLUMN IF EXISTS CUSTOM_TITLE_TOKENS"
+                }
+                TransactionManager.current().exec(sql)
+            }
+        }
     }
 
     object SeniorityProfiles : IdTable<String>("MdtSeniorityProfiles") {
@@ -357,7 +401,8 @@ object MdtStorage {
         val updatedAt = timestamp("updated_at").defaultExpression(CurrentTimestamp)
     }
 
-    object ReputationDaily : IntIdTable("MdtReputationDaily") {
+    object ReputationDaily : IntIdTable("MdtReputationDaily"), WithUpgrade {
+        override val version: Int = 2
         val date = varchar("date", 10)
         val fromUid = varchar("from_uid", UID_LENGTH)
         val targetUid = varchar("target_uid", UID_LENGTH)
@@ -365,6 +410,7 @@ object MdtStorage {
         val count = integer("count").default(0)
         val updatedAt = timestamp("updated_at").defaultExpression(CurrentTimestamp)
         val unique = uniqueIndex(date, fromUid, targetUid, voteType)
+        val targetDateIdx = index(isUnique = false, targetUid, date)
     }
 
     object RecognitionStats : IdTable<String>("MdtRecognitionStats") {
@@ -493,7 +539,8 @@ object MdtStorage {
 
     object ForumPosts : IntIdTable("MdtForumPosts"), WithUpgrade {
         // v2: 为帖子分区系统补充 section_code 字段。
-        override val version: Int = 2
+        // v3: 补齐列表与作者查询二级索引。
+        override val version: Int = 3
         val sectionCode = varchar("section_code", CODE_LENGTH).default("all")
         val authorUid = varchar("author_uid", UID_LENGTH)
         val authorName = varchar("author_name", 64)
@@ -506,9 +553,12 @@ object MdtStorage {
         val authorDislikeClicks = integer("author_dislike_clicks").default(0)
         val createdAt = timestamp("created_at").defaultExpression(CurrentTimestamp)
         val updatedAt = timestamp("updated_at").defaultExpression(CurrentTimestamp)
+        val listIdx = index(isUnique = false, status, pinned, id)
+        val authorCreatedIdx = index(isUnique = false, authorUid, createdAt)
     }
 
-    object ForumComments : IntIdTable("MdtForumComments") {
+    object ForumComments : IntIdTable("MdtForumComments"), WithUpgrade {
+        override val version: Int = 2
         val post = reference("post_id", ForumPosts)
         val authorUid = varchar("author_uid", UID_LENGTH)
         val authorName = varchar("author_name", 64)
@@ -516,6 +566,7 @@ object MdtStorage {
         val status = varchar("status", 16).default("normal")
         val createdAt = timestamp("created_at").defaultExpression(CurrentTimestamp)
         val updatedAt = timestamp("updated_at").defaultExpression(CurrentTimestamp)
+        val postStatusIdx = index(isUnique = false, post, status)
     }
 
     object ForumAuthorStats : IdTable<String>("MdtForumAuthorStats") {
@@ -525,7 +576,8 @@ object MdtStorage {
         val updatedAt = timestamp("updated_at").defaultExpression(CurrentTimestamp)
     }
 
-    object RedPackets : IntIdTable("MdtRedPackets") {
+    object RedPackets : IntIdTable("MdtRedPackets"), WithUpgrade {
+        override val version: Int = 2
         val senderUid = varchar("sender_uid", UID_LENGTH)
         val senderName = varchar("sender_name", 64)
         val totalAmount = integer("total_amount")
@@ -537,15 +589,19 @@ object MdtStorage {
         val createdAt = timestamp("created_at").defaultExpression(CurrentTimestamp)
         val expireAt = timestamp("expire_at")
         val updatedAt = timestamp("updated_at").defaultExpression(CurrentTimestamp)
+        val statusExpireIdx = index(isUnique = false, status, expireAt)
+        val senderIdx = index(isUnique = false, senderUid)
     }
 
-    object RedPacketClaims : IntIdTable("MdtRedPacketClaims") {
+    object RedPacketClaims : IntIdTable("MdtRedPacketClaims"), WithUpgrade {
+        override val version: Int = 2
         val packet = reference("packet_id", RedPackets)
         val claimerUid = varchar("claimer_uid", UID_LENGTH)
         val claimerName = varchar("claimer_name", 64)
         val amount = integer("amount")
         val claimedAt = timestamp("claimed_at").defaultExpression(CurrentTimestamp)
         val unique = uniqueIndex(packet, claimerUid)
+        val claimerIdx = index(isUnique = false, claimerUid)
     }
 
     object IpAccountBindings : IdTable<String>("MdtIpAccountBindings") {
@@ -572,13 +628,15 @@ object MdtStorage {
      * - 主键查找即可判断是否新玩家/今日是否已计数，避免全库 COUNT 暴力统计；
      * - curLevel 记录主体最后一次进入时的等级，用于等级分布的增量维护与自愈。
      */
-    object StatsPlayers : IdTable<String>("MdtStatsPlayers") {
+    object StatsPlayers : IdTable<String>("MdtStatsPlayers"), WithUpgrade {
+        override val version: Int = 2
         override val id: Column<EntityID<String>> = varchar("subject_uid", UID_LENGTH).entityId()
         override val primaryKey: PrimaryKey = PrimaryKey(id)
         val curLevel = varchar("cur_level", 8).default("0")
         val lastJoinDate = varchar("last_join_date", 10).nullable()
         val firstSeenDate = varchar("first_seen_date", 10).nullable()
         val updatedAt = timestamp("updated_at").defaultExpression(CurrentTimestamp)
+        val lastJoinDateIdx = index(isUnique = false, lastJoinDate)
     }
 
     /**
@@ -636,6 +694,64 @@ object MdtStorage {
         val updatedAt = timestamp("updated_at").defaultExpression(CurrentTimestamp)
     }
 
+    /** 同 IP 最近一次历史身份（从 MdtSettings 拆出，按 expires_at 清理 30 天前记录）。 */
+    object IpLastIdentities : IdTable<String>("MdtIpLastIdentities") {
+        override val id: Column<EntityID<String>> = varchar("ip", 64).entityId()
+        override val primaryKey: PrimaryKey = PrimaryKey(id)
+        val subjectKey = varchar("subject_key", UID_LENGTH)
+        val displayId = varchar("display_id", 32)
+        val name = varchar("name", 64).default("")
+        val uuid = varchar("uuid", UID_LENGTH).default("")
+        val atMs = long("at_ms")
+        val expiresAt = timestamp("expires_at").index()
+        val updatedAt = timestamp("updated_at").defaultExpression(CurrentTimestamp)
+    }
+
+    /** 玩家语言偏好（仅持久化 account:<id>，取代 kvStore.mv）。 */
+    object PlayerLangs : IdTable<String>("MdtPlayerLangs") {
+        override val id: Column<EntityID<String>> = varchar("subject_uid", UID_LENGTH).entityId()
+        override val primaryKey: PrimaryKey = PrimaryKey(id)
+        val lang = varchar("lang", 32)
+        val updatedAt = timestamp("updated_at").defaultExpression(CurrentTimestamp)
+    }
+
+    /** 带 TTL 过期的轻量 KV 状态（邮箱限流/引导关闭/入服提示/删帖删除频控）。 */
+    object KvExpirable : IdTable<String>("MdtKvExpirable") {
+        override val id: Column<EntityID<String>> = varchar("key", 128).entityId()
+        override val primaryKey: PrimaryKey = PrimaryKey(id)
+        val value = text("value", eagerLoading = true)
+        val expiresAt = timestamp("expires_at").index()
+        val updatedAt = timestamp("updated_at").defaultExpression(CurrentTimestamp)
+    }
+
+    /** 服内 Wiki 结构化词条表（取代 MdtSettings 中 wiki.page.* 碎片键）。 */
+    object WikiPages : IdTable<String>("MdtWikiPages") {
+        override val id: Column<EntityID<String>> = varchar("id", CODE_LENGTH).entityId()
+        override val primaryKey: PrimaryKey = PrimaryKey(id)
+        val title = varchar("title", 128)
+        val body = text("body", eagerLoading = true)
+        val preview = varchar("preview", 192).default("")
+        val history = text("history", eagerLoading = true).default("")
+        val bodyLength = integer("body_length").default(0)
+        val updatedBy = varchar("updated_by", 64).default("系统")
+        val protected = bool("protected").default(false)
+        val deleted = bool("deleted").default(false).index()
+        val deletedMeta = text("deleted_meta", eagerLoading = true).nullable()
+        val sortOrder = integer("sort_order").default(0)
+        val updatedAt = timestamp("updated_at").defaultExpression(CurrentTimestamp)
+    }
+
+    /** 惩罚体系检举限制记录（取代 MdtSettings 中 punishment.report.bans 多行文本）。 */
+    object PunishmentReports : IdTable<String>("MdtPunishmentReports") {
+        override val id: Column<EntityID<String>> = varchar("subject_uid", UID_LENGTH).entityId()
+        override val primaryKey: PrimaryKey = PrimaryKey(id)
+        val name = varchar("name", 64).default("")
+        val untilMillis = long("until_millis").default(0L)
+        val strikeCount = integer("strike_count").default(0)
+        val voteStartUntilMillis = long("vote_start_until_millis").default(0L)
+        val updatedAt = timestamp("updated_at").defaultExpression(CurrentTimestamp)
+    }
+
     fun tables(): Array<Table> = arrayOf(
         Accounts,
         AccountBindings,
@@ -670,9 +786,20 @@ object MdtStorage {
         StatsActivePlayers,
         StatsDaily,
         StatsHourly,
+        IpLastIdentities,
+        PlayerLangs,
+        KvExpirable,
+        WikiPages,
+        PunishmentReports,
     )
 
     private fun now(): Instant = Instant.now()
+
+    fun isPersistentAccountUid(uid: String?): Boolean {
+        if (uid.isNullOrBlank() || !uid.startsWith("account:")) return false
+        val accountId = uid.substringAfter("account:").toIntOrNull() ?: return false
+        return accountId > 0
+    }
 
     fun accountSubjectUid(accountId: Int): String = "account:$accountId"
 
@@ -683,7 +810,28 @@ object MdtStorage {
         }?.methodName ?: "unknown"
     }
 
+    private fun mainThreadViolationStack(): String {
+        val self = MdtStorage::class.java.name
+        return Thread.currentThread().stackTrace
+            .asSequence()
+            .filter { frame ->
+                val cls = frame.className
+                !cls.startsWith("java.lang.Thread") &&
+                    cls != self &&
+                    !cls.startsWith("org.jetbrains.exposed.") &&
+                    !cls.startsWith("kotlin.") &&
+                    !cls.startsWith("kotlinx.")
+            }
+            .take(6)
+            .joinToString(" <- ") { "${it.className.substringAfterLast('.')}.${it.methodName}:${it.lineNumber}" }
+            .ifBlank { "unknown" }
+    }
+
     private fun <T> transaction(block: Transaction.() -> T): T {
+        val threadName = Thread.currentThread().name
+        if (threadName == "HeadlessApplication") {
+            dbLogger.warning("[数据库][主线程违规] ${slowDbCaller()} 在主线程发起数据库事务 | stack=${mainThreadViolationStack()}")
+        }
         val start = System.nanoTime()
         var error: Throwable? = null
         try {
@@ -696,7 +844,7 @@ object MdtStorage {
             if (costMs >= SLOW_DB_TRANSACTION_WARN_MS) {
                 val level = if (costMs >= VERY_SLOW_DB_TRANSACTION_WARN_MS) "严重慢事务" else "慢事务"
                 val failed = error?.let { " failed=${it.javaClass.simpleName}: ${it.message}" } ?: ""
-                dbLogger.warning("[数据库] $level: ${slowDbCaller()} cost=${costMs}ms thread=${Thread.currentThread().name}$failed")
+                dbLogger.warning("[数据库] $level: ${slowDbCaller()} cost=${costMs}ms thread=$threadName$failed")
             }
         }
     }
@@ -875,6 +1023,8 @@ object MdtStorage {
         ShopPurchaseStats.deleteWhere { ShopPurchaseStats.uid eq subjectUid }
         PlayerSkills.deleteWhere { PlayerSkills.uid eq subjectUid }
         RandomForms.deleteWhere { RandomForms.id eq subjectUid }
+        PlayerUiPrefs.deleteWhere { PlayerUiPrefs.id eq subjectUid }
+        PlayerLangs.deleteWhere { PlayerLangs.id eq subjectUid }
         MutedPlayers.deleteWhere { MutedPlayers.id eq subjectUid }
 
         ownedTitleCodes
@@ -916,6 +1066,7 @@ object MdtStorage {
             emailKeysToDelete += "qq.index.${accountQq.trim()}"
         }
         Settings.deleteWhere { Settings.id inList emailKeysToDelete.distinct() }
+        KvExpirable.deleteWhere { KvExpirable.id eq "email.prompt.bind.dismissed.$accountId" }
 
         PlayerSubjects.deleteWhere { (PlayerSubjects.id eq accountSubjectUid) or (PlayerSubjects.account eq accountEntity) }
         IpAccountBindings.deleteWhere { IpAccountBindings.account eq accountEntity }
@@ -1079,13 +1230,14 @@ object MdtStorage {
     }
 
     fun getSettings(keys: Iterable<String>): Map<String, String?> = transaction {
-        val result = linkedMapOf<String, String?>()
-        keys.map { it.trim() }
-            .filter { it.isNotEmpty() }
-            .distinct()
-            .forEach { key ->
-                result[key] = Settings.selectAll().where { Settings.id eq key }.firstOrNull()?.get(Settings.value)
+        val normalized = keys.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        if (normalized.isEmpty()) return@transaction emptyMap()
+        val result = normalized.associateWithTo(linkedMapOf<String, String?>()) { null }
+        normalized.chunked(400).forEach { chunk ->
+            Settings.selectAll().where { Settings.id inList chunk }.forEach { row ->
+                result[row[Settings.id].value] = row[Settings.value]
             }
+        }
         result
     }
 
@@ -1093,18 +1245,20 @@ object MdtStorage {
 
     /** 读取玩家的帖子系统缩放百分数；无记录返回 null（由调用方决定默认值）。 */
     fun getForumScalePct(uid: String): Int? = transaction {
+        if (!isPersistentAccountUid(uid)) return@transaction null
         PlayerUiPrefs.selectAll().where { PlayerUiPrefs.id eq uid }
             .firstOrNull()?.get(PlayerUiPrefs.forumScalePct)
     }
 
-    /** 写入玩家的帖子系统缩放百分数（无记录则插入）。 */
+    /** 写入玩家的帖子系统缩放百分数（无记录则插入，仅持久化已登录账号）。 */
     fun setForumScalePct(uid: String, pct: Int): Unit = transaction {
+        if (!isPersistentAccountUid(uid)) return@transaction
         val updated = PlayerUiPrefs.update({ PlayerUiPrefs.id eq uid }) {
             it[PlayerUiPrefs.forumScalePct] = pct
             it[PlayerUiPrefs.updatedAt] = now()
         }
         if (updated == 0) {
-            PlayerUiPrefs.insert {
+            PlayerUiPrefs.insertIgnore {
                 it[PlayerUiPrefs.id] = uid
                 it[PlayerUiPrefs.forumScalePct] = pct
             }
@@ -1158,16 +1312,28 @@ object MdtStorage {
     }
 
     private fun setSettingInTx(key: String, value: String?) {
-        val old = Settings.selectAll().where { Settings.id eq key }.firstOrNull()
-        if (old == null) {
-            Settings.insert {
-                it[id] = key
+        val fixedKey = key.trim()
+        if (fixedKey.isEmpty()) return
+        if (value == null) {
+            Settings.deleteWhere { Settings.id eq fixedKey }
+            return
+        }
+        val ts = now()
+        val updated = Settings.update({ Settings.id eq fixedKey }) {
+            it[Settings.value] = value
+            it[updatedAt] = ts
+        }
+        if (updated == 0) {
+            val inserted = Settings.insertIgnore {
+                it[id] = fixedKey
                 it[Settings.value] = value
-            }
-        } else {
-            Settings.update({ Settings.id eq key }) {
-                it[Settings.value] = value
-                it[updatedAt] = now()
+                it[updatedAt] = ts
+            }.insertedCount
+            if (inserted == 0) {
+                Settings.update({ Settings.id eq fixedKey }) {
+                    it[Settings.value] = value
+                    it[updatedAt] = ts
+                }
             }
         }
     }
@@ -1178,8 +1344,455 @@ object MdtStorage {
     }
 
     fun setSettings(values: Map<String, String?>) = transaction {
-        values.forEach { (key, value) -> setSettingInTx(key, value) }
+        if (values.isEmpty()) return@transaction
+        val normalized = linkedMapOf<String, String?>()
+        values.forEach { (key, value) ->
+            val k = key.trim()
+            if (k.isNotEmpty()) normalized[k] = value
+        }
+        if (normalized.isEmpty()) return@transaction
+
+        val deleteKeys = normalized.filterValues { it == null }.keys.toList()
+        deleteKeys.chunked(400).forEach { chunk ->
+            Settings.deleteWhere { Settings.id inList chunk }
+        }
+
+        val upserts = normalized.filterValues { it != null }.mapValues { it.value!! }
+        if (upserts.isEmpty()) return@transaction
+        val ts = now()
+        upserts.entries.chunked(400).forEach { chunk ->
+            Settings.batchUpsert(chunk, shouldReturnGeneratedValues = false) { (key, value) ->
+                this[Settings.id] = key
+                this[Settings.value] = value
+                this[Settings.updatedAt] = ts
+            }
+        }
         Unit
+    }
+
+    // ---------- 同 IP 历史身份（30 天 TTL，MdtIpLastIdentities）----------
+
+    data class IpLastIdentityRecord(
+        val ip: String,
+        val subjectKey: String,
+        val displayId: String,
+        val name: String,
+        val uuid: String,
+        val atMs: Long,
+    )
+
+    fun getIpLastIdentity(ip: String): IpLastIdentityRecord? = transaction {
+        val cleanIp = ip.trim().take(64)
+        if (cleanIp.isEmpty()) return@transaction null
+        val row = IpLastIdentities.selectAll().where { IpLastIdentities.id eq cleanIp }.firstOrNull()
+            ?: return@transaction null
+        if (!row[IpLastIdentities.expiresAt].isAfter(now())) return@transaction null
+        IpLastIdentityRecord(
+            ip = row[IpLastIdentities.id].value,
+            subjectKey = row[IpLastIdentities.subjectKey],
+            displayId = row[IpLastIdentities.displayId],
+            name = row[IpLastIdentities.name],
+            uuid = row[IpLastIdentities.uuid],
+            atMs = row[IpLastIdentities.atMs],
+        )
+    }
+
+    fun upsertIpLastIdentity(record: IpLastIdentityRecord, keepDays: Long = IP_LAST_IDENTITY_KEEP_DAYS) = transaction {
+        val cleanIp = record.ip.trim().take(64)
+        if (cleanIp.isEmpty()) return@transaction
+        val ts = now()
+        val exp = Instant.ofEpochMilli(record.atMs).plus(keepDays.coerceAtLeast(1L), ChronoUnit.DAYS)
+        val subj = record.subjectKey.take(UID_LENGTH)
+        val disp = record.displayId.take(32)
+        val playerName = record.name.take(64)
+        val gameUuid = record.uuid.take(UID_LENGTH)
+        val updated = IpLastIdentities.update({ IpLastIdentities.id eq cleanIp }) {
+            it[subjectKey] = subj
+            it[displayId] = disp
+            it[name] = playerName
+            it[uuid] = gameUuid
+            it[atMs] = record.atMs
+            it[expiresAt] = exp
+            it[updatedAt] = ts
+        }
+        if (updated == 0) {
+            IpLastIdentities.insertIgnore {
+                it[id] = cleanIp
+                it[subjectKey] = subj
+                it[displayId] = disp
+                it[name] = playerName
+                it[uuid] = gameUuid
+                it[atMs] = record.atMs
+                it[expiresAt] = exp
+                it[updatedAt] = ts
+            }
+        }
+    }
+
+    fun pruneIpLastIdentities(cutoffInstant: Instant = now()): Int = transaction {
+        IpLastIdentities.deleteWhere { IpLastIdentities.expiresAt less cutoffInstant }
+    }
+
+    // ---------- 玩家语言偏好（MdtPlayerLangs，仅持久化已登录账号）----------
+
+    fun getPlayerLang(uid: String): String? = transaction {
+        if (!isPersistentAccountUid(uid)) return@transaction null
+        PlayerLangs.selectAll().where { PlayerLangs.id eq uid }.firstOrNull()?.get(PlayerLangs.lang)
+    }
+
+    fun setPlayerLang(uid: String, lang: String?) = transaction {
+        if (!isPersistentAccountUid(uid)) return@transaction
+        val fixedLang = lang?.trim()?.take(32)
+        if (fixedLang.isNullOrEmpty()) {
+            PlayerLangs.deleteWhere { PlayerLangs.id eq uid }
+            return@transaction
+        }
+        val ts = now()
+        val updated = PlayerLangs.update({ PlayerLangs.id eq uid }) {
+            it[PlayerLangs.lang] = fixedLang
+            it[updatedAt] = ts
+        }
+        if (updated == 0) {
+            PlayerLangs.insertIgnore {
+                it[id] = uid
+                it[PlayerLangs.lang] = fixedLang
+                it[updatedAt] = ts
+            }
+        }
+    }
+
+    // ---------- 带过期时间的轻量状态 KV（MdtKvExpirable）----------
+
+    fun getExpirableKv(key: String, nowInstant: Instant = now()): String? = transaction {
+        val fixedKey = key.trim().take(128)
+        if (fixedKey.isEmpty()) return@transaction null
+        val row = KvExpirable.selectAll().where { KvExpirable.id eq fixedKey }.firstOrNull()
+            ?: return@transaction null
+        if (!row[KvExpirable.expiresAt].isAfter(nowInstant)) return@transaction null
+        row[KvExpirable.value]
+    }
+
+    fun setExpirableKv(key: String, value: String?, expiresAt: Instant) = transaction {
+        val fixedKey = key.trim().take(128)
+        if (fixedKey.isEmpty()) return@transaction
+        if (value == null) {
+            KvExpirable.deleteWhere { KvExpirable.id eq fixedKey }
+            return@transaction
+        }
+        val ts = now()
+        val updated = KvExpirable.update({ KvExpirable.id eq fixedKey }) {
+            it[KvExpirable.value] = value
+            it[KvExpirable.expiresAt] = expiresAt
+            it[updatedAt] = ts
+        }
+        if (updated == 0) {
+            val inserted = KvExpirable.insertIgnore {
+                it[id] = fixedKey
+                it[KvExpirable.value] = value
+                it[KvExpirable.expiresAt] = expiresAt
+                it[updatedAt] = ts
+            }.insertedCount
+            if (inserted == 0) {
+                KvExpirable.update({ KvExpirable.id eq fixedKey }) {
+                    it[KvExpirable.value] = value
+                    it[KvExpirable.expiresAt] = expiresAt
+                    it[updatedAt] = ts
+                }
+            }
+        }
+    }
+
+    fun incrementExpirableIntCounter(key: String, expiresAt: Instant, delta: Int = 1): Int = transaction {
+        val fixedKey = key.trim().take(128)
+        if (fixedKey.isEmpty()) return@transaction 0
+        val ts = now()
+        val row = KvExpirable.selectAll().where { KvExpirable.id eq fixedKey }.firstOrNull()
+        val base = if (row != null && row[KvExpirable.expiresAt].isAfter(ts)) {
+            row[KvExpirable.value].toIntOrNull() ?: 0
+        } else {
+            0
+        }
+        val next = (base + delta).coerceAtLeast(0)
+        if (row == null) {
+            KvExpirable.insertIgnore {
+                it[id] = fixedKey
+                it[KvExpirable.value] = next.toString()
+                it[KvExpirable.expiresAt] = expiresAt
+                it[updatedAt] = ts
+            }
+        } else {
+            KvExpirable.update({ KvExpirable.id eq fixedKey }) {
+                it[KvExpirable.value] = next.toString()
+                it[KvExpirable.expiresAt] = expiresAt
+                it[updatedAt] = ts
+            }
+        }
+        next
+    }
+
+    fun pruneExpirableKv(cutoffInstant: Instant = now()): Int = transaction {
+        KvExpirable.deleteWhere { KvExpirable.expiresAt less cutoffInstant }
+    }
+
+    // ---------- 服内 Wiki 页面（MdtWikiPages）----------
+
+    data class WikiPageRecord(
+        val id: String,
+        val title: String,
+        val body: String,
+        val preview: String,
+        val history: String,
+        val bodyLength: Int,
+        val updatedBy: String,
+        val protected: Boolean,
+        val deleted: Boolean,
+        val deletedMeta: String?,
+        val sortOrder: Int,
+        val updatedAt: Instant,
+    )
+
+    private fun ResultRow.toWikiPageRecord() = WikiPageRecord(
+        id = get(WikiPages.id).value,
+        title = get(WikiPages.title),
+        body = get(WikiPages.body),
+        preview = get(WikiPages.preview),
+        history = get(WikiPages.history),
+        bodyLength = get(WikiPages.bodyLength),
+        updatedBy = get(WikiPages.updatedBy),
+        protected = get(WikiPages.protected),
+        deleted = get(WikiPages.deleted),
+        deletedMeta = get(WikiPages.deletedMeta),
+        sortOrder = get(WikiPages.sortOrder),
+        updatedAt = get(WikiPages.updatedAt),
+    )
+
+    fun isWikiEmpty(): Boolean = transaction {
+        WikiPages.selectAll().limit(1).empty()
+    }
+
+    fun getWikiPageRecord(id: String): WikiPageRecord? = transaction {
+        WikiPages.selectAll().where { WikiPages.id eq id }.firstOrNull()?.toWikiPageRecord()
+    }
+
+    fun listWikiPages(
+        deleted: Boolean = false,
+        filterProtected: Boolean? = null,
+        offset: Int = 0,
+        limit: Int = 50,
+    ): Pair<List<WikiPageRecord>, Int> = transaction {
+        var condition = (WikiPages.deleted eq deleted)
+        if (filterProtected != null) {
+            condition = condition and (WikiPages.protected eq filterProtected)
+        }
+        val total = WikiPages.selectAll().where { condition }.count().toInt()
+        val items = WikiPages.selectAll().where { condition }
+            .orderBy(WikiPages.sortOrder to SortOrder.ASC, WikiPages.id to SortOrder.ASC)
+            .limit(limit.coerceAtLeast(1))
+            .offset(offset.coerceAtLeast(0).toLong())
+            .map { it.toWikiPageRecord() }
+        items to total
+    }
+
+    fun listActiveWikiPageMetas(filterProtected: Boolean? = null): List<WikiPageRecord> = transaction {
+        var condition = (WikiPages.deleted eq false)
+        if (filterProtected != null) {
+            condition = condition and (WikiPages.protected eq filterProtected)
+        }
+        WikiPages.selectAll().where { condition }
+            .orderBy(WikiPages.sortOrder to SortOrder.ASC, WikiPages.id to SortOrder.ASC)
+            .map { it.toWikiPageRecord() }
+    }
+
+    fun countActiveWikiStats(): Pair<Int, Int> = transaction {
+        val total = WikiPages.selectAll().where { WikiPages.deleted eq false }.count().toInt()
+        val protectedCount = WikiPages.selectAll()
+            .where { (WikiPages.deleted eq false) and (WikiPages.protected eq true) }
+            .count().toInt()
+        total to protectedCount
+    }
+
+    fun saveWikiPageRecord(
+        id: String,
+        title: String,
+        body: String,
+        preview: String,
+        updatedBy: String,
+        historyEntryLine: String,
+        historyLimit: Int = 20,
+    ): WikiPageRecord? = transaction {
+        val existing = WikiPages.selectAll().where { WikiPages.id eq id }.firstOrNull()
+        val ts = now()
+        val fixedTitle = title.take(128)
+        val fixedPreview = preview.take(192)
+        val fixedUpdater = updatedBy.take(64)
+        if (existing == null) {
+            val nextOrder = (WikiPages.selectAll().count().toInt()) + 1
+            WikiPages.insert {
+                it[WikiPages.id] = id
+                it[WikiPages.title] = fixedTitle
+                it[WikiPages.body] = body
+                it[WikiPages.preview] = fixedPreview
+                it[WikiPages.history] = historyEntryLine
+                it[WikiPages.bodyLength] = body.length
+                it[WikiPages.updatedBy] = fixedUpdater
+                it[WikiPages.protected] = false
+                it[WikiPages.deleted] = false
+                it[WikiPages.deletedMeta] = null
+                it[WikiPages.sortOrder] = nextOrder
+                it[WikiPages.updatedAt] = ts
+            }
+        } else {
+            val mergedHistory = (sequenceOf(historyEntryLine) + existing[WikiPages.history].lineSequence().filter { it.isNotBlank() })
+                .take(historyLimit.coerceAtLeast(1))
+                .joinToString("\n")
+            WikiPages.update({ WikiPages.id eq id }) {
+                it[WikiPages.title] = fixedTitle
+                it[WikiPages.body] = body
+                it[WikiPages.preview] = fixedPreview
+                it[WikiPages.history] = mergedHistory
+                it[WikiPages.bodyLength] = body.length
+                it[WikiPages.updatedBy] = fixedUpdater
+                it[WikiPages.updatedAt] = ts
+            }
+        }
+        WikiPages.selectAll().where { WikiPages.id eq id }.firstOrNull()?.toWikiPageRecord()
+    }
+
+    fun setWikiPageProtected(id: String, protected: Boolean): Boolean = transaction {
+        WikiPages.update({ (WikiPages.id eq id) and (WikiPages.deleted eq false) }) {
+            it[WikiPages.protected] = protected
+            it[WikiPages.updatedAt] = now()
+        } > 0
+    }
+
+    fun softDeleteWikiPage(
+        id: String,
+        deletedMeta: String,
+        historyEntryLine: String? = null,
+        historyLimit: Int = 20,
+    ): Boolean = transaction {
+        val mergedHistory = if (!historyEntryLine.isNullOrBlank()) {
+            val existing = WikiPages.selectAll().where { (WikiPages.id eq id) and (WikiPages.deleted eq false) }.firstOrNull()
+                ?: return@transaction false
+            (sequenceOf(historyEntryLine) + existing[WikiPages.history].lineSequence().filter { it.isNotBlank() })
+                .take(historyLimit.coerceAtLeast(1))
+                .joinToString("\n")
+        } else null
+        WikiPages.update({ (WikiPages.id eq id) and (WikiPages.deleted eq false) }) {
+            it[WikiPages.deleted] = true
+            it[WikiPages.deletedMeta] = deletedMeta
+            if (mergedHistory != null) it[WikiPages.history] = mergedHistory
+            it[WikiPages.updatedAt] = now()
+        } > 0
+    }
+
+    fun restoreWikiPage(id: String, historyEntryLine: String, historyLimit: Int = 20): Boolean = transaction {
+        val existing = WikiPages.selectAll().where { (WikiPages.id eq id) and (WikiPages.deleted eq true) }.firstOrNull()
+            ?: return@transaction false
+        val mergedHistory = (sequenceOf(historyEntryLine) + existing[WikiPages.history].lineSequence().filter { it.isNotBlank() })
+            .take(historyLimit.coerceAtLeast(1))
+            .joinToString("\n")
+        WikiPages.update({ WikiPages.id eq id }) {
+            it[WikiPages.deleted] = false
+            it[WikiPages.deletedMeta] = null
+            it[WikiPages.history] = mergedHistory
+            it[WikiPages.updatedAt] = now()
+        } > 0
+    }
+
+    fun purgeWikiPage(id: String): Boolean = transaction {
+        WikiPages.deleteWhere { WikiPages.id eq id } > 0
+    }
+
+    // ---------- 惩罚体系检举限制记录（MdtPunishmentReports + MdtKvExpirable 冷却）----------
+
+    data class PunishmentReportRecord(
+        val uid: String,
+        val name: String,
+        val untilMillis: Long,
+        val strikeCount: Int,
+        val voteStartUntilMillis: Long,
+    )
+
+    private const val PUNISH_COOLDOWN_PREFIX = "punishment.report.cooldown."
+
+    fun loadAllPunishmentReports(): List<PunishmentReportRecord> = transaction {
+        PunishmentReports.selectAll().map { row ->
+            PunishmentReportRecord(
+                uid = row[PunishmentReports.id].value,
+                name = row[PunishmentReports.name],
+                untilMillis = row[PunishmentReports.untilMillis],
+                strikeCount = row[PunishmentReports.strikeCount],
+                voteStartUntilMillis = row[PunishmentReports.voteStartUntilMillis],
+            )
+        }
+    }
+
+    fun upsertPunishmentReport(record: PunishmentReportRecord) = transaction {
+        val uid = record.uid.trim().take(UID_LENGTH)
+        if (uid.isEmpty()) return@transaction
+        val ts = now()
+        val cleanName = record.name.take(64)
+        val updated = PunishmentReports.update({ PunishmentReports.id eq uid }) {
+            it[PunishmentReports.name] = cleanName
+            it[PunishmentReports.untilMillis] = record.untilMillis
+            it[PunishmentReports.strikeCount] = record.strikeCount
+            it[PunishmentReports.voteStartUntilMillis] = record.voteStartUntilMillis
+            it[PunishmentReports.updatedAt] = ts
+        }
+        if (updated == 0) {
+            PunishmentReports.insertIgnore {
+                it[id] = uid
+                it[PunishmentReports.name] = cleanName
+                it[PunishmentReports.untilMillis] = record.untilMillis
+                it[PunishmentReports.strikeCount] = record.strikeCount
+                it[PunishmentReports.voteStartUntilMillis] = record.voteStartUntilMillis
+                it[PunishmentReports.updatedAt] = ts
+            }
+        }
+    }
+
+    fun deletePunishmentReport(uid: String): Boolean = transaction {
+        PunishmentReports.deleteWhere { PunishmentReports.id eq uid } > 0
+    }
+
+    fun loadActivePunishmentCooldowns(nowMillis: Long = System.currentTimeMillis()): Map<String, Long> = transaction {
+        val nowInstant = Instant.ofEpochMilli(nowMillis)
+        val out = linkedMapOf<String, Long>()
+        KvExpirable.selectAll().where {
+            (KvExpirable.id like "$PUNISH_COOLDOWN_PREFIX%") and (KvExpirable.expiresAt greater nowInstant)
+        }.forEach { row ->
+            val key = row[KvExpirable.id].value.removePrefix(PUNISH_COOLDOWN_PREFIX)
+            val until = row[KvExpirable.value].toLongOrNull() ?: return@forEach
+            if (key.isNotBlank() && until > nowMillis) out[key] = until
+        }
+        out
+    }
+
+    fun upsertPunishmentCooldown(pairKey: String, untilMillis: Long) = transaction {
+        val fullKey = "$PUNISH_COOLDOWN_PREFIX$pairKey".take(128)
+        val expiresAt = Instant.ofEpochMilli(untilMillis)
+        val ts = now()
+        val updated = KvExpirable.update({ KvExpirable.id eq fullKey }) {
+            it[KvExpirable.value] = untilMillis.toString()
+            it[KvExpirable.expiresAt] = expiresAt
+            it[KvExpirable.updatedAt] = ts
+        }
+        if (updated == 0) {
+            KvExpirable.insertIgnore {
+                it[id] = fullKey
+                it[KvExpirable.value] = untilMillis.toString()
+                it[KvExpirable.expiresAt] = expiresAt
+                it[KvExpirable.updatedAt] = ts
+            }
+        }
+    }
+
+    fun clearPunishmentCooldownsForUid(uid: String): Int = transaction {
+        KvExpirable.deleteWhere {
+            (KvExpirable.id like "$PUNISH_COOLDOWN_PREFIX$uid|%") or
+                (KvExpirable.id like "$PUNISH_COOLDOWN_PREFIX%|$uid")
+        }
     }
 
     // ---------- 服务器状态统计 ----------
@@ -1272,6 +1885,7 @@ object MdtStorage {
      * - curLevel 与当前等级不同：返回 prevLevel/currentLevel 供等级分布桶迁移。
      */
     fun markStatsPlayerSeen(uid: String, date: String, levelCode: String): StatsPlayerSeenResult = transaction {
+        if (!isPersistentAccountUid(uid)) return@transaction StatsPlayerSeenResult(false, false)
         val existing = StatsPlayers.selectAll().where { StatsPlayers.id eq uid }.firstOrNull()
         if (existing == null) {
             StatsPlayers.insert {
@@ -1307,6 +1921,7 @@ object MdtStorage {
      * 该玩家会在下次进入时按当时等级计入，端到端自愈）。
      */
     fun moveStatsPlayerLevel(uid: String, levelCode: String): Pair<String, String>? = transaction {
+        if (!isPersistentAccountUid(uid)) return@transaction null
         val existing = StatsPlayers.selectAll().where { StatsPlayers.id eq uid }.firstOrNull()
             ?: return@transaction null
         val prev = existing[StatsPlayers.curLevel]
@@ -1390,14 +2005,14 @@ object MdtStorage {
 
     /** 每日人流量 +1（不存在则建行）。 */
     fun addStatsDailyJoins(date: String) = transaction {
-        val row = StatsDaily.selectAll().where { StatsDaily.date eq date }.firstOrNull()
-        if (row == null) {
-            StatsDaily.insert {
-                it[StatsDaily.date] = date
-                it[StatsDaily.joins] = 1L
+        StatsDaily.insertIgnore {
+            it[StatsDaily.date] = date
+            it[StatsDaily.joins] = 0L
+        }
+        StatsDaily.update({ StatsDaily.date eq date }) {
+            with(SqlExpressionBuilder) {
+                it.update(joins, joins + 1L)
             }
-        } else {
-            StatsDaily.update({ StatsDaily.date eq date }) { it[StatsDaily.joins] = row[StatsDaily.joins] + 1L }
         }
         Unit
     }
@@ -1405,19 +2020,14 @@ object MdtStorage {
     /** 每日累计字段写入（本周期累计的增量，一次事务内一次 UPDATE）。 */
     fun addStatsDailyValues(date: String, delta: StatsDailyDelta) = transaction {
         if (delta == StatsDailyDelta()) return@transaction
-        val row = StatsDaily.selectAll().where { StatsDaily.date eq date }.firstOrNull()
-        if (row == null) {
-            StatsDaily.insert {
-                it[StatsDaily.date] = date
-                it[StatsDaily.joins] = delta.joins
-                it[StatsDaily.chatMessages] = delta.chatMessages
-                it[StatsDaily.playMillis] = delta.playMillis
-            }
-        } else {
-            StatsDaily.update({ StatsDaily.date eq date }) {
-                it[StatsDaily.joins] = row[StatsDaily.joins] + delta.joins
-                it[StatsDaily.chatMessages] = row[StatsDaily.chatMessages] + delta.chatMessages
-                it[StatsDaily.playMillis] = row[StatsDaily.playMillis] + delta.playMillis
+        StatsDaily.insertIgnore {
+            it[StatsDaily.date] = date
+        }
+        StatsDaily.update({ StatsDaily.date eq date }) {
+            with(SqlExpressionBuilder) {
+                if (delta.joins != 0L) it.update(joins, joins + delta.joins)
+                if (delta.chatMessages != 0L) it.update(chatMessages, chatMessages + delta.chatMessages)
+                if (delta.playMillis != 0L) it.update(playMillis, playMillis + delta.playMillis)
             }
         }
         Unit
@@ -1429,15 +2039,12 @@ object MdtStorage {
      */
     fun raiseStatsDailyPeak(date: String, online: Int, historyPeak: Int): Int = transaction {
         if (online <= 0) return@transaction historyPeak
-        val row = StatsDaily.selectAll().where { StatsDaily.date eq date }.firstOrNull()
-        val dayPeak = row?.get(StatsDaily.peakOnline) ?: 0
-        if (row == null) {
-            StatsDaily.insert {
-                it[StatsDaily.date] = date
-                it[StatsDaily.peakOnline] = online
-            }
-        } else if (online > dayPeak) {
-            StatsDaily.update({ StatsDaily.date eq date }) { it[StatsDaily.peakOnline] = online }
+        StatsDaily.insertIgnore {
+            it[StatsDaily.date] = date
+            it[StatsDaily.peakOnline] = 0
+        }
+        StatsDaily.update({ (StatsDaily.date eq date) and (StatsDaily.peakOnline less online) }) {
+            it[StatsDaily.peakOnline] = online
         }
         maxOf(historyPeak, online)
     }
@@ -1445,17 +2052,14 @@ object MdtStorage {
     /** 每小时人流量累加（一次事务、一次 UPDATE；[joins] 为本周期累计增量）。 */
     fun addStatsHourlyJoins(date: String, hour: Int, joins: Long) = transaction {
         if (joins <= 0L) return@transaction
-        val row = StatsHourly.selectAll()
-            .where { (StatsHourly.date eq date) and (StatsHourly.hour eq hour) }.firstOrNull()
-        if (row == null) {
-            StatsHourly.insert {
-                it[StatsHourly.date] = date
-                it[StatsHourly.hour] = hour
-                it[StatsHourly.joins] = joins
-            }
-        } else {
-            StatsHourly.update({ (StatsHourly.date eq date) and (StatsHourly.hour eq hour) }) {
-                it[StatsHourly.joins] = row[StatsHourly.joins] + joins
+        StatsHourly.insertIgnore {
+            it[StatsHourly.date] = date
+            it[StatsHourly.hour] = hour
+            it[StatsHourly.joins] = 0L
+        }
+        StatsHourly.update({ (StatsHourly.date eq date) and (StatsHourly.hour eq hour) }) {
+            with(SqlExpressionBuilder) {
+                it.update(StatsHourly.joins, StatsHourly.joins + joins)
             }
         }
         Unit
@@ -1464,34 +2068,27 @@ object MdtStorage {
     /** 每小时峰值在线取历史最大值（只在更高时更新）。 */
     fun raiseStatsHourlyPeak(date: String, hour: Int, online: Int) = transaction {
         if (online <= 0) return@transaction
-        val row = StatsHourly.selectAll()
-            .where { (StatsHourly.date eq date) and (StatsHourly.hour eq hour) }.firstOrNull()
-        if (row == null) {
-            StatsHourly.insert {
-                it[StatsHourly.date] = date
-                it[StatsHourly.hour] = hour
-                it[StatsHourly.peakOnline] = online
-            }
-        } else if (online > row[StatsHourly.peakOnline]) {
-            StatsHourly.update({ (StatsHourly.date eq date) and (StatsHourly.hour eq hour) }) {
-                it[StatsHourly.peakOnline] = online
-            }
+        StatsHourly.insertIgnore {
+            it[StatsHourly.date] = date
+            it[StatsHourly.hour] = hour
+            it[StatsHourly.peakOnline] = 0
+        }
+        StatsHourly.update({
+            (StatsHourly.date eq date) and (StatsHourly.hour eq hour) and (StatsHourly.peakOnline less online)
+        }) {
+            it[StatsHourly.peakOnline] = online
         }
         Unit
     }
 
     /** 登记“某主体在某日活跃”（复合主键：已存在则跳过）。返回 true 表示当天首次登记。 */
     fun markStatsPlayerActive(date: String, uid: String, hour: Int): Boolean = transaction {
-        val exists = StatsActivePlayers.selectAll()
-            .where { (StatsActivePlayers.date eq date) and (StatsActivePlayers.uid eq uid) }
-            .empty()
-        if (!exists) return@transaction false
-        StatsActivePlayers.insert {
+        if (!isPersistentAccountUid(uid)) return@transaction false
+        StatsActivePlayers.insertIgnore {
             it[StatsActivePlayers.date] = date
             it[StatsActivePlayers.uid] = uid
             it[StatsActivePlayers.hour] = hour
-        }
-        true
+        }.insertedCount > 0
     }
 
     /**
@@ -1574,19 +2171,23 @@ object MdtStorage {
                 .forEach { row ->
                     merge(row[RecognitionDaily.date]) { it.copy(recognitions = it.recognitions + 1L) }
                 }
-            // 帖子/评论表存的是时间戳，用数据库侧 COUNT + GROUP BY 日期聚合（只扫最近 N 天）。
-            ForumPosts.select(ForumPosts.createdAt, ForumPosts.id.count())
+            // 帖子/评论表存的是时间戳，用数据库侧 DATE(created_at) + COUNT GROUP BY 聚合（只扫最近 N 天）。
+            val postDayExpr = ForumPosts.createdAt.date()
+            val postCountExpr = ForumPosts.id.count()
+            ForumPosts.select(postDayExpr, postCountExpr)
                 .where { ForumPosts.createdAt greaterEq cutoffInstant(cutoff) }
-                .groupBy(ForumPosts.createdAt)
+                .groupBy(postDayExpr)
                 .forEach { row ->
-                    merge(dayOf(row[ForumPosts.createdAt])) { it.copy(posts = it.posts + row[ForumPosts.id.count()]) }
+                    merge(row[postDayExpr].toString()) { it.copy(posts = it.posts + row[postCountExpr]) }
                 }
-            ForumComments.select(ForumComments.createdAt, ForumComments.id.count())
+            val commentDayExpr = ForumComments.createdAt.date()
+            val commentCountExpr = ForumComments.id.count()
+            ForumComments.select(commentDayExpr, commentCountExpr)
                 .where { ForumComments.createdAt greaterEq cutoffInstant(cutoff) }
-                .groupBy(ForumComments.createdAt)
+                .groupBy(commentDayExpr)
                 .forEach { row ->
-                    merge(dayOf(row[ForumComments.createdAt])) {
-                        it.copy(comments = it.comments + row[ForumComments.id.count()])
+                    merge(row[commentDayExpr].toString()) {
+                        it.copy(comments = it.comments + row[commentCountExpr])
                     }
                 }
             result
@@ -1595,11 +2196,7 @@ object MdtStorage {
 
     /** 帖子/评论的累计总数（只用于一次性历史回填，不参与周期刷新）。 */
     fun countStatsCommunityTotals(): Pair<Long, Long> = transaction {
-        var posts = 0L
-        var comments = 0L
-        ForumPosts.selectAll().forEach { posts++ }
-        ForumComments.selectAll().forEach { comments++ }
-        posts to comments
+        ForumPosts.selectAll().count() to ForumComments.selectAll().count()
     }
 
     private fun cutoffInstant(cutoffDate: String): Instant =
@@ -1675,20 +2272,21 @@ object MdtStorage {
      */
     fun backfillStatsLifetime(): StatsTotalsRecord = transaction {
         val (posts, comments) = countStatsCommunityTotals()
+        val sumCountExpr = ReputationDaily.count.sum()
         var likes = 0L
         var dislikes = 0L
-        var recognitions = 0L
-        // 直接取各表的累计总量（各一次聚合查询），不做按日期拆分。
-        ReputationDaily.selectAll().forEach { row ->
-            val count = row[ReputationDaily.count].toLong()
-            when (row[ReputationDaily.voteType]) {
-                "like" -> likes += count
-                "dislike" -> dislikes += count
+        ReputationDaily.select(ReputationDaily.voteType, sumCountExpr)
+            .groupBy(ReputationDaily.voteType)
+            .forEach { row ->
+                val count = (row[sumCountExpr] ?: 0).toLong()
+                when (row[ReputationDaily.voteType]) {
+                    "like" -> likes += count
+                    "dislike" -> dislikes += count
+                }
             }
-        }
-        RecognitionPairs.selectAll().forEach { recognitions++ }
-        var playMillis = 0L
-        SeniorityProfiles.selectAll().forEach { playMillis += it[SeniorityProfiles.playMillis] }
+        val recognitions = RecognitionPairs.selectAll().count()
+        val playMillisSumExpr = SeniorityProfiles.playMillis.sum()
+        val playMillis = SeniorityProfiles.select(playMillisSumExpr).firstOrNull()?.get(playMillisSumExpr) ?: 0L
         setSettingInTx(STATS_LIFETIME_BACKFILL_KEY, "true")
         StatsTotalsRecord(
             chatMessages = 0L,
@@ -1704,55 +2302,55 @@ object MdtStorage {
 
     /**
      * 按保留窗口裁剪旧明细：每日汇总保留 [keepDailyDays] 天、小时明细保留
-     * [MdtStorage.STATS_HOURLY_KEEP_DAYS] 天、活跃主体登记保留与每日汇总一致。
-     * 只在启动与跨天滚动时各调用一次，删除范围是日期前缀（主键区间），不是全表扫描。
+     * [MdtStorage.STATS_HOURLY_KEEP_DAYS] 天、活跃主体明细与过期游客登记保留 [activeKeepDays] 天。
+     * 只在启动与跨天滚动时各调用一次，删除范围是日期前缀区间，不是全表扫描。
      */
-    fun pruneServerStats(keepDailyDays: Long, today: String) {
+    fun pruneServerStats(
+        keepDailyDays: Long,
+        today: String,
+        activeKeepDays: Long = STATS_ACTIVE_PLAYERS_KEEP_DAYS_DEFAULT,
+    ) {
         val base = runCatching { LocalDate.parse(today) }.getOrNull() ?: LocalDate.now()
         val dailyCutoff = base.minusDays(keepDailyDays.coerceAtLeast(2L) - 1L).toString()
         val hourlyCutoff = base.minusDays(STATS_HOURLY_KEEP_DAYS - 1L).toString()
+        val activeCutoff = base.minusDays(activeKeepDays.coerceAtLeast(2L) - 1L).toString()
         transaction {
             StatsDaily.deleteWhere { StatsDaily.date less dailyCutoff }
             StatsHourly.deleteWhere { StatsHourly.date less hourlyCutoff }
-            StatsActivePlayers.deleteWhere { StatsActivePlayers.date less dailyCutoff }
+            StatsActivePlayers.deleteWhere { StatsActivePlayers.date less activeCutoff }
+            StatsPlayers.deleteWhere {
+                not(StatsPlayers.id like "account:%") and (
+                    (StatsPlayers.lastJoinDate less activeCutoff) or StatsPlayers.lastJoinDate.isNull()
+                )
+            }
             Unit
         }
     }
 
     private fun ensureTrustProfile(uid: String) {
-        if (TrustProfiles.selectAll().where { TrustProfiles.id eq uid }.empty()) {
-            TrustProfiles.insert { it[id] = uid }
-        }
+        TrustProfiles.insertIgnore { it[id] = uid }
     }
 
     private fun ensureSeniorityProfile(uid: String) {
-        if (SeniorityProfiles.selectAll().where { SeniorityProfiles.id eq uid }.empty()) {
-            SeniorityProfiles.insert { it[id] = uid }
-        }
+        SeniorityProfiles.insertIgnore { it[id] = uid }
     }
 
     private fun ensureReputationStats(uid: String) {
-        if (ReputationStats.selectAll().where { ReputationStats.id eq uid }.empty()) {
-            ReputationStats.insert { it[id] = uid }
-        }
+        ReputationStats.insertIgnore { it[id] = uid }
     }
 
     private fun ensureRecognitionStats(uid: String) {
-        if (RecognitionStats.selectAll().where { RecognitionStats.id eq uid }.empty()) {
-            RecognitionStats.insert { it[id] = uid }
-        }
+        RecognitionStats.insertIgnore { it[id] = uid }
     }
 
     private fun ensureRandomForm(uid: String) {
-        if (RandomForms.selectAll().where { RandomForms.id eq uid }.empty()) {
-            RandomForms.insert { it[id] = uid }
-        }
+        RandomForms.insertIgnore { it[id] = uid }
     }
 
     fun touchSubject(uid: String, lastName: String? = null) = transaction {
         val existing = PlayerSubjects.selectAll().where { PlayerSubjects.id eq uid }.firstOrNull()
         if (existing == null) {
-            PlayerSubjects.insert {
+            PlayerSubjects.insertIgnore {
                 it[id] = uid
                 it[PlayerSubjects.lastName] = lastName
             }
@@ -1765,12 +2363,14 @@ object MdtStorage {
         Unit
     }
 
-    // Trust level / points
+    // Trust level / points (仅持久化 account:<id>；游客走内存会话态)
     fun getManualLevelCode(uid: String): String? = transaction {
+        if (!isPersistentAccountUid(uid)) return@transaction null
         TrustProfiles.selectAll().where { TrustProfiles.id eq uid }.firstOrNull()?.get(TrustProfiles.manualLevelCode)
     }
 
     fun setManualLevelCode(uid: String, levelCode: String) = transaction {
+        if (!isPersistentAccountUid(uid)) return@transaction
         ensureTrustProfile(uid)
         TrustProfiles.update({ TrustProfiles.id eq uid }) {
             it[manualLevelCode] = levelCode
@@ -1779,10 +2379,12 @@ object MdtStorage {
     }
 
     fun isTrustLevelLocked(uid: String): Boolean = transaction {
+        if (!isPersistentAccountUid(uid)) return@transaction false
         TrustProfiles.selectAll().where { TrustProfiles.id eq uid }.firstOrNull()?.get(TrustProfiles.levelLocked) ?: false
     }
 
     fun setTrustLevelLocked(uid: String, locked: Boolean) = transaction {
+        if (!isPersistentAccountUid(uid)) return@transaction
         ensureTrustProfile(uid)
         TrustProfiles.update({ TrustProfiles.id eq uid }) {
             it[levelLocked] = locked
@@ -1791,14 +2393,17 @@ object MdtStorage {
     }
 
     fun getTrustPoints(uid: String): Int = transaction {
+        if (!isPersistentAccountUid(uid)) return@transaction 0
         TrustProfiles.selectAll().where { TrustProfiles.id eq uid }.firstOrNull()?.get(TrustProfiles.currentPoints) ?: 0
     }
 
     fun getTotalTrustPoints(uid: String): Int = transaction {
+        if (!isPersistentAccountUid(uid)) return@transaction 0
         TrustProfiles.selectAll().where { TrustProfiles.id eq uid }.firstOrNull()?.get(TrustProfiles.totalPoints) ?: 0
     }
 
     fun getTrustPointCounts(uid: String): TrustPointCounts = transaction {
+        if (!isPersistentAccountUid(uid)) return@transaction TrustPointCounts()
         TrustProfiles.selectAll().where { TrustProfiles.id eq uid }.firstOrNull()?.let {
             TrustPointCounts(
                 current = it[TrustProfiles.currentPoints],
@@ -1816,6 +2421,7 @@ object MdtStorage {
         (a.toLong() + b.toLong()).coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
 
     fun getTrustPromotionStats(uid: String): TrustPromotionStats = transaction {
+        if (!isPersistentAccountUid(uid)) return@transaction TrustPromotionStats(null, false)
         val trust = TrustProfiles.selectAll().where { TrustProfiles.id eq uid }.firstOrNull()
         val recentSince = LocalDate.now().minusDays(RECENT_REPUTATION_DAYS - 1).toString()
         TrustPromotionStats(
@@ -1849,11 +2455,12 @@ object MdtStorage {
     }
 
     private fun ensureMinimumManualLevelCodeInTx(uid: String, levelCode: String): Boolean {
+        if (!isPersistentAccountUid(uid)) return false
         val requiredOrder = trustLevelOrderForStorage(levelCode)
         require(requiredOrder in 10..30) { "Default bound trust level must be 1, 2 or 3: $levelCode" }
         val existing = TrustProfiles.selectAll().where { TrustProfiles.id eq uid }.firstOrNull()
         if (existing == null) {
-            TrustProfiles.insert {
+            TrustProfiles.insertIgnore {
                 it[id] = uid
                 it[manualLevelCode] = levelCode
             }
@@ -1872,11 +2479,12 @@ object MdtStorage {
     }
 
     private fun ensureMinimumSeniorityLevelCodeInTx(uid: String, levelCode: String): Boolean {
+        if (!isPersistentAccountUid(uid)) return false
         val requiredOrder = seniorityLevelOrderForStorage(levelCode)
         require(requiredOrder in 10..30) { "Default bound seniority level must be 1, 2 or 3: $levelCode" }
         val existing = SeniorityProfiles.selectAll().where { SeniorityProfiles.id eq uid }.firstOrNull()
         if (existing == null) {
-            SeniorityProfiles.insert {
+            SeniorityProfiles.insertIgnore {
                 it[SeniorityProfiles.id] = uid
                 it[SeniorityProfiles.levelCode] = levelCode
             }
@@ -1988,62 +2596,93 @@ object MdtStorage {
     fun setDefaultBoundTrustLevelAndRaise(settingKey: String, levelCode: String): BoundTrustLevelUpgradeResult =
         setDefaultBoundPlayerLevelAndRaise(settingKey, levelCode)
 
-    fun addTrustPoints(uid: String, amount: Int): Int = transaction {
+    private fun adjustCurrentTrustPointsInTx(uid: String, delta: Int, countTowardTotal: Boolean): Int {
+        if (!isPersistentAccountUid(uid)) return 0
         ensureTrustProfile(uid)
-        val row = TrustProfiles.selectAll().where { TrustProfiles.id eq uid }.first()
-        val current = row[TrustProfiles.currentPoints]
-        val total = row[TrustProfiles.totalPoints]
-        val newCurrent = (current + amount).coerceAtLeast(0)
-        val newTotal = if (amount > 0) total + amount else total
-        TrustProfiles.update({ TrustProfiles.id eq uid }) {
-            it[currentPoints] = newCurrent
-            it[totalPoints] = newTotal
-            it[updatedAt] = now()
+        val ts = now()
+        when {
+            delta > 0 -> {
+                TrustProfiles.update({ TrustProfiles.id eq uid }) {
+                    with(SqlExpressionBuilder) {
+                        it.update(currentPoints, currentPoints + delta)
+                        if (countTowardTotal) it.update(totalPoints, totalPoints + delta)
+                    }
+                    it[updatedAt] = ts
+                }
+            }
+            delta < 0 -> {
+                val deduct = (-delta).coerceAtLeast(1)
+                val updated = TrustProfiles.update({
+                    (TrustProfiles.id eq uid) and (TrustProfiles.currentPoints greaterEq deduct)
+                }) {
+                    with(SqlExpressionBuilder) {
+                        it.update(currentPoints, currentPoints - deduct)
+                    }
+                    it[updatedAt] = ts
+                }
+                if (updated == 0) {
+                    TrustProfiles.update({ (TrustProfiles.id eq uid) and (TrustProfiles.currentPoints less deduct) }) {
+                        it[currentPoints] = 0
+                        it[updatedAt] = ts
+                    }
+                }
+            }
         }
-        newCurrent
+        return TrustProfiles.select(TrustProfiles.currentPoints)
+            .where { TrustProfiles.id eq uid }
+            .first()[TrustProfiles.currentPoints]
+    }
+
+    fun addTrustPoints(uid: String, amount: Int): Int = transaction {
+        adjustCurrentTrustPointsInTx(uid, amount, countTowardTotal = true)
     }
 
     fun addTrustPointsBatch(rewards: Map<String, Int>): Map<String, Int> = transaction {
         val fixed = rewards
+            .filterKeys(::isPersistentAccountUid)
             .mapValues { it.value.coerceAtLeast(0) }
             .filterValues { it > 0 }
         if (fixed.isEmpty()) return@transaction emptyMap()
 
-        val result = linkedMapOf<String, Int>()
-        fixed.forEach { (uid, amount) ->
-            ensureTrustProfile(uid)
-            val row = TrustProfiles.selectAll().where { TrustProfiles.id eq uid }.first()
-            val current = row[TrustProfiles.currentPoints]
-            val total = row[TrustProfiles.totalPoints]
-            val newCurrent = current + amount
-            val newTotal = total + amount
-            TrustProfiles.update({ TrustProfiles.id eq uid }) {
-                it[currentPoints] = newCurrent
-                it[totalPoints] = newTotal
-                it[updatedAt] = now()
+        val ts = now()
+        fixed.keys.chunked(400).forEach { chunk ->
+            val existing = TrustProfiles.select(TrustProfiles.id)
+                .where { TrustProfiles.id inList chunk }
+                .mapTo(hashSetOf()) { it[TrustProfiles.id].value }
+            val missing = chunk.filterNot(existing::contains)
+            if (missing.isNotEmpty()) {
+                TrustProfiles.batchInsert(missing, ignore = true) { uid ->
+                    this[TrustProfiles.id] = uid
+                }
             }
-            result[uid] = newCurrent
+        }
+        fixed.forEach { (uid, amount) ->
+            TrustProfiles.update({ TrustProfiles.id eq uid }) {
+                with(SqlExpressionBuilder) {
+                    it.update(currentPoints, currentPoints + amount)
+                    it.update(totalPoints, totalPoints + amount)
+                }
+                it[updatedAt] = ts
+            }
+        }
+        val result = linkedMapOf<String, Int>()
+        fixed.keys.chunked(400).forEach { chunk ->
+            TrustProfiles.select(TrustProfiles.id, TrustProfiles.currentPoints)
+                .where { TrustProfiles.id inList chunk }
+                .forEach { row -> result[row[TrustProfiles.id].value] = row[TrustProfiles.currentPoints] }
         }
         result
     }
 
-    private fun addCurrentTrustPointsInTx(uid: String, amount: Int): Int {
-        ensureTrustProfile(uid)
-        val row = TrustProfiles.selectAll().where { TrustProfiles.id eq uid }.first()
-        val current = row[TrustProfiles.currentPoints]
-        val newCurrent = (current + amount).coerceAtLeast(0)
-        TrustProfiles.update({ TrustProfiles.id eq uid }) {
-            it[currentPoints] = newCurrent
-            it[updatedAt] = now()
-        }
-        return newCurrent
-    }
+    private fun addCurrentTrustPointsInTx(uid: String, amount: Int): Int =
+        adjustCurrentTrustPointsInTx(uid, amount, countTowardTotal = false)
 
     fun addCurrentTrustPoints(uid: String, amount: Int): Int = transaction {
         addCurrentTrustPointsInTx(uid, amount)
     }
 
     private fun debitCurrentTrustPointsInTx(uid: String, amount: Int): Boolean {
+        if (!isPersistentAccountUid(uid)) return false
         if (amount <= 0) return true
         ensureTrustProfile(uid)
         val updated = TrustProfiles.update({
@@ -2057,21 +2696,11 @@ object MdtStorage {
         return updated > 0
     }
 
-    private fun creditCurrentTrustPointsInTx(uid: String, amount: Int): Int {
-        ensureTrustProfile(uid)
-        if (amount > 0) {
-            TrustProfiles.update({ TrustProfiles.id eq uid }) {
-                with(SqlExpressionBuilder) {
-                    it.update(currentPoints, currentPoints + amount)
-                }
-                it[updatedAt] = now()
-            }
-            return TrustProfiles.selectAll().where { TrustProfiles.id eq uid }.first()[TrustProfiles.currentPoints]
-        }
-        return addCurrentTrustPointsInTx(uid, amount)
-    }
+    private fun creditCurrentTrustPointsInTx(uid: String, amount: Int): Int =
+        adjustCurrentTrustPointsInTx(uid, amount, countTowardTotal = false)
 
     fun transferTrustPoints(fromUid: String, toUid: String, amount: Int): Boolean = transaction {
+        if (!isPersistentAccountUid(fromUid) || !isPersistentAccountUid(toUid)) return@transaction false
         if (amount <= 0 || fromUid == toUid) return@transaction false
         ensureTrustProfile(toUid)
         if (!debitCurrentTrustPointsInTx(fromUid, amount)) return@transaction false
@@ -2080,12 +2709,13 @@ object MdtStorage {
     }
 
     /**
-     * 将未登录 UUID 主体下已经落库的 MDC 合并到注册后的账号主体。
+     * 将未登录 UUID 主体下历史上残留的 MDC 合并到注册后的账号主体。
      *
      * 只迁移 TrustProfiles 中的 current/total MDC，不迁移手动信任等级或等级锁。
      * 若来源行没有其它信任元数据，迁移后会删除来源行；否则仅把来源 MDC 清零，避免后续重复使用。
      */
     fun migrateTrustPoints(fromUid: String, toUid: String): TrustPointMigrationResult = transaction {
+        if (!isPersistentAccountUid(toUid)) return@transaction TrustPointMigrationResult()
         if (fromUid == toUid) {
             val target = TrustProfiles.selectAll().where { TrustProfiles.id eq toUid }.firstOrNull()?.toTrustPointCounts()
                 ?: TrustPointCounts()
@@ -2149,6 +2779,7 @@ object MdtStorage {
     }
 
     fun setTrustPoints(uid: String, value: Int): Int = transaction {
+        if (!isPersistentAccountUid(uid)) return@transaction 0
         val fixed = value.coerceAtLeast(0)
         ensureTrustProfile(uid)
         TrustProfiles.update({ TrustProfiles.id eq uid }) {
@@ -2159,6 +2790,7 @@ object MdtStorage {
     }
 
     fun setTotalTrustPoints(uid: String, value: Int): Int = transaction {
+        if (!isPersistentAccountUid(uid)) return@transaction 0
         val fixed = value.coerceAtLeast(0)
         ensureTrustProfile(uid)
         TrustProfiles.update({ TrustProfiles.id eq uid }) {
@@ -2168,7 +2800,7 @@ object MdtStorage {
         fixed
     }
 
-    // Seniority / play time
+    // Seniority / play time (仅持久化 account:<id>；游客走内存会话态)
     private fun ResultRow.toSeniorityProfileRecord() = SeniorityProfileRecord(
         uid = get(SeniorityProfiles.id).value,
         levelCode = get(SeniorityProfiles.levelCode),
@@ -2177,15 +2809,18 @@ object MdtStorage {
     )
 
     fun getSeniorityProfile(uid: String): SeniorityProfileRecord = transaction {
+        if (!isPersistentAccountUid(uid)) return@transaction SeniorityProfileRecord(uid, null, false, 0L)
         SeniorityProfiles.selectAll().where { SeniorityProfiles.id eq uid }.firstOrNull()?.toSeniorityProfileRecord()
             ?: SeniorityProfileRecord(uid, null, false, 0L)
     }
 
     fun getSeniorityLevelCode(uid: String): String? = transaction {
+        if (!isPersistentAccountUid(uid)) return@transaction null
         SeniorityProfiles.selectAll().where { SeniorityProfiles.id eq uid }.firstOrNull()?.get(SeniorityProfiles.levelCode)
     }
 
     fun setSeniorityLevelCode(uid: String, levelCode: String?) = transaction {
+        if (!isPersistentAccountUid(uid)) return@transaction
         ensureSeniorityProfile(uid)
         SeniorityProfiles.update({ SeniorityProfiles.id eq uid }) {
             it[SeniorityProfiles.levelCode] = levelCode
@@ -2194,10 +2829,12 @@ object MdtStorage {
     }
 
     fun isSeniorityLevelLocked(uid: String): Boolean = transaction {
+        if (!isPersistentAccountUid(uid)) return@transaction false
         SeniorityProfiles.selectAll().where { SeniorityProfiles.id eq uid }.firstOrNull()?.get(SeniorityProfiles.levelLocked) ?: false
     }
 
     fun setSeniorityLevelLocked(uid: String, locked: Boolean) = transaction {
+        if (!isPersistentAccountUid(uid)) return@transaction
         ensureSeniorityProfile(uid)
         SeniorityProfiles.update({ SeniorityProfiles.id eq uid }) {
             it[SeniorityProfiles.levelLocked] = locked
@@ -2206,10 +2843,18 @@ object MdtStorage {
     }
 
     fun getPlayMillis(uid: String): Long = transaction {
+        if (!isPersistentAccountUid(uid)) return@transaction 0L
         SeniorityProfiles.selectAll().where { SeniorityProfiles.id eq uid }.firstOrNull()?.get(SeniorityProfiles.playMillis) ?: 0L
     }
 
     fun getSeniorityAutoCheckStats(uid: String): SeniorityAutoCheckStats = transaction {
+        if (!isPersistentAccountUid(uid)) {
+            return@transaction SeniorityAutoCheckStats(
+                seniority = SeniorityProfileRecord(uid, null, false, 0L),
+                trustManualLevelCode = null,
+                trustPoints = TrustPointCounts(),
+            )
+        }
         val seniority = SeniorityProfiles.selectAll().where { SeniorityProfiles.id eq uid }.firstOrNull()?.toSeniorityProfileRecord()
             ?: SeniorityProfileRecord(uid, null, false, 0L)
         val trust = TrustProfiles.selectAll().where { TrustProfiles.id eq uid }.firstOrNull()
@@ -2221,38 +2866,59 @@ object MdtStorage {
     }
 
     fun addPlayMillis(uid: String, millis: Long): Long = transaction {
+        if (!isPersistentAccountUid(uid)) return@transaction 0L
         ensureSeniorityProfile(uid)
-        val current = SeniorityProfiles.selectAll().where { SeniorityProfiles.id eq uid }.first()[SeniorityProfiles.playMillis]
-        if (millis <= 0L) return@transaction current
-        val next = (current + millis).coerceAtLeast(0L)
-        SeniorityProfiles.update({ SeniorityProfiles.id eq uid }) {
-            it[playMillis] = next
-            it[updatedAt] = now()
+        if (millis > 0L) {
+            SeniorityProfiles.update({ SeniorityProfiles.id eq uid }) {
+                with(SqlExpressionBuilder) {
+                    it.update(playMillis, playMillis + millis)
+                }
+                it[updatedAt] = now()
+            }
         }
-        next
+        SeniorityProfiles.select(SeniorityProfiles.playMillis)
+            .where { SeniorityProfiles.id eq uid }
+            .first()[SeniorityProfiles.playMillis]
     }
 
     fun addPlayMillisBatch(deltas: Map<String, Long>): Map<String, Long> = transaction {
         val fixed = deltas
+            .filterKeys(::isPersistentAccountUid)
             .mapValues { it.value.coerceAtLeast(0L) }
             .filterValues { it > 0L }
         if (fixed.isEmpty()) return@transaction emptyMap()
 
-        val result = linkedMapOf<String, Long>()
-        fixed.forEach { (uid, delta) ->
-            ensureSeniorityProfile(uid)
-            val current = SeniorityProfiles.selectAll().where { SeniorityProfiles.id eq uid }.first()[SeniorityProfiles.playMillis]
-            val next = (current + delta).coerceAtLeast(0L)
-            SeniorityProfiles.update({ SeniorityProfiles.id eq uid }) {
-                it[playMillis] = next
-                it[updatedAt] = now()
+        val ts = now()
+        fixed.keys.chunked(400).forEach { chunk ->
+            val existing = SeniorityProfiles.select(SeniorityProfiles.id)
+                .where { SeniorityProfiles.id inList chunk }
+                .mapTo(hashSetOf()) { it[SeniorityProfiles.id].value }
+            val missing = chunk.filterNot(existing::contains)
+            if (missing.isNotEmpty()) {
+                SeniorityProfiles.batchInsert(missing, ignore = true) { uid ->
+                    this[SeniorityProfiles.id] = uid
+                }
             }
-            result[uid] = next
+        }
+        fixed.forEach { (uid, delta) ->
+            SeniorityProfiles.update({ SeniorityProfiles.id eq uid }) {
+                with(SqlExpressionBuilder) {
+                    it.update(playMillis, playMillis + delta)
+                }
+                it[updatedAt] = ts
+            }
+        }
+        val result = linkedMapOf<String, Long>()
+        fixed.keys.chunked(400).forEach { chunk ->
+            SeniorityProfiles.select(SeniorityProfiles.id, SeniorityProfiles.playMillis)
+                .where { SeniorityProfiles.id inList chunk }
+                .forEach { row -> result[row[SeniorityProfiles.id].value] = row[SeniorityProfiles.playMillis] }
         }
         result
     }
 
     fun setPlayMillis(uid: String, millis: Long): Long = transaction {
+        if (!isPersistentAccountUid(uid)) return@transaction 0L
         val fixed = millis.coerceAtLeast(0L)
         ensureSeniorityProfile(uid)
         SeniorityProfiles.update({ SeniorityProfiles.id eq uid }) {
@@ -2271,6 +2937,7 @@ object MdtStorage {
     )
 
     fun getReputation(uid: String): ReputationCounts = transaction {
+        if (!isPersistentAccountUid(uid)) return@transaction ReputationCounts()
         ReputationStats.selectAll().where { ReputationStats.id eq uid }.firstOrNull()?.toReputationCounts()
             ?: ReputationCounts()
     }
@@ -2280,17 +2947,20 @@ object MdtStorage {
     }
 
     private fun receivedReputationSinceInTx(uid: String, sinceDateInclusive: String): ReputationCounts {
+        if (!isPersistentAccountUid(uid)) return ReputationCounts()
+        val sumExpr = ReputationDaily.count.sum()
         var likes = 0
         var dislikes = 0
-        ReputationDaily.selectAll().where {
-            (ReputationDaily.targetUid eq uid) and
-                    (ReputationDaily.date greaterEq sinceDateInclusive)
-        }.forEach { row ->
-            when (row[ReputationDaily.voteType]) {
-                "like" -> likes += row[ReputationDaily.count]
-                "dislike" -> dislikes += row[ReputationDaily.count]
+        ReputationDaily.select(ReputationDaily.voteType, sumExpr)
+            .where { (ReputationDaily.targetUid eq uid) and (ReputationDaily.date greaterEq sinceDateInclusive) }
+            .groupBy(ReputationDaily.voteType)
+            .forEach { row ->
+                val count = row[sumExpr] ?: 0
+                when (row[ReputationDaily.voteType]) {
+                    "like" -> likes += count
+                    "dislike" -> dislikes += count
+                }
             }
-        }
         return ReputationCounts(receivedLikes = likes, receivedDislikes = dislikes)
     }
 
@@ -2299,6 +2969,7 @@ object MdtStorage {
     }
 
     fun setReceivedReputation(uid: String, type: String, value: Int): Int = transaction {
+        if (!isPersistentAccountUid(uid)) return@transaction 0
         val fixed = value.coerceAtLeast(0)
         ensureReputationStats(uid)
         val column = if (type == "like") ReputationStats.receivedLikes else ReputationStats.receivedDislikes
@@ -2310,70 +2981,103 @@ object MdtStorage {
     }
 
     fun addReceivedReputation(uid: String, type: String, delta: Int): Int = transaction {
-        val old = getReceivedReputation(uid, type)
-        setReceivedReputation(uid, type, old + delta)
+        if (!isPersistentAccountUid(uid)) return@transaction 0
+        ensureReputationStats(uid)
+        val column = if (type == "like") ReputationStats.receivedLikes else ReputationStats.receivedDislikes
+        val ts = now()
+        when {
+            delta > 0 -> {
+                ReputationStats.update({ ReputationStats.id eq uid }) {
+                    with(SqlExpressionBuilder) {
+                        it.update(column, column + delta)
+                    }
+                    it[updatedAt] = ts
+                }
+            }
+            delta < 0 -> {
+                val deduct = -delta
+                val updated = ReputationStats.update({ (ReputationStats.id eq uid) and (column greaterEq deduct) }) {
+                    with(SqlExpressionBuilder) {
+                        it.update(column, column - deduct)
+                    }
+                    it[updatedAt] = ts
+                }
+                if (updated == 0) {
+                    ReputationStats.update({ (ReputationStats.id eq uid) and (column less deduct) }) {
+                        it[column] = 0
+                        it[updatedAt] = ts
+                    }
+                }
+            }
+        }
+        ReputationStats.select(column).where { ReputationStats.id eq uid }.first()[column]
     }
 
     fun dailyVoteTargetCount(date: String, fromUid: String, targetUid: String, type: String): Int = transaction {
-        ReputationDaily.selectAll().where {
+        if (!isPersistentAccountUid(fromUid) || !isPersistentAccountUid(targetUid)) return@transaction 0
+        val sumExpr = ReputationDaily.count.sum()
+        ReputationDaily.select(sumExpr).where {
             (ReputationDaily.date eq date) and
                     (ReputationDaily.fromUid eq fromUid) and
                     (ReputationDaily.targetUid eq targetUid) and
                     (ReputationDaily.voteType eq type)
-        }.sumOf { it[ReputationDaily.count] }
+        }.firstOrNull()?.get(sumExpr) ?: 0
     }
 
     fun dailyVoteTotal(date: String, fromUid: String, type: String): Int = transaction {
-        ReputationDaily.selectAll().where {
+        if (!isPersistentAccountUid(fromUid)) return@transaction 0
+        val sumExpr = ReputationDaily.count.sum()
+        ReputationDaily.select(sumExpr).where {
             (ReputationDaily.date eq date) and
                     (ReputationDaily.fromUid eq fromUid) and
                     (ReputationDaily.voteType eq type)
-        }.sumOf { it[ReputationDaily.count] }
+        }.firstOrNull()?.get(sumExpr) ?: 0
+    }
+
+    private fun incrementReputationPairAtomicInTx(date: String, fromUid: String, targetUid: String, type: String): Int {
+        val ts = now()
+        ReputationDaily.insertIgnore {
+            it[ReputationDaily.date] = date
+            it[ReputationDaily.fromUid] = fromUid
+            it[ReputationDaily.targetUid] = targetUid
+            it[ReputationDaily.voteType] = type
+            it[ReputationDaily.count] = 0
+        }
+        val cond = (ReputationDaily.date eq date) and
+                (ReputationDaily.fromUid eq fromUid) and
+                (ReputationDaily.targetUid eq targetUid) and
+                (ReputationDaily.voteType eq type)
+        ReputationDaily.update({ cond }) {
+            with(SqlExpressionBuilder) {
+                it.update(count, count + 1)
+            }
+            it[updatedAt] = ts
+        }
+        val newTargetCount = ReputationDaily.select(ReputationDaily.count).where { cond }
+            .firstOrNull()?.get(ReputationDaily.count) ?: 1
+
+        ReputationStats.update({ ReputationStats.id eq targetUid }) {
+            with(SqlExpressionBuilder) {
+                if (type == "like") it.update(receivedLikes, receivedLikes + 1)
+                else it.update(receivedDislikes, receivedDislikes + 1)
+            }
+            it[updatedAt] = ts
+        }
+        ReputationStats.update({ ReputationStats.id eq fromUid }) {
+            with(SqlExpressionBuilder) {
+                if (type == "like") it.update(givenLikes, givenLikes + 1)
+                else it.update(givenDislikes, givenDislikes + 1)
+            }
+            it[updatedAt] = ts
+        }
+        return newTargetCount
     }
 
     fun recordReputationVote(date: String, fromUid: String, targetUid: String, type: String): Int = transaction {
+        if (!isPersistentAccountUid(fromUid) || !isPersistentAccountUid(targetUid)) return@transaction 0
         ensureReputationStats(fromUid)
         ensureReputationStats(targetUid)
-
-        val dailyRows = ReputationDaily.selectAll().where {
-            (ReputationDaily.date eq date) and
-                    (ReputationDaily.fromUid eq fromUid) and
-                    (ReputationDaily.targetUid eq targetUid) and
-                    (ReputationDaily.voteType eq type)
-        }.toList()
-        val daily = dailyRows.firstOrNull()
-        val newTargetCount = dailyRows.sumOf { it[ReputationDaily.count] } + 1
-        if (daily == null) {
-            ReputationDaily.insert {
-                it[ReputationDaily.date] = date
-                it[ReputationDaily.fromUid] = fromUid
-                it[ReputationDaily.targetUid] = targetUid
-                it[ReputationDaily.voteType] = type
-                it[count] = newTargetCount
-            }
-        } else {
-            ReputationDaily.update({ ReputationDaily.id eq daily[ReputationDaily.id].value }) {
-                it[count] = newTargetCount
-                it[updatedAt] = now()
-            }
-            dailyRows.drop(1).forEach { duplicate ->
-                ReputationDaily.deleteWhere { ReputationDaily.id eq duplicate[ReputationDaily.id].value }
-            }
-        }
-
-        val targetStats = ReputationStats.selectAll().where { ReputationStats.id eq targetUid }.first().toReputationCounts()
-        val fromStats = ReputationStats.selectAll().where { ReputationStats.id eq fromUid }.first().toReputationCounts()
-        ReputationStats.update({ ReputationStats.id eq targetUid }) {
-            if (type == "like") it[receivedLikes] = targetStats.receivedLikes + 1
-            else it[receivedDislikes] = targetStats.receivedDislikes + 1
-            it[updatedAt] = now()
-        }
-        ReputationStats.update({ ReputationStats.id eq fromUid }) {
-            if (type == "like") it[givenLikes] = fromStats.givenLikes + 1
-            else it[givenDislikes] = fromStats.givenDislikes + 1
-            it[updatedAt] = now()
-        }
-        newTargetCount
+        incrementReputationPairAtomicInTx(date, fromUid, targetUid, type)
     }
 
     fun recordReputationVoteChecked(
@@ -2384,61 +3088,33 @@ object MdtStorage {
         totalLimit: Int?,
         targetLimit: Int?,
     ): ReputationVoteResult = transaction {
+        if (!isPersistentAccountUid(fromUid) || !isPersistentAccountUid(targetUid)) {
+            return@transaction ReputationVoteResult(false, 0, 0, "guest")
+        }
         ensureReputationStats(fromUid)
         ensureReputationStats(targetUid)
 
-        val todayTotal = ReputationDaily.selectAll().where {
+        val totalSumExpr = ReputationDaily.count.sum()
+        val todayTotal = ReputationDaily.select(totalSumExpr).where {
             (ReputationDaily.date eq date) and
                     (ReputationDaily.fromUid eq fromUid) and
                     (ReputationDaily.voteType eq type)
-        }.sumOf { it[ReputationDaily.count] }
+        }.firstOrNull()?.get(totalSumExpr) ?: 0
         if (totalLimit != null && todayTotal >= totalLimit) {
             return@transaction ReputationVoteResult(false, 0, todayTotal, "total")
         }
 
-        val dailyRows = ReputationDaily.selectAll().where {
-            (ReputationDaily.date eq date) and
-                    (ReputationDaily.fromUid eq fromUid) and
-                    (ReputationDaily.targetUid eq targetUid) and
-                    (ReputationDaily.voteType eq type)
-        }.toList()
-        val daily = dailyRows.firstOrNull()
-        val oldTargetCount = dailyRows.sumOf { it[ReputationDaily.count] }
+        val cond = (ReputationDaily.date eq date) and
+                (ReputationDaily.fromUid eq fromUid) and
+                (ReputationDaily.targetUid eq targetUid) and
+                (ReputationDaily.voteType eq type)
+        val oldTargetCount = ReputationDaily.select(ReputationDaily.count).where { cond }
+            .firstOrNull()?.get(ReputationDaily.count) ?: 0
         if (targetLimit != null && oldTargetCount >= targetLimit) {
             return@transaction ReputationVoteResult(false, oldTargetCount, todayTotal, "target")
         }
 
-        val newTargetCount = oldTargetCount + 1
-        if (daily == null) {
-            ReputationDaily.insert {
-                it[ReputationDaily.date] = date
-                it[ReputationDaily.fromUid] = fromUid
-                it[ReputationDaily.targetUid] = targetUid
-                it[ReputationDaily.voteType] = type
-                it[count] = newTargetCount
-            }
-        } else {
-            ReputationDaily.update({ ReputationDaily.id eq daily[ReputationDaily.id].value }) {
-                it[count] = newTargetCount
-                it[updatedAt] = now()
-            }
-            dailyRows.drop(1).forEach { duplicate ->
-                ReputationDaily.deleteWhere { ReputationDaily.id eq duplicate[ReputationDaily.id].value }
-            }
-        }
-
-        val targetStats = ReputationStats.selectAll().where { ReputationStats.id eq targetUid }.first().toReputationCounts()
-        val fromStats = ReputationStats.selectAll().where { ReputationStats.id eq fromUid }.first().toReputationCounts()
-        ReputationStats.update({ ReputationStats.id eq targetUid }) {
-            if (type == "like") it[receivedLikes] = targetStats.receivedLikes + 1
-            else it[receivedDislikes] = targetStats.receivedDislikes + 1
-            it[updatedAt] = now()
-        }
-        ReputationStats.update({ ReputationStats.id eq fromUid }) {
-            if (type == "like") it[givenLikes] = fromStats.givenLikes + 1
-            else it[givenDislikes] = fromStats.givenDislikes + 1
-            it[updatedAt] = now()
-        }
+        val newTargetCount = incrementReputationPairAtomicInTx(date, fromUid, targetUid, type)
         ReputationVoteResult(true, newTargetCount, todayTotal + 1, null)
     }
 
@@ -2449,52 +3125,67 @@ object MdtStorage {
         ReputationDaily.deleteWhere { ReputationDaily.date less cutoff }
     }
 
-    // Recognition
+    // Recognition (仅持久化 account:<id>)
     private fun ResultRow.toRecognitionCounts() = RecognitionCounts(
         received = get(RecognitionStats.received),
         given = get(RecognitionStats.given),
     )
 
     fun getRecognition(uid: String): RecognitionCounts = transaction {
+        if (!isPersistentAccountUid(uid)) return@transaction RecognitionCounts()
         RecognitionStats.selectAll().where { RecognitionStats.id eq uid }.firstOrNull()?.toRecognitionCounts()
             ?: RecognitionCounts()
     }
 
     fun hasRecognitionPair(fromUid: String, targetUid: String): Boolean = transaction {
+        if (!isPersistentAccountUid(fromUid) || !isPersistentAccountUid(targetUid)) return@transaction false
         !RecognitionPairs.selectAll().where {
             (RecognitionPairs.fromUid eq fromUid) and (RecognitionPairs.targetUid eq targetUid)
         }.empty()
     }
 
     fun hasDailyRecognition(date: String, fromUid: String): Boolean = transaction {
+        if (!isPersistentAccountUid(fromUid)) return@transaction false
         !RecognitionDaily.selectAll().where {
             (RecognitionDaily.date eq date) and (RecognitionDaily.fromUid eq fromUid)
         }.empty()
     }
 
     fun recordRecognition(date: String, fromUid: String, targetUid: String): Boolean = transaction {
-        if (hasRecognitionPair(fromUid, targetUid) || hasDailyRecognition(date, fromUid)) return@transaction false
-        ensureRecognitionStats(fromUid)
-        ensureRecognitionStats(targetUid)
-        RecognitionPairs.insert {
-            it[RecognitionPairs.fromUid] = fromUid
-            it[RecognitionPairs.targetUid] = targetUid
-            it[createdDate] = date
-        }
-        RecognitionDaily.insert {
+        if (!isPersistentAccountUid(fromUid) || !isPersistentAccountUid(targetUid)) return@transaction false
+        val dailyInserted = RecognitionDaily.insertIgnore {
             it[RecognitionDaily.date] = date
             it[RecognitionDaily.fromUid] = fromUid
             it[RecognitionDaily.targetUid] = targetUid
+        }.insertedCount
+        if (dailyInserted <= 0) return@transaction false
+
+        val pairInserted = RecognitionPairs.insertIgnore {
+            it[RecognitionPairs.fromUid] = fromUid
+            it[RecognitionPairs.targetUid] = targetUid
+            it[createdDate] = date
+        }.insertedCount
+        if (pairInserted <= 0) {
+            RecognitionDaily.deleteWhere {
+                (RecognitionDaily.date eq date) and (RecognitionDaily.fromUid eq fromUid)
+            }
+            return@transaction false
         }
-        val fromStats = RecognitionStats.selectAll().where { RecognitionStats.id eq fromUid }.first().toRecognitionCounts()
-        val targetStats = RecognitionStats.selectAll().where { RecognitionStats.id eq targetUid }.first().toRecognitionCounts()
+
+        ensureRecognitionStats(fromUid)
+        ensureRecognitionStats(targetUid)
+        val ts = now()
         RecognitionStats.update({ RecognitionStats.id eq fromUid }) {
-            it[given] = fromStats.given + 1
-            it[updatedAt] = now()
+            with(SqlExpressionBuilder) {
+                it.update(given, given + 1)
+            }
+            it[updatedAt] = ts
         }
         RecognitionStats.update({ RecognitionStats.id eq targetUid }) {
-            it[received] = targetStats.received + 1
-            it[updatedAt] = now()
+            with(SqlExpressionBuilder) {
+                it.update(received, received + 1)
+            }
+            it[updatedAt] = ts
         }
         true
     }
@@ -2537,24 +3228,22 @@ object MdtStorage {
     }
 
     fun playerOwnedTitles(uid: String): Set<String> = transaction {
+        if (!isPersistentAccountUid(uid)) return@transaction emptySet()
         PlayerTitles.selectAll().where { PlayerTitles.uid eq uid }
             .mapTo(linkedSetOf()) { it[PlayerTitles.titleCode] }
     }
 
     fun grantTitle(uid: String, code: String, source: String = ""): Boolean = transaction {
-        val old = PlayerTitles.selectAll().where {
-            (PlayerTitles.uid eq uid) and (PlayerTitles.titleCode eq code)
-        }.firstOrNull()
-        if (old != null) return@transaction false
-        PlayerTitles.insert {
+        if (!isPersistentAccountUid(uid)) return@transaction false
+        PlayerTitles.insertIgnore {
             it[PlayerTitles.uid] = uid
             it[titleCode] = code
             it[PlayerTitles.sourceTag] = source.ifBlank { null }
-        }
-        true
+        }.insertedCount > 0
     }
 
     fun revokeTitle(uid: String, code: String): Boolean = transaction {
+        if (!isPersistentAccountUid(uid)) return@transaction false
         val removed = PlayerTitles.deleteWhere { (PlayerTitles.uid eq uid) and (PlayerTitles.titleCode eq code) } > 0
         if (removed) {
             EquippedTitles.deleteWhere { (EquippedTitles.id eq uid) and (EquippedTitles.titleCode eq code) }
@@ -2563,25 +3252,28 @@ object MdtStorage {
     }
 
     fun getEquippedTitle(uid: String): String? = transaction {
+        if (!isPersistentAccountUid(uid)) return@transaction null
         EquippedTitles.selectAll().where { EquippedTitles.id eq uid }.firstOrNull()?.get(EquippedTitles.titleCode)
     }
 
     fun setEquippedTitle(uid: String, code: String) = transaction {
-        val old = EquippedTitles.selectAll().where { EquippedTitles.id eq uid }.firstOrNull()
-        if (old == null) {
-            EquippedTitles.insert {
+        if (!isPersistentAccountUid(uid)) return@transaction
+        val ts = now()
+        val updated = EquippedTitles.update({ EquippedTitles.id eq uid }) {
+            it[titleCode] = code
+            it[updatedAt] = ts
+        }
+        if (updated == 0) {
+            EquippedTitles.insertIgnore {
                 it[id] = uid
                 it[titleCode] = code
-            }
-        } else {
-            EquippedTitles.update({ EquippedTitles.id eq uid }) {
-                it[titleCode] = code
-                it[updatedAt] = now()
+                it[updatedAt] = ts
             }
         }
     }
 
     fun clearEquippedTitle(uid: String) = transaction {
+        if (!isPersistentAccountUid(uid)) return@transaction
         EquippedTitles.deleteWhere { EquippedTitles.id eq uid }
     }
 
@@ -2653,47 +3345,41 @@ object MdtStorage {
     }
 
     fun recordShopPurchase(uid: String, shopCode: String, itemId: String): Int = transaction {
-        val row = ShopPurchaseStats.selectAll().where {
-            (ShopPurchaseStats.uid eq uid) and
-                    (ShopPurchaseStats.shopCode eq shopCode) and
-                    (ShopPurchaseStats.itemId eq itemId)
-        }.firstOrNull()
-        if (row == null) {
-            ShopPurchaseStats.insert {
-                it[ShopPurchaseStats.uid] = uid
-                it[ShopPurchaseStats.shopCode] = shopCode
-                it[ShopPurchaseStats.itemId] = itemId
-                it[count] = 1
-            }
-            1
-        } else {
-            val newCount = row[ShopPurchaseStats.count] + 1
-            ShopPurchaseStats.update({
-                (ShopPurchaseStats.uid eq uid) and
-                        (ShopPurchaseStats.shopCode eq shopCode) and
-                        (ShopPurchaseStats.itemId eq itemId)
-            }) {
-                it[count] = newCount
-                it[updatedAt] = now()
-            }
-            newCount
+        if (!isPersistentAccountUid(uid)) return@transaction 0
+        val ts = now()
+        ShopPurchaseStats.insertIgnore {
+            it[ShopPurchaseStats.uid] = uid
+            it[ShopPurchaseStats.shopCode] = shopCode
+            it[ShopPurchaseStats.itemId] = itemId
+            it[count] = 0
         }
+        val cond = (ShopPurchaseStats.uid eq uid) and
+                (ShopPurchaseStats.shopCode eq shopCode) and
+                (ShopPurchaseStats.itemId eq itemId)
+        ShopPurchaseStats.update({ cond }) {
+            with(SqlExpressionBuilder) {
+                it.update(count, count + 1)
+            }
+            it[updatedAt] = ts
+        }
+        ShopPurchaseStats.select(ShopPurchaseStats.count).where { cond }
+            .firstOrNull()?.get(ShopPurchaseStats.count) ?: 1
     }
 
     fun shopPurchaseCount(uid: String, shopCode: String, itemId: String? = null): Int = transaction {
-        val rows = ShopPurchaseStats.selectAll().where {
-            if (itemId == null) {
-                (ShopPurchaseStats.uid eq uid) and (ShopPurchaseStats.shopCode eq shopCode)
-            } else {
-                (ShopPurchaseStats.uid eq uid) and
-                        (ShopPurchaseStats.shopCode eq shopCode) and
-                        (ShopPurchaseStats.itemId eq itemId)
-            }
+        if (!isPersistentAccountUid(uid)) return@transaction 0
+        val sumExpr = ShopPurchaseStats.count.sum()
+        val cond = if (itemId == null) {
+            (ShopPurchaseStats.uid eq uid) and (ShopPurchaseStats.shopCode eq shopCode)
+        } else {
+            (ShopPurchaseStats.uid eq uid) and
+                    (ShopPurchaseStats.shopCode eq shopCode) and
+                    (ShopPurchaseStats.itemId eq itemId)
         }
-        rows.sumOf { it[ShopPurchaseStats.count] }
+        ShopPurchaseStats.select(sumExpr).where { cond }.firstOrNull()?.get(sumExpr) ?: 0
     }
 
-    // Player skills
+    // Player skills (仅持久化 account:<id>)
     private fun ResultRow.toPlayerSkillRecord() = PlayerSkillRecord(
         uid = get(PlayerSkills.uid),
         skillCode = get(PlayerSkills.skillCode),
@@ -2701,58 +3387,63 @@ object MdtStorage {
     )
 
     fun playerSkills(uid: String): List<PlayerSkillRecord> = transaction {
+        if (!isPersistentAccountUid(uid)) return@transaction emptyList()
         PlayerSkills.selectAll().where { PlayerSkills.uid eq uid }
             .map { it.toPlayerSkillRecord() }
     }
 
     fun playerOwnedSkillCodes(uid: String): Set<String> = transaction {
+        if (!isPersistentAccountUid(uid)) return@transaction emptySet()
         PlayerSkills.selectAll().where { PlayerSkills.uid eq uid }
             .mapTo(linkedSetOf()) { it[PlayerSkills.skillCode] }
     }
 
     fun hasPlayerSkill(uid: String, skillCode: String): Boolean = transaction {
+        if (!isPersistentAccountUid(uid)) return@transaction false
         !PlayerSkills.selectAll().where {
             (PlayerSkills.uid eq uid) and (PlayerSkills.skillCode eq skillCode)
         }.empty()
     }
 
     fun grantPlayerSkill(uid: String, skillCode: String, source: String = ""): Boolean = transaction {
-        if (hasPlayerSkill(uid, skillCode)) return@transaction false
-        PlayerSkills.insert {
+        if (!isPersistentAccountUid(uid)) return@transaction false
+        PlayerSkills.insertIgnore {
             it[PlayerSkills.uid] = uid
             it[PlayerSkills.skillCode] = skillCode
             it[sourceTag] = source.take(120)
-        }
-        true
+        }.insertedCount > 0
     }
 
     fun revokePlayerSkill(uid: String, skillCode: String): Boolean = transaction {
+        if (!isPersistentAccountUid(uid)) return@transaction false
         PlayerSkills.deleteWhere { (PlayerSkills.uid eq uid) and (PlayerSkills.skillCode eq skillCode) } > 0
     }
 
-    // Achievements
+    // Achievements (仅持久化 account:<id>)
     fun completedAchievements(uid: String): Set<String> = transaction {
+        if (!isPersistentAccountUid(uid)) return@transaction emptySet()
         PlayerAchievements.selectAll().where { PlayerAchievements.uid eq uid }
             .mapTo(linkedSetOf()) { it[PlayerAchievements.achievementCode] }
     }
 
     fun isAchievementCompleted(uid: String, code: String): Boolean = transaction {
+        if (!isPersistentAccountUid(uid)) return@transaction false
         !PlayerAchievements.selectAll().where {
             (PlayerAchievements.uid eq uid) and (PlayerAchievements.achievementCode eq code)
         }.empty()
     }
 
     fun completeAchievement(uid: String, code: String, source: String = ""): Boolean = transaction {
-        if (isAchievementCompleted(uid, code)) return@transaction false
-        PlayerAchievements.insert {
+        if (!isPersistentAccountUid(uid)) return@transaction false
+        PlayerAchievements.insertIgnore {
             it[PlayerAchievements.uid] = uid
             it[achievementCode] = code
             it[PlayerAchievements.sourceTag] = source.ifBlank { null }
-        }
-        true
+        }.insertedCount > 0
     }
 
     fun revokeAchievement(uid: String, code: String): Boolean = transaction {
+        if (!isPersistentAccountUid(uid)) return@transaction false
         PlayerAchievements.deleteWhere { (PlayerAchievements.uid eq uid) and (PlayerAchievements.achievementCode eq code) } > 0
     }
 
@@ -2828,6 +3519,7 @@ object MdtStorage {
     }
 
     fun getAchievementStatsSnapshot(uid: String): AchievementStatsSnapshot = transaction {
+        if (!isPersistentAccountUid(uid)) return@transaction AchievementStatsSnapshot()
         val trust = TrustProfiles.selectAll().where { TrustProfiles.id eq uid }.firstOrNull()
         val seniority = SeniorityProfiles.selectAll().where { SeniorityProfiles.id eq uid }.firstOrNull()
         ensureForumStatsInitializedInTx()
@@ -2835,6 +3527,19 @@ object MdtStorage {
             .firstOrNull()
             ?.get(ForumAuthorStats.totalPosts)
             ?: ForumPosts.selectAll().where { ForumPosts.authorUid eq uid }.count().toInt()
+        val ownedTitlesCount = PlayerTitles.selectAll().where { PlayerTitles.uid eq uid }.count().toInt()
+        val ownedProtocolsCount = PlayerSkills.selectAll().where {
+            (PlayerSkills.uid eq uid) and (PlayerSkills.skillCode like "proto_%")
+        }.count().toInt()
+        val packetCountExpr = RedPackets.id.count()
+        val packetSumExpr = RedPackets.totalAmount.sum()
+        val packetAgg = RedPackets.select(packetCountExpr, packetSumExpr)
+            .where { RedPackets.senderUid eq uid }
+            .firstOrNull()
+        val sentRedPacketsCount = packetAgg?.get(packetCountExpr)?.toInt() ?: 0
+        val sentRedPacketsAmount = packetAgg?.get(packetSumExpr) ?: 0
+        val claimedRedPacketsCount = RedPacketClaims.selectAll().where { RedPacketClaims.claimerUid eq uid }.count().toInt()
+        val hasUsedRandomForm = !RandomForms.selectAll().where { RandomForms.id eq uid }.empty()
         AchievementStatsSnapshot(
             points = trust?.toTrustPointCounts() ?: TrustPointCounts(),
             reputation = ReputationStats.selectAll().where { ReputationStats.id eq uid }.firstOrNull()?.toReputationCounts()
@@ -2845,15 +3550,23 @@ object MdtStorage {
             forumPosts = forumPosts,
             trustLevelCode = trust?.get(TrustProfiles.manualLevelCode),
             seniorityLevelCode = seniority?.get(SeniorityProfiles.levelCode),
+            ownedTitlesCount = ownedTitlesCount,
+            ownedProtocolsCount = ownedProtocolsCount,
+            sentRedPacketsCount = sentRedPacketsCount,
+            sentRedPacketsAmount = sentRedPacketsAmount,
+            claimedRedPacketsCount = claimedRedPacketsCount,
+            hasUsedRandomForm = hasUsedRandomForm,
         )
     }
 
-    // Random forms
+    // Random forms (仅持久化 account:<id>)
     fun getActiveRandomForm(uid: String): String? = transaction {
+        if (!isPersistentAccountUid(uid)) return@transaction null
         RandomForms.selectAll().where { RandomForms.id eq uid }.firstOrNull()?.get(RandomForms.activeForm)
     }
 
     fun setActiveRandomForm(uid: String, code: String) = transaction {
+        if (!isPersistentAccountUid(uid)) return@transaction
         ensureRandomForm(uid)
         RandomForms.update({ RandomForms.id eq uid }) {
             it[activeForm] = code
@@ -2862,6 +3575,7 @@ object MdtStorage {
     }
 
     fun clearActiveRandomForm(uid: String) = transaction {
+        if (!isPersistentAccountUid(uid)) return@transaction
         val old = RandomForms.selectAll().where { RandomForms.id eq uid }.firstOrNull() ?: return@transaction
         if (old[RandomForms.dailyRewardDate] == null) {
             RandomForms.deleteWhere { RandomForms.id eq uid }
@@ -2874,10 +3588,12 @@ object MdtStorage {
     }
 
     fun getRandomFormRewardDate(uid: String): String? = transaction {
+        if (!isPersistentAccountUid(uid)) return@transaction null
         RandomForms.selectAll().where { RandomForms.id eq uid }.firstOrNull()?.get(RandomForms.dailyRewardDate)
     }
 
     fun setRandomFormRewardDate(uid: String, date: String) = transaction {
+        if (!isPersistentAccountUid(uid)) return@transaction
         ensureRandomForm(uid)
         RandomForms.update({ RandomForms.id eq uid }) {
             it[dailyRewardDate] = date
@@ -2994,22 +3710,20 @@ object MdtStorage {
             ?.toIntOrNull() ?: 0
         setSettingInTx(FORUM_TOTAL_POSTS_KEY, (currentTotal + 1).toString())
 
-        val old = ForumAuthorStats.selectAll().where { ForumAuthorStats.id eq authorUid }.firstOrNull()
-        val newAuthorCount = if (old == null) {
-            ForumAuthorStats.insert {
-                it[id] = authorUid
-                it[totalPosts] = 1
-            }
-            1
-        } else {
-            val next = old[ForumAuthorStats.totalPosts] + 1
-            ForumAuthorStats.update({ ForumAuthorStats.id eq authorUid }) {
-                it[totalPosts] = next
-                it[updatedAt] = now()
-            }
-            next
+        val ts = now()
+        ForumAuthorStats.insertIgnore {
+            it[id] = authorUid
+            it[totalPosts] = 0
         }
-        return newAuthorCount
+        ForumAuthorStats.update({ ForumAuthorStats.id eq authorUid }) {
+            with(SqlExpressionBuilder) {
+                it.update(totalPosts, totalPosts + 1)
+            }
+            it[updatedAt] = ts
+        }
+        return ForumAuthorStats.select(ForumAuthorStats.totalPosts)
+            .where { ForumAuthorStats.id eq authorUid }
+            .firstOrNull()?.get(ForumAuthorStats.totalPosts) ?: 1
     }
 
     fun ensureForumStatsInitialized() = transaction {
@@ -3194,73 +3908,197 @@ object MdtStorage {
         ForumPostPage(items, total)
     }
 
-    private fun leaderboardEntryInTx(uid: String, value: Int): LeaderboardEntry =
-        LeaderboardEntry(uid, subjectNameInTx(uid), value)
+    private fun isLeaderboardAccountUid(col: Column<EntityID<String>>) =
+        (col like "account:%") and (col neq "account:0")
 
-    fun topCurrentTrustPoints(limit: Int = 10): List<LeaderboardEntry> = transaction {
-        TrustProfiles.selectAll()
-            .where { (TrustProfiles.id like "account:%") and (TrustProfiles.id neq "account:0") }
-            .orderBy(TrustProfiles.currentPoints to SortOrder.DESC)
+    private fun isLeaderboardAccountUidStr(col: Column<String>) =
+        (col like "account:%") and (col neq "account:0")
+
+    private fun joinedLeaderboardTop(
+        table: Table,
+        idCol: Column<EntityID<String>>,
+        valueCol: Column<Int>,
+        limit: Int,
+    ): List<LeaderboardEntry> = transaction {
+        table.join(PlayerSubjects, JoinType.LEFT, onColumn = idCol, otherColumn = PlayerSubjects.id)
+            .select(idCol, valueCol, PlayerSubjects.lastName)
+            .where { isLeaderboardAccountUid(idCol) and (valueCol greater 0) }
+            .orderBy(valueCol to SortOrder.DESC)
             .limit(limit.coerceAtLeast(1))
-            .map { leaderboardEntryInTx(it[TrustProfiles.id].value, it[TrustProfiles.currentPoints]) }
+            .map { row ->
+                LeaderboardEntry(
+                    uid = row[idCol].value,
+                    name = row[PlayerSubjects.lastName],
+                    value = row[valueCol],
+                )
+            }
     }
 
-    fun topTotalTrustPoints(limit: Int = 10): List<LeaderboardEntry> = transaction {
-        TrustProfiles.selectAll()
-            .where { (TrustProfiles.id like "account:%") and (TrustProfiles.id neq "account:0") }
-            .orderBy(TrustProfiles.totalPoints to SortOrder.DESC)
-            .limit(limit.coerceAtLeast(1))
-            .map { leaderboardEntryInTx(it[TrustProfiles.id].value, it[TrustProfiles.totalPoints]) }
-    }
+    fun topCurrentTrustPoints(limit: Int = 10): List<LeaderboardEntry> =
+        joinedLeaderboardTop(TrustProfiles, TrustProfiles.id, TrustProfiles.currentPoints, limit)
+
+    fun topTotalTrustPoints(limit: Int = 10): List<LeaderboardEntry> =
+        joinedLeaderboardTop(TrustProfiles, TrustProfiles.id, TrustProfiles.totalPoints, limit)
 
     fun topForumPosts(limit: Int = 10): List<LeaderboardEntry> = transaction {
         ensureForumStatsInitializedInTx()
-        ForumAuthorStats.selectAll()
+        ForumAuthorStats.join(PlayerSubjects, JoinType.LEFT, onColumn = ForumAuthorStats.id, otherColumn = PlayerSubjects.id)
+            .select(ForumAuthorStats.id, ForumAuthorStats.totalPosts, PlayerSubjects.lastName)
+            .where { isLeaderboardAccountUid(ForumAuthorStats.id) and (ForumAuthorStats.totalPosts greater 0) }
             .orderBy(ForumAuthorStats.totalPosts to SortOrder.DESC)
             .limit(limit.coerceAtLeast(1))
-            .map { leaderboardEntryInTx(it[ForumAuthorStats.id].value, it[ForumAuthorStats.totalPosts]) }
+            .map { row ->
+                LeaderboardEntry(
+                    uid = row[ForumAuthorStats.id].value,
+                    name = row[PlayerSubjects.lastName],
+                    value = row[ForumAuthorStats.totalPosts],
+                )
+            }
     }
 
-    fun topReceivedLikes(limit: Int = 10): List<LeaderboardEntry> = transaction {
-        ReputationStats.selectAll()
-            .orderBy(ReputationStats.receivedLikes to SortOrder.DESC)
+    fun topReceivedLikes(limit: Int = 10): List<LeaderboardEntry> =
+        joinedLeaderboardTop(ReputationStats, ReputationStats.id, ReputationStats.receivedLikes, limit)
+
+    fun topReceivedDislikes(limit: Int = 10): List<LeaderboardEntry> =
+        joinedLeaderboardTop(ReputationStats, ReputationStats.id, ReputationStats.receivedDislikes, limit)
+
+    fun topGivenLikes(limit: Int = 10): List<LeaderboardEntry> =
+        joinedLeaderboardTop(ReputationStats, ReputationStats.id, ReputationStats.givenLikes, limit)
+
+    fun topGivenDislikes(limit: Int = 10): List<LeaderboardEntry> =
+        joinedLeaderboardTop(ReputationStats, ReputationStats.id, ReputationStats.givenDislikes, limit)
+
+    fun topReceivedRecognitions(limit: Int = 10): List<LeaderboardEntry> =
+        joinedLeaderboardTop(RecognitionStats, RecognitionStats.id, RecognitionStats.received, limit)
+
+    fun topGivenRecognitions(limit: Int = 10): List<LeaderboardEntry> =
+        joinedLeaderboardTop(RecognitionStats, RecognitionStats.id, RecognitionStats.given, limit)
+
+    fun topPlayMinutes(limit: Int = 10): List<LeaderboardEntry> = transaction {
+        SeniorityProfiles.join(PlayerSubjects, JoinType.LEFT, onColumn = SeniorityProfiles.id, otherColumn = PlayerSubjects.id)
+            .select(SeniorityProfiles.id, SeniorityProfiles.playMillis, PlayerSubjects.lastName)
+            .where { isLeaderboardAccountUid(SeniorityProfiles.id) and (SeniorityProfiles.playMillis greaterEq 60_000L) }
+            .orderBy(SeniorityProfiles.playMillis to SortOrder.DESC)
             .limit(limit.coerceAtLeast(1))
-            .map { leaderboardEntryInTx(it[ReputationStats.id].value, it[ReputationStats.receivedLikes]) }
+            .map { row ->
+                val mins = (row[SeniorityProfiles.playMillis] / 60_000L).coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+                LeaderboardEntry(row[SeniorityProfiles.id].value, row[PlayerSubjects.lastName], mins)
+            }
     }
 
-    fun topReceivedDislikes(limit: Int = 10): List<LeaderboardEntry> = transaction {
-        ReputationStats.selectAll()
-            .orderBy(ReputationStats.receivedDislikes to SortOrder.DESC)
+    fun topAchievements(limit: Int = 10): List<LeaderboardEntry> = transaction {
+        val countExpr = PlayerAchievements.id.count()
+        PlayerAchievements.join(PlayerSubjects, JoinType.LEFT, onColumn = PlayerAchievements.uid, otherColumn = PlayerSubjects.id)
+            .select(PlayerAchievements.uid, PlayerSubjects.lastName, countExpr)
+            .where { isLeaderboardAccountUidStr(PlayerAchievements.uid) }
+            .groupBy(PlayerAchievements.uid, PlayerSubjects.lastName)
+            .orderBy(countExpr to SortOrder.DESC)
             .limit(limit.coerceAtLeast(1))
-            .map { leaderboardEntryInTx(it[ReputationStats.id].value, it[ReputationStats.receivedDislikes]) }
+            .map { LeaderboardEntry(it[PlayerAchievements.uid], it[PlayerSubjects.lastName], it[countExpr].toInt()) }
     }
 
-    fun topGivenLikes(limit: Int = 10): List<LeaderboardEntry> = transaction {
-        ReputationStats.selectAll()
-            .orderBy(ReputationStats.givenLikes to SortOrder.DESC)
+    fun topTitles(limit: Int = 10): List<LeaderboardEntry> = transaction {
+        val countExpr = PlayerTitles.id.count()
+        PlayerTitles.join(PlayerSubjects, JoinType.LEFT, onColumn = PlayerTitles.uid, otherColumn = PlayerSubjects.id)
+            .select(PlayerTitles.uid, PlayerSubjects.lastName, countExpr)
+            .where { isLeaderboardAccountUidStr(PlayerTitles.uid) }
+            .groupBy(PlayerTitles.uid, PlayerSubjects.lastName)
+            .orderBy(countExpr to SortOrder.DESC)
             .limit(limit.coerceAtLeast(1))
-            .map { leaderboardEntryInTx(it[ReputationStats.id].value, it[ReputationStats.givenLikes]) }
+            .map { LeaderboardEntry(it[PlayerTitles.uid], it[PlayerSubjects.lastName], it[countExpr].toInt()) }
     }
 
-    fun topGivenDislikes(limit: Int = 10): List<LeaderboardEntry> = transaction {
-        ReputationStats.selectAll()
-            .orderBy(ReputationStats.givenDislikes to SortOrder.DESC)
+    fun topRedPacketSentAmount(limit: Int = 10): List<LeaderboardEntry> = transaction {
+        val sumExpr = RedPackets.totalAmount.sum()
+        RedPackets.join(PlayerSubjects, JoinType.LEFT, onColumn = RedPackets.senderUid, otherColumn = PlayerSubjects.id)
+            .select(RedPackets.senderUid, PlayerSubjects.lastName, sumExpr)
+            .where { isLeaderboardAccountUidStr(RedPackets.senderUid) }
+            .groupBy(RedPackets.senderUid, PlayerSubjects.lastName)
+            .orderBy(sumExpr to SortOrder.DESC)
             .limit(limit.coerceAtLeast(1))
-            .map { leaderboardEntryInTx(it[ReputationStats.id].value, it[ReputationStats.givenDislikes]) }
+            .mapNotNull { row ->
+                val amount = (row[sumExpr] ?: 0).coerceAtLeast(0)
+                if (amount <= 0) null else LeaderboardEntry(row[RedPackets.senderUid], row[PlayerSubjects.lastName], amount)
+            }
     }
 
-    fun topReceivedRecognitions(limit: Int = 10): List<LeaderboardEntry> = transaction {
-        RecognitionStats.selectAll()
-            .orderBy(RecognitionStats.received to SortOrder.DESC)
-            .limit(limit.coerceAtLeast(1))
-            .map { leaderboardEntryInTx(it[RecognitionStats.id].value, it[RecognitionStats.received]) }
-    }
-
-    fun topGivenRecognitions(limit: Int = 10): List<LeaderboardEntry> = transaction {
-        RecognitionStats.selectAll()
-            .orderBy(RecognitionStats.given to SortOrder.DESC)
-            .limit(limit.coerceAtLeast(1))
-            .map { leaderboardEntryInTx(it[RecognitionStats.id].value, it[RecognitionStats.given]) }
+    fun getLeaderboardSelfRank(categoryCode: String, uid: String): LeaderboardSelfRank = transaction {
+        if (!isPersistentAccountUid(uid)) {
+            return@transaction LeaderboardSelfRank(null, 0)
+        }
+        fun simpleRank(table: Table, idCol: Column<EntityID<String>>, valueCol: Column<Int>): LeaderboardSelfRank {
+            val ownValue = table.selectAll().where { idCol eq uid }.firstOrNull()?.get(valueCol) ?: 0
+            if (ownValue <= 0) return LeaderboardSelfRank(null, 0)
+            val higher = table.selectAll().where { isLeaderboardAccountUid(idCol) and (valueCol greater ownValue) }.count().toInt()
+            return LeaderboardSelfRank(higher + 1, ownValue)
+        }
+        when (categoryCode) {
+            "points_current" -> simpleRank(TrustProfiles, TrustProfiles.id, TrustProfiles.currentPoints)
+            "points_total" -> simpleRank(TrustProfiles, TrustProfiles.id, TrustProfiles.totalPoints)
+            "forum_posts" -> {
+                ensureForumStatsInitializedInTx()
+                simpleRank(ForumAuthorStats, ForumAuthorStats.id, ForumAuthorStats.totalPosts)
+            }
+            "received_likes" -> simpleRank(ReputationStats, ReputationStats.id, ReputationStats.receivedLikes)
+            "received_dislikes" -> simpleRank(ReputationStats, ReputationStats.id, ReputationStats.receivedDislikes)
+            "given_likes" -> simpleRank(ReputationStats, ReputationStats.id, ReputationStats.givenLikes)
+            "given_dislikes" -> simpleRank(ReputationStats, ReputationStats.id, ReputationStats.givenDislikes)
+            "received_recognitions" -> simpleRank(RecognitionStats, RecognitionStats.id, RecognitionStats.received)
+            "given_recognitions" -> simpleRank(RecognitionStats, RecognitionStats.id, RecognitionStats.given)
+            "play_time" -> {
+                val ownMillis = SeniorityProfiles.selectAll().where { SeniorityProfiles.id eq uid }.firstOrNull()?.get(SeniorityProfiles.playMillis) ?: 0L
+                val ownMins = (ownMillis / 60_000L).coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+                if (ownMins <= 0) LeaderboardSelfRank(null, 0)
+                else {
+                    val thresholdMillis = (ownMins.toLong() + 1L) * 60_000L
+                    val higher = SeniorityProfiles.selectAll().where {
+                        isLeaderboardAccountUid(SeniorityProfiles.id) and (SeniorityProfiles.playMillis greaterEq thresholdMillis)
+                    }.count().toInt()
+                    LeaderboardSelfRank(higher + 1, ownMins)
+                }
+            }
+            "achievements" -> {
+                val own = PlayerAchievements.selectAll().where { PlayerAchievements.uid eq uid }.count().toInt()
+                if (own <= 0) LeaderboardSelfRank(null, 0)
+                else {
+                    val sub = PlayerAchievements.select(PlayerAchievements.uid)
+                        .where { isLeaderboardAccountUidStr(PlayerAchievements.uid) }
+                        .groupBy(PlayerAchievements.uid)
+                        .having { PlayerAchievements.id.count() greater own.toLong() }
+                        .alias("higher_achievements")
+                    val higher = sub.selectAll().count().toInt()
+                    LeaderboardSelfRank(higher + 1, own)
+                }
+            }
+            "titles" -> {
+                val own = PlayerTitles.selectAll().where { PlayerTitles.uid eq uid }.count().toInt()
+                if (own <= 0) LeaderboardSelfRank(null, 0)
+                else {
+                    val sub = PlayerTitles.select(PlayerTitles.uid)
+                        .where { isLeaderboardAccountUidStr(PlayerTitles.uid) }
+                        .groupBy(PlayerTitles.uid)
+                        .having { PlayerTitles.id.count() greater own.toLong() }
+                        .alias("higher_titles")
+                    val higher = sub.selectAll().count().toInt()
+                    LeaderboardSelfRank(higher + 1, own)
+                }
+            }
+            "redpacket_sent" -> {
+                val sumExpr = RedPackets.totalAmount.sum()
+                val own = RedPackets.select(sumExpr).where { RedPackets.senderUid eq uid }.firstOrNull()?.get(sumExpr)?.coerceAtLeast(0) ?: 0
+                if (own <= 0) LeaderboardSelfRank(null, 0)
+                else {
+                    val sub = RedPackets.select(RedPackets.senderUid)
+                        .where { isLeaderboardAccountUidStr(RedPackets.senderUid) }
+                        .groupBy(RedPackets.senderUid)
+                        .having { sumExpr greater own }
+                        .alias("higher_redpacket")
+                    val higher = sub.selectAll().count().toInt()
+                    LeaderboardSelfRank(higher + 1, own)
+                }
+            }
+            else -> LeaderboardSelfRank(null, 0)
+        }
     }
 
     fun countForumPostsByAuthorSince(authorUid: String, since: Instant): Int = transaction {
@@ -3356,7 +4194,9 @@ object MdtStorage {
             it[ForumComments.body] = fixedBody
         }.value
         ForumPosts.update({ ForumPosts.id eq postId }) {
-            it[commentCount] = post[ForumPosts.commentCount] + 1
+            with(SqlExpressionBuilder) {
+                it.update(commentCount, commentCount + 1)
+            }
             it[updatedAt] = now()
         }
         ForumComments.selectAll().where { ForumComments.id eq id }.firstOrNull()?.toForumCommentRecord()
@@ -3381,11 +4221,11 @@ object MdtStorage {
     }
 
     fun incrementForumPostAuthorReaction(postId: Int, type: String): Boolean = transaction {
-        val row = ForumPosts.selectAll().where { (ForumPosts.id eq postId) and (ForumPosts.status eq "normal") }.firstOrNull()
-            ?: return@transaction false
-        ForumPosts.update({ ForumPosts.id eq postId }) {
-            if (type == "dislike") it[authorDislikeClicks] = row[ForumPosts.authorDislikeClicks] + 1
-            else it[authorLikeClicks] = row[ForumPosts.authorLikeClicks] + 1
+        ForumPosts.update({ (ForumPosts.id eq postId) and (ForumPosts.status eq "normal") }) {
+            with(SqlExpressionBuilder) {
+                if (type == "dislike") it.update(authorDislikeClicks, authorDislikeClicks + 1)
+                else it.update(authorLikeClicks, authorLikeClicks + 1)
+            }
             it[updatedAt] = now()
         } > 0
     }
@@ -3443,25 +4283,13 @@ object MdtStorage {
     private fun isSystemRedPacketSender(senderUid: String): Boolean =
         senderUid.startsWith("system:")
 
-    private fun addTrustPointsInTx(uid: String, amount: Int): Int {
-        ensureTrustProfile(uid)
-        val row = TrustProfiles.selectAll().where { TrustProfiles.id eq uid }.first()
-        val current = row[TrustProfiles.currentPoints]
-        val total = row[TrustProfiles.totalPoints]
-        val newCurrent = (current + amount).coerceAtLeast(0)
-        val newTotal = if (amount > 0) total + amount else total
-        TrustProfiles.update({ TrustProfiles.id eq uid }) {
-            it[currentPoints] = newCurrent
-            it[totalPoints] = newTotal
-            it[updatedAt] = now()
-        }
-        return newCurrent
-    }
+    private fun addTrustPointsInTx(uid: String, amount: Int): Int =
+        adjustCurrentTrustPointsInTx(uid, amount, countTowardTotal = true)
 
     private fun expireRedPacketsInTx(now: Instant = now()): List<RedPacketRecord> {
-        val candidates = RedPackets.selectAll().where { RedPackets.status eq "active" }
+        val candidates = RedPackets.selectAll()
+            .where { (RedPackets.status eq "active") and (RedPackets.expireAt lessEq now) }
             .map { it.toRedPacketRecord() }
-            .filter { !it.expireAt.isAfter(now) }
         val actuallyExpired = mutableListOf<RedPacketRecord>()
         candidates.forEach { packet ->
             val updated = RedPackets.update({
@@ -3494,6 +4322,7 @@ object MdtStorage {
         message: String,
         expireAt: Instant,
     ): RedPacketRecord? = transaction {
+        if (!isPersistentAccountUid(senderUid)) return@transaction null
         val amount = totalAmount.coerceAtLeast(0)
         val shares = totalShares.coerceAtLeast(0)
         if (amount <= 0 || shares <= 0 || amount < shares) return@transaction null
@@ -3563,7 +4392,17 @@ object MdtStorage {
             .map { it.toRedPacketClaimRecord() }
     }
 
+    fun getClaimedRedPacketAmounts(claimerUid: String, packetIds: Collection<Int>): Map<Int, Int> = transaction {
+        val ids = packetIds.distinct()
+        if (ids.isEmpty() || claimerUid.isBlank()) return@transaction emptyMap()
+        val entities = ids.map { EntityID(it, RedPackets) }
+        RedPacketClaims.selectAll().where {
+            (RedPacketClaims.claimerUid eq claimerUid) and (RedPacketClaims.packet inList entities)
+        }.associate { it[RedPacketClaims.packet].value to it[RedPacketClaims.amount] }
+    }
+
     fun claimRedPacket(packetId: Int, claimerUid: String, claimerName: String): RedPacketClaimResult = transaction {
+        if (!isPersistentAccountUid(claimerUid)) return@transaction RedPacketClaimResult(false, "guest")
         expireRedPacketsInTx()
         val row = RedPackets.selectAll().where { RedPackets.id eq packetId }.firstOrNull()
             ?: return@transaction RedPacketClaimResult(false, "not_found")

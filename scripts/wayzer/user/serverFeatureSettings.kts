@@ -3,13 +3,29 @@
 @file:Depends("wayzer/user/trustLevel", "信任等级与4级权限")
 @file:Depends("wayzer/user/seniorityLevel", "资历等级")
 @file:Depends("coreMindustry/menu", "服务器功能设置菜单")
-@file:Depends("coreMindustry/utilTextInput", "服务器功能设置输入框")
 @file:Depends("wayzer/security/ipAccessGuard", "IP准入风控开关")
 
 package wayzer.user
 
+import arc.util.Scaling
 import coreLibrary.lib.PermissionApi
-import coreMindustry.MenuBuilder
+import coreMindustry.lib.MenuNav
+import coreMindustry.lib.MenuV4
+import coreMindustry.lib.MenuV4Action
+import coreMindustry.lib.MenuV4Chip
+import coreMindustry.lib.MenuV4Layer
+import coreMindustry.lib.MenuV4Theme
+import coreMindustry.lib.MenuV4Toast
+import coreMindustry.lib.UiContainerScope
+import coreMindustry.lib.breadcrumbBar
+import coreMindustry.lib.divider
+import coreMindustry.lib.emptyState
+import coreMindustry.lib.filterChipBar
+import coreMindustry.lib.pagerBar
+import coreMindustry.lib.pillTag
+import coreMindustry.lib.responsiveListColumn
+import coreMindustry.lib.responsiveModal
+import kotlin.time.Duration.Companion.seconds
 import wayzer.lib.DatabaseFeature
 import wayzer.lib.DatabaseFeatureSettings
 import wayzer.lib.MdtStorage
@@ -47,7 +63,6 @@ private fun registrationHoursText(hours: Int): String =
 
 private val trustLevel = contextScript<TrustLevel>()
 private val seniorityLevel = contextScript<SeniorityLevel>()
-private val textInput = contextScript<coreMindustry.UtilTextInput>()
 private val ipAccessGuard = contextScript<wayzer.security.IpAccessGuard>()
 
 private data class FeatureSettingsLoadResult(
@@ -198,15 +213,6 @@ private val databaseFeatureUpdateMutex = Mutex()
 private fun databaseFeatures(): DatabaseFeatureSettings =
     DatabaseFeatureSettings.getOrNull() ?: error("数据库业务功能设置尚未就绪")
 
-private fun databaseFeatureStateText(feature: DatabaseFeature): String {
-    val settings = databaseFeatures()
-    return when {
-        settings.enabled(feature) -> "[green]开启"
-        !settings.masterEnabled() && settings.configuredEnabled(feature) -> "[gray]总开关暂停"
-        else -> "[red]关闭"
-    }
-}
-
 private fun canManageServerFeatures(player: Player?): Boolean =
     player == null || with(trustLevel) { isTrustAdmin(player) }
 
@@ -253,123 +259,790 @@ private fun defaultLevelChangeSummary(result: MdtStorage.BoundTrustLevelUpgradeR
             "信任资料新建 ${result.insertedProfiles}、提升 ${result.upgradedProfiles}；" +
             "资历资料新建 ${result.insertedSeniorityProfiles}、提升 ${result.upgradedSeniorityProfiles}。"
 
-private suspend fun confirmDefaultLevelChange(player: Player, levelCode: String): Boolean {
-    var confirmed = false
-    val old = featureSettings.defaultBoundTrustLevelCode()
-    MenuBuilder<Unit>("确认修改默认等级") {
-        msg = """
-            |[yellow]已绑定玩家默认等级：[white]$old[yellow] -> [gold]$levelCode
-            |
-            |${if (defaultLevelOrder(levelCode) > defaultLevelOrder(old))
-                "[red]提高默认等级会在单个数据库事务中扫描所有账号，并把低于新值的信任等级和资历等级一同提升到 $levelCode 级。"
-            else
-                "[gray]降低默认等级不会批量降级现有玩家；仍会把极少数低于新值的信任/资历资料抬到新默认等级。"}
-            |[gray]信任3+、3++、4级不会由此功能授予；资历4级也不会自动授予。
-        """.trimMargin()
-        option("[red]确认修改") { confirmed = true }
-        option("取消") {}
-    }.sendTo(player, 60_000)
-    return confirmed
+private val SFS_PAGE_SIZE = 10
+
+private enum class FeatureCategory(val key: String, val label: String, val icon: String) {
+    ALL("all", "全部", "menu"),
+    CORE("core", "核心功能", "settings"),
+    SECURITY("security", "风控准入", "lock"),
+    DATABASE("database", "数据库业务", "list"),
 }
 
-private suspend fun openServerFeatureMenu(player: Player) {
+private val featureCategoryChips = FeatureCategory.entries.map {
+    MenuV4Chip(key = it.key, label = it.label, icon = it.icon)
+}
+
+private enum class FeatureBadgeTone {
+    SUCCESS,
+    WARNING,
+    DANGER,
+    ACCENT,
+    MUTED,
+}
+
+private data class FeatureRowItem(
+    val id: String,
+    val category: FeatureCategory,
+    val title: String,
+    val subtitle: String,
+    val statusText: String,
+    val tone: FeatureBadgeTone,
+    val onClick: suspend (MenuV4, Player) -> Unit,
+)
+
+private fun databaseFeatureDescription(feature: DatabaseFeature): String = when (feature) {
+    DatabaseFeature.PlayTimeRecording -> "自动统计并累计玩家服务器在线时长"
+    DatabaseFeature.Achievement -> "玩家成就检测、解锁与进度持久化"
+    DatabaseFeature.Wiki -> "服务器内置百科词条查阅与编辑"
+    DatabaseFeature.MdcTransferAndRedPacket -> "玩家间 MDC 转账与红包收发功能"
+    DatabaseFeature.RecentPlayerRecording -> "记录最近离线玩家信息供离线管理查询"
+    DatabaseFeature.TrustPromotion -> "按活跃与条件自动检测信任等级升降"
+    DatabaseFeature.SeniorityPromotion -> "按在线与绑定情况自动检测资历等级晋升"
+    DatabaseFeature.Leaderboard -> "全服玩家数据排行榜统计与展示"
+    DatabaseFeature.PlayerProfileStats -> "玩家信息面板中的数据库战绩与统计展示"
+}
+
+private suspend fun confirmDefaultLevelChange(player: Player, levelCode: String): Boolean {
+    val old = featureSettings.defaultBoundTrustLevelCode()
+    val msg = buildString {
+        append("[yellow]已绑定玩家默认等级：[white]").append(old).append("[yellow] → [gold]").append(levelCode)
+        append("\n\n")
+        if (defaultLevelOrder(levelCode) > defaultLevelOrder(old)) {
+            append("[red]提高默认等级会在单个数据库事务中扫描所有账号，并把低于新值的信任等级和资历等级一同提升到 ")
+            append(levelCode)
+            append(" 级。")
+        } else {
+            append("[lightgray]降低默认等级不会批量降级现有玩家；仍会把极少数低于新值的信任/资历资料抬到新默认等级。")
+        }
+        append("\n[lightgray]信任 3+、3++、4 级不会由此功能授予；资历 4 级也不会自动授予。")
+    }
+    return MenuV4.confirm(
+        player = player,
+        title = "确认修改默认等级",
+        message = msg,
+        confirmText = MenuV4Theme.tint(MenuV4Theme.DANGER, "确认修改"),
+        cancelText = MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "取消"),
+        confirmIcon = "ok",
+        timeout = 60.seconds,
+    )
+}
+
+private suspend fun openMdcMultiplierModal(player: Player) {
+    val current = featureSettings.mdcSettlementMultiplier()
+    val presets = listOf(0.0, 1.0, 1.5, 2.0)
+    MenuV4.openModal(
+        player = player,
+        title = "修改结算MDC倍率",
+        timeout = 90.seconds,
+        layer = MenuV4Layer.MODAL,
+    ) {
+        ui {
+            val selfModal = this@openModal
+            val submitAct = action("sfs_mdc_submit") { res ->
+                val input = res.string("sfs_mdc_input")?.trim()
+                val value = input?.toDoubleOrNull()
+                if (value == null || !value.isFinite() || value !in 0.0..20.0) {
+                    MenuV4Toast.info(player, "[red]倍率格式错误，需要 0~20 之间的数字。", 3f)
+                    return@action
+                }
+                val fixed = updateMdcMultiplier(value, player.name)
+                MenuV4Toast.info(player, "[gold]结算MDC倍率已设为 ×${multiplierText(fixed)}", 3f)
+                selfModal.close()
+            }
+            val presetActs = presets.mapIndexed { idx, preset ->
+                action("sfs_mdc_preset_$idx") {
+                    val fixed = updateMdcMultiplier(preset, player.name)
+                    MenuV4Toast.info(player, "[gold]结算MDC倍率已设为 ×${multiplierText(fixed)}", 3f)
+                    selfModal.close()
+                }
+            }
+            val cancelAct = action("sfs_mdc_cancel") { selfModal.close() }
+
+            responsiveModal(
+                desktopWidth = MenuV4Theme.WIDTH_MODAL,
+                compactWidth = MenuV4Theme.WIDTH_MODAL_COMPACT,
+                breakpoint = MenuV4Theme.BP_COMPACT_MODAL,
+                margin = 14f,
+            ) {
+                label(
+                    text = MenuV4Theme.tint(
+                        MenuV4Theme.TEXT_SECONDARY,
+                        "请输入 0~20 之间的倍率（最多保留两位小数）。\n0 表示本局结算不发放 MDC；管理员技能的本局翻倍会在此倍率上继续 ×2。",
+                    ),
+                    align = "left",
+                    wrap = true,
+                    cell = { growX(); padBottom(10f) },
+                )
+                row()
+                field(
+                    id = "sfs_mdc_input",
+                    text = multiplierText(current),
+                    hint = "输入 0~20 数字（回车保存）...",
+                    maxLength = 8,
+                    style = "defaultField",
+                    onEnter = submitAct,
+                    cell = { growX(); height(MenuV4Theme.FIELD_HEIGHT); padBottom(10f) },
+                )
+                row()
+                label(
+                    text = MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, "快捷预设"),
+                    align = "left",
+                    cell = { growX(); padBottom(4f) },
+                )
+                row()
+                table(cell = { growX(); padBottom(6f) }) {
+                    defaults { height(MenuV4Theme.ROW_HEIGHT_COMPACT); pad(3f); uniformX(); growX() }
+                    presets.forEachIndexed { idx, preset ->
+                        if (idx > 0 && idx % 2 == 0) row()
+                        val text = when (preset) {
+                            0.0 -> "×0 (暂停发放)"
+                            1.0 -> "×1 (默认)"
+                            else -> "×${multiplierText(preset)}"
+                        }
+                        button(
+                            text = text,
+                            style = "flatBordert",
+                            checked = current == preset,
+                            action = presetActs[idx],
+                        )
+                    }
+                }
+                row()
+                divider(color = MenuV4Theme.DIVIDER_SUBTLE, height = 1f, padV = 4f)
+                row()
+                table(cell = { growX() }) {
+                    defaults { height(MenuV4Theme.ROW_HEIGHT_ACTION); pad(4f); uniformX(); growX() }
+                    iconTextButton(
+                        text = MenuV4Theme.tint(MenuV4Theme.ACCENT, "确认保存"),
+                        icon = "ok",
+                        iconSize = 18f,
+                        iconGap = 8f,
+                        iconColor = MenuV4Theme.ACCENT,
+                        style = "defaultt",
+                        action = submitAct,
+                    )
+                    iconTextButton(
+                        text = MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "取消"),
+                        icon = "cancel",
+                        iconSize = 18f,
+                        iconGap = 8f,
+                        iconColor = MenuV4Theme.TEXT_SECONDARY,
+                        style = "flatBordert",
+                        action = cancelAct,
+                    )
+                }
+            }
+        }
+    }
+}
+
+private suspend fun openRegistrationHoursModal(player: Player) {
+    val current = featureSettings.registrationOnlineRequirementHoursValue()
+    val presets = listOf(0, 1, 5, 10)
+    MenuV4.openModal(
+        player = player,
+        title = "修改注册在线时长要求",
+        timeout = 90.seconds,
+        layer = MenuV4Layer.MODAL,
+    ) {
+        ui {
+            val selfModal = this@openModal
+            val submitAct = action("sfs_reg_submit") { res ->
+                val raw = res.string("sfs_reg_input")?.trim()
+                val hours = raw?.toIntOrNull()
+                if (hours == null || hours !in 0..72) {
+                    MenuV4Toast.info(player, "[red]请输入 0~72 之间的整数小时数。", 3f)
+                    return@action
+                }
+                updateRegistrationRequirementHours(hours, player.name)
+                val toastLabel = if (hours <= 0) "关闭" else "${hours}小时"
+                MenuV4Toast.info(player, "[green]注册在线时长要求已设为 $toastLabel", 3f)
+                selfModal.close()
+            }
+            val presetActs = presets.mapIndexed { idx, hours ->
+                action("sfs_reg_preset_$idx") {
+                    updateRegistrationRequirementHours(hours, player.name)
+                    val toastLabel = if (hours <= 0) "关闭" else "${hours}小时"
+                    MenuV4Toast.info(player, "[green]注册在线时长要求已设为 $toastLabel", 3f)
+                    selfModal.close()
+                }
+            }
+            val cancelAct = action("sfs_reg_cancel") { selfModal.close() }
+
+            responsiveModal(
+                desktopWidth = MenuV4Theme.WIDTH_MODAL,
+                compactWidth = MenuV4Theme.WIDTH_MODAL_COMPACT,
+                breakpoint = MenuV4Theme.BP_COMPACT_MODAL,
+                margin = 14f,
+            ) {
+                label(
+                    text = MenuV4Theme.tint(
+                        MenuV4Theme.TEXT_SECONDARY,
+                        "设置新玩家注册/绑定账号前需累计的服务器在线时长（0~72 小时，0 表示关闭限制）。",
+                    ),
+                    align = "left",
+                    wrap = true,
+                    cell = { growX(); padBottom(10f) },
+                )
+                row()
+                field(
+                    id = "sfs_reg_input",
+                    text = current.toString(),
+                    hint = "输入 0~72 整数小时（回车保存）...",
+                    maxLength = 4,
+                    style = "defaultField",
+                    onEnter = submitAct,
+                    cell = { growX(); height(MenuV4Theme.FIELD_HEIGHT); padBottom(10f) },
+                )
+                row()
+                label(
+                    text = MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, "快捷预设"),
+                    align = "left",
+                    cell = { growX(); padBottom(4f) },
+                )
+                row()
+                table(cell = { growX(); padBottom(6f) }) {
+                    defaults { height(MenuV4Theme.ROW_HEIGHT_COMPACT); pad(3f); uniformX(); growX() }
+                    presets.forEachIndexed { idx, hours ->
+                        if (idx > 0 && idx % 2 == 0) row()
+                        val text = if (hours <= 0) "关闭 (0小时)" else if (hours == 1) "1小时 (默认)" else "${hours}小时"
+                        button(
+                            text = text,
+                            style = "flatBordert",
+                            checked = current == hours,
+                            action = presetActs[idx],
+                        )
+                    }
+                }
+                row()
+                divider(color = MenuV4Theme.DIVIDER_SUBTLE, height = 1f, padV = 4f)
+                row()
+                table(cell = { growX() }) {
+                    defaults { height(MenuV4Theme.ROW_HEIGHT_ACTION); pad(4f); uniformX(); growX() }
+                    iconTextButton(
+                        text = MenuV4Theme.tint(MenuV4Theme.ACCENT, "确认保存"),
+                        icon = "ok",
+                        iconSize = 18f,
+                        iconGap = 8f,
+                        iconColor = MenuV4Theme.ACCENT,
+                        style = "defaultt",
+                        action = submitAct,
+                    )
+                    iconTextButton(
+                        text = MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "取消"),
+                        icon = "cancel",
+                        iconSize = 18f,
+                        iconGap = 8f,
+                        iconColor = MenuV4Theme.TEXT_SECONDARY,
+                        style = "flatBordert",
+                        action = cancelAct,
+                    )
+                }
+            }
+        }
+    }
+}
+
+private suspend fun openDefaultBoundLevelModal(player: Player): String? {
+    val current = featureSettings.defaultBoundTrustLevelCode()
+    val levels = listOf("1", "2", "3")
+    var chosen: String? = null
+    MenuV4.openModal(
+        player = player,
+        title = "修改已绑定玩家默认等级",
+        timeout = 90.seconds,
+        layer = MenuV4Layer.MODAL,
+    ) {
+        ui {
+            val selfModal = this@openModal
+            val levelActs = levels.map { lvl ->
+                action("sfs_lvl_pick_$lvl") {
+                    if (lvl == current) {
+                        MenuV4Toast.info(player, "[yellow]当前默认等级已经是 ${lvl}级", 2.5f)
+                        return@action
+                    }
+                    chosen = lvl
+                    selfModal.close()
+                }
+            }
+            val cancelAct = action("sfs_lvl_cancel") { selfModal.close() }
+
+            responsiveModal(
+                desktopWidth = MenuV4Theme.WIDTH_MODAL,
+                compactWidth = MenuV4Theme.WIDTH_MODAL_COMPACT,
+                breakpoint = MenuV4Theme.BP_COMPACT_MODAL,
+                margin = 14f,
+            ) {
+                label(
+                    text = MenuV4Theme.tint(
+                        MenuV4Theme.TEXT_SECONDARY,
+                        "选择已绑定玩家的默认信任与资历等级（1、2 或 3）。\n提高默认值会批量提升低于新值的账号；降低不会批量降级任何现有玩家。",
+                    ),
+                    align = "left",
+                    wrap = true,
+                    cell = { growX(); padBottom(10f) },
+                )
+                row()
+                levels.forEachIndexed { idx, lvl ->
+                    if (idx > 0) row()
+                    val isCurrent = lvl == current
+                    val barColor = if (isCurrent) MenuV4Theme.ACCENT else MenuV4Theme.DIVIDER_SUBTLE
+                    buttonTable(
+                        style = "flatBordert",
+                        margin = 0f,
+                        disabled = isCurrent,
+                        action = levelActs[idx],
+                        cell = { growX(); minHeight(MenuV4Theme.ROW_HEIGHT_COMPACT); padBottom(4f) },
+                    ) {
+                        image(
+                            region = "whiteui",
+                            width = 3f,
+                            scaling = Scaling.stretch,
+                            color = barColor,
+                            cell = { fillY() },
+                        )
+                        table(align = "left", cell = { growX(); pad(8f, 10f); align("left") }) {
+                            label(
+                                text = if (isCurrent) "[gold]${lvl} 级（当前）" else "[white]设置为 ${lvl} 级",
+                                align = "left",
+                                cell = { growX() },
+                            )
+                        }
+                    }
+                }
+                row()
+                divider(color = MenuV4Theme.DIVIDER_SUBTLE, height = 1f, padV = 4f)
+                row()
+                iconTextButton(
+                    text = MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "取消"),
+                    icon = "cancel",
+                    iconSize = 18f,
+                    iconGap = 8f,
+                    iconColor = MenuV4Theme.TEXT_SECONDARY,
+                    style = "flatBordert",
+                    action = cancelAct,
+                    cell = { growX(); height(MenuV4Theme.ROW_HEIGHT_ACTION) },
+                )
+            }
+        }
+    }
+    return chosen
+}
+
+private fun buildFeatureRows(): List<FeatureRowItem> {
+    val ipAccessOn = with(ipAccessGuard) { isIpAccessGuardEnabled() }
+    val ipAccessMode = with(ipAccessGuard) { currentIpAccessGuardMode() }
+    val dbSettings = databaseFeatures()
+    val mdcMult = featureSettings.mdcSettlementMultiplier()
+    val forumOn = featureSettings.forumEnabled()
+    val regHours = featureSettings.registrationOnlineRequirementHoursValue()
+    val socialOn = featureSettings.socialActionsEnabled()
+    val defaultLevel = featureSettings.defaultBoundTrustLevelCode()
+    val dbMasterOn = dbSettings.masterEnabled()
+
+    val rows = mutableListOf<FeatureRowItem>()
+    rows += FeatureRowItem(
+        id = "mdc_mult",
+        category = FeatureCategory.CORE,
+        title = "结算 MDC 倍率",
+        subtitle = "对局结算发放 MDC 的全局倍率（0~20，0=暂停发放，点击编辑）",
+        statusText = "×${multiplierText(mdcMult)}",
+        tone = if (mdcMult > 0.0) FeatureBadgeTone.ACCENT else FeatureBadgeTone.WARNING,
+        onClick = { menu, p ->
+            openMdcMultiplierModal(p)
+            if (!menu.isClosed) menu.refresh()
+        },
+    )
+    rows += FeatureRowItem(
+        id = "forum_enabled",
+        category = FeatureCategory.CORE,
+        title = "帖子系统",
+        subtitle = "控制玩家论坛发帖、浏览与帖子互动功能",
+        statusText = if (forumOn) "已开启" else "已关闭",
+        tone = if (forumOn) FeatureBadgeTone.SUCCESS else FeatureBadgeTone.DANGER,
+        onClick = { menu, p ->
+            val next = !featureSettings.forumEnabled()
+            updateForumEnabled(next, p.name)
+            MenuV4Toast.info(p, "[yellow]帖子系统已${if (next) "[green]开启" else "[red]关闭"}", 2.5f)
+            if (!menu.isClosed) menu.refresh()
+        },
+    )
+    rows += FeatureRowItem(
+        id = "reg_hours",
+        category = FeatureCategory.CORE,
+        title = "注册在线时长要求",
+        subtitle = "新玩家注册/绑定账号前需累计的服务器在线时长（0~72 小时，点击修改）",
+        statusText = if (regHours <= 0) "已关闭 (0h)" else "${regHours}小时",
+        tone = if (regHours > 0) FeatureBadgeTone.SUCCESS else FeatureBadgeTone.WARNING,
+        onClick = { menu, p ->
+            openRegistrationHoursModal(p)
+            if (!menu.isClosed) menu.refresh()
+        },
+    )
+    rows += FeatureRowItem(
+        id = "social_actions",
+        category = FeatureCategory.CORE,
+        title = "点赞 / 点踩 / 认可",
+        subtitle = "控制玩家个人主页与帖子中的点赞、点踩及认可互动",
+        statusText = if (socialOn) "已开启" else "已关闭",
+        tone = if (socialOn) FeatureBadgeTone.SUCCESS else FeatureBadgeTone.DANGER,
+        onClick = { menu, p ->
+            val next = !featureSettings.socialActionsEnabled()
+            updateSocialActions(next, p.name)
+            MenuV4Toast.info(p, "[yellow]点赞/点踩/认可已${if (next) "[green]开启" else "[red]关闭"}", 2.5f)
+            if (!menu.isClosed) menu.refresh()
+        },
+    )
+    rows += FeatureRowItem(
+        id = "default_level",
+        category = FeatureCategory.CORE,
+        title = "已绑定玩家默认等级",
+        subtitle = "已绑定玩家默认信任与资历等级（1~3级，只升不降，点击修改）",
+        statusText = "${defaultLevel}级",
+        tone = FeatureBadgeTone.ACCENT,
+        onClick = { menu, p ->
+            val chosen = openDefaultBoundLevelModal(p)
+            if (chosen != null && chosen != featureSettings.defaultBoundTrustLevelCode()) {
+                if (confirmDefaultLevelChange(p, chosen)) {
+                    val result = updateDefaultBoundLevel(chosen, p.name)
+                    if (result != null) {
+                        MenuV4Toast.info(p, "[gold]已绑定玩家默认等级已设为 ${result.levelCode}级", 3f)
+                    }
+                }
+            }
+            if (!menu.isClosed) menu.refresh()
+        },
+    )
+    rows += FeatureRowItem(
+        id = "ip_guard",
+        category = FeatureCategory.SECURITY,
+        title = "IP 准入风控",
+        subtitle = "拦截机房 / VPN / Tor 等高风险代理 IP 进服",
+        statusText = if (ipAccessOn) "已开启" else "已关闭",
+        tone = if (ipAccessOn) FeatureBadgeTone.SUCCESS else FeatureBadgeTone.DANGER,
+        onClick = { menu, p ->
+            val cur = with(ipAccessGuard) { isIpAccessGuardEnabled() }
+            val next = with(ipAccessGuard) { setIpAccessGuardEnabled(!cur, p.name) }
+            broadcast("[yellow]IP准入风控（机房/VPN/Tor拦截）已由 [white]${p.name}[yellow] ${if (next) "[green]开启" else "[red]关闭"}".with())
+            MenuV4Toast.info(p, "[yellow]IP准入风控已${if (next) "[green]开启" else "[red]关闭"}", 2.5f)
+            if (!menu.isClosed) menu.refresh()
+        },
+    )
+    rows += FeatureRowItem(
+        id = "ip_mode",
+        category = FeatureCategory.SECURITY,
+        title = "IP 准入策略",
+        subtitle = "命中高风险 IP 时的处置方式：拒绝入服 (reject) 或仅记录 (log)",
+        statusText = if (ipAccessMode == "reject") "拒绝入服" else "仅记录(log)",
+        tone = if (ipAccessMode == "reject") FeatureBadgeTone.SUCCESS else FeatureBadgeTone.WARNING,
+        onClick = { menu, p ->
+            val curMode = with(ipAccessGuard) { currentIpAccessGuardMode() }
+            val next = with(ipAccessGuard) { setIpAccessGuardMode(if (curMode == "reject") "log" else "reject", p.name) }
+            broadcast("[yellow]IP准入风控策略已由 [white]${p.name}[yellow] 切换为 [white]${if (next == "reject") "reject(拒绝入服)" else "log(仅记录)"}".with())
+            MenuV4Toast.info(p, "[yellow]IP准入策略已切换为 ${if (next == "reject") "拒绝入服" else "仅记录(log)"}", 2.5f)
+            if (!menu.isClosed) menu.refresh()
+        },
+    )
+    rows += FeatureRowItem(
+        id = "db_master",
+        category = FeatureCategory.DATABASE,
+        title = "数据库业务总开关",
+        subtitle = "关闭时仅暂停下列 9 项业务功能，不影响账号、权限、封禁与风控",
+        statusText = if (dbMasterOn) "已开启" else "已关闭",
+        tone = if (dbMasterOn) FeatureBadgeTone.SUCCESS else FeatureBadgeTone.DANGER,
+        onClick = { menu, p ->
+            val next = !databaseFeatures().masterEnabled()
+            updateDatabaseBusinessMaster(next, p.name)
+            MenuV4Toast.info(p, "[yellow]数据库业务总开关已${if (next) "[green]开启" else "[red]关闭"}", 2.5f)
+            if (!menu.isClosed) menu.refresh()
+        },
+    )
+    DatabaseFeature.entries.forEach { feature ->
+        val effective = dbSettings.enabled(feature)
+        val configured = dbSettings.configuredEnabled(feature)
+        val (statusLabel, badgeTone) = when {
+            effective -> "已开启" to FeatureBadgeTone.SUCCESS
+            !dbMasterOn && configured -> "总开关暂停" to FeatureBadgeTone.WARNING
+            else -> "已关闭" to FeatureBadgeTone.DANGER
+        }
+        rows += FeatureRowItem(
+            id = "db_${feature.code}",
+            category = FeatureCategory.DATABASE,
+            title = feature.displayName,
+            subtitle = databaseFeatureDescription(feature),
+            statusText = statusLabel,
+            tone = badgeTone,
+            onClick = { menu, p ->
+                val next = !databaseFeatures().configuredEnabled(feature)
+                updateDatabaseFeature(feature, next, p.name)
+                MenuV4Toast.info(p, "[yellow]${feature.displayName}已${if (next) "[green]开启" else "[red]关闭"}", 2.5f)
+                if (!menu.isClosed) menu.refresh()
+            },
+        )
+    }
+    return rows
+}
+
+private fun UiContainerScope.renderFeatureRow(
+    item: FeatureRowItem,
+    rowAction: MenuV4Action,
+) {
+    val (accentColor, pillBg, textColor) = when (item.tone) {
+        FeatureBadgeTone.SUCCESS -> Triple(MenuV4Theme.SUCCESS, "#163022e0", MenuV4Theme.SUCCESS)
+        FeatureBadgeTone.WARNING -> Triple(MenuV4Theme.WARNING, MenuV4Theme.PILL_ACCENT_BG, MenuV4Theme.WARNING)
+        FeatureBadgeTone.DANGER -> Triple(MenuV4Theme.DANGER, MenuV4Theme.SURFACE_ALERT_BG, MenuV4Theme.DANGER)
+        FeatureBadgeTone.ACCENT -> Triple(MenuV4Theme.ACCENT, MenuV4Theme.PILL_ACCENT_BG, MenuV4Theme.ACCENT)
+        FeatureBadgeTone.MUTED -> Triple(MenuV4Theme.TEXT_MUTED, MenuV4Theme.PILL_MUTED_BG, MenuV4Theme.TEXT_MUTED)
+    }
+    buttonTable(
+        style = "flatBordert",
+        margin = 0f,
+        action = rowAction,
+        cell = { growX(); minHeight(MenuV4Theme.ROW_HEIGHT); padBottom(MenuV4Theme.ROW_GAP) },
+    ) {
+        image(
+            region = "whiteui",
+            width = 3f,
+            scaling = Scaling.stretch,
+            color = accentColor,
+            cell = { fillY() },
+        )
+        table(align = "left", cell = { growX(); pad(8f, 10f); align("left") }) {
+            table(align = "left", cell = { growX(); align("left") }) {
+                label(
+                    text = item.title,
+                    align = "left",
+                    wrap = true,
+                    cell = { growX() },
+                )
+                row()
+                label(
+                    text = MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, item.subtitle),
+                    align = "left",
+                    wrap = true,
+                    cell = { growX(); padTop(2f) },
+                )
+            }
+            pillTag(
+                text = MenuV4Theme.tint(textColor, item.statusText),
+                bgColor = pillBg,
+                accentBarColor = accentColor,
+                padH = 8f,
+                padV = 3f,
+                cell = { padLeft(10f); align("right") },
+            )
+        }
+    }
+}
+
+private suspend fun openServerFeatureMenu(
+    player: Player,
+    initialCategory: String = FeatureCategory.ALL.key,
+) {
     if (!canManageServerFeatures(player)) {
         player.sendMessage("[red]权限不足：只有已登录的4级玩家可以打开服务器功能设置。")
         return
     }
-    MenuBuilder<Unit>("服务器功能设置") {
-        val ipAccessOn = with(ipAccessGuard) { isIpAccessGuardEnabled() }
-        val ipAccessMode = with(ipAccessGuard) { currentIpAccessGuardMode() }
-        msg = featureSettings.statusText() +
-                "\n[cyan]IP准入风控：[white]${if (ipAccessOn) "[green]开启" else "[red]关闭"} [gray](策略：$ipAccessMode)" +
-                "\n[cyan]数据库业务总开关：[white]${if (databaseFeatures().masterEnabled()) "[green]开启" else "[red]关闭"}" +
-                "\n[gray]子开关持久化到 MdtSettings；数据库业务总开关单独保存到 ScriptAgent 配置。"
-        option("结算MDC倍率\n[gray]当前×${multiplierText(featureSettings.mdcSettlementMultiplier())}") {
-            val input = with(textInput) {
-                textInput(
-                    player,
-                    "修改结算MDC倍率",
-                    "请输入0~20之间的倍率，最多保留两位小数。\n0表示本局结算不发放MDC；管理员技能的本局翻倍会在此倍率上继续×2。",
-                    default = multiplierText(featureSettings.mdcSettlementMultiplier()),
-                    lengthLimit = 8,
-                    timeoutMillis = 60_000,
-                )
-            }?.trim()
-            val value = input?.toDoubleOrNull()
-            if (value == null || !value.isFinite() || value !in 0.0..20.0) {
-                player.sendMessage("[red]倍率格式错误，需要0~20之间的数字。")
-            } else {
-                val fixed = withContext(Dispatchers.IO) { featureSettings.setMdcSettlementMultiplier(value) }
-                broadcast("[yellow]服务器结算MDC倍率已由 [white]${player.name}[yellow] 修改为 [gold]×${multiplierText(fixed)}".with())
+    MenuV4.open(
+        player = player,
+        title = "服务器功能设置",
+        fillScreen = true,
+        timeout = 180.seconds,
+        layer = MenuV4Layer.MAIN,
+    ) {
+        var selectedCategory by state(initialCategory, keyPrefix = "sfsCat")
+        var currentPage by state(1, keyPrefix = "sfsPage")
+
+        ui {
+            val selfMenu = this@open
+            val refreshAct = action("sfs_refresh") {
+                if (!canManageServerFeatures(player)) {
+                    MenuV4Toast.info(player, "[red]权限不足：只有已登录的4级玩家可以打开服务器功能设置。", 3f)
+                    selfMenu.close()
+                    return@action
+                }
+                if (!selfMenu.isClosed) selfMenu.refresh()
             }
-            openServerFeatureMenu(player)
-        }
-        option("帖子系统\n${if (featureSettings.forumEnabled()) "[green]开启" else "[red]关闭"}") {
-            val enabled = withContext(Dispatchers.IO) { featureSettings.setForumEnabled(!featureSettings.forumEnabled()) }
-            broadcast("[yellow]帖子系统已由 [white]${player.name}[yellow] ${if (enabled) "[green]开启" else "[red]关闭"}".with())
-            openServerFeatureMenu(player)
-        }
-        newRow()
-        option("注册在线时长要求\n${registrationHoursText(featureSettings.registrationOnlineRequirementHoursValue())}") {
-            val current = featureSettings.registrationOnlineRequirementHoursValue()
-            val next = when {
-                current <= 0 -> 1
-                current == 1 -> 5
-                current < 10 -> 10
-                else -> 0
-            }
-            val fixed = withContext(Dispatchers.IO) { featureSettings.setRegistrationOnlineRequirementHours(next) }
-            broadcast("[yellow]注册在线时长要求已由 [white]${player.name}[yellow] 修改为 [white]${registrationHoursText(fixed)}".with())
-            openServerFeatureMenu(player)
-        }
-        option("点赞/点踩/认可\n${if (featureSettings.socialActionsEnabled()) "[green]开启" else "[red]关闭"}") {
-            val enabled = withContext(Dispatchers.IO) { featureSettings.setSocialActionsEnabled(!featureSettings.socialActionsEnabled()) }
-            broadcast("[yellow]点赞/点踩/认可功能已由 [white]${player.name}[yellow] ${if (enabled) "[green]开启" else "[red]关闭"}".with())
-            openServerFeatureMenu(player)
-        }
-        newRow()
-        option("已绑定默认等级\n[gold]${featureSettings.defaultBoundTrustLevelCode()}级 [gray](信任+资历)") {
-            val input = with(textInput) {
-                textInput(
-                    player,
-                    "修改已绑定玩家默认等级",
-                    "请输入 1、2 或 3。修改后会同时批量提升低于新值的信任与资历等级；不会批量降级任何现有玩家。",
-                    default = featureSettings.defaultBoundTrustLevelCode(),
-                    lengthLimit = 1,
-                    isNumeric = true,
-                    timeoutMillis = 60_000,
+
+            val ipAccessOn = with(ipAccessGuard) { isIpAccessGuardEnabled() }
+            val ipAccessMode = with(ipAccessGuard) { currentIpAccessGuardMode() }
+            val dbSettings = databaseFeatures()
+            val dbMasterOn = dbSettings.masterEnabled()
+            val dbActiveCount = DatabaseFeature.entries.count { dbSettings.enabled(it) }
+            val dbTotalCount = DatabaseFeature.entries.size
+
+            table(
+                align = "top",
+                cell = { growX(); maxWidth(MenuV4Theme.WIDTH_READ); padTop(4f); padLeft(8f); padRight(8f) },
+            ) {
+                if (MenuNav.peek(player) != null) {
+                    breadcrumbBar("服务器功能设置")
+                    row()
+                }
+                table(cell = { growX(); padBottom(4f) }) {
+                    image(
+                        region = "whiteui",
+                        height = 3f,
+                        scaling = Scaling.stretch,
+                        color = MenuV4Theme.ACCENT,
+                        cell = { growX(); height(3f) },
+                    )
+                    row()
+                    table(background = MenuV4Theme.SURFACE_TOOLBAR, margin = 10f, cell = { growX() }) {
+                        table(align = "left", cell = { growX(); align("left") }) {
+                            wrapGrid(align = "left", cell = { growX() }) {
+                                defaults { pad(2f) }
+                                pillTag(
+                                    text = MenuV4Theme.tint(
+                                        MenuV4Theme.ACCENT,
+                                        "MDC ×${multiplierText(featureSettings.mdcSettlementMultiplier())}",
+                                    ),
+                                    bgColor = MenuV4Theme.PILL_ACCENT_BG,
+                                    accentBarColor = MenuV4Theme.ACCENT,
+                                )
+                                pillTag(
+                                    text = MenuV4Theme.tint(
+                                        if (ipAccessOn) MenuV4Theme.SUCCESS else MenuV4Theme.DANGER,
+                                        if (ipAccessOn) "IP风控:${ipAccessMode}" else "IP风控:关闭",
+                                    ),
+                                    bgColor = if (ipAccessOn) "#163022e0" else MenuV4Theme.SURFACE_ALERT_BG,
+                                    accentBarColor = if (ipAccessOn) MenuV4Theme.SUCCESS else MenuV4Theme.DANGER,
+                                )
+                                pillTag(
+                                    text = MenuV4Theme.tint(
+                                        if (dbMasterOn) MenuV4Theme.INFO else MenuV4Theme.WARNING,
+                                        if (dbMasterOn) "DB业务 ${dbActiveCount}/${dbTotalCount}" else "DB总开关暂停",
+                                    ),
+                                    bgColor = if (dbMasterOn) MenuV4Theme.PILL_INFO_BG else MenuV4Theme.PILL_ACCENT_BG,
+                                    accentBarColor = if (dbMasterOn) MenuV4Theme.INFO else MenuV4Theme.WARNING,
+                                )
+                            }
+                            row()
+                            label(
+                                text = MenuV4Theme.tint(
+                                    MenuV4Theme.TEXT_SECONDARY,
+                                    "点击条目切换开关或编辑参数；子开关存 MdtSettings，数据库总开关存 ScriptAgent 配置。",
+                                ),
+                                align = "left",
+                                wrap = true,
+                                cell = { growX(); padTop(5f) },
+                            )
+                        }
+                        imageButton(
+                            icon = "refresh",
+                            style = "clearNonei",
+                            iconSize = 20f,
+                            iconColor = MenuV4Theme.INFO,
+                            action = refreshAct,
+                            cell = { size(38f); padLeft(6f); align("right") },
+                        )
+                    }
+                }
+                row()
+                filterChipBar(
+                    chips = featureCategoryChips,
+                    selectedKeys = setOf(selectedCategory),
+                    group = "sfsCategoryGroup",
+                    idPrefix = "sfs_cat_",
+                    style = "flatTogglet",
+                    chipHeight = MenuV4Theme.CHIP_HEIGHT,
+                    onSelect = { key, _ ->
+                        if (key != selectedCategory) {
+                            selectedCategory = key
+                            currentPage = 1
+                            if (!selfMenu.isClosed) selfMenu.updateRegion("sfsBody")
+                        }
+                    },
+                    cell = { growX(); padBottom(3f) },
                 )
-            }?.trim()
-            val level = input?.let(::normalizeDefaultLevel)
-            if (level == null) {
-                player.sendMessage("[red]默认等级只能是1、2或3。")
-            } else if (level != featureSettings.defaultBoundTrustLevelCode() && confirmDefaultLevelChange(player, level)) {
-                val result = changeDefaultBoundLevel(level)
-                broadcast(
-                    ("[yellow]已绑定玩家默认等级已由 [white]${player.name}[yellow] 修改为 [gold]${result.levelCode}级[yellow]；" +
-                            defaultLevelChangeSummary(result)).with()
-                )
+                row()
+                divider(color = MenuV4Theme.ACCENT, height = 2f, padV = 1f)
             }
-            openServerFeatureMenu(player)
+
+            row()
+
+            region(
+                id = "sfsBody",
+                align = "top",
+                cell = { grow(); maxWidth(MenuV4Theme.WIDTH_READ); padLeft(8f); padRight(8f) },
+            ) {
+                val allRows = buildFeatureRows()
+                val filteredRows = if (selectedCategory == FeatureCategory.ALL.key) {
+                    allRows
+                } else {
+                    allRows.filter { it.category.key == selectedCategory }
+                }
+                val totalPages = maxOf(1, (filteredRows.size + SFS_PAGE_SIZE - 1) / SFS_PAGE_SIZE)
+                val curPage = currentPage.coerceIn(1, totalPages)
+                currentPage = curPage
+                val start = (curPage - 1) * SFS_PAGE_SIZE
+                val pageItems = filteredRows.drop(start).take(SFS_PAGE_SIZE)
+
+                val rowActions = pageItems.map { item ->
+                    action("sfs_row_${item.id}") {
+                        if (!canManageServerFeatures(player)) {
+                            MenuV4Toast.info(player, "[red]权限不足：只有已登录的4级玩家可以修改服务器功能设置。", 3f)
+                            selfMenu.close()
+                            return@action
+                        }
+                        item.onClick(selfMenu, player)
+                    }
+                }
+                val prevPageAct = action("sfs_page_prev") {
+                    if (curPage > 1) {
+                        currentPage = curPage - 1
+                        if (!selfMenu.isClosed) selfMenu.updateRegion("sfsBody")
+                    }
+                }
+                val nextPageAct = action("sfs_page_next") {
+                    if (curPage < totalPages) {
+                        currentPage = curPage + 1
+                        if (!selfMenu.isClosed) selfMenu.updateRegion("sfsBody")
+                    }
+                }
+                val resetCatAct = action("sfs_reset_cat") {
+                    selectedCategory = FeatureCategory.ALL.key
+                    currentPage = 1
+                    if (!selfMenu.isClosed) selfMenu.refresh()
+                }
+
+                pane(style = "smallPane", align = "top", cell = { grow() }) {
+                    responsiveListColumn(
+                        desktopWidth = 780f,
+                        mediumWidth = null,
+                        compactWidth = 420f,
+                        desktopBp = 820,
+                    ) { _ ->
+                        if (pageItems.isEmpty()) {
+                            emptyState(
+                                message = "[yellow]当前分类暂无功能项",
+                                icon = "infoCircle",
+                                actionText = "查看全部",
+                                onAction = resetCatAct,
+                            )
+                        } else {
+                            pageItems.forEachIndexed { idx, item ->
+                                if (idx > 0) row()
+                                renderFeatureRow(item, rowActions[idx])
+                            }
+                        }
+                    }
+                }
+
+                if (totalPages > 1) {
+                    row()
+                    pagerBar(
+                        page = curPage,
+                        totalPages = totalPages,
+                        onPrev = prevPageAct,
+                        onNext = nextPageAct,
+                        extraText = "共 ${filteredRows.size} 项",
+                        cell = { growX(); padTop(4f); padBottom(4f) },
+                    )
+                }
+            }
         }
-        option("数据库业务功能\n${if (databaseFeatures().masterEnabled()) "[green]总开关开启" else "[red]总开关关闭"}") {
-            openDatabaseFeatureMenu(player)
-        }
-        newRow()
-        option("IP准入风控\n${if (ipAccessOn) "[green]开启" else "[red]关闭"}") {
-            val next = with(ipAccessGuard) { setIpAccessGuardEnabled(!ipAccessOn, player.name) }
-            broadcast("[yellow]IP准入风控（机房/VPN/Tor拦截）已由 [white]${player.name}[yellow] ${if (next) "[green]开启" else "[red]关闭"}".with())
-            openServerFeatureMenu(player)
-        }
-        option("IP准入策略\n${if (ipAccessMode == "reject") "[green]拒绝入服" else "[yellow]仅记录(log)"}") {
-            val next = with(ipAccessGuard) { setIpAccessGuardMode(if (ipAccessMode == "reject") "log" else "reject", player.name) }
-            broadcast("[yellow]IP准入风控策略已由 [white]${player.name}[yellow] 切换为 [white]${if (next == "reject") "reject(拒绝入服)" else "log(仅记录)"}".with())
-            openServerFeatureMenu(player)
-        }
-        newRow()
-        option("刷新") { openServerFeatureMenu(player) }
-        option("关闭") {}
-    }.sendTo(player, 120_000)
+    }
 }
 
 private suspend fun openDatabaseFeatureMenu(player: Player) {
@@ -377,29 +1050,7 @@ private suspend fun openDatabaseFeatureMenu(player: Player) {
         player.sendMessage("[red]权限不足：只有已登录的4级玩家可以管理数据库业务功能。")
         return
     }
-    val settings = databaseFeatures()
-    MenuBuilder<Unit>("数据库业务功能") {
-        msg = settings.statusText() +
-                "\n[gray]关闭总开关只暂停本页业务，不关闭数据库连接，也不影响账号、权限、封禁、风控与性能保护。"
-        option("业务总开关\n${if (settings.masterEnabled()) "[green]开启" else "[red]关闭"}") {
-            updateDatabaseBusinessMaster(!settings.masterEnabled(), player.name)
-            openDatabaseFeatureMenu(player)
-        }
-        option("刷新") { openDatabaseFeatureMenu(player) }
-        newRow()
-        DatabaseFeature.entries.chunked(2).forEach { row ->
-            row.forEach { feature ->
-                option("${feature.displayName}\n${databaseFeatureStateText(feature)}") {
-                    updateDatabaseFeature(feature, !settings.configuredEnabled(feature), player.name)
-                    openDatabaseFeatureMenu(player)
-                }
-            }
-            if (row.size == 1) option("") { openDatabaseFeatureMenu(player) }
-            newRow()
-        }
-        option("返回服务器功能") { openServerFeatureMenu(player) }
-        option("关闭") {}
-    }.sendTo(player, 120_000)
+    openServerFeatureMenu(player, initialCategory = FeatureCategory.DATABASE.key)
 }
 
 private fun parseFeatureToggle(text: String?): Boolean? = when (text?.trim()?.lowercase()) {
@@ -471,31 +1122,33 @@ private fun databaseFeatureStatusReply(feature: DatabaseFeature): String {
 
 onEnable {
     ServerFeatureSettings.provide(this, featureSettings)
-    val loaded = runCatching { featureSettings.loadFromDatabase() }
-    loaded.onFailure { error ->
-        logger.warning("服务器功能设置读取失败，暂用安全默认值：${error.message}")
-    }
-    loaded.getOrNull()?.let { result ->
-        if (result.legacyTestModeWasEnabled) {
-            logger.warning("旧服务器测试模式数据库开关曾为开启，现已强制写为 false；旧临时测试文件不会自动删除，只会被忽略。")
+    launch(Dispatchers.IO) {
+        val loaded = runCatching { featureSettings.loadFromDatabase() }
+        loaded.onFailure { error ->
+            logger.warning("服务器功能设置读取失败，暂用安全默认值：${error.message}")
         }
-        if (result.needsSeniorityMigration) {
-            val oldOnlineLevels = currentOnlineLevelSnapshots()
-            runCatching {
-                val migrated = MdtStorage.setDefaultBoundPlayerLevelAndRaise(
-                    KEY_DEFAULT_BOUND_LEVEL,
-                    featureSettings.defaultBoundTrustLevelCode(),
-                )
-                MdtStorage.setSetting(KEY_DEFAULT_BOUND_LEVEL_SENIORITY_MIGRATED, "true")
-                refreshPlayerLevelsAfterDefaultChange(oldOnlineLevels)
-                migrated
-            }.onSuccess { migrated ->
-                logger.info("已完成旧数据库的默认绑定等级→资历等级一次性兼容迁移：${defaultLevelChangeSummary(migrated)}")
-            }.onFailure { error ->
-                logger.warning("默认绑定等级的资历兼容迁移失败，未写入完成标记，下次启动会重试：${error.message}")
+        loaded.getOrNull()?.let { result ->
+            if (result.legacyTestModeWasEnabled) {
+                logger.warning("旧服务器测试模式数据库开关曾为开启，现已强制写为 false；旧临时测试文件不会自动删除，只会被忽略。")
             }
+            if (result.needsSeniorityMigration) {
+                val oldOnlineLevels = withContext(Dispatchers.game) { currentOnlineLevelSnapshots() }
+                runCatching {
+                    val migrated = MdtStorage.setDefaultBoundPlayerLevelAndRaise(
+                        KEY_DEFAULT_BOUND_LEVEL,
+                        featureSettings.defaultBoundTrustLevelCode(),
+                    )
+                    MdtStorage.setSetting(KEY_DEFAULT_BOUND_LEVEL_SENIORITY_MIGRATED, "true")
+                    withContext(Dispatchers.game) { refreshPlayerLevelsAfterDefaultChange(oldOnlineLevels) }
+                    migrated
+                }.onSuccess { migrated ->
+                    logger.info("已完成旧数据库的默认绑定等级→资历等级一次性兼容迁移：${defaultLevelChangeSummary(migrated)}")
+                }.onFailure { error ->
+                    logger.warning("默认绑定等级的资历兼容迁移失败，未写入完成标记，下次启动会重试：${error.message}")
+                }
+            }
+            logger.info("服务器功能设置已加载：${featureSettings.statusText().replace('\n', ' ')}")
         }
-        logger.info("服务器功能设置已加载：${featureSettings.statusText().replace('\n', ' ')}")
     }
 }
 

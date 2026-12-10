@@ -4,13 +4,20 @@
 
 package wayzer.reGrief
 
-import coreMindustry.MenuV2
+import arc.util.Scaling
+import coreMindustry.lib.MenuV4
+import coreMindustry.lib.MenuV4Layer
+import coreMindustry.lib.MenuV4Theme
+import coreMindustry.lib.actionRow
+import coreMindustry.lib.divider
+import coreMindustry.lib.responsiveModal
 import mindustry.game.EventType
 import mindustry.gen.Groups
 import mindustry.gen.Player
 import wayzer.map.AdaptivePlayerLimit
 import wayzer.map.ServerPressure
 import java.time.Duration
+import kotlin.time.Duration.Companion.milliseconds
 
 name = "上行超限挂机检测"
 
@@ -48,17 +55,60 @@ private fun sendCheck(player: Player, deadline: Long) {
     }.onFailure {
         logger.warning("发送挂机检测提示失败(${player.name})：${it.message}")
     }
+    val timeout = responseTimeoutMillis.coerceAtLeast(15_000L).milliseconds
     launch(Dispatchers.game) {
         try {
-            MenuV2(player) {
-                msg = """
-                    |[yellow]服务器上行压力过高，正在清理挂机玩家。
-                    |
-                    |请点击下方按钮证明你还在游玩。
-                    |也可以通过聊天或点击地图解除本次检测。
-                """.trimMargin()
-                option("[green]我还在") { playerActive(player, "按钮确认") }
-            }.send().await()
+            MenuV4.openModal(
+                player = player,
+                title = "上行压力挂机检测",
+                timeout = timeout,
+                layer = MenuV4Layer.MODAL,
+            ) {
+                ui {
+                    val selfMenu = this@openModal
+                    val confirmAct = action("afk_check_confirm") {
+                        selfMenu.close()
+                        playerActive(player, "按钮确认")
+                    }
+                    responsiveModal(
+                        desktopWidth = 500f,
+                        compactWidth = 412f,
+                        background = MenuV4Theme.SURFACE_TOOLBAR,
+                        margin = 14f,
+                    ) {
+                        image(
+                            region = "whiteui",
+                            height = 3f,
+                            scaling = Scaling.stretch,
+                            color = MenuV4Theme.WARNING,
+                            cell = { growX(); height(3f); padBottom(10f) },
+                        )
+                        row()
+                        label(
+                            """
+                                |[yellow]服务器上行压力过高，正在清理挂机玩家。
+                                |
+                                |[white]请点击下方按钮证明你还在游玩。
+                                |[lightgray]也可以通过聊天或点击地图解除本次检测。
+                            """.trimMargin(),
+                            align = "left",
+                            wrap = true,
+                            cell = { growX(); padBottom(10f) },
+                        )
+                        row()
+                        divider(color = MenuV4Theme.DIVIDER_SUBTLE, height = 1f, padV = 4f)
+                        row()
+                        actionRow(
+                            title = "[green]我还在",
+                            subtitle = "点击确认仍在游玩并解除本次检测",
+                            icon = "ok",
+                            iconColor = MenuV4Theme.SUCCESS,
+                            action = confirmAct,
+                            cell = { growX(); padBottom(0f) },
+                        )
+                    }
+                }
+            }
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
         } catch (e: Throwable) {

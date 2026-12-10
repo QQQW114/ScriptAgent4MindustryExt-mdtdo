@@ -10,14 +10,25 @@ import arc.math.geom.Vec2
 import arc.struct.Seq
 import arc.util.pooling.Pools
 import arc.util.serialization.Jval
+import arc.util.Scaling
 import cf.wayzer.placehold.PlaceHoldApi.with
 import coreLibrary.lib.*
-import coreMindustry.MenuBuilder
-import coreMindustry.PagedMenuBuilder
 import coreMindustry.lib.ClientOnly
+import coreMindustry.lib.MenuNav
+import coreMindustry.lib.MenuV4
+import coreMindustry.lib.MenuV4Layer
+import coreMindustry.lib.MenuV4Theme
+import coreMindustry.lib.MenuV4Toast
 import coreMindustry.lib.RootCommands
+import coreMindustry.lib.accentGroupHeading
+import coreMindustry.lib.actionRow
 import coreMindustry.lib.broadcast
+import coreMindustry.lib.breadcrumbBar
+import coreMindustry.lib.compactNavTile
+import coreMindustry.lib.divider
 import coreMindustry.lib.hasPermission
+import coreMindustry.lib.responsiveListColumn
+import coreMindustry.lib.responsiveModal
 import mindustry.Vars
 import mindustry.content.Blocks
 import mindustry.content.Fx
@@ -62,9 +73,9 @@ import java.time.LocalDate
 import kotlinx.coroutines.*
 import kotlin.math.roundToInt
 import kotlin.random.Random
+import kotlin.time.Duration.Companion.seconds
 
 private val skillsCore = contextScript<Skills>()
-private val textInput get() = skillsCore.textInput
 private val funRules get() = skillsCore.funRules
 private val trustPoint get() = skillsCore.trustPoint
 private fun godMenuAllowed(player: Player): Boolean = skillsCore.godMenuAllowed(player)
@@ -215,50 +226,186 @@ private fun syncGodRules() {
 
 private suspend fun askGodMultiplier(player: Player, field: GodMultiplier, current: Float): Float? {
     val currentText = godFmt(current)
-    val raw = with(textInput) {
-        textInput(
-            player,
-            "设置${field.label}",
-            "当前值：$currentText\n请输入新的倍率，建议 0.01 ~ 1000。\n取消/留空则不修改。",
-            default = currentText,
-            lengthLimit = 16,
-            isNumeric = false,
-            timeoutMillis = 60_000,
-        )
-    }?.trim()
-    val value = raw?.toFloatOrNull()
-    if (value == null || value.isNaN() || value.isInfinite() || value < 0f) {
-        player.sendMessage("[yellow]已取消或输入无效，倍率必须是不小于0的数字。")
-        return null
+    var submitted: Float? = null
+    val presets = listOf(0.5f, 1f, 2f, 5f, 10f)
+    MenuV4.openModal(player, title = "设置${field.label}", timeout = 60.seconds, layer = MenuV4Layer.MODAL) {
+        ui {
+            val selfModal = this@openModal
+            val submitAct = action("god_mult_ok") { res ->
+                val raw = res.string("god_mult_input")?.trim()
+                val value = raw?.toFloatOrNull()
+                if (value == null || value.isNaN() || value.isInfinite() || value < 0f) {
+                    MenuV4Toast.info(player, "[yellow]倍率必须是不小于 0 的数字", 3f)
+                    player.sendMessage("[yellow]已取消或输入无效，倍率必须是不小于0的数字。")
+                    return@action
+                }
+                submitted = value.coerceAtMost(1000f)
+                selfModal.close()
+            }
+            val cancelAct = action("god_mult_cancel") {
+                selfModal.close()
+            }
+            val presetActs = presets.mapIndexed { idx, preset ->
+                action("god_mult_preset_$idx") {
+                    submitted = preset
+                    selfModal.close()
+                }
+            }
+
+            responsiveModal(
+                desktopWidth = MenuV4Theme.WIDTH_CONFIRM,
+                compactWidth = MenuV4Theme.WIDTH_CONFIRM_COMPACT,
+                breakpoint = MenuV4Theme.BP_COMPACT_CONFIRM,
+                margin = 14f,
+            ) {
+                table(cell = { growX(); padBottom(2f) }) {
+                    label("[#f2f4f8]${field.label}[]", align = "left", wrap = true, cell = { growX() })
+                    monoLabel("当前 $currentText", color = MenuV4Theme.ACCENT, align = "right", cell = { padLeft(8f) })
+                }
+                row()
+                label(
+                    MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "${field.desc}（范围 0 ~ 1000）"),
+                    align = "left",
+                    wrap = true,
+                    cell = { growX(); padBottom(8f) },
+                )
+                row()
+                table(cell = { growX(); padBottom(8f) }) {
+                    defaults { height(36f); pad(2f); uniformX(); growX() }
+                    presets.forEachIndexed { idx, preset ->
+                        button(
+                            text = "x${godFmt(preset)}",
+                            style = "flatBordert",
+                            action = presetActs[idx],
+                        )
+                    }
+                }
+                row()
+                field(
+                    id = "god_mult_input",
+                    text = currentText,
+                    hint = "输入 0 ~ 1000 的数字（回车确认）",
+                    maxLength = 16,
+                    style = "defaultField",
+                    onEnter = submitAct,
+                    cell = { growX(); height(MenuV4Theme.FIELD_HEIGHT); padBottom(12f) },
+                )
+                row()
+                table(cell = { growX() }) {
+                    defaults { height(MenuV4Theme.ROW_HEIGHT_ACTION); pad(4f); uniformX(); growX() }
+                    iconTextButton(
+                        text = MenuV4Theme.tint(MenuV4Theme.SUCCESS, "确认"),
+                        icon = "ok",
+                        iconSize = 18f,
+                        iconGap = 7f,
+                        iconColor = MenuV4Theme.SUCCESS,
+                        style = "defaultt",
+                        action = submitAct,
+                    )
+                    iconTextButton(
+                        text = MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "取消"),
+                        icon = "cancel",
+                        iconSize = 18f,
+                        iconGap = 7f,
+                        iconColor = MenuV4Theme.TEXT_SECONDARY,
+                        style = "flatBordert",
+                        action = cancelAct,
+                    )
+                }
+            }
+        }
     }
-    return value.coerceAtMost(1000f)
+    return submitted
 }
 
 private suspend fun askGodTeam(player: Player): Team? {
-    val raw = with(textInput) {
-        textInput(
-            player,
-            "选择队伍",
-            "请输入队伍ID(0-255)或英文名，例如 crux / sharded / 1。\n可用于调整当前未激活的其它队伍倍率。",
-            default = "",
-            lengthLimit = 24,
-            isNumeric = false,
-            timeoutMillis = 60_000,
-        )
-    }?.trim()
-    if (raw.isNullOrBlank()) return null
-    raw.toIntOrNull()?.let { id ->
-        if (id !in 0..255 || id !in Team.all.indices) {
-            player.sendMessage("[red]队伍ID超出范围：$id，请输入 0-255。")
-            return null
+    var submitted: Team? = null
+    MenuV4.openModal(player, title = "选择队伍", timeout = 60.seconds, layer = MenuV4Layer.MODAL) {
+        ui {
+            val selfModal = this@openModal
+            val submitAct = action("god_team_input_ok") { res ->
+                val raw = res.string("god_team_input")?.trim().orEmpty()
+                if (raw.isBlank()) {
+                    MenuV4Toast.info(player, "[yellow]请输入队伍 ID 或英文名", 3f)
+                    return@action
+                }
+                val id = raw.toIntOrNull()
+                if (id != null) {
+                    if (id !in 0..255 || id !in Team.all.indices) {
+                        player.sendMessage("[red]队伍ID超出范围：$id，请输入 0-255。")
+                        MenuV4Toast.info(player, "[red]队伍ID超出范围：$id", 3f)
+                        return@action
+                    }
+                    submitted = Team.get(id)
+                    selfModal.close()
+                    return@action
+                }
+                val team = Team.all.firstOrNull {
+                    it.name.equals(raw, ignoreCase = true) || it.localized().equals(raw, ignoreCase = true)
+                }
+                if (team == null) {
+                    player.sendMessage("[red]未找到队伍：$raw")
+                    MenuV4Toast.info(player, "[red]未找到队伍：$raw", 3f)
+                    return@action
+                }
+                submitted = team
+                selfModal.close()
+            }
+            val cancelAct = action("god_team_input_cancel") {
+                selfModal.close()
+            }
+
+            responsiveModal(
+                desktopWidth = MenuV4Theme.WIDTH_CONFIRM,
+                compactWidth = MenuV4Theme.WIDTH_CONFIRM_COMPACT,
+                breakpoint = MenuV4Theme.BP_COMPACT_CONFIRM,
+                margin = 14f,
+            ) {
+                label(
+                    MenuV4Theme.tint(
+                        MenuV4Theme.TEXT_SECONDARY,
+                        "请输入队伍 ID (0-255) 或英文名，例如 crux / sharded / 1；可用于调整当前未激活的其它队伍倍率。",
+                    ),
+                    align = "left",
+                    wrap = true,
+                    cell = { growX(); padBottom(10f) },
+                )
+                row()
+                field(
+                    id = "god_team_input",
+                    text = "",
+                    hint = "0-255 或 crux / sharded（回车确认）",
+                    maxLength = 24,
+                    style = "defaultField",
+                    onEnter = submitAct,
+                    cell = { growX(); height(MenuV4Theme.FIELD_HEIGHT); padBottom(12f) },
+                )
+                row()
+                table(cell = { growX() }) {
+                    defaults { height(MenuV4Theme.ROW_HEIGHT_ACTION); pad(4f); uniformX(); growX() }
+                    iconTextButton(
+                        text = MenuV4Theme.tint(MenuV4Theme.SUCCESS, "确认"),
+                        icon = "ok",
+                        iconSize = 18f,
+                        iconGap = 7f,
+                        iconColor = MenuV4Theme.SUCCESS,
+                        style = "defaultt",
+                        action = submitAct,
+                    )
+                    iconTextButton(
+                        text = MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "取消"),
+                        icon = "cancel",
+                        iconSize = 18f,
+                        iconGap = 7f,
+                        iconColor = MenuV4Theme.TEXT_SECONDARY,
+                        style = "flatBordert",
+                        action = cancelAct,
+                    )
+                }
+            }
         }
-        return Team.get(id)
     }
-    val team = Team.all.firstOrNull {
-        it.name.equals(raw, ignoreCase = true) || it.localized().equals(raw, ignoreCase = true)
-    }
-    if (team == null) player.sendMessage("[red]未找到队伍：$raw")
-    return team
+    return submitted
 }
 
 private fun godTeamCandidates(): List<Team> {
@@ -324,24 +471,95 @@ private suspend fun openGodGlobalMenu(player: Player) {
         player.sendMessage("[red]权限不足：神权菜单仅限4级信任等级/已登录原生admin使用。")
         return
     }
-    MenuBuilder<Unit>("神权菜单 - 全局规则倍率") {
-        msg = "[cyan]修改当前地图全局规则倍率。修改后会立即同步规则。"
-        godMultipliers.forEach { field ->
-            option("[gold]${field.label}\n[gray]当前：${godFmt(field.globalGetter())} | ${field.desc}") {
-                val value = askGodMultiplier(player, field, field.globalGetter()) ?: run {
-                    openGodGlobalMenu(player)
-                    return@option
-                }
-                field.globalSetter(value)
-                syncGodRules()
-                broadcast("[gold][神权][white]{player.name}[gold] 将全局 ${field.label} 设置为 [white]${godFmt(value)}".with("player" to player), quite = true)
-                openGodGlobalMenu(player)
+    MenuV4.open(
+        player = player,
+        title = "神权菜单 - 全局规则倍率",
+        fillScreen = true,
+        timeout = 120.seconds,
+        layer = MenuV4Layer.MAIN,
+    ) {
+        ui {
+            val selfMenu = this@open
+            val backAct = action("god_global_back") {
+                selfMenu.close()
+                launch(Dispatchers.game) { openGodMenu(player) }
             }
-            newRow()
+            val editActions = godMultipliers.indices.map { idx ->
+                action("god_global_edit_$idx") {
+                    val field = godMultipliers[idx]
+                    val value = askGodMultiplier(player, field, field.globalGetter()) ?: return@action
+                    field.globalSetter(value)
+                    syncGodRules()
+                    broadcast(
+                        "[gold][神权][white]{player.name}[gold] 将全局 ${field.label} 设置为 [white]${godFmt(value)}".with("player" to player),
+                        quite = true,
+                    )
+                    if (!selfMenu.isClosed) selfMenu.refresh()
+                }
+            }
+
+            table(align = "top", cell = { grow(); maxWidth(720f); pad(6f) }) {
+                table(cell = { growX(); padBottom(6f) }) {
+                    iconTextButton(
+                        text = MenuV4Theme.tint(MenuV4Theme.ACCENT_SOFT, "返回神权菜单"),
+                        icon = "leftSmall",
+                        iconSize = 18f,
+                        iconGap = 6f,
+                        iconColor = MenuV4Theme.ACCENT_SOFT,
+                        style = "flatBordert",
+                        padV = 4f,
+                        padH = 10f,
+                        action = backAct,
+                        cell = { height(36f); minWidth(130f) },
+                    )
+                    space(growX = true)
+                    monoLabel("${godMultipliers.size} 项全局规则", color = MenuV4Theme.TEXT_MUTED)
+                }
+                row()
+                table(background = MenuV4Theme.SURFACE_TOOLBAR, margin = 8f, cell = { growX(); padBottom(6f) }) {
+                    label(
+                        MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "修改当前地图全局规则倍率，保存后立即同步全服规则。点击条目可输入数值或选用预设。"),
+                        align = "left",
+                        wrap = true,
+                        cell = { growX() },
+                    )
+                }
+                row()
+                pane(style = "smallPane", align = "top", cell = { grow() }) {
+                    responsiveListColumn(desktopWidth = 680f, mediumWidth = 560f, compactWidth = 408f) {
+                        godMultipliers.forEachIndexed { idx, field ->
+                            if (idx > 0) row()
+                            val curVal = field.globalGetter()
+                            val isDefault = kotlin.math.abs(curVal - 1f) < 0.0005f
+                            buttonTable(
+                                style = "flatBordert",
+                                margin = 10f,
+                                action = editActions[idx],
+                                cell = { growX(); minHeight(MenuV4Theme.ROW_HEIGHT); padBottom(MenuV4Theme.ROW_GAP) },
+                            ) {
+                                table(align = "left", cell = { growX(); align("left") }) {
+                                    label("[#f2f4f8]${field.label}[]", align = "left", wrap = true, cell = { growX() })
+                                    row()
+                                    label(
+                                        MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, field.desc),
+                                        align = "left",
+                                        wrap = true,
+                                        cell = { growX(); padTop(2f) },
+                                    )
+                                }
+                                monoLabel(
+                                    text = "x${godFmt(curVal)}",
+                                    color = if (isDefault) MenuV4Theme.TEXT_SECONDARY else MenuV4Theme.ACCENT,
+                                    align = "right",
+                                    cell = { padLeft(10f); align("right") },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
         }
-        option("返回上一菜单") { openGodMenu(player) }
-        option("关闭") {}
-    }.sendTo(player, 60_000)
+    }
 }
 
 private suspend fun openGodTeamMenu(player: Player, team: Team) {
@@ -350,30 +568,122 @@ private suspend fun openGodTeamMenu(player: Player, team: Team) {
         return
     }
     val fields = godMultipliers.filter { it.teamGetter != null && it.teamSetter != null }
-    MenuBuilder<Unit>("神权菜单 - 队伍倍率") {
-        msg = "[cyan]队伍：[white]${godTeamName(team)}\n[gray]队伍倍率会与全局倍率共同影响实际效果。"
-        fields.forEach { field ->
-            val teamValue = field.teamGetter!!.invoke(team)
-            val effective = field.effectiveGetter?.invoke(team)
-            val effectiveText = effective?.let { " | 实际：${godFmt(it)}" } ?: ""
-            option("[gold]${field.label}\n[gray]队伍：${godFmt(teamValue)}$effectiveText") {
-                val value = askGodMultiplier(player, field, teamValue) ?: run {
-                    openGodTeamMenu(player, team)
-                    return@option
-                }
-                field.teamSetter!!.invoke(team, value)
-                syncGodRules()
-                broadcast(
-                    "[gold][神权][white]{player.name}[gold] 将队伍 [white]${team.name}[gold] 的 ${field.label} 设置为 [white]${godFmt(value)}".with("player" to player),
-                    quite = true
-                )
-                openGodTeamMenu(player, team)
+    val teamHex = String.format("#%06x", team.color.rgb888() and 0xFFFFFF)
+    MenuV4.open(
+        player = player,
+        title = "神权菜单 - 队伍倍率",
+        fillScreen = true,
+        timeout = 120.seconds,
+        layer = MenuV4Layer.MAIN,
+    ) {
+        ui {
+            val selfMenu = this@open
+            val backMainAct = action("god_team_back_main") {
+                selfMenu.close()
+                launch(Dispatchers.game) { openGodMenu(player) }
             }
-            newRow()
+            val backListAct = action("god_team_back_list") {
+                selfMenu.close()
+                launch(Dispatchers.game) { openGodTeamChooseMenu(player) }
+            }
+            val editActions = fields.indices.map { idx ->
+                action("god_team_edit_$idx") {
+                    val field = fields[idx]
+                    val teamValue = field.teamGetter!!.invoke(team)
+                    val value = askGodMultiplier(player, field, teamValue) ?: return@action
+                    field.teamSetter!!.invoke(team, value)
+                    syncGodRules()
+                    broadcast(
+                        "[gold][神权][white]{player.name}[gold] 将队伍 [white]${team.name}[gold] 的 ${field.label} 设置为 [white]${godFmt(value)}".with("player" to player),
+                        quite = true,
+                    )
+                    if (!selfMenu.isClosed) selfMenu.refresh()
+                }
+            }
+
+            table(align = "top", cell = { grow(); maxWidth(720f); pad(6f) }) {
+                table(cell = { growX(); padBottom(6f) }) {
+                    iconTextButton(
+                        text = MenuV4Theme.tint(MenuV4Theme.ACCENT_SOFT, "返回神权菜单"),
+                        icon = "leftSmall",
+                        iconSize = 18f,
+                        iconGap = 6f,
+                        iconColor = MenuV4Theme.ACCENT_SOFT,
+                        style = "flatBordert",
+                        padV = 4f,
+                        padH = 10f,
+                        action = backMainAct,
+                        cell = { height(36f); minWidth(130f); padRight(6f) },
+                    )
+                    iconTextButton(
+                        text = MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "切换队伍"),
+                        icon = "players",
+                        iconSize = 18f,
+                        iconGap = 6f,
+                        iconColor = MenuV4Theme.TEXT_SECONDARY,
+                        style = "flatBordert",
+                        padV = 4f,
+                        padH = 10f,
+                        action = backListAct,
+                        cell = { height(36f); minWidth(104f) },
+                    )
+                    space(growX = true)
+                    monoLabel("ID:${team.id} · ${fields.size}项", color = MenuV4Theme.TEXT_MUTED)
+                }
+                row()
+                table(background = MenuV4Theme.SURFACE_TOOLBAR, margin = 8f, cell = { growX(); padBottom(6f) }) {
+                    label(
+                        "[$teamHex]■[] [#f2f4f8]${team.name}[]  [lightgray](ID: ${team.id})[]",
+                        align = "left",
+                        wrap = true,
+                        cell = { growX() },
+                    )
+                    row()
+                    label(
+                        MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "队伍倍率会与全局倍率共同影响实际效果；点击条目可输入数值或选用预设。"),
+                        align = "left",
+                        wrap = true,
+                        cell = { growX(); padTop(2f) },
+                    )
+                }
+                row()
+                pane(style = "smallPane", align = "top", cell = { grow() }) {
+                    responsiveListColumn(desktopWidth = 680f, mediumWidth = 560f, compactWidth = 408f) {
+                        fields.forEachIndexed { idx, field ->
+                            if (idx > 0) row()
+                            val teamValue = field.teamGetter!!.invoke(team)
+                            val effective = field.effectiveGetter?.invoke(team)
+                            val effectiveText = effective?.let { " · 实际 x${godFmt(it)}" } ?: ""
+                            val isDefault = kotlin.math.abs(teamValue - 1f) < 0.0005f
+                            buttonTable(
+                                style = "flatBordert",
+                                margin = 10f,
+                                action = editActions[idx],
+                                cell = { growX(); minHeight(MenuV4Theme.ROW_HEIGHT); padBottom(MenuV4Theme.ROW_GAP) },
+                            ) {
+                                table(align = "left", cell = { growX(); align("left") }) {
+                                    label("[#f2f4f8]${field.label}[]", align = "left", wrap = true, cell = { growX() })
+                                    row()
+                                    label(
+                                        MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "${field.desc}$effectiveText"),
+                                        align = "left",
+                                        wrap = true,
+                                        cell = { growX(); padTop(2f) },
+                                    )
+                                }
+                                monoLabel(
+                                    text = "x${godFmt(teamValue)}",
+                                    color = if (isDefault) MenuV4Theme.TEXT_SECONDARY else MenuV4Theme.ACCENT,
+                                    align = "right",
+                                    cell = { padLeft(10f); align("right") },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
         }
-        option("返回队伍列表") { openGodTeamChooseMenu(player) }
-        option("返回主菜单") { openGodMenu(player) }
-    }.sendTo(player, 60_000)
+    }
 }
 
 private suspend fun openGodTeamChooseMenu(player: Player) {
@@ -382,23 +692,101 @@ private suspend fun openGodTeamChooseMenu(player: Player) {
         return
     }
     val teams = godTeamCandidates()
-    val choices: List<Team?> = listOf(null) + teams
-    PagedMenuBuilder(choices) { team ->
-        if (team == null) {
-            option("[accent]按队伍ID/名称输入\n[gray]可输入 0-255 手动选择队伍") {
-                val selected = askGodTeam(player)
-                if (selected == null) openGodTeamChooseMenu(player)
-                else openGodTeamMenu(player, selected)
+    MenuV4.open(
+        player = player,
+        title = "神权菜单 - 选择队伍",
+        fillScreen = false,
+        timeout = 120.seconds,
+        layer = MenuV4Layer.MAIN,
+    ) {
+        rootAlign = "center"
+        ui {
+            val selfMenu = this@open
+            val backAct = action("god_team_choose_back") {
+                selfMenu.close()
+                launch(Dispatchers.game) { openGodMenu(player) }
             }
-        } else {
-            option("[white]${godTeamName(team)}\n[gray]点击调整该队伍倍率") {
-                openGodTeamMenu(player, team)
+            val manualAct = action("god_team_choose_manual") {
+                val selected = askGodTeam(player) ?: return@action
+                selfMenu.close()
+                launch(Dispatchers.game) { openGodTeamMenu(player, selected) }
+            }
+            val teamActions = teams.associateWith { team ->
+                action("god_team_choose_${team.id}") {
+                    selfMenu.close()
+                    launch(Dispatchers.game) { openGodTeamMenu(player, team) }
+                }
+            }
+
+            fun coreMindustry.lib.UiContainerScope.renderTeamRows() {
+                teams.forEachIndexed { idx, team ->
+                    if (idx > 0) row()
+                    val teamHex = String.format("#%06x", team.color.rgb888() and 0xFFFFFF)
+                    val activeHint = if (team.active()) "活跃" else "预设"
+                    actionRow(
+                        title = "[$teamHex]■[] [#f2f4f8]${team.name}[]",
+                        subtitle = "ID: ${team.id} · $activeHint",
+                        trailing = MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, "调整"),
+                        minHeight = MenuV4Theme.ROW_HEIGHT_ACTION,
+                        action = teamActions[team],
+                        cell = { growX(); padBottom(4f) },
+                    )
+                }
+            }
+
+            responsiveModal(
+                desktopWidth = 520f,
+                compactWidth = 412f,
+                breakpoint = MenuV4Theme.BP_COMPACT_MODAL,
+                background = MenuV4Theme.SURFACE_TOOLBAR,
+                margin = 12f,
+            ) {
+                table(cell = { growX(); padBottom(6f) }) {
+                    iconTextButton(
+                        text = MenuV4Theme.tint(MenuV4Theme.ACCENT_SOFT, "返回神权菜单"),
+                        icon = "leftSmall",
+                        iconSize = 18f,
+                        iconGap = 6f,
+                        iconColor = MenuV4Theme.ACCENT_SOFT,
+                        style = "flatBordert",
+                        padV = 4f,
+                        padH = 10f,
+                        action = backAct,
+                        cell = { height(36f); minWidth(130f) },
+                    )
+                    space(growX = true)
+                    monoLabel("${teams.size} 个队伍", color = MenuV4Theme.TEXT_MUTED)
+                }
+                row()
+                label(
+                    MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "可调整其它队伍/敌对队伍的血量与攻击倍率，或输入 0-255 队伍 ID 手动选择。"),
+                    align = "left",
+                    wrap = true,
+                    cell = { growX(); padBottom(6f) },
+                )
+                row()
+                actionRow(
+                    title = "[#ffd37f]按队伍 ID / 名称输入[]",
+                    subtitle = "可输入 0-255 队伍 ID 或英文名手动选择",
+                    icon = "edit",
+                    iconColor = MenuV4Theme.ACCENT,
+                    trailing = MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, "输入"),
+                    minHeight = MenuV4Theme.ROW_HEIGHT_ACTION,
+                    action = manualAct,
+                    cell = { growX(); padBottom(4f) },
+                )
+                row()
+                divider(color = MenuV4Theme.DIVIDER_SUBTLE, height = 1f, padV = 4f)
+                row()
+                if (teams.size <= 6) {
+                    renderTeamRows()
+                } else {
+                    pane(style = "smallPane", align = "top", cell = { growX(); height(280f) }) {
+                        renderTeamRows()
+                    }
+                }
             }
         }
-    }.apply {
-        title = "神权菜单 - 选择队伍"
-        msg = "[cyan]可调整当前地图中其它队伍/敌对队伍的单位、建筑血量和攻击等倍率；也可输入 0-255 队伍ID手动选择。"
-        sendTo(player, 60_000)
     }
 }
 
@@ -407,45 +795,182 @@ private suspend fun openGodMenu(player: Player) {
         player.sendMessage("[red]权限不足：神权菜单仅限4级信任等级/已登录原生admin使用。")
         return
     }
-    val editorOn = with(funRules) { isSandboxEnabled() }
-    val infiniteOn = with(funRules) { isInfiniteFireEnabled() }
-    MenuBuilder<Unit>("神权菜单") {
-        msg = """
-            |[gold]当前地图规则控制台
-            |[cyan]建筑血量：[white]${godFmt(Vars.state.rules.blockHealthMultiplier)}  [cyan]建筑伤害：[white]${godFmt(Vars.state.rules.blockDamageMultiplier)}
-            |[cyan]单位生命：[white]${godFmt(Vars.state.rules.unitHealthMultiplier)}  [cyan]单位攻击：[white]${godFmt(Vars.state.rules.unitDamageMultiplier)}
-            |[cyan]太阳能：[white]${godFmt(Vars.state.rules.solarMultiplier)}  [cyan]拆除返还：[white]${godFmt(Vars.state.rules.deconstructRefundMultiplier)}
-            |[cyan]编辑器模式：[white]${if (editorOn) "开启" else "关闭"}  [cyan]无限火力promax：[white]${if (infiniteOn) "开启" else "关闭"}
-        """.trimMargin()
-        option("全局规则倍率\n[gray]建筑/单位血量、攻击、建造等全局倍率") { openGodGlobalMenu(player) }
-        newRow()
-        option("队伍规则倍率\n[gray]调整其它队伍/敌对队伍的血量、攻击等倍率") { openGodTeamChooseMenu(player) }
-        newRow()
-        option("开放当前星球科技\n[gray]只开放当前星球相关科技/建造限制") {
-            player.sendMessage("[green]${openAllTechLimits(player, allPlanets = false)}")
-            openGodMenu(player)
+    MenuV4.open(
+        player = player,
+        title = "神权菜单",
+        fillScreen = false,
+        timeout = 120.seconds,
+        layer = MenuV4Layer.MAIN,
+    ) {
+        rootAlign = "center"
+        val editorOn = with(funRules) { isSandboxEnabled() }
+        val infiniteOn = with(funRules) { isInfiniteFireEnabled() }
+        val rules = Vars.state.rules
+
+        ui {
+            val selfMenu = this@open
+            val backSkillAct = action("god_back_skill") {
+                selfMenu.close()
+                launch(Dispatchers.game) { openSkillMainMenu(player) }
+            }
+            val openGlobalAct = action("god_open_global") {
+                selfMenu.close()
+                launch(Dispatchers.game) { openGodGlobalMenu(player) }
+            }
+            val openTeamAct = action("god_open_team") {
+                selfMenu.close()
+                launch(Dispatchers.game) { openGodTeamChooseMenu(player) }
+            }
+            val techCurrentAct = action("god_tech_current") {
+                player.sendMessage("[green]${openAllTechLimits(player, allPlanets = false)}")
+                if (!selfMenu.isClosed) selfMenu.refresh()
+            }
+            val techAllAct = action("god_tech_all") {
+                player.sendMessage("[green]${openAllTechLimits(player, allPlanets = true)}")
+                if (!selfMenu.isClosed) selfMenu.refresh()
+            }
+            val editorToggleAct = action("god_toggle_editor") {
+                val nowOn = with(funRules) { isSandboxEnabled() }
+                if (nowOn) with(funRules) { disableSandbox(player.plainName()) }
+                else with(funRules) { enableSandbox(0L, player.plainName()) }
+                if (!selfMenu.isClosed) selfMenu.refresh()
+            }
+            val infiniteToggleAct = action("god_toggle_infinite") {
+                val nowOn = with(funRules) { isInfiniteFireEnabled() }
+                if (nowOn) with(funRules) { disableInfiniteFire(player.plainName()) }
+                else with(funRules) { enableInfiniteFire(0L, player.plainName()) }
+                if (!selfMenu.isClosed) selfMenu.refresh()
+            }
+
+            responsiveModal(
+                desktopWidth = 560f,
+                compactWidth = 424f,
+                breakpoint = MenuV4Theme.BP_COMPACT_MODAL,
+                background = null,
+                margin = 0f,
+            ) {
+                if (MenuNav.peek(player) != null) {
+                    breadcrumbBar(
+                        currentTitle = "神权菜单",
+                        rightContent = {
+                            monoLabel("TRUST 4", color = MenuV4Theme.TEXT_MUTED)
+                        },
+                        cell = { growX(); padBottom(6f) },
+                    )
+                } else {
+                    table(cell = { growX(); padBottom(6f) }) {
+                        iconTextButton(
+                            text = MenuV4Theme.tint(MenuV4Theme.ACCENT_SOFT, "返回技能列表"),
+                            icon = "leftSmall",
+                            iconSize = 18f,
+                            iconGap = 6f,
+                            iconColor = MenuV4Theme.ACCENT_SOFT,
+                            style = "flatBordert",
+                            padV = 4f,
+                            padH = 10f,
+                            action = backSkillAct,
+                            cell = { height(36f); minWidth(120f) },
+                        )
+                        space(growX = true)
+                        monoLabel("TRUST 4", color = MenuV4Theme.TEXT_MUTED)
+                    }
+                }
+                row()
+
+                table(background = MenuV4Theme.SURFACE_TOOLBAR, margin = 10f, cell = { growX(); padBottom(6f) }) {
+                    table(cell = { growX(); padBottom(6f) }) {
+                        image(
+                            region = "whiteui",
+                            width = 3f,
+                            height = 14f,
+                            scaling = Scaling.stretch,
+                            color = MenuV4Theme.ACCENT,
+                            cell = { width(3f); height(14f); padRight(7f) },
+                        )
+                        label("[#ffd37f]当前地图规则控制台[]", align = "left", cell = { growX() })
+                        monoLabel(MenuV4Theme.stripColorMarkup(rules.planet.localizedName), color = MenuV4Theme.TEXT_MUTED, align = "right")
+                    }
+                    row()
+                    table(cell = { growX() }) {
+                        defaults { uniformX(); growX(); pad(2f, 4f) }
+                        label("${MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "建筑血量")} [#f2f4f8]x${godFmt(rules.blockHealthMultiplier)}[]", align = "left")
+                        label("${MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "建筑伤害")} [#f2f4f8]x${godFmt(rules.blockDamageMultiplier)}[]", align = "left")
+                        row()
+                        label("${MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "单位生命")} [#f2f4f8]x${godFmt(rules.unitHealthMultiplier)}[]", align = "left")
+                        label("${MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "单位攻击")} [#f2f4f8]x${godFmt(rules.unitDamageMultiplier)}[]", align = "left")
+                        row()
+                        label("${MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "太阳能")} [#f2f4f8]x${godFmt(rules.solarMultiplier)}[]", align = "left")
+                        label("${MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "拆除返还")} [#f2f4f8]x${godFmt(rules.deconstructRefundMultiplier)}[]", align = "left")
+                        row()
+                        val editorText = if (editorOn) MenuV4Theme.tint(MenuV4Theme.SUCCESS, "开启") else MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, "关闭")
+                        val infText = if (infiniteOn) MenuV4Theme.tint(MenuV4Theme.SUCCESS, "开启") else MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, "关闭")
+                        label("${MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "编辑器模式")} $editorText", align = "left")
+                        label("${MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "无限火力promax")} $infText", align = "left")
+                    }
+                }
+                row()
+
+                table(background = MenuV4Theme.SURFACE_TOOLBAR, margin = 10f, cell = { growX() }) {
+                    accentGroupHeading("倍率调整", accentColor = MenuV4Theme.ACCENT, padTop = 2f, padBottom = 5f)
+                    row()
+                    actionRow(
+                        title = "[#f2f4f8]全局规则倍率[]",
+                        subtitle = "建筑/单位血量、攻击、建造等 ${godMultipliers.size} 项全局倍率",
+                        icon = "edit",
+                        iconColor = MenuV4Theme.ACCENT,
+                        trailing = MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, "${godMultipliers.size}项"),
+                        minHeight = 46f,
+                        action = openGlobalAct,
+                        cell = { growX(); padBottom(5f) },
+                    )
+                    row()
+                    actionRow(
+                        title = "[#f2f4f8]队伍规则倍率[]",
+                        subtitle = "调整其它队伍/敌对队伍的血量、攻击等倍率",
+                        icon = "players",
+                        iconColor = MenuV4Theme.INFO,
+                        trailing = MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, "选队"),
+                        minHeight = 46f,
+                        action = openTeamAct,
+                        cell = { growX(); padBottom(6f) },
+                    )
+                    row()
+                    accentGroupHeading("科技与模式切换", accentColor = MenuV4Theme.INFO, padTop = 4f, padBottom = 5f)
+                    row()
+                    table(cell = { growX() }) {
+                        defaults { uniformX(); growX(); height(42f); pad(3f) }
+                        compactNavTile(
+                            title = "开放当前星球科技",
+                            icon = "map",
+                            iconColor = MenuV4Theme.INFO,
+                            action = techCurrentAct,
+                        )
+                        compactNavTile(
+                            title = "开放全部科技",
+                            icon = "book",
+                            iconColor = MenuV4Theme.ACCENT,
+                            action = techAllAct,
+                        )
+                        row()
+                        compactNavTile(
+                            title = "编辑器模式",
+                            icon = "box",
+                            iconColor = if (editorOn) MenuV4Theme.SUCCESS else MenuV4Theme.TEXT_SECONDARY,
+                            trailing = if (editorOn) MenuV4Theme.tint(MenuV4Theme.SUCCESS, "开启") else MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, "关闭"),
+                            action = editorToggleAct,
+                        )
+                        compactNavTile(
+                            title = "无限火力",
+                            icon = "effect",
+                            iconColor = if (infiniteOn) MenuV4Theme.SUCCESS else MenuV4Theme.TEXT_SECONDARY,
+                            trailing = if (infiniteOn) MenuV4Theme.tint(MenuV4Theme.SUCCESS, "开启") else MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, "关闭"),
+                            action = infiniteToggleAct,
+                        )
+                    }
+                }
+            }
         }
-        newRow()
-        option("开放全部科技\n[gray]切换为混合科技，开放双星球/全部内容") {
-            player.sendMessage("[green]${openAllTechLimits(player, allPlanets = true)}")
-            openGodMenu(player)
-        }
-        newRow()
-        option("${if (editorOn) "关闭" else "开启"}编辑器模式\n[gray]长期切换当前地图编辑器模式") {
-            if (editorOn) with(funRules) { disableSandbox(player.plainName()) }
-            else with(funRules) { enableSandbox(0L, player.plainName()) }
-            openGodMenu(player)
-        }
-        newRow()
-        option("${if (infiniteOn) "关闭" else "开启"}无限火力promax\n[gray]长期切换当前地图无限火力模式") {
-            if (infiniteOn) with(funRules) { disableInfiniteFire(player.plainName()) }
-            else with(funRules) { enableInfiniteFire(0L, player.plainName()) }
-            openGodMenu(player)
-        }
-        newRow()
-        option("返回技能列表") { openSkillMainMenu(player) }
-        option("关闭") {}
-    }.sendTo(player, 60_000)
+    }
 }
 
 

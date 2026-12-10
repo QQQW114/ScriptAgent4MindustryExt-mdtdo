@@ -5,6 +5,10 @@
 
 package wayzer.ext
 
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import wayzer.lib.MdtStorage
 import wayzer.lib.PlayerData
 import wayzer.lib.PlayerLikedEvent
@@ -52,6 +56,7 @@ private fun emitPlayerLiked(fromUid: String, targetUid: String) {
 }
 
 private fun todayKey(): String = LocalDate.now().toString()
+private val voteMutex = Mutex()
 private var prunedDailyDate: String? = null
 
 private fun likeLimits(level: Int): VoteLimits = when {
@@ -86,15 +91,9 @@ private fun normalizeIp(raw: String?): String =
 private fun playerIp(player: Player): String =
     normalizeIp(player.con?.address ?: player.ip())
 
-private fun subjectIp(uid: String, online: Player? = onlinePlayerByUid(uid)): String? =
-    online?.let { playerIp(it) }?.takeIf { it != "unknown" }
+private fun subjectIp(uid: String, onlineIp: String?): String? =
+    onlineIp?.takeIf { it != "unknown" }
         ?: MdtStorage.getSubjectLastIp(uid)?.let { normalizeIp(it) }?.takeIf { it != "unknown" }
-
-private fun sameKnownIp(viewer: Player, viewerUid: String, targetUid: String): Boolean {
-    val fromIp = subjectIp(viewerUid, viewer) ?: return false
-    val targetIp = subjectIp(targetUid) ?: return false
-    return fromIp == targetIp
-}
 
 private fun pruneOldDailyCounters(date: String) {
     if (prunedDailyDate == date) return
@@ -102,69 +101,85 @@ private fun pruneOldDailyCounters(date: String) {
     prunedDailyDate = date
 }
 
-private fun performVote(viewer: Player, targetUid: String, targetName: String, type: VoteType): Boolean {
-    if (ServerFeatureSettings.getOrNull()?.socialActionsEnabled() == false) {
-        viewer.sendMessage("[yellow]点赞/点踩/认可功能已被关闭，请联系管理员。")
-        return false
-    }
-    val fromUid = playerReputationUid(viewer)
-    if (fromUid == targetUid) {
-        viewer.sendMessage("[yellow]${type.selfMessage}")
-        return false
-    }
-
-    val level = playerReputationLevel(fromUid, viewer)
-    if (level <= 0) {
-        viewer.sendMessage("[yellow]等级不足，0级玩家不能点赞/点踩哦！")
-        return false
-    }
-
-    if (type == VoteType.Like && sameKnownIp(viewer, fromUid, targetUid)) {
-        viewer.sendMessage("[yellow]同IP账号之间不能点赞，避免刷赞/MDC哦！")
-        return false
-    }
-
-    val limits = limitsFor(type, level)
-    val date = todayKey()
-    pruneOldDailyCounters(date)
-
-    val result = MdtStorage.recordReputationVoteChecked(
-        date = date,
-        fromUid = fromUid,
-        targetUid = targetUid,
-        type = type.storageCode,
-        totalLimit = limits.totalPerDay,
-        targetLimit = limits.perTargetPerDay,
-    )
-    if (!result.accepted) {
-        when (result.rejectedBy) {
-            "total" -> viewer.sendMessage("[yellow]你今天的${type.actionText}次数已用完啦！")
-            "target" -> viewer.sendMessage("[yellow]你今天对 [white]$targetName[] 的${type.actionText}次数已达上限啦！")
-            else -> viewer.sendMessage("[yellow]本次${type.actionText}未成功，请稍后再试")
+private suspend fun performVote(viewer: Player, targetUid: String, targetName: String, type: VoteType): Boolean =
+    withContext(Dispatchers.game) {
+        if (ServerFeatureSettings.getOrNull()?.socialActionsEnabled() == false) {
+            viewer.sendMessage("[yellow]点赞/点踩/认可功能已被关闭，请联系管理员。")
+            return@withContext false
         }
-        return false
+        val data = PlayerData[viewer]
+        val fromUid = data.id
+        if (fromUid == targetUid) {
+            viewer.sendMessage("[yellow]${type.selfMessage}")
+            return@withContext false
+        }
+        val levelError = "[yellow]等级不足，0级玩家不能点赞/点踩哦！"
+        if (!data.authed) {
+            viewer.sendMessage(levelError)
+            return@withContext false
+        }
+
+        val admin = viewer.admin
+        val viewerIp = if (type == VoteType.Like) playerIp(viewer) else null
+        val onlineTargetIp = if (type == VoteType.Like) onlinePlayerByUid(targetUid)?.let(::playerIp) else null
+        val (level, sameIp) = withContext(Dispatchers.IO) {
+            val level = if (admin) 4 else playerReputationLevel(fromUid, null)
+            val fromIp = if (level > 0 && type == VoteType.Like) subjectIp(fromUid, viewerIp) else null
+            level to (fromIp != null && fromIp == subjectIp(targetUid, onlineTargetIp))
+        }
+        if (level <= 0) {
+            viewer.sendMessage(levelError)
+            return@withContext false
+        }
+        if (sameIp) {
+            viewer.sendMessage("[yellow]同IP账号之间不能点赞，避免刷赞/MDC哦！")
+            return@withContext false
+        }
+
+        val limits = limitsFor(type, level)
+        val result = withContext(Dispatchers.IO) {
+            voteMutex.withLock {
+                val date = todayKey()
+                pruneOldDailyCounters(date)
+                MdtStorage.recordReputationVoteChecked(
+                    date = date,
+                    fromUid = fromUid,
+                    targetUid = targetUid,
+                    type = type.storageCode,
+                    totalLimit = limits.totalPerDay,
+                    targetLimit = limits.perTargetPerDay,
+                )
+            }
+        }
+        if (!result.accepted) {
+            when (result.rejectedBy) {
+                "total" -> viewer.sendMessage("[yellow]你今天的${type.actionText}次数已用完啦！")
+                "target" -> viewer.sendMessage("[yellow]你今天对 [white]$targetName[] 的${type.actionText}次数已达上限啦！")
+                else -> viewer.sendMessage("[yellow]本次${type.actionText}未成功，请稍后再试")
+            }
+            return@withContext false
+        }
+        val newTargetCount = result.targetCount
+
+        viewer.sendMessage("[green]你${type.actionText}了 [white]$targetName[green]（第${newTargetCount}次）")
+
+        if (type == VoteType.Like) {
+            onlinePlayerByUid(targetUid)?.sendMessage(
+                if (newTargetCount <= 1)
+                    "[green]你被 [white]${viewer.name}[green] 赞了！"
+                else
+                    "[green]你被 [white]${viewer.name}[green] 赞了！（第${newTargetCount}次）"
+            )
+            emitPlayerLiked(fromUid, targetUid)
+        }
+        emitReputationChanged(setOf(fromUid, targetUid))
+        true
     }
-    val newTargetCount = result.targetCount
 
-    viewer.sendMessage("[green]你${type.actionText}了 [white]$targetName[green]（第${newTargetCount}次）")
-
-    if (type == VoteType.Like) {
-        onlinePlayerByUid(targetUid)?.sendMessage(
-            if (newTargetCount <= 1)
-                "[green]你被 [white]${viewer.name}[green] 赞了！"
-            else
-                "[green]你被 [white]${viewer.name}[green] 赞了！（第${newTargetCount}次）"
-        )
-        emitPlayerLiked(fromUid, targetUid)
-    }
-    emitReputationChanged(setOf(fromUid, targetUid))
-    return true
-}
-
-fun likePlayer(viewer: Player, targetUid: String, targetName: String): Boolean =
+suspend fun likePlayer(viewer: Player, targetUid: String, targetName: String): Boolean =
     performVote(viewer, targetUid, targetName, VoteType.Like)
 
-fun dislikePlayer(viewer: Player, targetUid: String, targetName: String): Boolean =
+suspend fun dislikePlayer(viewer: Player, targetUid: String, targetName: String): Boolean =
     performVote(viewer, targetUid, targetName, VoteType.Dislike)
 
 private fun parseVoteType(text: String): VoteType? = when (text.lowercase()) {
@@ -199,14 +214,15 @@ command("reputation", "管理指令：查看/修改玩家口碑赞踩数") {
 
         val (targetUid, targetName) = resolveVoteTarget(arg[0])
         if (arg.size == 1) {
+            val counts = withContext(Dispatchers.IO) { MdtStorage.getReputation(targetUid) }
             returnReply(
                 """
                     |[cyan]玩家：[white]$targetName
                     |[cyan]UID：[white]$targetUid
-                    |[cyan]被赞数：[white]${playerLikes(targetUid)}
-                    |[cyan]被踩数：[white]${playerDislikes(targetUid)}
-                    |[cyan]送出赞数：[white]${playerGivenLikes(targetUid)}
-                    |[cyan]送出踩数：[white]${playerGivenDislikes(targetUid)}
+                    |[cyan]被赞数：[white]${counts.receivedLikes}
+                    |[cyan]被踩数：[white]${counts.receivedDislikes}
+                    |[cyan]送出赞数：[white]${counts.givenLikes}
+                    |[cyan]送出踩数：[white]${counts.givenDislikes}
                 """.trimMargin().with()
             )
         }
@@ -217,11 +233,15 @@ command("reputation", "管理指令：查看/修改玩家口碑赞踩数") {
         val op = arg[2].lowercase()
         val value = arg[3].toIntOrNull() ?: replyUsage()
 
-        val oldValue = receivedVote(type, targetUid)
-        val newValue = when (op) {
-            "set", "设置" -> setReceivedVote(type, targetUid, value)
-            "add", "增加", "加" -> addReceivedVote(type, targetUid, value)
+        val set = when (op) {
+            "set", "设置" -> true
+            "add", "增加", "加" -> false
             else -> returnReply("[red]操作错误，请使用 set/add".with())
+        }
+        val (oldValue, newValue) = withContext(Dispatchers.IO) {
+            val old = receivedVote(type, targetUid)
+            val new = if (set) setReceivedVote(type, targetUid, value) else addReceivedVote(type, targetUid, value)
+            old to new
         }
 
         reply(

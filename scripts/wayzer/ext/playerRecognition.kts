@@ -4,6 +4,8 @@
 
 package wayzer.ext
 
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import wayzer.lib.MdtStorage
 import wayzer.lib.PlayerData
 import wayzer.lib.PlayerRecognizedEvent
@@ -25,10 +27,6 @@ private fun emitRecognitionChanged(fromUid: String, targetUid: String) {
 
 private fun todayKey(): String = LocalDate.now().toString()
 
-private fun pruneOldDailyRecognitions() {
-    MdtStorage.pruneRecognitionDaily(todayKey())
-}
-
 private fun onlinePlayerByUid(uid: String): Player? =
     Groups.player.find { PlayerData[it].id == uid }
 
@@ -42,15 +40,9 @@ private fun normalizeIp(raw: String?): String =
 private fun playerIp(player: Player): String =
     normalizeIp(player.con?.address ?: player.ip())
 
-private fun subjectIp(uid: String, online: Player? = onlinePlayerByUid(uid)): String? =
-    online?.let { playerIp(it) }?.takeIf { it != "unknown" }
+private fun subjectIp(uid: String, onlineIp: String?): String? =
+    onlineIp?.takeIf { it != "unknown" }
         ?: MdtStorage.getSubjectLastIp(uid)?.let { normalizeIp(it) }?.takeIf { it != "unknown" }
-
-private fun sameKnownIp(viewer: Player, viewerUid: String, targetUid: String): Boolean {
-    val fromIp = subjectIp(viewerUid, viewer) ?: return false
-    val targetIp = subjectIp(targetUid) ?: return false
-    return fromIp == targetIp
-}
 
 private fun resolveRecognitionTarget(text: String): Pair<String, String> {
     val data = PlayerData.findByShortId(text)
@@ -59,50 +51,56 @@ private fun resolveRecognitionTarget(text: String): Pair<String, String> {
     return uid to name
 }
 
-fun recognizePlayer(viewer: Player, targetUid: String, targetName: String) {
-    if (ServerFeatureSettings.getOrNull()?.socialActionsEnabled() == false) {
-        viewer.sendMessage("[yellow]点赞/点踩/认可功能已被关闭，请联系管理员。")
-        return
-    }
-    pruneOldDailyRecognitions()
+suspend fun recognizePlayer(viewer: Player, targetUid: String, targetName: String): Boolean =
+    withContext(Dispatchers.game) {
+        if (ServerFeatureSettings.getOrNull()?.socialActionsEnabled() == false) {
+            viewer.sendMessage("[yellow]点赞/点踩/认可功能已被关闭，请联系管理员。")
+            return@withContext false
+        }
+        val data = PlayerData[viewer]
+        val fromUid = data.id
+        if (fromUid == targetUid) {
+            viewer.sendMessage("[yellow]不能认可自己哦！")
+            return@withContext false
+        }
+        val levelError = "[yellow]等级不足，2级玩家才能认可他人哦！"
+        if (!data.authed) {
+            viewer.sendMessage(levelError)
+            return@withContext false
+        }
 
-    val fromUid = PlayerData[viewer].id
-    if (fromUid == targetUid) {
-        viewer.sendMessage("[yellow]不能认可自己哦！")
-        return
-    }
+        val admin = viewer.admin
+        val viewerIp = playerIp(viewer)
+        val onlineTargetIp = onlinePlayerByUid(targetUid)?.let(::playerIp)
+        val today = todayKey()
+        val error = withContext(Dispatchers.IO) check@{
+            val level = if (admin) 4 else with(trustLevel) { getTrustLevel(fromUid) }
+            if (level < 2) return@check levelError
+            val fromIp = subjectIp(fromUid, viewerIp)
+            if (fromIp != null && fromIp == subjectIp(targetUid, onlineTargetIp)) {
+                return@check "[yellow]同IP账号之间不能认可，避免刷认可/MDC哦！"
+            }
+            MdtStorage.pruneRecognitionDaily(today)
+            when {
+                MdtStorage.hasRecognitionPair(fromUid, targetUid) ->
+                    "[yellow]你已经认可过 [white]$targetName[] 了，每个玩家只能认可同一个人一次"
+                MdtStorage.hasDailyRecognition(today, fromUid) ->
+                    "[yellow]你今天已经认可过别人了，明天再来吧！"
+                !MdtStorage.recordRecognition(today, fromUid, targetUid) ->
+                    "[yellow]认可失败：你今天已认可过别人，或已认可过该玩家"
+                else -> null
+            }
+        }
+        if (error != null) {
+            viewer.sendMessage(error)
+            return@withContext false
+        }
 
-    val level = with(trustLevel) { getTrustLevel(fromUid, viewer) }
-    if (level < 2) {
-        viewer.sendMessage("[yellow]等级不足，2级玩家才能认可他人哦！")
-        return
+        viewer.sendMessage("[green]你认可了 [white]$targetName[green]！")
+        onlinePlayerByUid(targetUid)?.sendMessage("[green]你被 [white]${viewer.name}[green] 认可了！")
+        emitRecognitionChanged(fromUid, targetUid)
+        true
     }
-
-    if (sameKnownIp(viewer, fromUid, targetUid)) {
-        viewer.sendMessage("[yellow]同IP账号之间不能认可，避免刷认可/MDC哦！")
-        return
-    }
-
-    if (MdtStorage.hasRecognitionPair(fromUid, targetUid)) {
-        viewer.sendMessage("[yellow]你已经认可过 [white]$targetName[] 了，每个玩家只能认可同一个人一次")
-        return
-    }
-
-    val today = todayKey()
-    if (MdtStorage.hasDailyRecognition(today, fromUid)) {
-        viewer.sendMessage("[yellow]你今天已经认可过别人了，明天再来吧！")
-        return
-    }
-
-    if (!MdtStorage.recordRecognition(today, fromUid, targetUid)) {
-        viewer.sendMessage("[yellow]认可失败：你今天已认可过别人，或已认可过该玩家")
-        return
-    }
-
-    viewer.sendMessage("[green]你认可了 [white]$targetName[green]！")
-    onlinePlayerByUid(targetUid)?.sendMessage("[green]你被 [white]${viewer.name}[green] 认可了！")
-    emitRecognitionChanged(fromUid, targetUid)
-}
 
 
 command("recognize", "认可一名玩家") {

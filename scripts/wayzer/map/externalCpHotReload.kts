@@ -7,10 +7,21 @@ package wayzer.map
 
 import arc.struct.Seq
 import arc.util.serialization.Jval
-import coreMindustry.MenuBuilder
-import coreMindustry.PagedMenuBuilder
 import coreLibrary.lib.PermissionApi
+import coreMindustry.lib.MenuNav
+import coreMindustry.lib.MenuV4
+import coreMindustry.lib.MenuV4Layer
+import coreMindustry.lib.MenuV4Theme
+import coreMindustry.lib.MenuV4Toast
+import coreMindustry.lib.breadcrumbBar
 import coreMindustry.lib.broadcast
+import coreMindustry.lib.divider
+import coreMindustry.lib.emptyState
+import coreMindustry.lib.pagerBar
+import coreMindustry.lib.pillTag
+import coreMindustry.lib.responsiveListColumn
+import coreMindustry.lib.responsiveModal
+import coreMindustry.lib.searchBar
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import mindustry.Vars
@@ -44,6 +55,7 @@ import java.util.Locale
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 import kotlin.math.ceil
+import kotlin.time.Duration.Companion.seconds
 
 name = "外部CP热重载"
 
@@ -1604,119 +1616,577 @@ suspend fun openServerCpManagementMenu(player: Player) {
     openExternalCpMenu(player)
 }
 
-private suspend fun openExternalCpDetailMenu(player: Player, cp: ExternalCpFile) {
-    val loaded = loadedExternalCps[fileKey(cp.name)]
-    MenuBuilder<Unit>("外部CP：${cp.displayName}") {
+private val CP_MENU_PAGE_SIZE = 8
+
+private suspend fun openExternalCpDetailMenu(
+    player: Player,
+    cp: ExternalCpFile,
+    parentMenu: MenuV4? = null,
+): Boolean {
+    var mutated = false
+    MenuV4.openModal(
+        player = player,
+        title = "外部CP：${cp.displayName}",
+        timeout = 120.seconds,
+        layer = MenuV4Layer.MODAL,
+    ) {
+        val loaded = loadedExternalCps[fileKey(cp.name)]
         val warnings = loaded?.warnings.orEmpty()
-        msg = buildString {
-            appendLine("[cyan]文件：[white]${cp.name}")
-            appendLine("[cyan]大小：[white]${cpSizeStatus(cp)}")
-            appendLine("[cyan]状态：[white]${if (loaded == null) "[gray]未加载" else "[green]已加载 by ${loaded.operator}"}")
-            appendLine("[cyan]路径：[gray]${cp.file.absolutePath}")
-            slowSyncNotice(cp).takeIf { it.isNotBlank() }?.let { appendLine(it) }
-            if (loaded != null) {
-                appendLine("[cyan]加载时间：[white]${loaded.loadedAt}")
-                appendLine("[cyan]格式：[white]${loaded.parseMode}")
-                appendLine("[cyan]资产：[white]${loaded.assetSummary}")
-                if (warnings.isEmpty()) appendLine("[cyan]警告：[green]无")
-                else {
-                    appendLine("[cyan]警告：[yellow]${warnings.size} 条")
-                    warnings.take(6).forEach { appendLine("[yellow]- [white]$it") }
-                    if (warnings.size > 6) appendLine("[gray]... 还有 ${warnings.size - 6} 条")
+
+        ui {
+            val selfModal = this@openModal
+            val applyAct = action("cp_detail_apply") {
+                val currentLoaded = loadedExternalCps[fileKey(cp.name)]
+                if (currentLoaded != null) {
+                    val confirmed = MenuV4.confirm(
+                        player = player,
+                        title = "确认热重载外部CP",
+                        message = "外部CP [accent]${cp.displayName}[] 当前已加载，确定要热重载吗？\n[lightgray]将重新读取文件并分批同步世界数据。",
+                        confirmText = MenuV4Theme.tint(MenuV4Theme.WARNING, "确认热重载"),
+                        confirmIcon = "refresh",
+                    )
+                    if (!confirmed) return@action
                 }
-                appendLine("[cyan]CP预览：[gray]${cpPreview(loaded.preview, 600)}")
-            }
-        }
-        option(if (loaded == null) "[green]管理加载" else "[yellow]管理热重载") {
-            val result = applyExternalCp(cp, player.name)
-            player.sendMessage(result.message)
-            openExternalCpDetailMenu(player, cp)
-        }
-        option("[cyan]发起投票加载/热重载") { startExternalCpLoadVote(player, cp) }
-        if (loaded != null) {
-            newRow()
-            option("[red]卸载") {
-                val result = unloadExternalCp(fileKey(cp.name), player.name)
+                val result = applyExternalCp(cp, player.name)
+                mutated = true
                 player.sendMessage(result.message)
-                openExternalCpDetailMenu(player, cp)
+                if (!selfModal.isClosed) selfModal.refresh()
             }
-            option("[red]发起投票卸载") { startExternalCpUnloadVote(player, fileKey(cp.name), loaded.displayName) }
+            val voteLoadAct = action("cp_detail_vote_load") {
+                selfModal.close()
+                if (parentMenu != null && !parentMenu.isClosed) parentMenu.close()
+                startExternalCpLoadVote(player, cp)
+            }
+            val unloadAct = action("cp_detail_unload") {
+                val currentLoaded = loadedExternalCps[fileKey(cp.name)] ?: return@action
+                val confirmed = MenuV4.confirm(
+                    player = player,
+                    title = "确认卸载外部CP",
+                    message = "确定要卸载 [accent]${currentLoaded.displayName}[] 吗？\n[lightgray]将移除其补丁与数据资产，并分批同步世界数据。",
+                    confirmText = MenuV4Theme.tint(MenuV4Theme.DANGER, "确认卸载"),
+                    confirmIcon = "trash",
+                )
+                if (!confirmed) return@action
+                val result = unloadExternalCp(fileKey(cp.name), player.name)
+                mutated = true
+                player.sendMessage(result.message)
+                if (!selfModal.isClosed) selfModal.refresh()
+            }
+            val voteUnloadAct = action("cp_detail_vote_unload") {
+                val currentLoaded = loadedExternalCps[fileKey(cp.name)] ?: return@action
+                selfModal.close()
+                if (parentMenu != null && !parentMenu.isClosed) parentMenu.close()
+                startExternalCpUnloadVote(player, fileKey(cp.name), currentLoaded.displayName)
+            }
+
+            responsiveModal(
+                desktopWidth = MenuV4Theme.WIDTH_MODAL,
+                compactWidth = MenuV4Theme.WIDTH_MODAL_COMPACT,
+                breakpoint = MenuV4Theme.BP_COMPACT_MODAL,
+                margin = 14f,
+            ) {
+                table(cell = { growX(); padBottom(6f) }) {
+                    table(align = "left", cell = { growX(); align("left") }) {
+                        label("[accent]${cp.displayName}", align = "left", wrap = true, cell = { growX() })
+                        row()
+                        monoLabel(
+                            text = "#${cp.index}  ${cp.name}",
+                            color = MenuV4Theme.TEXT_SECONDARY,
+                            align = "left",
+                            wrap = true,
+                            cell = { growX(); padTop(2f) },
+                        )
+                    }
+                    table(align = "right", cell = { padLeft(8f); align("right") }) {
+                        if (loaded != null) {
+                            pillTag(
+                                text = MenuV4Theme.tint(MenuV4Theme.SUCCESS, "已加载"),
+                                bgColor = "#162e22e0",
+                                accentBarColor = MenuV4Theme.SUCCESS,
+                                cell = { padRight(0f) },
+                            )
+                        } else {
+                            pillTag(
+                                text = "[lightgray]未加载",
+                                bgColor = MenuV4Theme.PILL_MUTED_BG,
+                                accentBarColor = MenuV4Theme.DIVIDER_SUBTLE,
+                                cell = { padRight(0f) },
+                            )
+                        }
+                    }
+                }
+                row()
+                divider(color = MenuV4Theme.DIVIDER_SUBTLE, height = 1f, padV = 4f)
+                row()
+
+                pane(style = "smallPane", align = "top", cell = { growX(); maxHeight(280f) }) {
+                    table(align = "topLeft", cell = { growX(); pad(4f) }) {
+                        label(
+                            "${MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "大小：")}[white]${formatBytes(cp.bytes)}" +
+                                if (cp.bytes > slowExternalCpBytes.coerceAtLeast(1L)) "  ${MenuV4Theme.tint(MenuV4Theme.WARNING, "慢同步")}" else "",
+                            align = "left",
+                            wrap = true,
+                            cell = { growX(); padBottom(3f) },
+                        )
+                        row()
+                        if (loaded != null) {
+                            label(
+                                "${MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "操作人：")}[white]${loaded.operator}",
+                                align = "left",
+                                wrap = true,
+                                cell = { growX(); padBottom(3f) },
+                            )
+                            row()
+                            label(
+                                "${MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "格式：")}[white]${loaded.parseMode}",
+                                align = "left",
+                                wrap = true,
+                                cell = { growX(); padBottom(3f) },
+                            )
+                            row()
+                            label(
+                                MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "加载时间："),
+                                align = "left",
+                                cell = { growX() },
+                            )
+                            row()
+                            monoLabel(
+                                text = loaded.loadedAt.toString(),
+                                color = MenuV4Theme.TEXT_PRIMARY,
+                                align = "left",
+                                wrap = true,
+                                cell = { growX(); padBottom(3f) },
+                            )
+                            row()
+                            label(
+                                MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "资产："),
+                                align = "left",
+                                cell = { growX() },
+                            )
+                            row()
+                            monoLabel(
+                                text = MenuV4Theme.stripColorMarkup(loaded.assetSummary),
+                                color = MenuV4Theme.TEXT_PRIMARY,
+                                align = "left",
+                                wrap = true,
+                                cell = { growX(); padBottom(4f) },
+                            )
+                            row()
+                        }
+                        label(
+                            MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "路径："),
+                            align = "left",
+                            cell = { growX() },
+                        )
+                        row()
+                        monoLabel(
+                            text = cp.file.absolutePath,
+                            color = MenuV4Theme.TEXT_MUTED,
+                            align = "left",
+                            wrap = true,
+                            cell = { growX(); padBottom(4f) },
+                        )
+                        val slowMsg = slowSyncNotice(cp)
+                        if (slowMsg.isNotBlank()) {
+                            row()
+                            label(slowMsg, align = "left", wrap = true, cell = { growX(); padBottom(4f) })
+                        }
+                        if (loaded != null) {
+                            row()
+                            if (warnings.isEmpty()) {
+                                label(
+                                    "${MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "警告：")}${MenuV4Theme.tint(MenuV4Theme.SUCCESS, "无")}",
+                                    align = "left",
+                                    cell = { growX(); padBottom(4f) },
+                                )
+                            } else {
+                                label(
+                                    "${MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "警告：")}${MenuV4Theme.tint(MenuV4Theme.WARNING, "${warnings.size} 条")}",
+                                    align = "left",
+                                    cell = { growX(); padBottom(2f) },
+                                )
+                                warnings.take(6).forEach { w ->
+                                    row()
+                                    label("[yellow]- [white]$w", align = "left", wrap = true, cell = { growX(); padBottom(1f) })
+                                }
+                                if (warnings.size > 6) {
+                                    row()
+                                    label("[lightgray]... 还有 ${warnings.size - 6} 条", align = "left", cell = { growX(); padBottom(4f) })
+                                }
+                            }
+                            row()
+                            label(
+                                MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "CP预览："),
+                                align = "left",
+                                cell = { growX(); padTop(2f) },
+                            )
+                            row()
+                            monoLabel(
+                                text = MenuV4Theme.stripColorMarkup(cpPreview(loaded.preview, 600)),
+                                color = MenuV4Theme.TEXT_MUTED,
+                                align = "left",
+                                wrap = true,
+                                cell = { growX(); padTop(2f) },
+                            )
+                        }
+                    }
+                }
+                row()
+                divider(color = MenuV4Theme.DIVIDER_SUBTLE, height = 1f, padV = 6f)
+                row()
+
+                table(cell = { growX() }) {
+                    defaults { height(MenuV4Theme.ROW_HEIGHT_ACTION); pad(4f); uniformX(); growX() }
+                    iconTextButton(
+                        text = if (loaded == null) MenuV4Theme.tint(MenuV4Theme.SUCCESS, "管理加载") else MenuV4Theme.tint(MenuV4Theme.WARNING, "管理热重载"),
+                        icon = if (loaded == null) "play" else "refresh",
+                        iconSize = 18f,
+                        iconGap = 6f,
+                        iconColor = if (loaded == null) MenuV4Theme.SUCCESS else MenuV4Theme.WARNING,
+                        style = "flatBordert",
+                        action = applyAct,
+                    )
+                    iconTextButton(
+                        text = MenuV4Theme.tint(MenuV4Theme.INFO, "投票加载/重载"),
+                        icon = "chat",
+                        iconSize = 18f,
+                        iconGap = 6f,
+                        iconColor = MenuV4Theme.INFO,
+                        style = "flatBordert",
+                        action = voteLoadAct,
+                    )
+                    if (loaded != null) {
+                        row()
+                        iconTextButton(
+                            text = MenuV4Theme.tint(MenuV4Theme.DANGER, "卸载"),
+                            icon = "trash",
+                            iconSize = 18f,
+                            iconGap = 6f,
+                            iconColor = MenuV4Theme.DANGER,
+                            style = "flatBordert",
+                            action = unloadAct,
+                        )
+                        iconTextButton(
+                            text = MenuV4Theme.tint(MenuV4Theme.DANGER, "投票卸载"),
+                            icon = "cancel",
+                            iconSize = 18f,
+                            iconGap = 6f,
+                            iconColor = MenuV4Theme.DANGER,
+                            style = "flatBordert",
+                            action = voteUnloadAct,
+                        )
+                    }
+                }
+            }
         }
-        newRow()
-        option("返回列表") { openExternalCpMenu(player) }
-        option("关闭") {}
-    }.sendTo(player, 60_000)
+    }
+    return mutated
+}
+
+private suspend fun openExternalCpBrowserMenu(player: Player, voteMode: Boolean) {
+    val windowTitle = if (voteMode) "投票加载/卸载外部CP" else "外部CP热重载"
+    val searchFieldId = if (voteMode) "cpVoteSearch" else "cpSearch"
+    val actPrefix = if (voteMode) "cp_vote_" else "cp_"
+
+    MenuV4.open(
+        player = player,
+        title = windowTitle,
+        fillScreen = true,
+        timeout = 180.seconds,
+        layer = MenuV4Layer.MAIN,
+    ) {
+        var curPage by state(1)
+        var curQuery by state("")
+
+        val allFiles = listExternalCpFiles()
+        val query = curQuery.trim()
+        val filtered = if (query.isEmpty()) {
+            allFiles
+        } else {
+            allFiles.filter { cp ->
+                cp.displayName.contains(query, ignoreCase = true) ||
+                    cp.name.contains(query, ignoreCase = true) ||
+                    cp.index.toString() == query
+            }
+        }
+        val totalPages = ((filtered.size + CP_MENU_PAGE_SIZE - 1) / CP_MENU_PAGE_SIZE).coerceAtLeast(1)
+        curPage = curPage.coerceIn(1, totalPages)
+        val startIdx = (curPage - 1) * CP_MENU_PAGE_SIZE
+        val pageItems = filtered.drop(startIdx).take(CP_MENU_PAGE_SIZE)
+
+        ui {
+            val selfMenu = this@open
+            val submitSearch = action("${actPrefix}search") { res ->
+                curQuery = res.string(searchFieldId, curQuery).trim()
+                curPage = 1
+                selfMenu.refresh()
+            }
+            val clearSearch = action("${actPrefix}search_clear") {
+                curQuery = ""
+                curPage = 1
+                selfMenu.refresh()
+            }
+            val refreshAct = action("${actPrefix}refresh") {
+                selfMenu.refresh()
+            }
+            val unloadAllAct = action("${actPrefix}unload_all") {
+                if (loadedExternalCps.isEmpty()) {
+                    MenuV4Toast.info(player, "[yellow]当前没有已加载的外部CP", 3f)
+                    return@action
+                }
+                if (voteMode) {
+                    val confirmed = MenuV4.confirm(
+                        player = player,
+                        title = "发起投票卸载全部外部CP",
+                        message = "确定要发起投票卸载当前全部 ${loadedExternalCps.size} 个外部CP吗？\n[lightgray]需 70% 玩家同意才能通过。",
+                        confirmText = MenuV4Theme.tint(MenuV4Theme.DANGER, "发起投票卸载"),
+                        confirmIcon = "trash",
+                    )
+                    if (confirmed) {
+                        selfMenu.close()
+                        startExternalCpUnloadAllVote(player)
+                    }
+                } else {
+                    val confirmed = MenuV4.confirm(
+                        player = player,
+                        title = "确认卸载全部外部CP",
+                        message = "确定要卸载当前已加载的全部 ${loadedExternalCps.size} 个外部CP吗？\n[lightgray]将恢复默认数据资产并分批同步世界数据。",
+                        confirmText = MenuV4Theme.tint(MenuV4Theme.DANGER, "确认卸载全部"),
+                        confirmIcon = "trash",
+                    )
+                    if (confirmed) {
+                        val result = unloadAllExternalCps(player.name)
+                        player.sendMessage(result.message)
+                        if (!selfMenu.isClosed) selfMenu.refresh()
+                    }
+                }
+            }
+            val itemActions = pageItems.mapIndexed { idx, item ->
+                action("${actPrefix}item_$idx") {
+                    if (voteMode) {
+                        val loaded = loadedExternalCps[fileKey(item.name)]
+                        selfMenu.close()
+                        if (loaded == null) startExternalCpLoadVote(player, item)
+                        else startExternalCpUnloadVote(player, fileKey(item.name), item.displayName)
+                    } else {
+                        val changed = openExternalCpDetailMenu(player, item, parentMenu = selfMenu)
+                        if (changed && !selfMenu.isClosed) {
+                            selfMenu.refresh()
+                        }
+                    }
+                }
+            }
+            val prevAct = action("${actPrefix}prev") {
+                if (curPage > 1) {
+                    curPage -= 1
+                    selfMenu.refresh()
+                }
+            }
+            val nextAct = action("${actPrefix}next") {
+                if (curPage < totalPages) {
+                    curPage += 1
+                    selfMenu.refresh()
+                }
+            }
+
+            table(cell = { grow(); maxWidth(MenuV4Theme.WIDTH_READ); pad(4f, 8f) }) {
+                if (MenuNav.peek(player) != null) {
+                    breadcrumbBar("内容包管理")
+                    row()
+                }
+
+                table(background = MenuV4Theme.SURFACE_TOOLBAR, margin = 10f, cell = { growX(); padBottom(6f) }) {
+                    val loadedCount = loadedExternalCps.size
+                    val dirPath = ensureExternalCpDir().absolutePath
+                    table(align = "left", cell = { growX(); align("left") }) {
+                        label(
+                            "${MenuV4Theme.tint(MenuV4Theme.INFO, if (voteMode) "投票内容包" else "内容包状态")}  " +
+                                "[white]可用 ${allFiles.size} 个  " +
+                                if (loadedCount > 0) MenuV4Theme.tint(MenuV4Theme.SUCCESS, "已加载 $loadedCount 个")
+                                else "[lightgray]当前未加载",
+                            align = "left",
+                            wrap = true,
+                            cell = { growX() },
+                        )
+                        if (loadedCount > 0) {
+                            row()
+                            val loadedNames = loadedExternalCps.values.joinToString("、") { it.displayName }
+                            label(
+                                "${MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "运行中：")}[accent]$loadedNames",
+                                align = "left",
+                                wrap = true,
+                                cell = { growX(); padTop(2f) },
+                            )
+                        }
+                        row()
+                        label(
+                            "${MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "DP策略：")}${mapDpPolicyText()}  " +
+                                if (voteMode) "[lightgray]| 未加载项点此投票加载，已加载项投票卸载（需70%同意）"
+                                else "[lightgray]| 慢同步阈值 ${formatBytes(slowExternalCpBytes)}（仅当前局有效）",
+                            align = "left",
+                            wrap = true,
+                            cell = { growX(); padTop(2f) },
+                        )
+                        if (!voteMode) {
+                            row()
+                            monoLabel(
+                                text = dirPath,
+                                color = MenuV4Theme.TEXT_MUTED,
+                                align = "left",
+                                wrap = true,
+                                cell = { growX(); padTop(3f) },
+                            )
+                        }
+                    }
+                    row()
+                    table(cell = { growX(); padTop(6f) }) {
+                        defaults { height(38f); pad(2f); uniformX(); growX() }
+                        iconTextButton(
+                            text = "刷新列表",
+                            icon = "refresh",
+                            iconSize = 18f,
+                            iconGap = 6f,
+                            iconColor = MenuV4Theme.INFO,
+                            style = "flatBordert",
+                            action = refreshAct,
+                        )
+                        if (loadedCount > 0) {
+                            iconTextButton(
+                                text = MenuV4Theme.tint(
+                                    MenuV4Theme.DANGER,
+                                    if (voteMode) "投票卸载全部 ($loadedCount)" else "卸载全部 ($loadedCount)",
+                                ),
+                                icon = "trash",
+                                iconSize = 18f,
+                                iconGap = 6f,
+                                iconColor = MenuV4Theme.DANGER,
+                                style = "flatBordert",
+                                action = unloadAllAct,
+                            )
+                        }
+                    }
+                }
+                row()
+
+                if (allFiles.isNotEmpty() || query.isNotEmpty()) {
+                    searchBar(
+                        fieldId = searchFieldId,
+                        value = curQuery,
+                        hint = "搜索包名、文件名或编号...",
+                        maxLength = 48,
+                        onSubmit = submitSearch,
+                        onClear = clearSearch,
+                        cell = { growX(); padBottom(4f) },
+                    )
+                    row()
+                }
+
+                pane(style = "smallPane", align = "top", cell = { grow() }) {
+                    responsiveListColumn(
+                        desktopWidth = 780f,
+                        mediumWidth = null,
+                        compactWidth = 420f,
+                        desktopBp = 820,
+                    ) {
+                        if (pageItems.isEmpty()) {
+                            emptyState(
+                                message = if (query.isNotEmpty()) {
+                                    "[yellow]未找到匹配“$query”的外部CP"
+                                } else {
+                                    "[yellow]当前目录没有可用的外部CP\n[lightgray]支持 .json / .hjson / .json5 或 v159 .zip"
+                                },
+                                icon = "folder",
+                                actionText = if (query.isNotEmpty()) "清空搜索" else "刷新列表",
+                                onAction = if (query.isNotEmpty()) clearSearch else refreshAct,
+                            )
+                        } else {
+                            pageItems.forEachIndexed { idx, item ->
+                                if (idx > 0) row()
+                                val loaded = loadedExternalCps[fileKey(item.name)]
+                                val isSlow = item.bytes > slowExternalCpBytes.coerceAtLeast(1L)
+                                buttonTable(
+                                    style = "flatBordert",
+                                    margin = 10f,
+                                    action = itemActions[idx],
+                                    cell = { growX(); minHeight(56f); padBottom(MenuV4Theme.ROW_GAP) },
+                                ) {
+                                    table(align = "left", cell = { growX(); align("left") }) {
+                                        table(align = "left", cell = { growX() }) {
+                                            monoLabel(
+                                                text = "#${item.index}",
+                                                color = MenuV4Theme.TEXT_MUTED,
+                                                cell = { padRight(8f) },
+                                            )
+                                            label(
+                                                text = "[accent]${item.displayName}",
+                                                align = "left",
+                                                wrap = true,
+                                                cell = { growX() },
+                                            )
+                                        }
+                                        row()
+                                        monoLabel(
+                                            text = "${item.name}  |  ${formatBytes(item.bytes)}",
+                                            color = MenuV4Theme.TEXT_SECONDARY,
+                                            align = "left",
+                                            wrap = true,
+                                            cell = { growX(); padTop(2f) },
+                                        )
+                                    }
+                                    table(align = "right", cell = { padLeft(8f); align("right") }) {
+                                        if (isSlow) {
+                                            pillTag(
+                                                text = MenuV4Theme.tint(MenuV4Theme.WARNING, "慢同步"),
+                                                bgColor = MenuV4Theme.PILL_ACCENT_BG,
+                                                accentBarColor = MenuV4Theme.WARNING,
+                                            )
+                                        }
+                                        if (loaded != null) {
+                                            pillTag(
+                                                text = MenuV4Theme.tint(
+                                                    MenuV4Theme.SUCCESS,
+                                                    if (voteMode) "已加载 · 投票卸载" else "已加载",
+                                                ),
+                                                bgColor = "#162e22e0",
+                                                accentBarColor = MenuV4Theme.SUCCESS,
+                                                cell = { padRight(0f) },
+                                            )
+                                        } else {
+                                            pillTag(
+                                                text = if (voteMode) MenuV4Theme.tint(MenuV4Theme.INFO, "未加载 · 投票加载") else "[lightgray]未加载",
+                                                bgColor = MenuV4Theme.PILL_MUTED_BG,
+                                                accentBarColor = if (voteMode) MenuV4Theme.INFO else MenuV4Theme.DIVIDER_SUBTLE,
+                                                cell = { padRight(0f) },
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (filtered.isNotEmpty()) {
+                    row()
+                    pagerBar(
+                        page = curPage,
+                        totalPages = totalPages,
+                        onPrev = prevAct,
+                        onNext = nextAct,
+                        extraText = "共 ${filtered.size} 项",
+                    )
+                }
+            }
+        }
+    }
 }
 
 private suspend fun openExternalCpMenu(player: Player) {
-    val files = listExternalCpFiles()
-    if (files.isEmpty()) {
-        MenuBuilder<Unit>("外部CP热重载") {
-            msg = externalCpListText()
-            option("刷新") { openExternalCpMenu(player) }
-            option("关闭") {}
-        }.sendTo(player, 60_000)
-        return
-    }
-    object : PagedMenuBuilder<ExternalCpFile>(files, prePage = 6) {
-        override suspend fun renderItem(item: ExternalCpFile) {
-            val loaded = loadedExternalCps[fileKey(item.name)]
-            val stateText = if (loaded == null) "[gray]未加载" else "[green]已加载"
-            option("[gold]${item.displayName}\n[gray]${cpSizeStatus(item)} | $stateText") {
-                openExternalCpDetailMenu(player, item)
-            }
-        }
-
-        override suspend fun build() {
-            title = "外部CP热重载"
-            msg = """
-                |[cyan]目录：[white]${ensureExternalCpDir().absolutePath}
-                |[gray]管理可直接加载/卸载；普通玩家可通过 /vote cp load/unload <文件名|编号> 发起投票加载或卸载。
-                |[gray]支持 .json / .hjson / .json5，以及含 patches/content/bundles/sprites/sounds/music 的 v159 ZIP。
-                |[gray]ZIP会执行路径、文件数、解压大小、压缩比、PNG尺寸、资产冲突与运行态错误校验；超过 ${formatBytes(slowExternalCpBytes)} 将慢同步。
-                |[yellow]外部CP仅当前局运行态有效，换图/Reset 后会清空记录。
-            """.trimMargin()
-            if (loadedExternalCps.isNotEmpty()) {
-                option("[red]卸载全部已加载\n[gray]当前 ${loadedExternalCps.size} 个") {
-                    val result = unloadAllExternalCps(player.name)
-                    player.sendMessage(result.message)
-                    openExternalCpMenu(player)
-                }
-                newRow()
-            }
-            super.build()
-        }
-    }.sendTo(player, 60_000)
+    openExternalCpBrowserMenu(player, voteMode = false)
 }
 
 private suspend fun openVoteExternalCpMenu(player: Player) {
-    val files = listExternalCpFiles()
-    if (files.isEmpty()) {
-        player.sendMessage(externalCpListText())
-        return
-    }
-    object : PagedMenuBuilder<ExternalCpFile>(files, prePage = 6) {
-        override suspend fun renderItem(item: ExternalCpFile) {
-            val loaded = loadedExternalCps[fileKey(item.name)]
-            val stateText = if (loaded == null) "[gray]未加载，点击投票加载" else "[green]已加载，点击投票卸载"
-            option("[gold]${item.displayName}\n[gray]${cpSizeStatus(item)} | $stateText") {
-                if (loaded == null) startExternalCpLoadVote(player, item)
-                else startExternalCpUnloadVote(player, fileKey(item.name), item.displayName)
-            }
-        }
-
-        override suspend fun build() {
-            title = "投票加载/卸载外部CP"
-            msg = "[gray]选择 scripts/$externalCpDirName 下的 JSON/HJSON/JSON5 或 v159 ZIP CP；未加载项投票加载，已加载项投票卸载。加载/卸载均需 70% 同意；大包会慢同步。"
-            if (loadedExternalCps.isNotEmpty()) {
-                option("[red]投票卸载全部已加载\n[gray]当前 ${loadedExternalCps.size} 个") {
-                    startExternalCpUnloadAllVote(player)
-                }
-                newRow()
-            }
-            super.build()
-        }
-    }.sendTo(player, 60_000)
+    openExternalCpBrowserMenu(player, voteMode = true)
 }
 
 private fun externalCpVoteRequireNum(all: Int): Int = ceil(all * 0.70).toInt()

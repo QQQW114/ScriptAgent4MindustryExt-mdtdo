@@ -9,16 +9,23 @@ import arc.math.Interp
 import arc.math.Mathf
 import arc.math.geom.Vec2
 import arc.struct.Seq
+import arc.util.Scaling
 import arc.util.pooling.Pools
 import arc.util.serialization.Jval
 import cf.wayzer.placehold.PlaceHoldApi.with
 import coreLibrary.lib.*
-import coreMindustry.MenuBuilder
-import coreMindustry.PagedMenuBuilder
 import coreMindustry.lib.ClientOnly
+import coreMindustry.lib.MenuV4
+import coreMindustry.lib.MenuV4Layer
+import coreMindustry.lib.MenuV4Theme
 import coreMindustry.lib.RootCommands
 import coreMindustry.lib.broadcast
+import coreMindustry.lib.emptyState
+import coreMindustry.lib.featuredTile
 import coreMindustry.lib.hasPermission
+import coreMindustry.lib.pagerBar
+import coreMindustry.lib.responsiveListColumn
+import coreMindustry.lib.responsiveModal
 import mindustry.Vars
 import mindustry.content.Blocks
 import mindustry.content.Fx
@@ -63,6 +70,7 @@ import java.time.LocalDate
 import kotlinx.coroutines.*
 import kotlin.math.roundToInt
 import kotlin.random.Random
+import kotlin.time.Duration.Companion.seconds
 
 private val skillsCore = contextScript<Skills>()
 private val worldResync = contextScript<wayzer.reGrief.WorldResyncCoordinator>()
@@ -980,27 +988,265 @@ private fun setHybridCooldown(player: Player) {
     hybridCooldown[player.uuid()] = System.currentTimeMillis()
 }
 
+private fun hybridEscapeMarkup(raw: String): String = raw.replace("[", "[[")
+
+private fun hybridUnitSummary(player: Player): Triple<String, String, String?> {
+    val unit = player.unit()
+    val unitType = if (unit != null && unit !is BlockUnitc) unit.type else null
+    return when {
+        unit is BlockUnitc -> Triple("players", "控制建筑 · ${hybridEscapeMarkup(unit.tile().block.localizedName)}", null)
+        unitType != null -> Triple(MenuV4Theme.unitSprite(unitType.name), "驾驶 ${hybridEscapeMarkup(unitType.localizedName)}", unitType.name)
+        player.dead() -> Triple("players", "死亡/观战中", null)
+        else -> Triple("players", "待命中", null)
+    }
+}
+
 private suspend fun openHybridModeMenu(player: Player) {
-    MenuBuilder<Unit>("杂交系统") {
-        msg = """
-            |[cyan]请选择杂交方式。
-            |[green]单位杂交[gray]：${unitHybridCost} MDC，生成单个子单位，不修改CP。
-            |[accent]基因杂交[gray]：成功后消耗 ${geneHybridCost} MDC，20%概率失败不扣费；仅当前地图有效。
-            |[gold]自选基因杂交[gray]：成功后消耗 ${selectGeneHybridCost} MDC，目标同意后手动选择武器/能力。
-            |[cyan]基因清洗[gray]：成功后消耗 10 MDC，清理当前附身单位类型的全部基因。
-        """.trimMargin()
-        option("[green]单位杂交\n[gray]选择目标玩家，目标同意后生成子单位") { openHybridTargetMenu(player, advanced = false) }
-        option("[accent]基因杂交\n[gray]随机抽取目标当前武器/能力，仅新生成单位生效") { openHybridTargetMenu(player, advanced = true) }
-        newRow()
-        option("[gold]自选基因杂交\n[gray]目标同意后列出可获取武器/能力，手动选择") { openUltimateHybridTargetMenu(player) }
-        newRow()
-        option("[cyan]基因清洗\n[gray]清理当前附身单位类型的全部基因，消耗10 MDC") {
-            RootCommands.handleInput("/skill hybrid clean", player, "/")
+    val (avatarIcon, unitStatusText, unitTypeName) = hybridUnitSummary(player)
+    val record = unitTypeName?.let { advancedHybridRecords[it] }
+    val unitGeneText = record?.unitGene?.let { hybridEscapeMarkup(it) } ?: "无"
+    val turretGeneText = record?.turretGene?.let { hybridEscapeMarkup(it) } ?: "无"
+    MenuV4.open(player, title = "杂交系统", fillScreen = false, timeout = 60.seconds) {
+        rootAlign = "center"
+        val selfMenu = this@open
+        ui {
+            val unitHybridAct = action("hybrid_mode_unit") {
+                if (selfMenu.isClosed) return@action
+                selfMenu.close()
+                openHybridTargetMenu(player, advanced = false)
+            }
+            val geneHybridAct = action("hybrid_mode_gene") {
+                if (selfMenu.isClosed) return@action
+                selfMenu.close()
+                openHybridTargetMenu(player, advanced = true)
+            }
+            val selectGeneAct = action("hybrid_mode_select") {
+                if (selfMenu.isClosed) return@action
+                selfMenu.close()
+                openUltimateHybridTargetMenu(player)
+            }
+            val cleanGeneAct = action("hybrid_mode_clean") {
+                if (selfMenu.isClosed) return@action
+                selfMenu.close()
+                RootCommands.handleInput("/skill hybrid clean", player, "/")
+            }
+            val statusAct = action("hybrid_mode_status") {
+                if (selfMenu.isClosed) return@action
+                selfMenu.close()
+                showAdvancedHybridStatus(player)
+            }
+
+            responsiveModal(
+                desktopWidth = 560f,
+                compactWidth = 424f,
+                breakpoint = 600,
+                background = null,
+                margin = 0f,
+            ) {
+                // 顶部紫晶强调色带与当前杂交状态概览卡
+                table(cell = { growX(); padBottom(8f) }) {
+                    image("whiteui", height = 3f, scaling = Scaling.stretch, color = MenuV4Theme.EPIC, cell = { growX(); height(3f) })
+                    row()
+                    table(background = MenuV4Theme.SURFACE_TOOLBAR, margin = 10f, cell = { growX() }) {
+                        table(cell = { growX() }) {
+                            stack(cell = { size(40f); padRight(10f); align("center") }) {
+                                image("whiteui", scaling = Scaling.stretch, color = MenuV4Theme.SURFACE_SOCKET, cell = { fill() })
+                                image(
+                                    region = avatarIcon,
+                                    size = if (unitTypeName != null) 30f else 22f,
+                                    placeholder = "players",
+                                    scaling = Scaling.fit,
+                                    color = if (unitTypeName != null) null else MenuV4Theme.EPIC,
+                                    cell = { align("center") },
+                                )
+                            }
+                            table(align = "left", cell = { growX(); align("left") }) {
+                                label(
+                                    "[#b388ff]杂交系统[]  [lightgray]·  $unitStatusText[]",
+                                    align = "left",
+                                    wrap = true,
+                                    cell = { growX() },
+                                )
+                                row()
+                                label(
+                                    "[lightgray]当前单位基因：[#f2f4f8]$unitGeneText[]  [lightgray]·  炮塔基因：[#f2f4f8]$turretGeneText[]  [lightgray]·  本图已记录 ${advancedHybridRecords.size} 种[]",
+                                    align = "left",
+                                    wrap = true,
+                                    cell = { growX(); padTop(2f) },
+                                )
+                            }
+                        }
+                    }
+                }
+                row()
+                featuredTile(
+                    id = "hybrid_card_unit",
+                    title = "[#38d667]单位杂交[]  [lightgray]· ${unitHybridCost} MDC",
+                    subtitle = "选择目标玩家，同意后生成单个子单位（不修改 CP）",
+                    accentColor = MenuV4Theme.SUCCESS,
+                    icon = "players",
+                    iconSize = 20f,
+                    iconColor = MenuV4Theme.SUCCESS,
+                    height = 54f,
+                    action = unitHybridAct,
+                    cell = { growX(); padBottom(5f) },
+                )
+                row()
+                featuredTile(
+                    id = "hybrid_card_gene",
+                    title = "[#5ec8f2]基因杂交[]  [lightgray]· ${geneHybridCost} MDC",
+                    subtitle = "随机抽取目标当前武器/能力，20%概率失败不扣费（仅本图有效）",
+                    accentColor = MenuV4Theme.INFO,
+                    icon = "effect",
+                    iconSize = 20f,
+                    iconColor = MenuV4Theme.INFO,
+                    height = 54f,
+                    action = geneHybridAct,
+                    cell = { growX(); padBottom(5f) },
+                )
+                row()
+                featuredTile(
+                    id = "hybrid_card_select",
+                    title = "[#ffd37f]自选基因杂交[]  [lightgray]· ${selectGeneHybridCost} MDC",
+                    subtitle = "目标同意后列出可获取武器/能力，手动选择",
+                    accentColor = MenuV4Theme.ACCENT,
+                    icon = "star",
+                    iconSize = 20f,
+                    iconColor = MenuV4Theme.ACCENT,
+                    height = 54f,
+                    action = selectGeneAct,
+                    cell = { growX(); padBottom(5f) },
+                )
+                row()
+                featuredTile(
+                    id = "hybrid_card_clean",
+                    title = "[#f6b73c]基因清洗[]  [lightgray]· 10 MDC",
+                    subtitle = "清理当前附身单位类型的全部基因",
+                    accentColor = MenuV4Theme.WARNING,
+                    icon = "refresh",
+                    iconSize = 20f,
+                    iconColor = MenuV4Theme.WARNING,
+                    height = 54f,
+                    action = cleanGeneAct,
+                    cell = { growX(); padBottom(5f) },
+                )
+                row()
+                featuredTile(
+                    id = "hybrid_card_status",
+                    title = "[#b388ff]查看基因杂交状态[]",
+                    subtitle = "查看当前地图已记录的单位与炮塔基因",
+                    accentColor = MenuV4Theme.EPIC,
+                    icon = "infoCircle",
+                    iconSize = 20f,
+                    iconColor = MenuV4Theme.EPIC,
+                    height = 54f,
+                    action = statusAct,
+                    cell = { growX() },
+                )
+            }
         }
-        newRow()
-        option("[cyan]查看基因杂交状态") { showAdvancedHybridStatus(player) }
-        option("关闭") {}
-    }.sendTo(player, 60_000)
+    }
+}
+
+private suspend fun openHybridTargetPickerMenu(
+    caster: Player,
+    targets: List<Player>,
+    mode: String,
+    title: String,
+    hint: String,
+    requestLabel: String,
+    accentColor: String,
+) {
+    val pageSize = 8
+    MenuV4.open(caster, title = title, fillScreen = true, timeout = 60.seconds) {
+        val selfMenu = this@open
+        var curPage by state(1)
+        ui {
+            table(align = "top", cell = { grow(); maxWidth(680f); pad(6f) }) {
+                table(cell = { growX(); padBottom(6f) }) {
+                    image("whiteui", height = 3f, scaling = Scaling.stretch, color = accentColor, cell = { growX(); height(3f) })
+                    row()
+                    table(background = MenuV4Theme.SURFACE_TOOLBAR, margin = 10f, cell = { growX() }) {
+                        label(hint, align = "left", wrap = true, cell = { growX() })
+                        row()
+                        label(
+                            "[lightgray]当前可选在线目标：[#f2f4f8]${targets.size}[] [lightgray]人 · 点击发送${requestLabel}",
+                            align = "left",
+                            wrap = true,
+                            cell = { growX(); padTop(3f) },
+                        )
+                    }
+                }
+                row()
+                region("hybridTargetBody", align = "top", cell = { grow() }) {
+                    val totalPages = ((targets.size + pageSize - 1) / pageSize).coerceAtLeast(1)
+                    val safePage = curPage.coerceIn(1, totalPages)
+                    val pageItems = targets.drop((safePage - 1) * pageSize).take(pageSize)
+                    val rowActions = pageItems.mapIndexed { idx, target ->
+                        val shortId = PlayerData[target].shortId
+                        action("hybrid_target_$idx") {
+                            if (selfMenu.isClosed) return@action
+                            selfMenu.close()
+                            RootCommands.handleInput("/skill hybrid $mode $shortId", caster, "/")
+                        }
+                    }
+                    val prevAct = action("hybrid_target_prev") {
+                        if (safePage > 1) {
+                            curPage = safePage - 1
+                            selfMenu.updateRegion("hybridTargetBody")
+                        }
+                    }
+                    val nextAct = action("hybrid_target_next") {
+                        if (safePage < totalPages) {
+                            curPage = safePage + 1
+                            selfMenu.updateRegion("hybridTargetBody")
+                        }
+                    }
+
+                    pane(style = "smallPane", align = "top", cell = { grow() }) {
+                        responsiveListColumn(desktopWidth = 640f, mediumWidth = null, compactWidth = 420f, desktopBp = 680) {
+                            if (pageItems.isEmpty()) {
+                                emptyState(
+                                    message = MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "当前没有可选的在线目标"),
+                                    icon = "players",
+                                )
+                            } else {
+                                pageItems.forEachIndexed { idx, target ->
+                                    if (idx > 0) row()
+                                    val data = PlayerData[target]
+                                    val (spriteIcon, unitDesc, unitTypeName) = hybridUnitSummary(target)
+                                    featuredTile(
+                                        id = "hybrid_target_card_$idx",
+                                        title = "[#f2f4f8]${target.name}[]  [lightgray](#${data.shortId})",
+                                        subtitle = "$unitDesc · 点击后发送${requestLabel}",
+                                        accentColor = accentColor,
+                                        icon = spriteIcon,
+                                        iconPlaceholder = "players",
+                                        iconSize = if (unitTypeName != null) 28f else 20f,
+                                        iconColor = if (unitTypeName != null) null else MenuV4Theme.TEXT_SECONDARY,
+                                        height = 54f,
+                                        action = rowActions[idx],
+                                        cell = { growX(); padBottom(5f) },
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    if (totalPages > 1) {
+                        row()
+                        pagerBar(
+                            page = safePage,
+                            totalPages = totalPages,
+                            onPrev = prevAct,
+                            onNext = nextAct,
+                            extraText = "共 ${targets.size} 人",
+                        )
+                    }
+                }
+            }
+        }
+    }
 }
 
 private suspend fun openHybridTargetMenu(caster: Player, advanced: Boolean) {
@@ -1011,16 +1257,15 @@ private suspend fun openHybridTargetMenu(caster: Player, advanced: Boolean) {
     }
     val mode = if (advanced) "advanced" else "normal"
     val label = if (advanced) "基因杂交" else "单位杂交"
-    PagedMenuBuilder(targets) { target ->
-        val data = PlayerData[target]
-        option("${target.name} [gray](${data.shortId})\n[gray]点击后发送${label}请求") {
-            RootCommands.handleInput("/skill hybrid $mode ${data.shortId}", caster, "/")
-        }
-    }.apply {
-        title = "选择${label}对象"
-        msg = "[cyan]选择一个在线玩家发送${label}请求；目标拒绝/超时会取消本次杂交。"
-        sendTo(caster, 60_000)
-    }
+    openHybridTargetPickerMenu(
+        caster = caster,
+        targets = targets,
+        mode = mode,
+        title = "选择${label}对象",
+        hint = "[#5ec8f2]选择一个在线玩家发送${label}请求；目标拒绝或超时会取消本次杂交。[]",
+        requestLabel = "${label}请求",
+        accentColor = if (advanced) MenuV4Theme.INFO else MenuV4Theme.SUCCESS,
+    )
 }
 
 private suspend fun openUltimateHybridTargetMenu(caster: Player) {
@@ -1029,25 +1274,95 @@ private suspend fun openUltimateHybridTargetMenu(caster: Player) {
         caster.sendMessage("[yellow]当前没有可自选基因杂交的在线目标。")
         return
     }
-    PagedMenuBuilder(targets) { target ->
-        val data = PlayerData[target]
-        option("${target.name} [gray](${data.shortId})\n[gray]点击后发送自选基因杂交请求") {
-            RootCommands.handleInput("/skill hybrid ultimate ${data.shortId}", caster, "/")
-        }
-    }.apply {
-        title = "选择自选基因杂交对象"
-        msg = "[cyan]目标同意后，会向你列出目标当前可获取的武器/能力。"
-        sendTo(caster, 60_000)
-    }
+    openHybridTargetPickerMenu(
+        caster = caster,
+        targets = targets,
+        mode = "ultimate",
+        title = "选择自选基因杂交对象",
+        hint = "[#ffd37f]目标同意后，会向你列出目标当前可获取的武器/能力。[]",
+        requestLabel = "自选基因杂交请求",
+        accentColor = MenuV4Theme.ACCENT,
+    )
 }
 
 private suspend fun askHybridAccept(caster: Player, target: Player, label: String): Boolean? {
     var accepted: Boolean? = null
-    MenuBuilder<Unit>("${label}请求") {
-        msg = "[pink]\"${caster.plainName()}\"[white]想要和你进行${label}，是否接受？"
-        option("接受") { accepted = true }
-        option("拒绝") { accepted = false }
-    }.sendTo(target, 15_000)
+    val (casterIcon, casterStatus, casterUnitName) = hybridUnitSummary(caster)
+    MenuV4.openModal(target, title = "${label}请求", timeout = 15.seconds, layer = MenuV4Layer.MODAL) {
+        val selfModal = this@openModal
+        ui {
+            val acceptAct = action("hybrid_req_accept") {
+                accepted = true
+                selfModal.close()
+            }
+            val declineAct = action("hybrid_req_decline") {
+                accepted = false
+                selfModal.close()
+            }
+            responsiveModal(
+                desktopWidth = 480f,
+                compactWidth = 408f,
+                breakpoint = 520,
+                background = null,
+                margin = 0f,
+            ) {
+                image("whiteui", height = 3f, scaling = Scaling.stretch, color = MenuV4Theme.EPIC, cell = { growX(); height(3f) })
+                row()
+                table(background = MenuV4Theme.SURFACE_TOOLBAR, margin = 14f, cell = { growX() }) {
+                    table(cell = { growX(); padBottom(12f) }) {
+                        stack(cell = { size(40f); padRight(10f); align("center") }) {
+                            image("whiteui", scaling = Scaling.stretch, color = MenuV4Theme.SURFACE_SOCKET, cell = { fill() })
+                            image(
+                                region = casterIcon,
+                                size = if (casterUnitName != null) 30f else 22f,
+                                placeholder = "players",
+                                scaling = Scaling.fit,
+                                color = if (casterUnitName != null) null else MenuV4Theme.EPIC,
+                                cell = { align("center") },
+                            )
+                        }
+                        table(align = "left", cell = { growX(); align("left") }) {
+                            label(
+                                "[#b388ff]\"${hybridEscapeMarkup(caster.plainName())}\"[] [white]想要和你进行${label}，是否接受？[]",
+                                align = "left",
+                                wrap = true,
+                                cell = { growX() },
+                            )
+                            row()
+                            label(
+                                "[lightgray]$casterStatus · 15 秒内未响应将自动拒绝",
+                                align = "left",
+                                wrap = true,
+                                cell = { growX(); padTop(4f) },
+                            )
+                        }
+                    }
+                    row()
+                    table(cell = { growX() }) {
+                        defaults { height(MenuV4Theme.ROW_HEIGHT_ACTION); pad(4f); uniformX(); growX() }
+                        iconTextButton(
+                            text = MenuV4Theme.tint(MenuV4Theme.SUCCESS, "接受"),
+                            icon = "ok",
+                            iconSize = 18f,
+                            iconGap = 8f,
+                            iconColor = MenuV4Theme.SUCCESS,
+                            style = "defaultt",
+                            action = acceptAct,
+                        )
+                        iconTextButton(
+                            text = MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "拒绝"),
+                            icon = "cancel",
+                            iconSize = 18f,
+                            iconGap = 8f,
+                            iconColor = MenuV4Theme.TEXT_SECONDARY,
+                            style = "flatBordert",
+                            action = declineAct,
+                        )
+                    }
+                }
+            }
+        }
+    }
     return accepted
 }
 
@@ -1172,43 +1487,148 @@ private suspend fun openUltimateHybridTemplateMenu(caster: Player, target: Playe
     val sourceTypeName = sourceType?.name
     val sourceName = sourceType?.localizedName ?: "当前单位"
     val targetName = target.plainName()
-    PagedMenuBuilder(templates) { template ->
-        option(advancedTemplateOptionText(template)) {
-            if (Vars.state.rules.tags.getBool("@noSkills")) {
-                caster.sendMessage("[red]当前地图禁用技能")
-                return@option
-            }
-            advancedHybridTemplatePrecheck(caster, template, "自选基因杂交", sourceTypeName)?.let {
-                caster.sendMessage("[red]$it")
-                return@option
-            }
-            if (!canAffordSkillCost(caster, selectGeneHybridCost)) {
-                caster.sendMessage("[red]MDC不足：自选基因杂交需要 ${selectGeneHybridCost} MDC")
-                return@option
-            }
-            try {
-                executeAdvancedHybridTemplate(caster, template, "自选基因杂交", sourceTypeName)?.let { error ->
-                    caster.sendMessage("[red]$error，本次未消耗 MDC。")
-                    return@option
+    val targetUnit = target.unit()
+    val targetSprite = when {
+        targetUnit is BlockUnitc -> MenuV4Theme.blockSprite(targetUnit.tile().block.name)
+        targetUnit != null -> MenuV4Theme.unitSprite(targetUnit.type.name)
+        else -> "players"
+    }
+    val pageSize = 8
+    MenuV4.open(caster, title = "自选基因杂交：选择基因", fillScreen = true, timeout = 60.seconds) {
+        val selfMenu = this@open
+        var curPage by state(1)
+        ui {
+            table(align = "top", cell = { grow(); maxWidth(680f); pad(6f) }) {
+                table(cell = { growX(); padBottom(6f) }) {
+                    image("whiteui", height = 3f, scaling = Scaling.stretch, color = MenuV4Theme.EPIC, cell = { growX(); height(3f) })
+                    row()
+                    table(background = MenuV4Theme.SURFACE_TOOLBAR, margin = 10f, cell = { growX() }) {
+                        table(cell = { growX() }) {
+                            stack(cell = { size(40f); padRight(10f); align("center") }) {
+                                image("whiteui", scaling = Scaling.stretch, color = MenuV4Theme.SURFACE_SOCKET, cell = { fill() })
+                                image(
+                                    region = if (sourceTypeName != null) MenuV4Theme.unitSprite(sourceTypeName) else "players",
+                                    size = if (sourceTypeName != null) 30f else 22f,
+                                    placeholder = "players",
+                                    scaling = Scaling.fit,
+                                    color = if (sourceTypeName != null) null else MenuV4Theme.ACCENT,
+                                    cell = { align("center") },
+                                )
+                            }
+                            table(align = "left", cell = { growX(); align("left") }) {
+                                label(
+                                    "[#5ec8f2]目标：[white]${hybridEscapeMarkup(targetName)}[]  [lightgray]·  [#5ec8f2]当前单位：[white]${hybridEscapeMarkup(sourceName)}[]",
+                                    align = "left",
+                                    wrap = true,
+                                    cell = { growX() },
+                                )
+                                row()
+                                label(
+                                    "[#ffd37f]选择一个武器/能力；应用成功后消耗 ${selectGeneHybridCost} MDC。[] [lightgray]同一单位类型最多 1 个单位基因 + 1 个炮塔基因。",
+                                    align = "left",
+                                    wrap = true,
+                                    cell = { growX(); padTop(2f) },
+                                )
+                            }
+                        }
+                    }
                 }
-            } catch (t: Throwable) {
-                logger.warning("自选基因杂交CP应用失败: ${t.message}")
-                caster.sendMessage("[red]自选基因杂交CP应用失败，本次未消耗 MDC。请查看服务端日志。")
-                return@option
-            }
-            if (!spendSkillCost(caster, selectGeneHybridCost, "ultimateHybrid")) {
-                caster.sendMessage("[yellow]自选基因杂交已成功，但扣除 ${selectGeneHybridCost} MDC 失败，请联系管理员检查。")
+                row()
+                region("hybridTemplateBody", align = "top", cell = { grow() }) {
+                    val totalPages = ((templates.size + pageSize - 1) / pageSize).coerceAtLeast(1)
+                    val safePage = curPage.coerceIn(1, totalPages)
+                    val pageItems = templates.drop((safePage - 1) * pageSize).take(pageSize)
+                    val itemActions = pageItems.mapIndexed { idx, template ->
+                        action("hybrid_tpl_$idx") {
+                            if (selfMenu.isClosed) return@action
+                            selfMenu.close()
+                            if (Vars.state.rules.tags.getBool("@noSkills")) {
+                                caster.sendMessage("[red]当前地图禁用技能")
+                                return@action
+                            }
+                            advancedHybridTemplatePrecheck(caster, template, "自选基因杂交", sourceTypeName)?.let {
+                                caster.sendMessage("[red]$it")
+                                return@action
+                            }
+                            if (!canAffordSkillCost(caster, selectGeneHybridCost)) {
+                                caster.sendMessage("[red]MDC不足：自选基因杂交需要 ${selectGeneHybridCost} MDC")
+                                return@action
+                            }
+                            try {
+                                executeAdvancedHybridTemplate(caster, template, "自选基因杂交", sourceTypeName)?.let { error ->
+                                    caster.sendMessage("[red]$error，本次未消耗 MDC。")
+                                    return@action
+                                }
+                            } catch (t: Throwable) {
+                                logger.warning("自选基因杂交CP应用失败: ${t.message}")
+                                caster.sendMessage("[red]自选基因杂交CP应用失败，本次未消耗 MDC。请查看服务端日志。")
+                                return@action
+                            }
+                            if (!spendSkillCost(caster, selectGeneHybridCost, "ultimateHybrid")) {
+                                caster.sendMessage("[yellow]自选基因杂交已成功，但扣除 ${selectGeneHybridCost} MDC 失败，请联系管理员检查。")
+                            }
+                        }
+                    }
+                    val prevAct = action("hybrid_tpl_prev") {
+                        if (safePage > 1) {
+                            curPage = safePage - 1
+                            selfMenu.updateRegion("hybridTemplateBody")
+                        }
+                    }
+                    val nextAct = action("hybrid_tpl_next") {
+                        if (safePage < totalPages) {
+                            curPage = safePage + 1
+                            selfMenu.updateRegion("hybridTemplateBody")
+                        }
+                    }
+
+                    pane(style = "smallPane", align = "top", cell = { grow() }) {
+                        responsiveListColumn(desktopWidth = 640f, mediumWidth = null, compactWidth = 420f, desktopBp = 680) {
+                            if (pageItems.isEmpty()) {
+                                emptyState(
+                                    message = MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "当前没有可获取的武器/能力"),
+                                    icon = "effect",
+                                )
+                            } else {
+                                pageItems.forEachIndexed { idx, template ->
+                                    if (idx > 0) row()
+                                    val kind = advancedTemplateKindName(template)
+                                    val accent = when (kind) {
+                                        "炮塔武器" -> MenuV4Theme.ACCENT
+                                        "单位能力" -> MenuV4Theme.EPIC
+                                        else -> MenuV4Theme.INFO
+                                    }
+                                    featuredTile(
+                                        id = "hybrid_tpl_card_$idx",
+                                        title = "[$accent]$kind[]：[white]${hybridEscapeMarkup(template.displayName)}[]",
+                                        subtitle = "成功后消耗 ${selectGeneHybridCost} MDC，并添加给发起请求时的单位类型",
+                                        accentColor = accent,
+                                        icon = targetSprite,
+                                        iconPlaceholder = "players",
+                                        iconSize = if (targetSprite == "players") 20f else 28f,
+                                        iconColor = if (targetSprite == "players") accent else null,
+                                        height = 54f,
+                                        action = itemActions[idx],
+                                        cell = { growX(); padBottom(5f) },
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    if (totalPages > 1) {
+                        row()
+                        pagerBar(
+                            page = safePage,
+                            totalPages = totalPages,
+                            onPrev = prevAct,
+                            onNext = nextAct,
+                            extraText = "共 ${templates.size} 项",
+                        )
+                    }
+                }
             }
         }
-    }.apply {
-        title = "自选基因杂交：选择基因"
-        msg = """
-            |[cyan]目标：[white]$targetName
-            |[cyan]你的当前单位类型：[white]$sourceName
-            |[gold]选择一个武器/能力；应用成功后消耗 ${selectGeneHybridCost} MDC。
-            |[gray]仍沿用基因杂交限制：同一单位类型最多 1 个单位基因 + 1 个炮塔基因。
-        """.trimMargin()
-        sendTo(caster, 60_000)
     }
 }
 

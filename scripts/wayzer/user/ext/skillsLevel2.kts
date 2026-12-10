@@ -12,8 +12,6 @@ import arc.util.pooling.Pools
 import arc.util.serialization.Jval
 import cf.wayzer.placehold.PlaceHoldApi.with
 import coreLibrary.lib.*
-import coreMindustry.MenuBuilder
-import coreMindustry.PagedMenuBuilder
 import coreMindustry.lib.ClientOnly
 import coreMindustry.lib.RootCommands
 import coreMindustry.lib.broadcast
@@ -337,7 +335,7 @@ command("fullheal", "2级技能：完全痊愈".with(), commands = SkillCommands
 
 command("fortune", "2级技能：查看今日运势".with(), commands = SkillCommands) {
     aliases = listOf("查看今日运势", "今日运势", "运势", "dailyFortune")
-    attr(SkillPrecheck); attr(SkillNoPvp)
+    attr(ClientOnly)
     skillBody {
         levelError(player, "2")?.let { returnReply("[red]$it".with()) }
         val uid = PlayerData[player].id

@@ -1,12 +1,12 @@
 package wayzer
 
+import arc.util.Scaling
 import cf.wayzer.scriptAgent.Event
 import cf.wayzer.scriptAgent.define.Script
 import cf.wayzer.scriptAgent.define.ScriptDsl
 import cf.wayzer.scriptAgent.emitAsync
 import cf.wayzer.scriptAgent.thisContextScript
 import coreLibrary.lib.*
-import coreMindustry.MenuBuilder
 import coreMindustry.lib.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
@@ -17,8 +17,10 @@ import mindustry.gen.Player
 import wayzer.lib.PlayerData
 import java.time.Duration
 import java.time.Instant
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.ceil
+import kotlin.time.Duration.Companion.milliseconds
 
 @Suppress("MemberVisibilityCanBePrivate")
 class VoteEvent(
@@ -49,6 +51,7 @@ class VoteEvent(
     enum class Action { Agree, Disagree, Ignore, Quit, Join }
 
     val voted = mutableMapOf<Player, Boolean?>()
+    private val openMenus = ConcurrentHashMap<String, MenuV4>()
     var succeed = false
     val endTime: Instant = Instant.now() + voteTime
     private val starterGuest = !PlayerData[starter].authed
@@ -60,6 +63,11 @@ class VoteEvent(
         set(value) {
             if (value) mainJob.cancel()
         }
+
+    private fun closeAllMenus() {
+        openMenus.values.toList().forEach { runCatching { it.close() } }
+        openMenus.clear()
+    }
 
     private fun markFailureCoolDownOnce() {
         if (starterUnlimitedVote) return
@@ -121,6 +129,7 @@ class VoteEvent(
                 try {
                     awaitCancellation()
                 } finally {
+                    closeAllMenus()
                     active.compareAndSet(this@VoteEvent, null)
                 }
             }
@@ -215,40 +224,278 @@ class VoteEvent(
     }
 
     suspend fun openMenu(p: Player) {
-        MenuBuilder<Unit>("[gold]投票确认") {
-            val extra = extDesc.toString().takeIf { it.isNotBlank() }
-                ?.let { "\n\n[accent]【投票说明】[]\n$it" }
-                ?: ""
-            msg = """
-                |[accent]【投票信息】
-                |[cyan]发起者：[white]{starter.name}
-                |[cyan]类型：[gold]{type}
-                |
-                |[accent]【当前票况】
-                |{status}
-                |{requirement}
-                |
-                |[gray]同 IP 只计一票，以该 IP 最后一次投票为准。
-                |$extra
-            """.trimMargin().with(
-                "starter" to starter,
-                "type" to voteDesc,
-                "status" to status(),
-                "requirement" to requirementInfo(),
-            ).toPlayer(p)
-            option("[green]赞成\n[gray]支持该投票") { vote(p, Action.Agree) }
-            option("[gray]中立\n[gray]不计入赞成/反对") { vote(p, Action.Ignore) }
-            option("[red]反对\n[gray]反对此投票") { vote(p, Action.Disagree) }
-            newRow()
-            option("[gray]待定\n[gray]20秒后再次提示") {
-                p.sendMessage("[yellow]将在20秒后再次提示投票菜单")
-                script.launch(Dispatchers.game) {
-                    delay(20_000)
-                    if (active.get() == this@VoteEvent && p !in voted) openMenu(p)
+        if (active.get() != this@VoteEvent || p.con == null) return
+        val remainingMs = Duration.between(Instant.now(), endTime).toMillis()
+        if (remainingMs <= 500L) return
+
+        var handle: MenuV4? = null
+        try {
+            MenuV4.openModal(
+                player = p,
+                title = "投票确认",
+                timeout = remainingMs.coerceIn(1_000L, 60_000L).milliseconds,
+                layer = MenuV4Layer.MODAL,
+            ) {
+                handle = this
+                openMenus.put(p.uuid(), this)?.takeIf { it !== this }?.close()
+
+                ui {
+                    val selfModal = this@openModal
+                    val leftSec = Duration.between(Instant.now(), endTime).seconds.coerceAtLeast(0)
+                    val agreeCount = agree()
+                    val midCount = middle()
+                    val disagreeCount = disagree()
+                    val pendingCount = notVote()
+                    val nonNeutral = (agreeCount + disagreeCount).coerceAtLeast(1)
+                    val requiredNow = requireNum(nonNeutral).coerceAtLeast(1)
+                    val allCount = allCanVoteIpCount().coerceAtLeast(1)
+                    val requiredAll = requireNum(allCount).coerceAtLeast(1)
+                    val ratio = (agreeCount.toFloat() / requiredNow.toFloat()).coerceIn(0f, 1f)
+                    val starterName = "{starter.name}".with("starter" to starter).toPlayer(p)
+                    val typeText = "{type}".with("type" to voteDesc).toPlayer(p)
+                    val extraText = extDesc.takeIf { it.isNotBlank() }?.let { it.with().toPlayer(p) }.orEmpty()
+                    val currentChoice = if (p in voted) {
+                        when (voted[p]) {
+                            true -> "已投赞成" to MenuV4Theme.SUCCESS
+                            false -> "已投反对" to MenuV4Theme.DANGER
+                            else -> "已投中立" to MenuV4Theme.TEXT_SECONDARY
+                        }
+                    } else null
+
+                    fun submitChoice(choice: Action) {
+                        selfModal.close()
+                        if (active.get() == this@VoteEvent) {
+                            vote(p, choice)
+                        } else {
+                            p.sendMessage("[yellow]当前投票已结束".with())
+                        }
+                    }
+
+                    val refreshAct = action("vote_refresh") {
+                        if (active.get() != this@VoteEvent) selfModal.close()
+                        else selfModal.refresh()
+                    }
+                    val agreeAct = action("vote_agree") { submitChoice(Action.Agree) }
+                    val ignoreAct = action("vote_ignore") { submitChoice(Action.Ignore) }
+                    val disagreeAct = action("vote_disagree") { submitChoice(Action.Disagree) }
+                    val snoozeAct = action("vote_snooze") {
+                        selfModal.close()
+                        if (active.get() != this@VoteEvent) {
+                            p.sendMessage("[yellow]当前投票已结束".with())
+                            return@action
+                        }
+                        p.sendMessage("[yellow]将在20秒后再次提示投票菜单".with())
+                        script.launch(Dispatchers.game) {
+                            delay(20_000)
+                            if (active.get() == this@VoteEvent && p !in voted) openMenu(p)
+                        }
+                    }
+
+                    fun UiContainerScope.tallyCell(labelText: String, count: Int, color: String) {
+                        table(align = "center", cell = { pad(2f, 2f) }) {
+                            label(MenuV4Theme.tint(color, count.toString()), align = "center")
+                            row()
+                            label(MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, labelText), align = "center", cell = { padTop(1f) })
+                        }
+                    }
+
+                    fun UiContainerScope.voteChoiceTile(
+                        labelText: String,
+                        hintText: String,
+                        icon: String,
+                        color: String,
+                        stripeColor: String,
+                        tileAction: MenuV4Action,
+                    ) {
+                        buttonTable(
+                            style = MenuV4Theme.SURFACE_CARD,
+                            margin = 0f,
+                            action = tileAction,
+                            cell = { height(60f) },
+                        ) {
+                            image(
+                                region = "whiteui",
+                                height = 3f,
+                                scaling = Scaling.stretch,
+                                color = stripeColor,
+                                cell = { growX(); height(3f) },
+                            )
+                            row()
+                            table(align = "center", cell = { grow(); pad(7f, 4f) }) {
+                                table(align = "center") {
+                                    image(
+                                        region = MenuV4Theme.preferSmallIcon(icon),
+                                        size = 18f,
+                                        placeholder = icon,
+                                        scaling = Scaling.fit,
+                                        color = color,
+                                        cell = { padRight(5f); align("center") },
+                                    )
+                                    label(MenuV4Theme.tint(color, labelText), align = "center")
+                                }
+                                row()
+                                label(MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, hintText), align = "center", cell = { padTop(3f) })
+                            }
+                        }
+                    }
+
+                    responsiveModal(
+                        desktopWidth = 480f,
+                        compactWidth = 400f,
+                        breakpoint = 520,
+                        background = null,
+                        margin = 0f,
+                    ) {
+                        image(
+                            region = "whiteui",
+                            height = 3f,
+                            scaling = Scaling.stretch,
+                            color = MenuV4Theme.ACCENT,
+                            cell = { growX(); height(3f) },
+                        )
+                        row()
+                        table(background = MenuV4Theme.SURFACE_TOOLBAR, margin = 12f, cell = { growX() }) {
+                            table(cell = { growX(); padBottom(6f) }) {
+                                pillTag(
+                                    text = MenuV4Theme.tint(MenuV4Theme.ACCENT, "进行中"),
+                                    bgColor = MenuV4Theme.PILL_ACCENT_BG,
+                                    accentBarColor = MenuV4Theme.ACCENT,
+                                    padH = 7f,
+                                    padV = 2f,
+                                    cell = { padRight(6f) },
+                                )
+                                if (currentChoice != null) {
+                                    pillTag(
+                                        text = MenuV4Theme.tint(currentChoice.second, currentChoice.first),
+                                        bgColor = MenuV4Theme.PILL_MUTED_BG,
+                                        padH = 7f,
+                                        padV = 2f,
+                                    )
+                                }
+                                space(growX = true)
+                                pillTag(
+                                    text = MenuV4Theme.tint(
+                                        if (leftSec <= 15) MenuV4Theme.WARNING else MenuV4Theme.TEXT_SECONDARY,
+                                        "剩余 ${leftSec}s",
+                                    ),
+                                    bgColor = MenuV4Theme.PILL_MUTED_BG,
+                                    padH = 7f,
+                                    padV = 2f,
+                                    cell = { padRight(4f) },
+                                )
+                                imageButton(
+                                    icon = "refresh",
+                                    style = "clearNonei",
+                                    iconSize = 18f,
+                                    iconColor = MenuV4Theme.TEXT_SECONDARY,
+                                    action = refreshAct,
+                                    cell = { size(28f) },
+                                )
+                            }
+                            row()
+                            label(
+                                text = "[gold]$typeText[]",
+                                align = "left",
+                                wrap = true,
+                                cell = { growX(); padBottom(3f) },
+                            )
+                            row()
+                            label(
+                                text = "${MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "发起者：")}[white]$starterName[]",
+                                align = "left",
+                                wrap = true,
+                                cell = { growX(); padBottom(if (extraText.isNotEmpty()) 6f else 8f) },
+                            )
+                            if (extraText.isNotEmpty()) {
+                                row()
+                                table(background = MenuV4Theme.SURFACE_INSET, margin = 8f, align = "left", cell = { growX(); padBottom(8f) }) {
+                                    label(
+                                        text = extraText,
+                                        align = "left",
+                                        wrap = true,
+                                        cell = { growX() },
+                                    )
+                                }
+                            }
+                            row()
+                            table(background = MenuV4Theme.SURFACE_INSET, margin = 8f, cell = { growX(); padBottom(10f) }) {
+                                table(cell = { growX() }) {
+                                    defaults { uniformX(); growX() }
+                                    tallyCell("赞成", agreeCount, MenuV4Theme.SUCCESS)
+                                    tallyCell("中立", midCount, MenuV4Theme.TEXT_SECONDARY)
+                                    tallyCell("反对", disagreeCount, MenuV4Theme.DANGER)
+                                    tallyCell("未投", pendingCount, MenuV4Theme.TEXT_MUTED)
+                                }
+                                row()
+                                val barLabel = "赞成 $agreeCount / $requiredNow"
+                                condition("width >= 520", align = "center", cell = { growX(); padTop(6f) }) {
+                                    progressBar(
+                                        ratio = ratio,
+                                        text = barLabel,
+                                        barWidth = 432f,
+                                        height = 18f,
+                                        barColor = MenuV4Theme.SUCCESS,
+                                        bgColor = MenuV4Theme.BAR_BG,
+                                    )
+                                }
+                                condition("width < 520", align = "center", cell = { growX(); padTop(6f) }) {
+                                    progressBar(
+                                        ratio = ratio,
+                                        text = barLabel,
+                                        barWidth = 352f,
+                                        height = 18f,
+                                        barColor = MenuV4Theme.SUCCESS,
+                                        bgColor = MenuV4Theme.BAR_BG,
+                                    )
+                                }
+                                row()
+                                label(
+                                    text = MenuV4Theme.tint(
+                                        MenuV4Theme.TEXT_SECONDARY,
+                                        "需赞成 $requiredNow / $nonNeutral（全员约 $requiredAll / $allCount · 中立不计入）",
+                                    ),
+                                    align = "center",
+                                    wrap = true,
+                                    cell = { growX(); padTop(5f) },
+                                )
+                            }
+                            row()
+                            table(cell = { growX(); padBottom(6f) }) {
+                                defaults { uniformX(); growX(); pad(3f) }
+                                voteChoiceTile("赞成", "支持 · 1", "ok", MenuV4Theme.SUCCESS, MenuV4Theme.SUCCESS, agreeAct)
+                                voteChoiceTile("中立", "弃权 · .", "right", MenuV4Theme.TEXT_SECONDARY, MenuV4Theme.DIVIDER_SUBTLE, ignoreAct)
+                                voteChoiceTile("反对", "反对 · 0", "cancel", MenuV4Theme.DANGER, MenuV4Theme.DANGER, disagreeAct)
+                            }
+                            row()
+                            iconTextButton(
+                                text = MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "待定（20 秒后再次提示）"),
+                                icon = "refresh",
+                                iconSize = 18f,
+                                iconGap = 7f,
+                                iconColor = MenuV4Theme.TEXT_SECONDARY,
+                                style = "flatBordert",
+                                padV = 4f,
+                                padH = 12f,
+                                action = snoozeAct,
+                                cell = { growX(); height(40f); padLeft(3f); padRight(3f) },
+                            )
+                            row()
+                            label(
+                                text = MenuV4Theme.tint(
+                                    MenuV4Theme.TEXT_MUTED,
+                                    "同 IP 只计最后一次有效投票 · 聊天发送 1 / . / 0 可快捷表态",
+                                ),
+                                align = "center",
+                                wrap = true,
+                                cell = { growX(); padTop(7f) },
+                            )
+                        }
+                    }
                 }
             }
-            option("[gray]关闭") {}
-        }.sendTo(p, 60_000)
+        } finally {
+            handle?.let { openMenus.remove(p.uuid(), it) }
+        }
     }
 
     private val handleAction = Channel<Pair<Player, Action>>(Channel.UNLIMITED)
@@ -273,6 +520,7 @@ class VoteEvent(
                         Action.Disagree -> false
                         else -> null
                     }
+                    openMenus.remove(player.uuid())?.close()
                     val sameIpOthers = voted.keys.count { it != player && voteIp(it) == voteIp(player) }
                     player.sendMessage(
                         if (sameIpOthers > 0)
@@ -502,7 +750,7 @@ class VoteEvent(
 object VoteService {
     private fun requirementHint(primaryAlias: String): String = when (primaryAlias.lowercase()) {
         "cp", "externalcp", "ecp" -> "[gray]（需70%同意）"
-        "map", "nextmap" -> "[gray]（默认51%，带参数80%）"
+        "map", "nextmap" -> "[gray]（默认51%，带参数65%）"
         "gameover" -> "[gray]（默认50%；PVP同队80%）"
         "clear" -> "[gray]（同队40%）"
         "sc" -> "[gray]（直接发送）"

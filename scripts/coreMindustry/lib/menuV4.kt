@@ -33,6 +33,16 @@ import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 import mindustry.ui.builder.MenuBuilder as MTMenuBuilder
 
+/** MenuV4 手机横屏/短屏适配模式。 */
+enum class MenuV4MobileLayoutMode {
+    /** 自动：手机玩家（player.con.mobile == true）自动启用横屏适配，桌面保持标准排版 */
+    AUTO,
+    /** 强制开启手机横屏适配（桌面端也可一键切换预览与对照效果） */
+    LANDSCAPE,
+    /** 强制使用原版标准排版（手机端也可切回原版作对照） */
+    STANDARD,
+}
+
 /**
  * MenuV4 对话框分层槽位。
  *
@@ -72,31 +82,69 @@ class MenuV4Result(val raw: MenuResult) {
     fun bool(id: String, default: Boolean): Boolean = bool(id) ?: default
 }
 
+private val BUTTON_STYLE_NAMES_NOT_DRAWABLE = setOf(
+    "grayt", "cleart", "defaultt", "nonet", "togglet", "transt",
+    "flatBordert", "flatTogglet", "flatBorderi", "clearNonei", "defaulti", "graySquarei", "grayTogglei",
+)
+
+/**
+ * 防呆兜底：防止误将 ButtonStyle 名称传给 Table.background(Drawable)，
+ * 否则客户端图集查找失败会渲染成白底红条缺失贴图（error）。
+ */
+private fun normalizeDrawableBackground(background: String): String =
+    if (background in BUTTON_STYLE_NAMES_NOT_DRAWABLE) MenuV4Theme.SURFACE_CARD_BG else background
+
 @DslMarker
 annotation class MenuV4Dsl
 
 /** 对应 Arc Cell 全部 20 项布局与视觉属性的配置器。 */
 @MenuV4Dsl
-class UiCellConfig internal constructor(private val target: NodeBuilder<*>) {
+class UiCellConfig internal constructor(
+    private val target: NodeBuilder<*>,
+    private val flattenPaneMode: Boolean = false,
+) {
     fun id(value: String) { target.id(value) }
     fun condition(expr: String) { target.condition(expr) }
-    fun grow() { target.grow() }
+    fun grow() {
+        if (flattenPaneMode) target.growX() else target.grow()
+    }
     fun growX() { target.growX() }
-    fun growY() { target.growY() }
-    fun fill() { target.fill() }
+    fun growY() {
+        if (!flattenPaneMode) target.growY()
+    }
+    fun fill() {
+        if (flattenPaneMode) target.fillX() else target.fill()
+    }
     fun fillX() { target.fillX() }
-    fun fillY() { target.fillY() }
-    fun expand() { target.expand() }
+    fun fillY() {
+        if (!flattenPaneMode) target.fillY()
+    }
+    fun expand() {
+        if (flattenPaneMode) target.expandX() else target.expand()
+    }
     fun expandX() { target.expandX() }
-    fun expandY() { target.expandY() }
+    fun expandY() {
+        if (!flattenPaneMode) target.expandY()
+    }
     fun width(w: Float) { target.width(w) }
-    fun height(h: Float) { target.height(h) }
-    fun size(s: Float) { target.size(s) }
-    fun size(w: Float, h: Float) { target.width(w); target.height(h) }
+    fun height(h: Float) {
+        if (!flattenPaneMode) target.height(h)
+    }
+    fun size(s: Float) {
+        if (flattenPaneMode) target.width(s) else target.size(s)
+    }
+    fun size(w: Float, h: Float) {
+        target.width(w)
+        if (!flattenPaneMode) target.height(h)
+    }
     fun minWidth(w: Float) { target.minWidth(w) }
     fun maxWidth(w: Float) { target.maxWidth(w) }
-    fun minHeight(h: Float) { target.minHeight(h) }
-    fun maxHeight(h: Float) { target.maxHeight(h) }
+    fun minHeight(h: Float) {
+        if (!flattenPaneMode) target.minHeight(h)
+    }
+    fun maxHeight(h: Float) {
+        if (!flattenPaneMode) target.maxHeight(h)
+    }
     fun pad(p: Float) { target.pad(p) }
     fun pad(v: Float, h: Float) {
         target.padTop(v)
@@ -171,7 +219,7 @@ class UiContainerScope internal constructor(
     ) {
         val node = UiBuilder.table()
         if (id != null) node.id(id)
-        if (background != null) node.background(background)
+        if (background != null) node.background(normalizeDrawableBackground(background))
         if (margin != null) node.margin(margin)
         if (align != null) node.align(align)
         if (wrap) node.wrap(true)
@@ -200,16 +248,27 @@ class UiContainerScope internal constructor(
         )
     }
 
-    /** 原版 ScrollPane 滚动容器，支持 defaultPane / smallPane / noBarPane / horizontalPane。 */
+    /** 原版 ScrollPane 滚动容器，默认内表顶部对齐（避免内容不足一屏时悬停在黑边正中央）。 */
     fun pane(
         id: String? = null,
         style: String? = null,
+        align: String? = "top",
         cell: UiCellConfig.() -> Unit = { grow() },
         content: UiContainerScope.() -> Unit,
     ) {
+        if (menu.flattenInnerPanes) {
+            val node = UiBuilder.table()
+            if (id != null) node.id(id)
+            if (align != null) node.align(align)
+            UiCellConfig(node, flattenPaneMode = true).cell()
+            UiContainerScope(menu, node, scopeKey).content()
+            container.add(node)
+            return
+        }
         val node = UiBuilder.pane()
         if (id != null) node.id(id)
         if (style != null) node.style(style)
+        if (align != null) node.align(align)
         UiCellConfig(node).cell()
         UiContainerScope(menu, node, scopeKey).content()
         container.add(node)
@@ -244,9 +303,9 @@ class UiContainerScope internal constructor(
         content: UiContainerScope.() -> Unit,
     ) {
         val regionScope = MenuV4.regionScopeKey(id)
-        menu.registerRegion(id, content)
+        menu.registerRegion(id, scopeKey, content)
         val node = UiBuilder.table().id(id)
-        if (background != null) node.background(background)
+        if (background != null) node.background(normalizeDrawableBackground(background))
         if (margin != null) node.margin(margin)
         if (align != null) node.align(align)
         if (wrap) node.wrap(true)
@@ -255,17 +314,27 @@ class UiContainerScope internal constructor(
         container.add(node)
     }
 
-    /** 声明一个可通过 menu.updateRegion(id) 原地热更新的 ScrollPane 滚动区域。 */
+    /** 声明一个可通过 menu.updateRegion(id) 原地热更新的 ScrollPane 滚动区域（默认顶部对齐）。 */
     fun scrollRegion(
         id: String,
         style: String? = "smallPane",
+        align: String? = "top",
         cell: UiCellConfig.() -> Unit = { grow() },
         content: UiContainerScope.() -> Unit,
     ) {
         val regionScope = MenuV4.regionScopeKey(id)
-        menu.registerRegion(id, content)
+        menu.registerRegion(id, scopeKey, content)
+        if (menu.flattenInnerPanes) {
+            val node = UiBuilder.table().id(id)
+            if (align != null) node.align(align)
+            UiCellConfig(node, flattenPaneMode = true).cell()
+            UiContainerScope(menu, node, regionScope).content()
+            container.add(node)
+            return
+        }
         val node = UiBuilder.pane().id(id)
         if (style != null) node.style(style)
+        if (align != null) node.align(align)
         UiCellConfig(node).cell()
         UiContainerScope(menu, node, regionScope).content()
         container.add(node)
@@ -285,7 +354,12 @@ class UiContainerScope internal constructor(
         container.add(node)
     }
 
-    /** 原版文本标签，支持 defaultLabel / outlineLabel / techLabel / monoLabel。 */
+    /**
+     * 原版文本标签，支持 defaultLabel / outlineLabel / techLabel / monoLabel。
+     *
+     * 防呆：monoLabel / techLabel 在客户端关闭了 markupEnabled，若误传内联色标会自动剥离并记录一次告警，
+     * 避免真机屏幕裸露 "[lightgray]" 这类字面量；这两种字体请通过 [color] 参数着色。
+     */
     fun label(
         text: String,
         style: String? = null,
@@ -294,7 +368,13 @@ class UiContainerScope internal constructor(
         color: String? = null,
         cell: UiCellConfig.() -> Unit = {},
     ) {
-        val node = UiBuilder.label(text)
+        val safeText = if (MenuV4Theme.isPlainFontStyle(style) && MenuV4Theme.containsColorMarkup(text)) {
+            MenuV4.warnPlainFontMarkupOnce(style ?: "", text)
+            MenuV4Theme.stripColorMarkup(text)
+        } else {
+            text
+        }
+        val node = UiBuilder.label(safeText)
         if (wrap) node.wrap()
         if (style != null) node.style(style)
         if (align != null) {
@@ -304,6 +384,24 @@ class UiContainerScope internal constructor(
         if (color != null) node.color(color)
         UiCellConfig(node).cell()
         container.add(node)
+    }
+
+    /** 等宽信息标签（编号、指令、坐标、UUID 等），通过 Cell.color 安全着色，不解析内联色标。 */
+    fun monoLabel(
+        text: String,
+        color: String = MenuV4Theme.TEXT_SECONDARY,
+        align: String? = null,
+        wrap: Boolean = false,
+        cell: UiCellConfig.() -> Unit = {},
+    ) {
+        label(
+            text = text,
+            style = "monoLabel",
+            align = align,
+            wrap = wrap,
+            color = color,
+            cell = cell,
+        )
     }
 
     /** 原版图片（支持图集名、原版内容名、Icon 名与 net- 流式贴图）。 */
@@ -385,11 +483,19 @@ class UiContainerScope internal constructor(
         )
     }
 
-    /** 原版纯图标按钮，支持全部 18 种 ImageButtonStyle（如 clearNonei / emptyi / cleari / squareTogglei）。 */
+    /**
+     * 纯图标按钮（兼容全部 TextButtonStyle 与 ImageButtonStyle）。
+     *
+     * 避坑：Mindustry v160 原版 UiTreeBuilder.addNode(imageButton) 会先 new ImageButton(icon) 再调 setStyle(style)，
+     * 直接用静态样式里的 imageUp = null 覆盖掉传入图标导致按钮完全隐身；因此底层改用 buttonTable + image 实现，
+     * 既完整保留样式与 checked/disabled 态，也支持 net- 动态贴图到达后自动刷新。
+     */
     fun imageButton(
         icon: String,
         placeholder: String? = null,
         style: String = "defaulti",
+        iconSize: Float = 22f,
+        iconColor: String? = null,
         disabled: Boolean = false,
         checked: Boolean = false,
         group: String? = null,
@@ -398,16 +504,94 @@ class UiContainerScope internal constructor(
         cell: UiCellConfig.() -> Unit = {},
         onClick: (suspend (MenuV4Result) -> Unit)? = null,
     ) {
-        val resolvedAction = action ?: if (!disabled && onClick != null) action(onClick) else null
-        val node = UiBuilder.imageButton(icon).style(style)
-        if (placeholder != null) node.placeholder(placeholder)
-        if (disabled) node.disabled(true)
-        if (checked) node.checked(true)
-        if (group != null) node.group(group)
-        if (id != null) node.id(id)
-        if (resolvedAction != null && !disabled) node.clicked(resolvedAction.id)
-        UiCellConfig(node).cell()
-        container.add(node)
+        buttonTable(
+            style = style,
+            margin = 0f,
+            disabled = disabled,
+            checked = checked,
+            group = group,
+            id = id,
+            action = action,
+            onClick = onClick,
+            cell = cell,
+        ) {
+            image(
+                region = icon,
+                size = iconSize,
+                placeholder = placeholder,
+                scaling = Scaling.fit,
+                color = iconColor,
+            )
+        }
+    }
+
+    /**
+     * 图标比例与图文间距可控的按钮（规避原版 UiBuilder.button 硬编码 32f 图标且 0 间距的问题）。
+     * 当 iconSize <= 22f 时默认映射到原版 *Small 图标（18sp，搭配 placeholder 回退原名），
+     * 避免原版 Icon.icons 按固有 30sp 绘制导致压字。
+     */
+    fun iconTextButton(
+        text: String,
+        icon: String? = null,
+        iconRight: Boolean = false,
+        iconSize: Float = 20f,
+        iconGap: Float = 8f,
+        iconColor: String? = null,
+        placeholder: String? = null,
+        style: String = "flatBordert",
+        padV: Float = 5f,
+        padH: Float = 12f,
+        contentAlign: String = "center",
+        disabled: Boolean = false,
+        checked: Boolean = false,
+        group: String? = null,
+        id: String? = null,
+        action: MenuV4Action? = null,
+        cell: UiCellConfig.() -> Unit = {},
+        onClick: (suspend (MenuV4Result) -> Unit)? = null,
+    ) {
+        val resolvedIcon = icon?.let { if (iconSize <= 22f) MenuV4Theme.preferSmallIcon(it) else it }
+        val resolvedPlaceholder = placeholder ?: icon
+        val layoutIconSize = if (resolvedIcon != null && resolvedIcon.endsWith("Small")) {
+            iconSize.coerceAtLeast(18f)
+        } else {
+            iconSize.coerceAtLeast(28f)
+        }
+        buttonTable(
+            style = style,
+            margin = 0f,
+            disabled = disabled,
+            checked = checked,
+            group = group,
+            id = id,
+            action = action,
+            onClick = onClick,
+            cell = cell,
+        ) {
+            table(align = contentAlign, cell = { pad(padV, padH); if (contentAlign == "left") growX() }) {
+                if (resolvedIcon != null && !iconRight) {
+                    image(
+                        region = resolvedIcon,
+                        size = layoutIconSize,
+                        placeholder = resolvedPlaceholder,
+                        scaling = Scaling.fit,
+                        color = iconColor,
+                        cell = { padRight(iconGap) },
+                    )
+                }
+                label(text, align = contentAlign, cell = { if (contentAlign == "left") growX() })
+                if (resolvedIcon != null && iconRight) {
+                    image(
+                        region = resolvedIcon,
+                        size = layoutIconSize,
+                        placeholder = resolvedPlaceholder,
+                        scaling = Scaling.fit,
+                        color = iconColor,
+                        cell = { padLeft(iconGap) },
+                    )
+                }
+            }
+        }
     }
 
     /** 原版富卡片可点击按钮（ButtonTable），内部可自由嵌套图片、多行文本、分隔线与进度条。 */
@@ -424,7 +608,10 @@ class UiContainerScope internal constructor(
         content: UiContainerScope.() -> Unit,
     ) {
         val resolvedAction = action ?: if (!disabled && onClick != null) action(onClick) else null
-        val node = UiBuilder.buttonTable().style(style).margin(margin)
+        // 避坑：Arc Button.getMinWidth() 覆写为 getPrefWidth()，而 v160 Label.setWrap(true) 默认 wrapFit=false
+        // （getPrefWidth() 仍返回未折行整行宽）。先显式写入 minWidth(0f) 防止单条长文案卡片撑破容器居中溢出；
+        // 紧随其后的 cell() 若显式指定 minWidth / width / size 会正常覆盖此默认值。
+        val node = UiBuilder.buttonTable().style(style).margin(margin).minWidth(0f)
         if (disabled) node.disabled(true)
         if (checked) node.checked(true)
         if (group != null) node.group(group)
@@ -573,6 +760,47 @@ private fun quoteDslString(raw: String): String {
     return sb.toString()
 }
 
+private fun UiContainerScope.emitMobileLayoutToggleBar(
+    mobileActive: Boolean,
+    maxBarWidth: Float,
+) {
+    val toggleAct = action("mv4_mobile_layout_toggle") {
+        MenuV4.toggleMobileLayoutMode(menu.player)
+        val activeNow = MenuV4.isMobileLayoutActive(menu.player)
+        MenuV4Toast.info(
+            menu.player,
+            if (activeNow) {
+                "[green]已开启手机横屏模式（弹窗可滚 + 整页一体滚动）"
+            } else {
+                "[yellow]已切回原版标准模式（可点击切换按钮或输入 /uimode 恢复）"
+            },
+            2.5f,
+        )
+        menu.refresh()
+    }
+    val btnText = if (mobileActive) {
+        "${MenuV4Theme.tint(MenuV4Theme.SUCCESS, "横屏模式: 开")}  ${MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, "切原版")}"
+    } else {
+        "${MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "横屏模式: 关")}  ${MenuV4Theme.tint(MenuV4Theme.ACCENT, "切横屏")}"
+    }
+    table(align = "right", cell = { growX(); maxWidth(maxBarWidth); padTop(2f); padLeft(8f); padRight(8f); padBottom(2f) }) {
+        space(growX = true)
+        iconTextButton(
+            id = "mv4_mobile_layout_toggle",
+            text = btnText,
+            icon = "resizeSmall",
+            iconSize = 18f,
+            iconGap = 5f,
+            iconColor = if (mobileActive) MenuV4Theme.SUCCESS else MenuV4Theme.TEXT_SECONDARY,
+            style = "flatBordert",
+            padV = 2f,
+            padH = 10f,
+            action = toggleAct,
+            cell = { height(28f); minWidth(164f); align("right") },
+        )
+    }
+}
+
 /**
  * MenuV4：面向 Mindustry v160+ 的原版能力最大化服务端菜单框架。
  *
@@ -581,7 +809,7 @@ private fun quoteDslString(raw: String): String {
  * - 固定 3 层叠窗（MAIN / MODAL / CONFIRM），零监听器泄漏；
  * - 原生 menuBuilderUpdate 局部热更新（region / scrollRegion / updateRegion），零整窗闪烁；
  * - 语义化 Action ID，原生支持多分支 condition 客户端响应式布局；
- * - 与 MenuV3、MenuNav、IMenuOpenGuard 零冲突并存。
+ * - 与 MenuNav、IMenuOpenGuard 零冲突并存。
  */
 @MenuV4Dsl
 open class MenuV4(
@@ -605,12 +833,17 @@ open class MenuV4(
     var rootMargin: Float? = null
     var rootBackground: String? = null
     var allowDuringGuestLock: Boolean = false
+    var showMobileLayoutToggle: Boolean = true
 
     val sessionState = mutableMapOf<String, Any?>()
     var onCancel: suspend () -> Unit = {}
 
+    internal var flattenInnerPanes: Boolean = false
+    val isMobileLayoutActiveNow: Boolean get() = isMobileLayoutActive(player)
+
     private val callbacks = LinkedHashMap<String, CallbackEntry>()
     private val regions = LinkedHashMap<String, UiContainerScope.() -> Unit>()
+    private val regionParentScopes = LinkedHashMap<String, String>()
     private var rootContentBlock: (UiContainerScope.() -> Unit)? = null
     private var actionSeq = 0
     private var sessionToken: Long = 0L
@@ -659,25 +892,85 @@ open class MenuV4(
         return registerAction(scopeKey, id, handler)
     }
 
-    internal fun registerRegion(id: String, content: UiContainerScope.() -> Unit) {
+    internal fun registerRegion(id: String, parentScope: String, content: UiContainerScope.() -> Unit) {
         regions[id] = content
+        regionParentScopes[id] = parentScope
     }
 
-    private fun clearCallbacksForScope(scopeKey: String) {
+    private fun collectDescendantScopes(rootScope: String): Set<String> {
+        val scopes = LinkedHashSet<String>()
+        scopes += rootScope
+        var expanded = true
+        while (expanded) {
+            expanded = false
+            regionParentScopes.forEach { (childId, parent) ->
+                val childScope = regionScopeKey(childId)
+                if (parent in scopes && scopes.add(childScope)) {
+                    expanded = true
+                }
+            }
+        }
+        return scopes
+    }
+
+    private fun clearCallbacksForScopeTree(scopeKey: String) {
+        val scopes = collectDescendantScopes(scopeKey)
         val it = callbacks.entries.iterator()
         while (it.hasNext()) {
-            if (it.next().value.scopeKey == scopeKey) it.remove()
+            if (it.next().value.scopeKey in scopes) it.remove()
+        }
+        if (scopes.size > 1) {
+            regionParentScopes.entries.removeIf { (childId, _) ->
+                val cs = regionScopeKey(childId)
+                cs != scopeKey && cs in scopes
+            }
         }
     }
 
     protected open suspend fun prepare() = renderBlock()
 
-    private fun buildRootNode(): TableBuilder {
-        val root = UiBuilder.table().align(rootAlign)
+    private fun buildRootNode(mobileActive: Boolean): TableBuilder {
+        val declaredFillScreen = fillScreen
+        val effectiveRootAlign = if (mobileActive) "top" else rootAlign
+        val root = UiBuilder.table().align(effectiveRootAlign)
         rootMargin?.let { root.margin(it) }
-        rootBackground?.let { root.background(it) }
+        rootBackground?.let { root.background(normalizeDrawableBackground(it)) }
         val block = rootContentBlock ?: return root
-        UiContainerScope(this, root, ROOT_SCOPE).block()
+        val showToggle = showMobileLayoutToggle && layer == MenuV4Layer.MAIN
+
+        if (mobileActive) {
+            val outerPane = UiBuilder.pane()
+                .id(OUTER_PANE_ID)
+                .style("smallPane")
+                .align("top")
+                .grow()
+            val minWidthDefaults = UiBuilder.defaults().minWidth(0f)
+            outerPane.add(minWidthDefaults)
+            val paneScope = UiContainerScope(this, outerPane, ROOT_SCOPE)
+            if (showToggle) {
+                val toggleMaxW = if (declaredFillScreen) MenuV4Theme.WIDTH_READ else MenuV4Theme.WIDTH_MODAL
+                paneScope.emitMobileLayoutToggleBar(mobileActive = true, maxBarWidth = toggleMaxW)
+                paneScope.row()
+            }
+            paneScope.block()
+            root.add(outerPane)
+            return root
+        }
+
+        val rootScope = UiContainerScope(this, root, ROOT_SCOPE)
+        if (showToggle) {
+            if (declaredFillScreen) {
+                rootScope.emitMobileLayoutToggleBar(mobileActive = false, maxBarWidth = MenuV4Theme.WIDTH_READ)
+                rootScope.row()
+            } else {
+                // 非全屏居中页在标准模式下若高度接近 720p 上限则隐去顶行，避免桌面小窗溢出
+                rootScope.condition("height >= 750", align = "right", cell = { growX() }) {
+                    emitMobileLayoutToggleBar(mobileActive = false, maxBarWidth = MenuV4Theme.WIDTH_MODAL)
+                }
+                rootScope.row()
+            }
+        }
+        rootScope.block()
         return root
     }
 
@@ -687,6 +980,7 @@ open class MenuV4(
         if (rebuild) {
             callbacks.clear()
             regions.clear()
+            regionParentScopes.clear()
             rootContentBlock = null
             actionSeq = 0
             prepare()
@@ -704,8 +998,12 @@ open class MenuV4(
             return this
         }
 
-        val rootNode = buildRootNode()
+        val mobileActive = isMobileLayoutActive(player)
+        flattenInnerPanes = mobileActive
+        val packetFillScreen = fillScreen || mobileActive
+        val rootNode = buildRootNode(mobileActive)
         warnIfPacketLarge("send($title)", rootNode)
+
 
         // 仅回收本实例及同一玩家同一分层的旧会话，不干扰其他分层叠窗
         val staleTokens = mutableListOf<Long>()
@@ -731,7 +1029,7 @@ open class MenuV4(
             .title(title.ifEmpty { null })
             .hideOnClick(hideOnClick)
             .hideExisting(true)
-            .fillScreen(fillScreen)
+            .fillScreen(packetFillScreen)
             .show(player)
 
         return this
@@ -753,7 +1051,7 @@ open class MenuV4(
         if (overrideContent != null) regions[regionId] = overrideContent
 
         val scopeKey = regionScopeKey(regionId)
-        clearCallbacksForScope(scopeKey)
+        clearCallbacksForScopeTree(scopeKey)
 
         val fragment = UiBuilder.table()
         UiContainerScope(this, fragment, scopeKey).renderer()
@@ -847,10 +1145,56 @@ open class MenuV4(
 
     companion object {
         private const val ROOT_SCOPE = "r"
+        private const val OUTER_PANE_ID = "__mv4_mobile_scroll"
         private const val WIRE_WARN_BYTES = 28_000
+        private const val MAX_LAYOUT_OVERRIDES = 2048
         private val script = thisContextScript()
         private val tokenSeq = AtomicLong(System.nanoTime() xor 0x4D563400L)
         private val activeSessions = ConcurrentHashMap<Long, MenuV4>()
+        private val mobileLayoutOverrides = ConcurrentHashMap<String, MenuV4MobileLayoutMode>()
+        private val warnedPlainFontKeys = ConcurrentHashMap.newKeySet<String>()
+
+        fun getMobileLayoutMode(player: Player): MenuV4MobileLayoutMode =
+            mobileLayoutOverrides[player.uuid()] ?: MenuV4MobileLayoutMode.AUTO
+
+        fun setMobileLayoutMode(player: Player, mode: MenuV4MobileLayoutMode) {
+            val uuid = player.uuid()
+            if (mode == MenuV4MobileLayoutMode.AUTO) {
+                mobileLayoutOverrides.remove(uuid)
+            } else {
+                if (mobileLayoutOverrides.size >= MAX_LAYOUT_OVERRIDES) {
+                    mobileLayoutOverrides.clear()
+                }
+                mobileLayoutOverrides[uuid] = mode
+            }
+        }
+
+        fun isMobileLayoutActive(player: Player): Boolean = when (getMobileLayoutMode(player)) {
+            MenuV4MobileLayoutMode.LANDSCAPE -> true
+            MenuV4MobileLayoutMode.STANDARD -> false
+            MenuV4MobileLayoutMode.AUTO -> player.con?.mobile == true
+        }
+
+        fun toggleMobileLayoutMode(player: Player): MenuV4MobileLayoutMode {
+            val next = if (isMobileLayoutActive(player)) {
+                MenuV4MobileLayoutMode.STANDARD
+            } else if (player.con?.mobile == true) {
+                MenuV4MobileLayoutMode.AUTO
+            } else {
+                MenuV4MobileLayoutMode.LANDSCAPE
+            }
+            setMobileLayoutMode(player, next)
+            return next
+        }
+
+        internal fun warnPlainFontMarkupOnce(style: String, text: String) {
+            val key = "$style:${text.take(40)}"
+            if (warnedPlainFontKeys.size < 128 && warnedPlainFontKeys.add(key)) {
+                script.logger.warning(
+                    "[MenuV4] 样式 '$style' 在客户端关闭了 markupEnabled，已自动剥离内联色标（请改用 color 参数）：${text.take(60)}"
+                )
+            }
+        }
 
         internal fun regionScopeKey(regionId: String): String = "rg_$regionId"
 
@@ -950,33 +1294,57 @@ open class MenuV4(
             m.send().awaitWithTimeout(timeout)
         }
 
-        /** 便捷入口：在顶层弹出轻量二次确认框，返回玩家是否确认。 */
+        /** 便捷入口：在顶层弹出轻量二次确认框（自适应窄屏），返回玩家是否确认。 */
         suspend fun confirm(
             player: Player,
             title: String,
             message: String,
-            confirmText: String = "[green]确认",
-            cancelText: String = "[lightgray]取消",
+            confirmText: String = MenuV4Theme.tint(MenuV4Theme.SUCCESS, "确认"),
+            cancelText: String = MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "取消"),
             confirmIcon: String = "ok",
-            width: Float = 460f,
+            width: Float = MenuV4Theme.WIDTH_CONFIRM,
+            compactWidth: Float = MenuV4Theme.WIDTH_CONFIRM_COMPACT,
             timeout: Duration = 60.seconds,
         ): Boolean {
             var confirmed = false
             openModal(player, title = title, timeout = timeout, layer = MenuV4Layer.CONFIRM) {
                 ui {
-                    table(background = "pane-solid", margin = 12f, cell = { width(width); pad(4f) }) {
-                        label(message, align = "center", wrap = true, cell = { growX(); padBottom(10f) })
+                    val confirmAct = action("confirm_ok") {
+                        confirmed = true
+                        menu.close()
+                    }
+                    val cancelAct = action("confirm_cancel") {
+                        confirmed = false
+                        menu.close()
+                    }
+                    responsiveModal(
+                        desktopWidth = width,
+                        compactWidth = compactWidth,
+                        breakpoint = MenuV4Theme.BP_COMPACT_CONFIRM,
+                        margin = 14f,
+                    ) {
+                        label(message, align = "center", wrap = true, cell = { growX(); padTop(4f); padBottom(14f) })
                         row()
                         table(cell = { growX() }) {
-                            defaults { height(46f); pad(4f); uniformX(); growX() }
-                            button(confirmText, icon = confirmIcon, style = "flatBordert") {
-                                confirmed = true
-                                menu.close()
-                            }
-                            button(cancelText, icon = "cancel", style = "flatBordert") {
-                                confirmed = false
-                                menu.close()
-                            }
+                            defaults { height(MenuV4Theme.ROW_HEIGHT_ACTION); pad(4f); uniformX(); growX() }
+                            iconTextButton(
+                                text = confirmText,
+                                icon = confirmIcon,
+                                iconSize = 18f,
+                                iconGap = 8f,
+                                iconColor = MenuV4Theme.SUCCESS,
+                                style = "flatBordert",
+                                action = confirmAct,
+                            )
+                            iconTextButton(
+                                text = cancelText,
+                                icon = "cancel",
+                                iconSize = 18f,
+                                iconGap = 8f,
+                                iconColor = MenuV4Theme.TEXT_SECONDARY,
+                                style = "flatBordert",
+                                action = cancelAct,
+                            )
                         }
                     }
                 }

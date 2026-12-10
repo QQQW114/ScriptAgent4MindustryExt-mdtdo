@@ -5,7 +5,15 @@
 
 package wayzer.user
 
+import com.google.common.cache.Cache
+import com.google.common.cache.CacheBuilder
 import coreMindustry.UtilNextChat.OnChat
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import wayzer.lib.ConnectAsyncEvent
 import wayzer.lib.MdtStorage
 import wayzer.lib.PlayerData
@@ -59,10 +67,14 @@ private data class RiskIpRecord(
 private val teams = contextScript<BetterTeam>()
 private val ipv4Regex = Regex("""\d{1,3}(?:\.\d{1,3}){3}""")
 private val recentByIp = mutableMapOf<String, MutableList<RecentIdentity>>()
-private val lastIdentityByIp = mutableMapOf<String, IpIdentityRecord>()
+private val lastIdentityByIp: Cache<String, IpIdentityRecord> = CacheBuilder.newBuilder()
+    .maximumSize(2048)
+    .build()
+private val kickRecordsMutex = Mutex()
 private val kickRecordsByIp = mutableMapOf<String, MutableList<IpKickRecord>>()
 private val riskCacheByIp = mutableMapOf<String, RiskIpRecord>()
-private var riskIndexLoaded = false
+@Volatile private var riskIndexLoaded = false
+@Volatile private var riskCacheLoaded = false
 private var riskIndexCache = emptySet<String>()
 private val lastRiskTips = mutableMapOf<String, Long>()
 private val riskGuestUuidsByIp = mutableMapOf<String, String>() // player uuid -> ip
@@ -153,48 +165,63 @@ private fun loadRiskIndex(): Set<String> =
         .filter { it.isNotEmpty() }
         .toSet()
 
+private fun persistRiskIndexAsync(ips: Set<String>) {
+    val fixed = ips.filter { it.isNotBlank() }.toSet()
+    synchronized(guardLock) {
+        riskIndexCache = fixed
+        riskIndexLoaded = true
+    }
+    val raw = fixed.sorted().joinToString("\n")
+    launch(Dispatchers.IO) {
+        runCatching { MdtStorage.setSetting(RISK_IP_INDEX_KEY, raw) }
+    }
+}
+
 private fun saveRiskIndex(ips: Set<String>) {
     val fixed = ips.filter { it.isNotBlank() }.toSet()
     synchronized(guardLock) {
         riskIndexCache = fixed
         riskIndexLoaded = true
     }
-    MdtStorage.setSetting(RISK_IP_INDEX_KEY, fixed.sorted().joinToString("\n"))
-}
-
-private fun encodeIdentity(record: IpIdentityRecord): String =
-    listOf(
-        sanitizeField(record.subjectKey, 128),
-        sanitizeField(record.displayId, 32),
-        sanitizeField(record.name, 64),
-        sanitizeField(record.uuid, 128),
-        record.at.toString(),
-    ).joinToString("\t")
-
-private fun decodeIdentity(raw: String?): IpIdentityRecord? {
-    val text = raw?.takeIf { it.isNotBlank() } ?: return null
-    val parts = text.split('\t')
-    val subjectKey = parts.getOrNull(0)?.takeIf { it.isNotBlank() } ?: return null
-    val at = parts.getOrNull(4)?.toLongOrNull() ?: return null
-    return IpIdentityRecord(
-        subjectKey = subjectKey,
-        displayId = parts.getOrNull(1)?.takeIf { it.isNotBlank() } ?: subjectKey.take(18),
-        name = parts.getOrNull(2).orEmpty(),
-        uuid = parts.getOrNull(3).orEmpty(),
-        at = at,
-    )
+    val raw = fixed.sorted().joinToString("\n")
+    if (Thread.currentThread().name == "HeadlessApplication") {
+        launch(Dispatchers.IO) { runCatching { MdtStorage.setSetting(RISK_IP_INDEX_KEY, raw) } }
+    } else {
+        MdtStorage.setSetting(RISK_IP_INDEX_KEY, raw)
+    }
 }
 
 private fun loadLastIdentity(ip: String): IpIdentityRecord? {
-    synchronized(guardLock) { lastIdentityByIp[ip]?.let { return it } }
-    val loaded = decodeIdentity(MdtStorage.getSetting(lastIdentitySettingKey(ip))) ?: return null
-    synchronized(guardLock) { lastIdentityByIp[ip] = loaded }
+    lastIdentityByIp.getIfPresent(ip)?.let { return it }
+    if (Thread.currentThread().name == "HeadlessApplication") return null
+    val loaded = MdtStorage.getIpLastIdentity(ip)?.let {
+        IpIdentityRecord(
+            subjectKey = it.subjectKey,
+            displayId = it.displayId,
+            name = it.name,
+            uuid = it.uuid,
+            at = it.atMs,
+        )
+    } ?: return null
+    lastIdentityByIp.put(ip, loaded)
     return loaded
 }
 
 private fun saveLastIdentity(ip: String, record: IpIdentityRecord) {
-    synchronized(guardLock) { lastIdentityByIp[ip] = record }
-    MdtStorage.setSetting(lastIdentitySettingKey(ip), encodeIdentity(record))
+    lastIdentityByIp.put(ip, record)
+    val dbRecord = MdtStorage.IpLastIdentityRecord(
+        ip = ip,
+        subjectKey = record.subjectKey,
+        displayId = record.displayId,
+        name = record.name,
+        uuid = record.uuid,
+        atMs = record.at,
+    )
+    if (Thread.currentThread().name == "HeadlessApplication") {
+        launch(Dispatchers.IO) { runCatching { MdtStorage.upsertIpLastIdentity(dbRecord) } }
+    } else {
+        MdtStorage.upsertIpLastIdentity(dbRecord)
+    }
 }
 
 private fun encodeKickRecords(records: List<IpKickRecord>): String =
@@ -225,6 +252,12 @@ private fun decodeKickRecords(raw: String?): MutableList<IpKickRecord> =
 
 private fun loadKickRecords(ip: String): MutableList<IpKickRecord> {
     synchronized(guardLock) { kickRecordsByIp[ip]?.let { return it } }
+    if (Thread.currentThread().name == "HeadlessApplication") {
+        val empty = mutableListOf<IpKickRecord>()
+        synchronized(guardLock) {
+            return kickRecordsByIp.getOrPut(ip) { empty }
+        }
+    }
     val loaded = decodeKickRecords(MdtStorage.getSetting(kickRecordsSettingKey(ip)))
     synchronized(guardLock) {
         return kickRecordsByIp.getOrPut(ip) { loaded }
@@ -233,7 +266,12 @@ private fun loadKickRecords(ip: String): MutableList<IpKickRecord> {
 
 private fun saveKickRecords(ip: String, records: List<IpKickRecord>) {
     synchronized(guardLock) { kickRecordsByIp[ip] = records.toMutableList() }
-    MdtStorage.setSetting(kickRecordsSettingKey(ip), records.takeIf { it.isNotEmpty() }?.let { encodeKickRecords(it) })
+    val encoded = records.takeIf { it.isNotEmpty() }?.let { encodeKickRecords(it) }
+    if (Thread.currentThread().name == "HeadlessApplication") {
+        launch(Dispatchers.IO) { runCatching { MdtStorage.setSetting(kickRecordsSettingKey(ip), encoded) } }
+    } else {
+        MdtStorage.setSetting(kickRecordsSettingKey(ip), encoded)
+    }
 }
 
 private fun recentKickRecords(ip: String): List<IpKickRecord> {
@@ -383,6 +421,10 @@ private fun riskRecord(ip: String): RiskIpRecord? {
         }
     }
 
+    val currentIndex = synchronized(guardLock) { riskIndexCache }
+    if (riskCacheLoaded && ip !in currentIndex) return null
+    if (Thread.currentThread().name == "HeadlessApplication") return null
+
     val loaded = decodeRisk(ip, MdtStorage.getSetting(riskSettingKey(ip))) ?: return null
     if (loaded.until <= now) {
         MdtStorage.setSetting(riskSettingKey(ip), null)
@@ -469,11 +511,31 @@ fun markRiskIp(ipRaw: String?, reason: String, operatorPlayer: Player? = null): 
         reason = sanitizeOneLine(reason),
         operatorUid = operatorPlayer?.let { PlayerData[it].id },
     )
-    MdtStorage.setSetting(riskSettingKey(ip), encodeRisk(record))
-    saveRiskIndex(loadRiskIndex() + ip)
-    synchronized(guardLock) { riskCacheByIp[ip] = record }
+    val indexSnapshot = synchronized(guardLock) {
+        riskCacheByIp[ip] = record
+        riskIndexCache = riskIndexCache + ip
+        riskIndexLoaded = true
+        riskIndexCache
+    }
+    val encoded = encodeRisk(record)
+    val indexRaw = indexSnapshot.sorted().joinToString("\n")
+    if (Thread.currentThread().name == "HeadlessApplication") {
+        launch(Dispatchers.IO) {
+            runCatching {
+                MdtStorage.setSettings(mapOf(riskSettingKey(ip) to encoded, RISK_IP_INDEX_KEY to indexRaw))
+            }
+        }
+    } else {
+        MdtStorage.setSettings(mapOf(riskSettingKey(ip) to encoded, RISK_IP_INDEX_KEY to indexRaw))
+    }
     logger.warning("[账号IP防熊] 标记风险IP $ip，时长=${formatLeftMillis(riskIpDurationMillis)}，原因=${record.reason}")
-    Groups.player.forEach { p -> if (playerIp(p) == ip) forceRiskGuestToOb(p) }
+    if (Thread.currentThread().name == "HeadlessApplication") {
+        Groups.player.forEach { p -> if (playerIp(p) == ip) forceRiskGuestToOb(p) }
+    } else {
+        launch(Dispatchers.game) {
+            Groups.player.forEach { p -> if (playerIp(p) == ip) forceRiskGuestToOb(p) }
+        }
+    }
     return true
 }
 
@@ -483,18 +545,26 @@ fun markRiskIpForPlayer(player: Player, reason: String, operatorPlayer: Player? 
 private fun storedIpForPlayerData(data: PlayerData): String? {
     // 未登录游客绝不回退查数据库里的历史账号/UUID IP，防止冒充他人 UUID 离线后误将原主人 IP 标记为风险 IP。
     if (!data.authed) return null
+    if (Thread.currentThread().name == "HeadlessApplication") return null
     return MdtStorage.getSubjectLastIp(data.id)
         ?.let { normalizeIp(it) }
         ?.takeIf { !shouldIgnoreIp(it) }
 }
 
-fun markRiskIpForPlayerData(data: PlayerData, reason: String, operatorPlayer: Player? = null): Boolean {
+fun markRiskIpForPlayerData(
+    data: PlayerData,
+    reason: String,
+    operatorPlayer: Player? = null,
+    preResolvedIp: String? = null,
+): Boolean {
     data.player?.let { player ->
         val onlineIp = playerIp(player)
         if (onlineIp != "unknown") return markRiskIp(onlineIp, reason, operatorPlayer)
     }
-    val storedIp = storedIpForPlayerData(data) ?: return false
-    return markRiskIp(storedIp, reason, operatorPlayer)
+    val resolvedIp = preResolvedIp?.let(::normalizeIp)?.takeIf { !shouldIgnoreIp(it) }
+        ?: storedIpForPlayerData(data)
+        ?: return false
+    return markRiskIp(resolvedIp, reason, operatorPlayer)
 }
 
 private fun recordKickForIp(
@@ -532,27 +602,51 @@ private fun recordKickForIp(
     return count
 }
 
-fun recordKickForPlayerData(data: PlayerData, reason: String, operatorPlayer: Player? = null): Boolean {
+suspend fun recordKickForPlayerData(
+    data: PlayerData,
+    reason: String,
+    operatorPlayer: Player? = null,
+    preResolvedIp: String? = null,
+): Boolean {
     val ip = data.player?.let { playerIp(it) }?.takeIf { it != "unknown" }
+        ?: preResolvedIp?.let(::normalizeIp)?.takeIf { !shouldIgnoreIp(it) }
         ?: storedIpForPlayerData(data)
         ?: return false
-    val count = recordKickForIp(
-        ipRaw = ip,
-        subjectKey = data.id,
-        displayId = data.shortId,
-        reason = reason,
-        operatorPlayer = operatorPlayer,
-    )
+    val subjectKey = data.id
+    val displayId = data.shortId
+    val count = withContext(Dispatchers.IO) {
+        kickRecordsMutex.withLock {
+            recordKickForIp(ip, subjectKey, displayId, reason, operatorPlayer)
+        }
+    }
     return count >= kickRiskThreshold.coerceAtLeast(1)
 }
 
 fun clearRiskIp(ipRaw: String?): Boolean {
     val ip = normalizeIp(ipRaw)
-    val existed = riskRecord(ip) != null || MdtStorage.getSetting(riskSettingKey(ip)) != null
-    MdtStorage.setSetting(riskSettingKey(ip), null)
-    saveRiskIndex(loadRiskIndex() - ip)
-    synchronized(guardLock) { riskCacheByIp.remove(ip) }
-    releaseRiskGuestsForIp(ip, "风险IP限制已由管理员解除", includeUntracked = true)
+    val (hadInMem, indexSnapshot) = synchronized(guardLock) {
+        val removed = riskCacheByIp.remove(ip) != null || ip in riskIndexCache
+        riskIndexCache = riskIndexCache - ip
+        removed to riskIndexCache
+    }
+    val indexRaw = indexSnapshot.sorted().joinToString("\n")
+    val existed = if (Thread.currentThread().name == "HeadlessApplication") {
+        launch(Dispatchers.IO) {
+            runCatching {
+                MdtStorage.setSettings(mapOf(riskSettingKey(ip) to null, RISK_IP_INDEX_KEY to indexRaw))
+            }
+        }
+        hadInMem
+    } else {
+        val hadDb = MdtStorage.getSetting(riskSettingKey(ip)) != null
+        MdtStorage.setSettings(mapOf(riskSettingKey(ip) to null, RISK_IP_INDEX_KEY to indexRaw))
+        hadInMem || hadDb
+    }
+    if (Thread.currentThread().name == "HeadlessApplication") {
+        releaseRiskGuestsForIp(ip, "风险IP限制已由管理员解除", includeUntracked = true)
+    } else {
+        launch(Dispatchers.game) { releaseRiskGuestsForIp(ip, "风险IP限制已由管理员解除", includeUntracked = true) }
+    }
     return existed
 }
 
@@ -622,10 +716,35 @@ listen<EventType.PlayerJoin> {
 
 onEnable {
     launch(Dispatchers.IO) {
-        val index = loadRiskIndex()
+        runCatching { MdtStorage.pruneIpLastIdentities() }
+            .onFailure { logger.warning("[账号IP防熊] 启动清理过期IP历史身份失败: ${it.message}") }
+        val index = runCatching { loadRiskIndex() }.getOrDefault(emptySet())
+        val now = System.currentTimeMillis()
+        val rawMap = if (index.isEmpty()) emptyMap()
+        else runCatching { MdtStorage.getSettings(index.map(::riskSettingKey)) }.getOrDefault(emptyMap())
+        val activeRisks = hashMapOf<String, RiskIpRecord>()
+        val expiredIps = mutableListOf<String>()
+        index.forEach { ip ->
+            val rec = decodeRisk(ip, rawMap[riskSettingKey(ip)])
+            if (rec != null && rec.until > now) activeRisks[ip] = rec else expiredIps += ip
+        }
         synchronized(guardLock) {
-            riskIndexCache = index
+            riskCacheByIp.clear()
+            riskCacheByIp.putAll(activeRisks)
+            riskIndexCache = activeRisks.keys.toSet()
             riskIndexLoaded = true
+            riskCacheLoaded = true
+        }
+        if (expiredIps.isNotEmpty()) {
+            val cleanup = buildMap<String, String?> {
+                expiredIps.forEach { put(riskSettingKey(it), null) }
+                put(RISK_IP_INDEX_KEY, activeRisks.keys.sorted().joinToString("\n"))
+            }
+            runCatching { MdtStorage.setSettings(cleanup) }
+        }
+        while (true) {
+            delay(Duration.ofHours(6).toMillis())
+            runCatching { MdtStorage.pruneIpLastIdentities() }
         }
     }
 }
@@ -649,7 +768,7 @@ listen<EventType.PlayerLeave> {
 listen<EventType.ResetEvent> {
     synchronized(guardLock) {
         recentByIp.clear()
-        lastIdentityByIp.clear()
+        lastIdentityByIp.invalidateAll()
         kickRecordsByIp.clear()
         riskCacheByIp.clear()
         lastRiskTips.clear()
@@ -668,7 +787,7 @@ command("ipguard", "管理指令: IP防熊") {
         }
         when (arg.firstOrNull()?.lowercase()) {
             null, "status" -> {
-                val risks = activeRiskIps()
+                val risks = withContext(Dispatchers.IO) { activeRiskIps() }
                 reply(
                     """
                     |[cyan]IP防熊状态:
@@ -687,22 +806,30 @@ command("ipguard", "管理指令: IP防熊") {
 
             "check" -> {
                 val ip = normalizeIp(arg.getOrNull(1) ?: returnReply("[red]请输入IP".with()))
-                val binding = MdtStorage.getIpAccountBinding(ip)
+                val (binding, risk, kicks, lastIdentity) = withContext(Dispatchers.IO) {
+                    val b = MdtStorage.getIpAccountBinding(ip)
+                    val r = riskRecord(ip)
+                    val k = kickRecordsMutex.withLock { recentKickRecords(ip) }
+                    val l = loadLastIdentity(ip)
+                    listOf(b, r, k, l)
+                }
+                val bindingRec = binding as MdtStorage.IpAccountBindingRecord?
+                val riskRec = risk as RiskIpRecord?
+                @Suppress("UNCHECKED_CAST")
+                val kicksList = kicks as List<IpKickRecord>
+                val lastIdRec = lastIdentity as IpIdentityRecord?
                 val recent = synchronized(guardLock) {
                     recentByIp[ip]?.filter { System.currentTimeMillis() - it.at <= recentWindowMillis }.orEmpty()
                 }
-                val risk = riskRecord(ip)
-                val kicks = recentKickRecords(ip)
-                val lastIdentity = loadLastIdentity(ip)
                 reply(
                     """
                     |[cyan]IP检查：[white]$ip
-                    |[white]旧IP绑定记录: [yellow]${binding?.accountQq ?: binding?.accountId ?: "无"}
-                    |[white]上一个身份: [yellow]${lastIdentity?.displayId ?: "无"}${lastIdentity?.name?.takeIf { it.isNotBlank() }?.let { "[gray]($it)" }.orEmpty()}
+                    |[white]旧IP绑定记录: [yellow]${bindingRec?.accountQq ?: bindingRec?.accountId ?: "无"}
+                    |[white]上一个身份: [yellow]${lastIdRec?.displayId ?: "无"}${lastIdRec?.name?.takeIf { it.isNotBlank() }?.let { "[gray]($it)" }.orEmpty()}
                     |[white]最近身份数: [yellow]${recent.map { it.subjectKey }.distinct().size}
                     |[white]最近USID数: [yellow]${recent.map { it.usid }.distinct().size}
-                    |[white]踢出记录: [yellow]${kicks.size}/${kickRiskThreshold.coerceAtLeast(1)}[] [gray]${kicks.joinToString("，") { it.displayId }.take(80)}
-                    |[white]风险状态: ${if (risk == null) "[green]无" else "[red]剩余 ${formatLeftMillis(risk.until - System.currentTimeMillis())}，原因：${risk.reason}"}
+                    |[white]踢出记录: [yellow]${kicksList.size}/${kickRiskThreshold.coerceAtLeast(1)}[] [gray]${kicksList.joinToString("，") { it.displayId }.take(80)}
+                    |[white]风险状态: ${if (riskRec == null) "[green]无" else "[red]剩余 ${formatLeftMillis(riskRec.until - System.currentTimeMillis())}，原因：${riskRec.reason}"}
                     |[white]本脚本观战记录: [yellow]${synchronized(guardLock) { riskGuestUuidsByIp.count { it.value == ip } }}
                     """.trimMargin().with()
                 )
@@ -711,7 +838,7 @@ command("ipguard", "管理指令: IP防熊") {
             "risk" -> {
                 val ip = normalizeIp(arg.getOrNull(1) ?: returnReply("[red]请输入IP".with()))
                 val reason = arg.drop(2).joinToString(" ").ifBlank { "管理员手动标记风险IP" }
-                if (markRiskIp(ip, reason, player)) {
+                if (withContext(Dispatchers.IO) { markRiskIp(ip, reason, player) }) {
                     reply("[green]已标记风险IP：[white]$ip [gray]原因：$reason".with())
                 } else {
                     reply("[yellow]未标记：IP被忽略或防熊未启用：[white]$ip".with())
@@ -720,7 +847,7 @@ command("ipguard", "管理指令: IP防熊") {
 
             "unrisk", "unblock" -> {
                 val ip = normalizeIp(arg.getOrNull(1) ?: returnReply("[red]请输入IP".with()))
-                if (clearRiskIp(ip)) {
+                if (withContext(Dispatchers.IO) { clearRiskIp(ip) }) {
                     reply("[green]已解除风险IP限制：[white]$ip".with())
                 } else {
                     reply("[yellow]该IP没有风险限制记录：[white]$ip".with())
@@ -738,7 +865,7 @@ command("ipguard", "管理指令: IP防熊") {
 
             "unbind" -> {
                 val ip = normalizeIp(arg.getOrNull(1) ?: returnReply("[red]请输入IP".with()))
-                if (MdtStorage.deleteIpAccountBinding(ip)) {
+                if (withContext(Dispatchers.IO) { MdtStorage.deleteIpAccountBinding(ip) }) {
                     reply("[green]已删除旧版IP账号绑定：[white]$ip".with())
                 } else {
                     reply("[yellow]未找到旧版IP账号绑定：[white]$ip".with())

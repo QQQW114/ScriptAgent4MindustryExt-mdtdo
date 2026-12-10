@@ -20,6 +20,8 @@ import java.time.format.DateTimeFormatter
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -45,6 +47,7 @@ private val communityIntervalMillis by config.key(300_000L, "社区互动(帖子
 private val dailySeriesDays by config.key(14, "近N天人数曲线天数")
 private val hourlySeriesHours by config.key(24, "一天内小时曲线桶数(24)")
 private val dailyKeepDays by config.key(400L, "每日汇总保留天数(超出按日期裁剪)")
+private val activeKeepDays by config.key(MdtStorage.STATS_ACTIVE_PLAYERS_KEEP_DAYS_DEFAULT, "活跃玩家明细保留天数(超出按日期裁剪)")
 private val statsOutputPath by config.key("stats/server-status.json", "统计JSON输出路径(相对config目录)")
 
 private val ENABLED_KEY = MdtStorage.SERVER_STATS_ENABLED_KEY
@@ -58,13 +61,14 @@ private val ZONE: ZoneId = ZoneId.systemDefault()
 @Volatile private var latestStatusText: String = "服务器状态统计加载中..."
 @Volatile private var latestSnapshot = ServerInfoSnapshot()
 
+private var statsWriterJob: Job? = null
 private val statsEventQueue = ConcurrentLinkedQueue<StatsEvent>()
 /** 统计已启用时记录每位在线玩家的进入时刻（只由游戏线程读写）。 */
 private val sessionStartMillis = ConcurrentHashMap<String, Long>()
 
 private sealed class StatsEvent
-private data class StatsJoinEvent(val uid: String, val date: String, val hour: Int, val levelCode: String) : StatsEvent()
-private data class StatsLeaveEvent(val uid: String, val date: String, val playMillis: Long) : StatsEvent()
+private data class StatsJoinEvent(val uid: String, val date: String, val hour: Int, val admin: Boolean) : StatsEvent()
+private data class StatsLeaveEvent(val date: String, val playMillis: Long) : StatsEvent()
 private data class StatsChatEvent(val date: String) : StatsEvent()
 private data class StatsLevelEvent(val uid: String, val newLevelCode: String) : StatsEvent()
 
@@ -78,15 +82,16 @@ private class StatsState {
     var date: String = ""
     var totalPlayers: Long = 0L
     var totalFlow: Long = 0L
-    var todayPlayers: Long = 0L
     var rank0: Long = 0L
     var rank1: Long = 0L
     var rank2: Long = 0L
     var rank3: Long = 0L
     var rank3plus: Long = 0L
 
-    /** 当天已登记过“活跃”的主体（用于今日游玩人数去重，重启后从库回填）。 */
-    val activeToday = HashSet<String>()
+    /** 账号活跃从数据库恢复，游客去重只保留在当天的内存中。 */
+    val activeAccountsToday = HashSet<String>()
+    val activeGuestsToday = HashSet<String>()
+    val todayPlayers: Long get() = activeAccountsToday.size.toLong() + activeGuestsToday.size
     val dailyJoins = HashMap<String, Long>()
     val dailyChat = HashMap<String, Long>()
     val dailyPlay = HashMap<String, Long>()
@@ -187,21 +192,25 @@ private fun StatsState.moveRank(fromBucket: String, toBucket: String) {
 private fun rolloverTo(date: String) {
     if (stats.date == date) return
     stats.date = date
-    stats.todayPlayers = 0L
     stats.pendingPeakOnline = 0
-    if (stats.activeToday.isNotEmpty()) stats.activeToday.clear()
-    // 新的一天：把“今日人数”按当天已落库的活跃登记重建（防止重启后当日重复计数）。
+    stats.activeGuestsToday.clear()
+    loadActiveAccounts(date)
+    runCatching { MdtStorage.pruneServerStats(dailyKeepDays, date, activeKeepDays) }
+        .onFailure { logger.warning("服务器状态统计跨天裁剪历史明细失败: $it") }
+}
+
+private fun loadActiveAccounts(date: String) {
+    stats.activeAccountsToday.clear()
     runCatching {
-        stats.activeToday.addAll(MdtStorage.loadStatsActiveUids(date))
-        stats.todayPlayers = stats.activeToday.size.toLong()
-    }.onFailure { logger.warning("服务器状态统计跨天重建活跃登记失败: $it") }
+        MdtStorage.loadStatsActiveUids(date).filterTo(stats.activeAccountsToday, MdtStorage::isPersistentAccountUid)
+    }.onFailure { logger.warning("服务器状态统计读取当日活跃登记失败: $it") }
 }
 
 private fun StatsState.toRecord() = MdtStorage.ServerStatsRecord(
     date = date,
     totalPlayers = totalPlayers,
     totalFlow = totalFlow,
-    todayPlayers = todayPlayers,
+    todayPlayers = activeAccountsToday.size.toLong(),
     rank0 = rank0,
     rank1 = rank1,
     rank2 = rank2,
@@ -224,23 +233,26 @@ private fun StatsState.toTotalsRecord() = MdtStorage.StatsTotalsRecord(
 private fun processStatsEvent(event: StatsEvent) {
     when (event) {
         is StatsJoinEvent -> {
-            rolloverTo(event.date)
             stats.totalFlow++
             stats.dailyJoins[event.date] = (stats.dailyJoins[event.date] ?: 0L) + 1L
             val hourKey = event.date to event.hour
             stats.hourlyJoins[hourKey] = (stats.hourlyJoins[hourKey] ?: 0L) + 1L
 
-            val mark = MdtStorage.markStatsPlayerSeen(event.uid, event.date, event.levelCode)
+            if (!MdtStorage.isPersistentAccountUid(event.uid)) {
+                if (event.date == stats.date) stats.activeGuestsToday.add(event.uid)
+                return
+            }
+
+            val levelCode = if (event.admin) "4" else with(trustLevel) { getTrustLevelCode(event.uid) }
+            val mark = MdtStorage.markStatsPlayerSeen(event.uid, event.date, levelCode)
             if (mark.isNew) {
                 stats.totalPlayers++
-                stats.bumpRank(rankBucket(event.levelCode))
+                stats.bumpRank(rankBucket(levelCode))
             } else {
-                mark.prevLevel?.let { prev -> stats.moveRank(rankBucket(prev), rankBucket(event.levelCode)) }
+                mark.prevLevel?.let { prev -> stats.moveRank(rankBucket(prev), rankBucket(levelCode)) }
             }
-            // 每日活跃主体登记（复合主键，同一天只插一次），据此维护“今日游玩人数”。
-            if (MdtStorage.markStatsPlayerActive(event.date, event.uid, event.hour)) {
-                if (stats.activeToday.add(event.uid)) stats.todayPlayers++
-            }
+            MdtStorage.markStatsPlayerActive(event.date, event.uid, event.hour)
+            if (event.date == stats.date) stats.activeAccountsToday.add(event.uid)
         }
         is StatsLeaveEvent -> {
             if (event.playMillis > 0L) {
@@ -256,6 +268,16 @@ private fun processStatsEvent(event: StatsEvent) {
             val moved = MdtStorage.moveStatsPlayerLevel(event.uid, event.newLevelCode)
             if (moved != null) stats.moveRank(rankBucket(moved.first), rankBucket(event.newLevelCode))
         }
+    }
+}
+
+private fun drainStatsEvents(): Boolean {
+    var processed = false
+    while (true) {
+        val event = statsEventQueue.poll() ?: return processed
+        runCatching { processStatsEvent(event) }
+            .onFailure { logger.warning("服务器状态统计事件处理失败: $it") }
+        processed = true
     }
 }
 
@@ -285,21 +307,20 @@ private fun flushDailyDeltas() {
 
 listen<EventType.PlayerJoin> {
     if (!statsEnabled) return@listen
-    val data = PlayerData[it.player]
-    val level = with(trustLevel) { getTrustLevelCode(data.id, it.player) }
+    val player = it.player
+    val uid = PlayerData[player].id
     val now = System.currentTimeMillis()
-    sessionStartMillis[data.id] = now
-    statsEventQueue.offer(StatsJoinEvent(data.id, dateAt(now), hourAt(now), normalizeStatsLevel(level)))
+    sessionStartMillis[player.uuid()] = now
+    statsEventQueue.offer(StatsJoinEvent(uid, dateAt(now), hourAt(now), player.admin))
 }
 
 listen<EventType.PlayerLeave> {
+    val startedAt = sessionStartMillis.remove(it.player.uuid()) ?: return@listen
     if (!statsEnabled) return@listen
-    val data = PlayerData[it.player]
-    val startedAt = sessionStartMillis.remove(data.id) ?: return@listen
     val now = System.currentTimeMillis()
     val playMillis = (now - startedAt).coerceAtLeast(0L)
     if (playMillis <= 0L) return@listen
-    statsEventQueue.offer(StatsLeaveEvent(data.id, dateAt(now), playMillis))
+    statsEventQueue.offer(StatsLeaveEvent(dateAt(now), playMillis))
 }
 
 /** 聊天量：以已提交到服务端的玩家聊天事件为准（被限速/拦截的消息不会走到这里）。 */
@@ -312,7 +333,7 @@ listen<EventType.PlayerChatEvent> {
 // 必须用 listenTo 注册；listen 只挂 arc/Mindustry 原生事件总线，写错会编译通过但监听器永不触发。
 // listenTo 的 lambda 是「事件作为 receiver」：直接用 uid / newLevel，不能用 it。
 listenTo<TrustLevelChangedEvent> {
-    if (!statsEnabled) return@listenTo
+    if (!statsEnabled || !MdtStorage.isPersistentAccountUid(uid)) return@listenTo
     statsEventQueue.offer(StatsLevelEvent(uid, normalizeStatsLevel(newLevel)))
 }
 
@@ -499,6 +520,7 @@ private fun buildStatsJson(): String {
         appendLine("    \"dailySeriesDays\": $days,")
         appendLine("    \"hourlySeriesHours\": $hours,")
         appendLine("    \"dailyKeepDays\": ${dailyKeepDays.coerceAtLeast(2L)},")
+        appendLine("    \"activeKeepDays\": ${activeKeepDays.coerceAtLeast(2L)},")
         appendLine("    \"hourlyKeepDays\": ${MdtStorage.STATS_HOURLY_KEEP_DAYS},")
         appendLine("    \"communityWindowDays\": $days,")
         appendLine("    \"peakOnline\": ${stats.peakOnline},")
@@ -552,18 +574,16 @@ onEnable {
         }
     }
 
-    launch(Dispatchers.IO) {
+    statsWriterJob = launch(Dispatchers.IO) {
         // 所有数据库读写都在 IO 协程内完成，不占用游戏线程。
         statsEnabled = MdtStorage.getSetting(ENABLED_KEY)?.toBoolean() ?: enabledDefault
         val loaded = MdtStorage.loadServerStats()
         // 日期权威是实时系统日期：持久化里的 serverStats.date 是上一次运行留下的历史值，
         // 若直接沿用会让 14 天/24 小时窗口整体错位（例如上一轮停在 8-22、今天已是 9-11）。
         val today = todayDateString()
-        val sameDay = loaded.date == today
         stats.date = today
         stats.totalPlayers = loaded.totalPlayers
         stats.totalFlow = loaded.totalFlow
-        stats.todayPlayers = if (sameDay) loaded.todayPlayers else 0L
         stats.rank0 = loaded.rank0
         stats.rank1 = loaded.rank1
         stats.rank2 = loaded.rank2
@@ -571,15 +591,7 @@ onEnable {
         stats.rank3plus = loaded.rank3plus
 
         // 重启后当天已登记过的活跃主体要回填，避免同一玩家当天被重复计入。
-        if (sameDay) {
-            runCatching { MdtStorage.loadStatsActiveUids(today) }
-                .onSuccess {
-                    stats.activeToday.clear()
-                    stats.activeToday.addAll(it)
-                    stats.todayPlayers = it.size.toLong()
-                }
-                .onFailure { logger.warning("服务器状态统计读取当日活跃登记失败: $it") }
-        }
+        loadActiveAccounts(today)
 
         // 跨重启累计总量：首次启用时做一次性历史回填（帖子/评论/点赞/认可/在线时长）；
         // 老库若存在早期版本写下的回填标记但社区总量仍为 0，也会在此自愈重做一次。
@@ -603,7 +615,7 @@ onEnable {
         }.onFailure { logger.warning("服务器状态统计读取累计总量失败: $it") }
 
         // 一次性裁剪（之后只在跨天滚动时再裁一次），保证明细表行数有界。
-        runCatching { MdtStorage.pruneServerStats(dailyKeepDays, LocalDate.now().toString()) }
+        runCatching { MdtStorage.pruneServerStats(dailyKeepDays, LocalDate.now().toString(), activeKeepDays) }
             .onFailure { logger.warning("服务器状态统计裁剪历史明细失败: $it") }
 
         runCatching { stats.firstRecordedDate = MdtStorage.loadStatsFirstDate() ?: "" }
@@ -615,7 +627,6 @@ onEnable {
 
         latestStatusText = buildStatusText()
         writeStatsFile()
-        var dirty = false
         var lastWrittenEnabled = statsEnabled
         var lastCommunityRefresh = System.currentTimeMillis()
 
@@ -635,12 +646,7 @@ onEnable {
             val today = dateAt(now)
             rolloverTo(today)
 
-            while (true) {
-                val event = statsEventQueue.poll() ?: break
-                runCatching { processStatsEvent(event) }
-                    .onFailure { logger.warning("服务器状态统计事件处理失败: $it") }
-                dirty = true
-            }
+            var dirty = drainStatsEvents()
 
             // 峰值在线：以 5 秒快照为准，每个刷新周期检查一次（只在更高时写库）。
             val online = latestSnapshot.onlinePlayers
@@ -659,7 +665,6 @@ onEnable {
                     MdtStorage.saveServerStats(stats.toRecord())
                     MdtStorage.saveStatsTotals(stats.toTotalsRecord())
                 }.onFailure { logger.warning("服务器状态统计持久化失败: $it") }
-                dirty = false
             }
 
             // 社区互动聚合按更长间隔刷新（默认 5 分钟），不在每个周期都查库。
@@ -709,12 +714,17 @@ command("serverstats", "管理指令：查看/开关服务器状态统计") {
  * 数据库/脚本加载器可能已在关闭流程中，失败只记日志、不影响停服。
  */
 onDisable {
-    runCatching {
-        if (statsEnabled) {
-            flushDailyDeltas()
-            MdtStorage.saveServerStats(stats.toRecord())
-            MdtStorage.saveStatsTotals(stats.toTotalsRecord())
-        }
-        writeStatsFile()
-    }.onFailure { logger.warning("服务器状态统计退出前落盘失败: $it") }
+    statsWriterJob?.cancelAndJoin()
+    withContext(Dispatchers.IO) {
+        runCatching {
+            if (statsEnabled) {
+                rolloverTo(todayDateString())
+                drainStatsEvents()
+                flushDailyDeltas()
+                MdtStorage.saveServerStats(stats.toRecord())
+                MdtStorage.saveStatsTotals(stats.toTotalsRecord())
+            }
+            writeStatsFile()
+        }.onFailure { logger.warning("服务器状态统计退出前落盘失败: $it") }
+    }
 }

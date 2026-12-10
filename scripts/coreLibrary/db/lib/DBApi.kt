@@ -12,6 +12,8 @@ import org.jetbrains.exposed.sql.SchemaUtils.withDataBaseLock
 import org.jetbrains.exposed.sql.javatime.timestamp
 import org.jetbrains.exposed.sql.transactions.TransactionManager
 import org.jetbrains.exposed.sql.transactions.transaction
+import org.jetbrains.exposed.sql.vendors.H2Dialect
+import org.jetbrains.exposed.sql.vendors.PostgreSQLDialect
 import java.time.Instant
 import kotlin.system.measureTimeMillis
 
@@ -66,6 +68,7 @@ object DBApi {
                 update(table, expectedVersion)
             } catch (e: Throwable) {
                 exposedLogger.error("Fail to do Database upgrade for $table: $currentVersion -> $expectedVersion", e)
+                if (currentVersion == 0) throw e
             }
         }
     }
@@ -88,6 +91,12 @@ object DBApi {
         }
     }
 
+    fun isPostgreSql(tx: Transaction = TransactionManager.current()): Boolean =
+        tx.db.dialect is PostgreSQLDialect || tx.db.dialect.name.equals("PostgreSQL", ignoreCase = true)
+
+    fun isH2(tx: Transaction = TransactionManager.current()): Boolean =
+        tx.db.dialect is H2Dialect || tx.db.dialect.name.equals("H2", ignoreCase = true)
+
     @Synchronized
     fun initDB(database: Database) {
         TransactionManager.defaultDatabase = database
@@ -96,7 +105,7 @@ object DBApi {
 
         transaction(database) {
             withDataBaseLock {
-                SchemaUtils.create(TableVersion)
+                SchemaUtils.createMissingTablesAndColumns(TableVersion)
                 initTable(allTables)
             }
         }

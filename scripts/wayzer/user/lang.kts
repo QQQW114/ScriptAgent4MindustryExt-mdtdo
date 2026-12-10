@@ -1,33 +1,114 @@
 @file:Depends("coreLibrary/lang", "多语言支持-核心")
-@file:Depends("coreLibrary/extApi/KVStore", "储存语言设置")
+@file:Depends("wayzer/mdtDatabase", "MDT数据库持久化")
 
 package wayzer.user
 
-import cf.wayzer.placehold.DynamicVar
-import org.h2.mvstore.type.StringDataType
+import com.google.common.cache.Cache
+import com.google.common.cache.CacheBuilder
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import wayzer.lib.MdtStorage
+import java.time.Duration
+import java.util.concurrent.ConcurrentHashMap
 
 name = "玩家语言设置"
 
-// MVMap 必须完全封装在本脚本 ClassLoader 内，不能作为公开属性跨脚本访问。
-// SA 3.4 下其它脚本若直接调用 settings[uid]，会要求两个脚本加载器中的
-// org.h2.mvstore.MVMap 满足同一类型约束，与 MDT H2 JDBC 驱动发生 LinkageError。
-private val settings = contextScript<coreLibrary.extApi.KVStore>().open("langSettings", StringDataType.INSTANCE)
+private val NO_MANUAL_LANG = ""
+private val accountLangCache: Cache<String, String> = CacheBuilder.newBuilder()
+    .maximumSize(4096)
+    .expireAfterAccess(Duration.ofHours(12))
+    .build()
+private val loadingLangUids = ConcurrentHashMap.newKeySet<String>()
+private val guestLangSession = ConcurrentHashMap<String, String>()
 
-fun hasManualLangSetting(uid: String): Boolean = settings[uid] != null
+fun preloadPlayerLang(uid: String): String? {
+    if (!MdtStorage.isPersistentAccountUid(uid)) return guestLangSession[uid]
+    accountLangCache.getIfPresent(uid)?.let { cached ->
+        return cached.takeIf { it.isNotEmpty() }
+    }
+    val loaded = runCatching { MdtStorage.getPlayerLang(uid) }.getOrNull()
+    accountLangCache.put(uid, loaded ?: NO_MANUAL_LANG)
+    return loaded
+}
+
+private fun scheduleLangPreload(uid: String) {
+    if (!MdtStorage.isPersistentAccountUid(uid)) return
+    if (accountLangCache.getIfPresent(uid) != null) return
+    if (!loadingLangUids.add(uid)) return
+    launch(Dispatchers.IO) {
+        try {
+            val loaded = runCatching { MdtStorage.getPlayerLang(uid) }.getOrNull()
+            accountLangCache.put(uid, loaded ?: NO_MANUAL_LANG)
+        } finally {
+            loadingLangUids.remove(uid)
+        }
+    }
+}
+
+fun hasManualLangSetting(uid: String): Boolean {
+    if (!MdtStorage.isPersistentAccountUid(uid)) {
+        return guestLangSession.containsKey(uid)
+    }
+    accountLangCache.getIfPresent(uid)?.let { return it.isNotEmpty() }
+    if (Thread.currentThread().name == "HeadlessApplication") {
+        scheduleLangPreload(uid)
+        return false
+    }
+    return preloadPlayerLang(uid) != null
+}
 
 var PlayerData.lang: String
-    get() = settings[id] ?: player?.locale ?: "zh"
+    get() {
+        val currentId = id
+        if (!MdtStorage.isPersistentAccountUid(currentId)) {
+            return guestLangSession[currentId] ?: player?.locale ?: "zh"
+        }
+        val cached = accountLangCache.getIfPresent(currentId)
+        if (cached != null) {
+            return cached.takeIf { it.isNotEmpty() } ?: player?.locale ?: "zh"
+        }
+        if (Thread.currentThread().name == "HeadlessApplication") {
+            scheduleLangPreload(currentId)
+            return player?.locale ?: "zh"
+        }
+        return preloadPlayerLang(currentId) ?: player?.locale ?: "zh"
+    }
     set(v) {
-        if (lang == v) return
-        if (v == player?.locale) {
-            settings.remove(id)
-        } else {
-            settings[id] = v
+        val currentId = id
+        val target = v.trim()
+        if (target.isEmpty() || lang == target) return
+        val resetToDefault = target == (player?.locale ?: "zh")
+        if (!MdtStorage.isPersistentAccountUid(currentId)) {
+            if (resetToDefault) guestLangSession.remove(currentId)
+            else guestLangSession[currentId] = target
+            return
+        }
+        val stored = if (resetToDefault) null else target
+        accountLangCache.put(currentId, stored ?: NO_MANUAL_LANG)
+        launch(Dispatchers.IO) {
+            runCatching { MdtStorage.setPlayerLang(currentId, stored) }
+                .onFailure { logger.warning("[语言设置] 异步持久化失败 uid=$currentId: ${it.message}") }
         }
     }
 
+listen<EventType.PlayerJoin> {
+    val uid = PlayerData[it.player].id
+    if (MdtStorage.isPersistentAccountUid(uid)) {
+        scheduleLangPreload(uid)
+    }
+}
+
+listen<EventType.PlayerLeave> {
+    val uuid = it.player.uuid()
+    guestLangSession.remove(uuid)
+    val currentId = PlayerData[it.player].id
+    if (!MdtStorage.isPersistentAccountUid(currentId)) {
+        guestLangSession.remove(currentId)
+    }
+}
+
 registerVarForType<Player>()
-    .registerChild("lang", "多语言支持",  {
+    .registerChild("lang", "多语言支持", {
         kotlin.runCatching { PlayerData[it].lang }.getOrNull()
     })
 

@@ -13,6 +13,14 @@ $script:PortalDefaultConfigJson = @'
   "statsJson": "../mdtserver/config/stats/server-status.json",
   "eventsJsonl": "../mdtserver/config/stats/live-events.jsonl",
   "dataDir": "web-data",
+  "pg": {
+    "enabled": false,
+    "host": "127.0.0.1",
+    "port": 5432,
+    "database": "",
+    "username": "web_readonly",
+    "password": ""
+  },
   "admin": {
     "username": "admin",
     "password": "ChangeMe_123456",

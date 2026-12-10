@@ -1,6 +1,5 @@
 @file:Depends("coreMindustry/menu", "服务器点歌")
 @file:Depends("wayzer/vote", "投票服务")
-@file:Depends("wayzer/reGrief/trafficMonitor", "上行流量估算")
 @file:Depends("wayzer/reGrief/worldResyncCoordinator", "世界重同步串行协调")
 
 package wayzer.ext
@@ -9,9 +8,26 @@ import arc.Core
 import arc.files.Fi
 import arc.struct.Seq
 import arc.util.serialization.Jval
+import arc.util.Scaling
 import coreLibrary.lib.PermissionApi
-import coreMindustry.MenuBuilder
-import coreMindustry.PagedMenuBuilder
+import coreMindustry.lib.MenuNav
+import coreMindustry.lib.MenuV4
+import coreMindustry.lib.MenuV4Action
+import coreMindustry.lib.MenuV4Chip
+import coreMindustry.lib.MenuV4Layer
+import coreMindustry.lib.MenuV4Theme
+import coreMindustry.lib.MenuV4Toast
+import coreMindustry.lib.UiContainerScope
+import coreMindustry.lib.actionRow
+import coreMindustry.lib.breadcrumbBar
+import coreMindustry.lib.emptyState
+import coreMindustry.lib.filterChipBar
+import coreMindustry.lib.groupHeading
+import coreMindustry.lib.pagerBar
+import coreMindustry.lib.pillTag
+import coreMindustry.lib.responsiveListColumn
+import coreMindustry.lib.responsiveModal
+import coreMindustry.lib.searchBar
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeoutOrNull
@@ -28,12 +44,12 @@ import java.nio.charset.StandardCharsets
 import java.time.Duration
 import java.util.ArrayDeque
 import java.util.Locale
+import kotlin.time.Duration.Companion.seconds
 
 name = "服务器点歌"
 
 private val adminPermission = "wayzer.admin.music"
 private val staffControlPermission = "wayzer.staff.musicControl"
-private val trafficMonitor = contextScript<wayzer.reGrief.TrafficMonitor>()
 private val worldResync = contextScript<wayzer.reGrief.WorldResyncCoordinator>()
 
 private var maxMusicBytes by config.key(24L * 1024L * 1024L, "网络点歌允许下载的单曲最大大小(bytes)")
@@ -44,11 +60,7 @@ private val votePopupDelaySeconds by config.key(12L, "点歌投票开始后多�
 private val lowAgreeCooldownMillis by config.key(5L * 60L * 1000L, "点歌投票同意率低于阈值时发起者冷却(ms)")
 private val lowAgreeCooldownPercent by config.key(25, "点歌投票同意率低于该百分比时触发发起者冷却")
 private var cacheMaxTracks by config.key(6, "网络点歌最近缓存数量")
-private val syncIntervalMillis by config.key(650L, "向多个玩家分批同步音乐资产的间隔(ms)")
-private val syncRecoveryMillis by config.key(5_000L, "每名玩家完成音乐同步后的上行恢复间隔(ms)")
-private val maxQueuedAssetSyncs by config.key(6, "音乐资产同步队列最大等待人数")
-private val syncTrafficStartRatio by config.key(0.45, "开始下一名玩家音乐同步前允许占用的上行预算比例")
-private val syncCapacityWaitMillis by config.key(90_000L, "等待上行恢复后开始音乐同步的最长时间(ms)")
+private val syncIntervalMillis by config.key(650L, "向多个玩家分批异步同步音乐资产的间隔(ms)")
 private val assetWorldReadyTimeoutMillis by config.key(120_000L, "点歌资产同步后等待客户端重新确认进入世界的最低超时(ms)")
 private val assetWorldReadyPerMbMillis by config.key(15_000L, "慢线路点歌同步每MB追加的就绪等待预算(ms)")
 private val postConfirmPlayDelayMillis by config.key(1_500L, "客户端确认世界加载完成后，额外等待音频注册再播放的时间(ms)")
@@ -334,8 +346,7 @@ private fun limitText(): String = buildString {
     appendLine("[gray]单曲最大大小：[gold]${formatBytes(maxMusicBytes)}")
     appendLine("[gray]单曲最大时长：[gold]${maxDurationSeconds}s[gray]（${maxDurationSeconds / 60}:${"%02d".format(maxDurationSeconds % 60)}）")
     appendLine("[gray]网络点歌缓存数量：[gold]${cacheMaxTracks.coerceAtLeast(1)}[gray] 首")
-    appendLine("[gray]运行时音乐同步：[green]不再按全服在线人数禁用[gray]，改由队列与上行预算保护")
-    appendLine("[gray]同步队列上限：[gold]${maxQueuedAssetSyncs.coerceAtLeast(1)}[gray] 人；每人完成后恢复等待 ${maxOf(syncIntervalMillis, syncRecoveryMillis)}ms")
+    appendLine("[gray]运行时音乐同步：[green]已启用串行异步队列[gray]（不因在线人数或上行预算拒绝点歌，每首同步间隔 ${syncIntervalMillis.coerceAtLeast(0L)}ms）")
     appendLine("[gray]用法：")
     appendLine("[white]/music limit size 24mb")
     appendLine("[white]/music limit duration 10m")
@@ -496,30 +507,6 @@ private fun assetWorldReadyTimeoutFor(track: MusicTrack): Long {
     return maxOf(assetWorldReadyTimeoutMillis.coerceAtLeast(10_000L), slowLineBudget)
 }
 
-private suspend fun waitForMusicSyncCapacity(player: Player): String? {
-    val deadline = System.currentTimeMillis() + syncCapacityWaitMillis.coerceAtLeast(5_000L)
-    // 预算设置只读取一次，避免等待窗口内每秒反复经过持久化设置读取链路。
-    val budget = with(trafficMonitor) { trafficBudgetMbps() }.coerceAtLeast(0.1)
-    val startLine = budget * syncTrafficStartRatio.coerceIn(0.05, 0.95)
-    var lastReason = "上行尚未恢复"
-    while (System.currentTimeMillis() < deadline) {
-        if (player.con == null) return "玩家已经离线"
-
-        val otherWorldSync = Groups.player.any { other ->
-            other !== player && other.con?.let { it.determiningAssets || it.receivingAssets || !it.hasConnected } == true
-        }
-        val averageTraffic = with(trafficMonitor) { averageTrafficMbps() }
-        if (!otherWorldSync && averageTraffic <= startLine) return null
-
-        lastReason = when {
-            otherWorldSync -> "仍有其他玩家处于进服/世界同步阶段"
-            else -> "当前平均上行 %.2fMbps，高于点歌启动线 %.2fMbps".format(averageTraffic, startLine)
-        }
-        delay(1_000L)
-    }
-    return "等待同步条件超时：$lastReason"
-}
-
 fun isJukeboxMusicPlaying(player: Player): Boolean = currentPlaying.containsKey(player.uuid())
 
 fun isMusicAssetSyncActive(): Boolean = processingMusicAssetPath != null || with(worldResync) { isWorldResyncActive() }
@@ -544,7 +531,7 @@ private fun ensureMusicSyncQueueRunner() {
                 val task = musicSyncQueue.removeFirst()
                 processMusicSyncTask(task)
                 if (musicSyncQueue.isNotEmpty()) {
-                    delay(maxOf(syncIntervalMillis, syncRecoveryMillis).coerceAtLeast(0L))
+                    delay(syncIntervalMillis.coerceAtLeast(0L))
                 }
             }
         } finally {
@@ -564,20 +551,6 @@ private suspend fun processMusicSyncTask(task: MusicSyncTask) {
             clearPendingPlay(task.playerUuid, task.serial)
             playMusicTo(player, task.track, task.interrupt)
             player.sendMessage("[green]开始播放：[gold]${task.track.display}[gray]（已同步，跳过重复同步）")
-            return
-        }
-
-        val capacityError = waitForMusicSyncCapacity(player)
-        if (capacityError != null) {
-            clearPendingPlay(task.playerUuid, task.serial)
-            player.sendMessage(
-                "[yellow]为避免上行爆满，本次音乐资产同步已取消：[white]$capacityError\n" +
-                    "[gray]已经同步过的歌曲仍可通过 [white]/music synced[gray] 播放。"
-            )
-            logger.warning(
-                "点歌同步因容量保护取消: player=${task.playerName} track=${task.track.display} " +
-                    "queue=${musicSyncQueue.size} online=${Groups.player.size()} reason=$capacityError"
-            )
             return
         }
 
@@ -628,13 +601,6 @@ private fun enqueueMusicSyncTask(task: MusicSyncTask) {
         it.playerUuid == task.playerUuid && it.track.assetPath == task.track.assetPath && it.serial == task.serial
     }
     if (duplicate) return
-    if (musicSyncQueue.size >= maxQueuedAssetSyncs.coerceAtLeast(1)) {
-        clearPendingPlay(task.playerUuid, task.serial)
-        findOnlinePlayer(task.playerUuid)?.sendMessage(
-            "[yellow]当前音乐同步队列已满，为避免持续占满服务器上行，本次不再加入队列。"
-        )
-        return
-    }
     musicSyncQueue.add(task)
     findOnlinePlayer(task.playerUuid)?.sendMessage(
         "[cyan]已同意点歌：[gold]${task.track.display}[gray]，已进入同步队列（前方约 ${musicSyncQueue.size - 1} 人）。"
@@ -691,7 +657,8 @@ private fun isBlockedSsrfAddress(addr: java.net.InetAddress): Boolean {
 }
 
 private fun validateExternalHttpUrl(rawUrl: String): URL {
-    val parsed = URI(rawUrl).toURL()
+    val sanitized = rawUrl.trim().replace(" ", "%20")
+    val parsed = URL(sanitized)
     val scheme = parsed.protocol.lowercase()
     if (scheme != "http" && scheme != "https") error("不支持的协议: $scheme")
     val host = parsed.host?.trim().orEmpty()
@@ -703,15 +670,44 @@ private fun validateExternalHttpUrl(rawUrl: String): URL {
     return parsed
 }
 
+private fun resolveFinalHttpUrl(startUrl: String, maxRedirects: Int = 6): String {
+    var current = startUrl.trim()
+    repeat(maxRedirects) {
+        val safeUrl = validateExternalHttpUrl(current)
+        val conn = safeUrl.openConnection() as HttpURLConnection
+        try {
+            conn.instanceFollowRedirects = false
+            conn.requestMethod = "GET"
+            conn.connectTimeout = httpConnectTimeoutMillis
+            conn.readTimeout = httpReadTimeoutMillis
+            conn.setRequestProperty(
+                "User-Agent",
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            )
+            conn.setRequestProperty("Referer", "https://music.163.com/")
+            val code = conn.responseCode
+            if (code in 300..399) {
+                val location = conn.getHeaderField("Location") ?: return current
+                current = URL(safeUrl, location).toString()
+            } else {
+                return current
+            }
+        } finally {
+            conn.disconnect()
+        }
+    }
+    return current
+}
+
 private fun httpConnection(url: String, method: String = "GET", redirect: Int = 0): HttpURLConnection {
-    if (redirect > 6) error("HTTP重定向过多")
+    if (redirect > 8) error("HTTP重定向过多")
     val safeUrl = validateExternalHttpUrl(url)
     val conn = safeUrl.openConnection() as HttpURLConnection
     conn.instanceFollowRedirects = false
     conn.requestMethod = method
     conn.connectTimeout = httpConnectTimeoutMillis
     conn.readTimeout = httpReadTimeoutMillis
-    conn.setRequestProperty("User-Agent", "Mozilla/5.0 MDT-Mindustry-Jukebox")
+    conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
     conn.setRequestProperty("Referer", "https://music.163.com/")
     val code = conn.responseCode
     if (code in 300..399) {
@@ -776,18 +772,49 @@ private fun downloadLimited(url: String, dest: File): Long {
     }
 }
 
+private fun extractUrlFromInput(text: String): String? =
+    Regex("""https?://\S+""", RegexOption.IGNORE_CASE)
+        .find(text)
+        ?.value
+        ?.trimEnd(')', '）', ']', '>', ',', '，', '。', ';', '"', '\'')
+
+private fun parseNeteaseUrl(urlText: String): NeteaseInput? {
+    val normalized = urlText.replace("/#/", "/")
+    val isDj = Regex("""/(?:djprogram|dj)(?:/|[?&]|$)""", RegexOption.IGNORE_CASE).containsMatchIn(normalized)
+    val patterns = listOf(
+        Regex("""[?&]id=(\d{3,20})"""),
+        Regex("""/song/(\d{3,20})"""),
+        Regex("""/djprogram/(\d{3,20})"""),
+        Regex("""/program/(\d{3,20})"""),
+        Regex("""/dj/(\d{3,20})"""),
+    )
+    val id = patterns.firstNotNullOfOrNull { it.find(normalized)?.groupValues?.getOrNull(1) } ?: return null
+    return NeteaseInput(if (isDj) "dj" else "song", id)
+}
+
 private fun parseNeteaseInput(input: String): NeteaseInput? {
     val text = input.trim()
     if (text.matches(Regex("""\d{3,20}"""))) return NeteaseInput("song", text)
-    val isDj = text.contains("/dj", ignoreCase = true) || text.contains("music.163.com/dj", ignoreCase = true)
-    val patterns = listOf(
+
+    val extractedUrl = extractUrlFromInput(text)
+    if (extractedUrl != null) {
+        parseNeteaseUrl(extractedUrl)?.let { return it }
+        val host = runCatching { URL(extractedUrl).host.lowercase(Locale.ROOT) }.getOrDefault("")
+        if (host.endsWith("163cn.tv") || host.endsWith("163.com") || host.endsWith("126.net")) {
+            val resolvedUrl = runCatching { resolveFinalHttpUrl(extractedUrl) }.getOrNull()
+            if (resolvedUrl != null) {
+                parseNeteaseUrl(resolvedUrl)?.let { return it }
+            }
+        }
+    }
+
+    val isDj = Regex("""/(?:djprogram|dj)(?:/|[?&]|$)""", RegexOption.IGNORE_CASE).containsMatchIn(text)
+    val fallbackPatterns = listOf(
         Regex("""[?&]id=(\d{3,20})"""),
-        Regex("""/song\D+(\d{3,20})"""),
         Regex("""/song/(\d{3,20})"""),
-        Regex("""/dj\D+(\d{3,20})"""),
         Regex("""/dj/(\d{3,20})"""),
     )
-    val id = patterns.firstNotNullOfOrNull { it.find(text)?.groupValues?.getOrNull(1) } ?: return null
+    val id = fallbackPatterns.firstNotNullOfOrNull { it.find(text)?.groupValues?.getOrNull(1) } ?: return null
     return NeteaseInput(if (isDj) "dj" else "song", id)
 }
 
@@ -798,16 +825,26 @@ private fun validateNeteaseDuration(duration: Long, label: String) {
 }
 
 private fun fetchNeteaseSongMeta(id: String): NeteaseMeta {
-    val url = "https://music.163.com/api/song/detail/?id=$id&ids=[$id]"
-    val root = Jval.read(httpGetText(url))
-    val songs = root.get("songs")?.asArray() ?: error("网易云返回缺少 songs")
-    val song = songs.firstOrNull() ?: error("未找到网易云音乐：$id")
+    val legacyUrl = "https://music.163.com/api/song/detail/?id=$id&ids=%5B$id%5D"
+    val legacySong = runCatching {
+        val root = Jval.read(httpGetText(legacyUrl))
+        root.get("songs")?.asArray()?.firstOrNull()
+    }.getOrNull()
+
+    val song = legacySong ?: run {
+        val v3Url = "https://music.163.com/api/v3/song/detail?id=$id&c=%5B%7B%22id%22:$id%7D%5D"
+        val root = Jval.read(httpGetText(v3Url))
+        root.get("songs")?.asArray()?.firstOrNull()
+    } ?: error("未找到网易云音乐：$id")
+
     val title = song.getString("name", "网易云$id").ifBlank { "网易云$id" }
-    val duration = song.getLong("duration", 0L)
+    val duration = song.getLong("duration", 0L).takeIf { it > 0L } ?: song.getLong("dt", 0L)
+    val artistSeq = song.get("artists")?.takeIf { it.isArray } ?: song.get("ar")?.takeIf { it.isArray }
     val artists = runCatching {
-        song.get("artists").asArray()
-            .mapNotNull { it.getString("name", "").takeIf(String::isNotBlank) }
-            .joinToString("/")
+        artistSeq?.asArray()
+            ?.mapNotNull { it.getString("name", "").takeIf(String::isNotBlank) }
+            ?.joinToString("/")
+            .orEmpty()
     }.getOrDefault("")
     validateNeteaseDuration(duration, "音乐")
     return NeteaseMeta(id, id, title, artists, duration, "网易云 $id")
@@ -845,6 +882,38 @@ private fun fetchNeteaseMeta(source: NeteaseInput): NeteaseMeta = when (source.t
     else -> fetchNeteaseSongMeta(source.id)
 }
 
+private fun resolveNeteaseAudioUrls(audioId: String): Pair<List<String>, Boolean> {
+    val urls = mutableListOf<String>()
+    var trialOnly = false
+    runCatching {
+        val playerApiUrl = "https://music.163.com/api/song/enhance/player/url?id=$audioId&ids=%5B$audioId%5D&br=128000"
+        val root = Jval.read(httpGetText(playerApiUrl))
+        val entry = root.get("data")?.asArray()?.firstOrNull()
+        val directUrl = entry?.getString("url", "")?.trim().orEmpty()
+        val audioType = entry?.getString("type", "")?.lowercase(Locale.ROOT).orEmpty()
+        val hasTrial = entry?.get("freeTrialInfo")?.let { !it.isNull } == true
+        if (hasTrial) trialOnly = true
+        if (directUrl.startsWith("http", ignoreCase = true) && (audioType.isBlank() || audioType in setOf("mp3", "ogg"))) {
+            urls += directUrl
+        }
+    }
+    urls += "https://music.163.com/song/media/outer/url?id=$audioId.mp3"
+    return urls.distinct() to trialOnly
+}
+
+private fun downloadNeteaseAudio(audioId: String, dest: File): Long {
+    val (candidates, trialOnly) = resolveNeteaseAudioUrls(audioId)
+    var lastError: Throwable? = null
+    for (candidate in candidates) {
+        val attempt = runCatching { downloadLimited(candidate, dest) }
+        if (attempt.isSuccess) return attempt.getOrThrow()
+        lastError = attempt.exceptionOrNull()
+    }
+    val baseMsg = lastError?.message ?: "音乐下载失败"
+    if (trialOnly) error("该歌曲为 VIP/试听受限曲目，无法完整下载（$baseMsg）")
+    throw lastError ?: IllegalStateException("音乐下载失败")
+}
+
 private fun prepareNeteaseTrack(input: String): MusicTrack {
     val source = parseNeteaseInput(input) ?: error("未能从输入中解析网易云音乐ID")
     preparedTracks[source.key]?.let { cached ->
@@ -857,7 +926,7 @@ private fun prepareNeteaseTrack(input: String): MusicTrack {
     val size = if (file.exists() && file.length() in minMusicBytes..maxMusicBytes && looksLikeAudio(file)) {
         file.length()
     } else {
-        downloadLimited("https://music.163.com/song/media/outer/url?id=${meta.audioId}.mp3", file)
+        downloadNeteaseAudio(meta.audioId, file)
     }
     file.setLastModified(System.currentTimeMillis())
     val track = MusicTrack(
@@ -981,22 +1050,104 @@ private fun sendMusicVotePrompt(vote: MusicVote) {
 }
 
 private suspend fun openMusicVoteMenu(player: Player, voteId: Long) {
-    val vote = activeVote ?: return
-    if (vote.id != voteId || player.uuid() !in vote.eligibleUuids) return
-    MenuBuilder<Unit>("点歌投票") {
-        msg = """
-            |[accent]${vote.starter} 点了一首：[gold]${vote.track.display}
-            |[gray]来源：${vote.track.source}
-            |[gray]时长：${vote.track.durationText}；大小：${formatBytes(vote.track.sizeBytes)}
-            |[cyan]同意者才会进入排队同步队列；同步完成后自动播放。
-            |
-            |${musicVoteSummary(vote)}
-        """.trimMargin()
-        option("[green]同意\n[gray]同步并播放") { handleVoteAnswer(player, MusicVoteChoice.Agree) }
-        option("[lightgray]中立\n[gray]不听，不反对") { handleVoteAnswer(player, MusicVoteChoice.Neutral) }
-        option("[red]拒绝\n[gray]不听并反对") { handleVoteAnswer(player, MusicVoteChoice.Disagree) }
-        option("关闭") {}
-    }.sendTo(player, Duration.ofSeconds(voteTimeoutSeconds.coerceAtLeast(5L)).toMillis().coerceAtMost(Int.MAX_VALUE.toLong()).toInt())
+    val initialVote = activeVote ?: return
+    if (initialVote.id != voteId || player.uuid() !in initialVote.eligibleUuids) return
+    val timeout = voteTimeoutSeconds.coerceAtLeast(5L).seconds
+    MenuV4.openModal(
+        player = player,
+        title = "点歌投票",
+        timeout = timeout,
+        layer = MenuV4Layer.MODAL,
+    ) {
+        ui {
+            val selfMenu = this@openModal
+            val vote = activeVote
+            if (vote == null || vote.id != voteId || player.uuid() !in vote.eligibleUuids) {
+                selfMenu.close()
+                return@ui
+            }
+            val agreeAct = action("music_vote_agree") {
+                handleVoteAnswer(player, MusicVoteChoice.Agree)
+                selfMenu.close()
+            }
+            val neutralAct = action("music_vote_neutral") {
+                handleVoteAnswer(player, MusicVoteChoice.Neutral)
+                selfMenu.close()
+            }
+            val disagreeAct = action("music_vote_disagree") {
+                handleVoteAnswer(player, MusicVoteChoice.Disagree)
+                selfMenu.close()
+            }
+
+            responsiveModal(
+                desktopWidth = MenuV4Theme.WIDTH_MODAL,
+                compactWidth = MenuV4Theme.WIDTH_MODAL_COMPACT,
+                margin = 12f,
+            ) {
+                image("whiteui", height = 3f, scaling = Scaling.stretch, color = MenuV4Theme.INFO, cell = { growX(); height(3f); padBottom(8f) })
+                row()
+                table(background = MenuV4Theme.SURFACE_INSET, margin = 10f, cell = { growX(); padBottom(8f) }) {
+                    label("[gold]${vote.track.display}", align = "left", wrap = true, cell = { growX() })
+                    row()
+                    label(
+                        "[lightgray]点歌人：[white]${vote.starter}  [lightgray]·  来源：${vote.track.source}",
+                        align = "left",
+                        wrap = true,
+                        cell = { growX(); padTop(3f) },
+                    )
+                    row()
+                    label(
+                        "[lightgray]时长：${vote.track.durationText}  ·  大小：${formatBytes(vote.track.sizeBytes)}",
+                        align = "left",
+                        wrap = true,
+                        cell = { growX(); padTop(2f) },
+                    )
+                    row()
+                    label(
+                        "[cyan]同意者才会进入排队同步队列；同步完成后自动播放。",
+                        align = "left",
+                        wrap = true,
+                        cell = { growX(); padTop(4f) },
+                    )
+                    row()
+                    label(
+                        musicVoteSummary(vote),
+                        align = "left",
+                        wrap = true,
+                        cell = { growX(); padTop(4f) },
+                    )
+                }
+                row()
+                actionRow(
+                    title = "[green]同意并同步播放",
+                    subtitle = "加入排队同步队列，同步完成后自动播放",
+                    icon = "ok",
+                    iconColor = MenuV4Theme.SUCCESS,
+                    minHeight = MenuV4Theme.ROW_HEIGHT_ACTION,
+                    action = agreeAct,
+                )
+                row()
+                actionRow(
+                    title = "[lightgray]中立",
+                    subtitle = "不听，不反对",
+                    icon = "right",
+                    iconColor = MenuV4Theme.TEXT_SECONDARY,
+                    minHeight = MenuV4Theme.ROW_HEIGHT_ACTION,
+                    action = neutralAct,
+                )
+                row()
+                actionRow(
+                    title = "[red]拒绝",
+                    subtitle = "不听并反对",
+                    icon = "cancel",
+                    iconColor = MenuV4Theme.DANGER,
+                    minHeight = MenuV4Theme.ROW_HEIGHT_ACTION,
+                    action = disagreeAct,
+                    cell = { growX() },
+                )
+            }
+        }
+    }
 }
 
 private fun finishMusicVote(voteId: Long) {
@@ -1156,102 +1307,861 @@ private fun prepareAndThen(player: Player?, input: String, vote: Boolean = true)
     }
 }
 
-private suspend fun openTrackActionMenu(player: Player, track: MusicTrack, canAdmin: Boolean) {
-    MenuBuilder<Unit>("点歌：${track.title}") {
-        msg = "[cyan]${track.display}\n[gray]来源：${track.source}；大小：${formatBytes(track.sizeBytes)}"
-        option("投票点歌") { startMusicVote(track, player) }
-        option("返回上一菜单") { openMusicMenu(player, canAdmin) }
-        option("关闭") {}
-    }.sendTo(player, 60_000)
+private val MUSIC_PAGE_SIZE = 8
+
+private fun compactMusicLabel(text: String, maxLen: Int): String =
+    if (text.length <= maxLen) text else text.take((maxLen - 1).coerceAtLeast(1)) + "…"
+
+private fun UiContainerScope.renderMusicTrackRow(
+    index: Int,
+    track: MusicTrack,
+    isPlaying: Boolean,
+    isSynced: Boolean,
+    compact: Boolean,
+    rowAction: MenuV4Action,
+) {
+    val stripeColor = when {
+        isPlaying -> MenuV4Theme.INFO
+        isSynced -> MenuV4Theme.SUCCESS
+        track.builtIn -> MenuV4Theme.ACCENT
+        else -> MenuV4Theme.TEXT_MUTED
+    }
+    val titleMax = if (compact) 22 else 44
+    val metaMax = if (compact) 28 else 56
+    val titleText = MenuV4Theme.tint(
+        if (isPlaying) MenuV4Theme.INFO else MenuV4Theme.TEXT_PRIMARY,
+        compactMusicLabel(track.display, titleMax),
+    )
+    val metaText = MenuV4Theme.tint(
+        MenuV4Theme.TEXT_SECONDARY,
+        compactMusicLabel("${track.source}  ·  ${track.durationText}  ·  ${formatBytes(track.sizeBytes)}", metaMax),
+    )
+
+    buttonTable(
+        style = MenuV4Theme.SURFACE_CARD,
+        margin = 8f,
+        action = rowAction,
+        cell = { growX(); minHeight(MenuV4Theme.ROW_HEIGHT) },
+    ) {
+        image(
+            region = "whiteui",
+            width = 3f,
+            scaling = Scaling.stretch,
+            color = stripeColor,
+            cell = { fillY(); padRight(8f) },
+        )
+        monoLabel(
+            text = "#${index.toString().padStart(2, '0')}",
+            color = if (isPlaying) MenuV4Theme.INFO else MenuV4Theme.TEXT_MUTED,
+            align = "left",
+            cell = { width(36f); padRight(6f) },
+        )
+        table(align = "left", cell = { growX(); align("left") }) {
+            label(titleText, align = "left", wrap = false, cell = { growX() })
+            row()
+            label(metaText, align = "left", wrap = false, cell = { growX(); padTop(2f) })
+        }
+        table(align = "right", cell = { padLeft(8f); align("right") }) {
+            when {
+                isPlaying -> pillTag(
+                    text = MenuV4Theme.tint(MenuV4Theme.INFO, "播放中"),
+                    bgColor = MenuV4Theme.PILL_INFO_BG,
+                    accentBarColor = MenuV4Theme.INFO,
+                    cell = { padRight(0f) },
+                )
+                isSynced -> pillTag(
+                    text = MenuV4Theme.tint(MenuV4Theme.SUCCESS, "已同步"),
+                    bgColor = MenuV4Theme.PILL_MUTED_BG,
+                    accentBarColor = MenuV4Theme.SUCCESS,
+                    cell = { padRight(0f) },
+                )
+                !compact -> label(
+                    text = MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "点歌 >"),
+                    align = "right",
+                )
+            }
+        }
+    }
+}
+
+private suspend fun openTrackActionMenu(player: Player, track: MusicTrack, @Suppress("UNUSED_PARAMETER") canAdmin: Boolean) {
+    MenuV4.openModal(
+        player = player,
+        title = "点歌：${compactMusicLabel(track.title, 26)}",
+        timeout = 60.seconds,
+        layer = MenuV4Layer.MODAL,
+    ) {
+        ui {
+            val selfMenu = this@openModal
+            val isSynced = isMusicAssetSynced(player, track)
+            val isPlaying = currentPlaying[player.uuid()]?.track?.key == track.key
+
+            val voteAct = action("music_track_vote") {
+                selfMenu.close()
+                startMusicVote(track, player)
+            }
+            val replayAct = action("music_track_replay") {
+                playMusicTo(player, track, interrupt = true)
+                MenuV4Toast.info(player, "[green]已手动播放：[gold]${track.display}", 2.5f)
+                selfMenu.close()
+            }
+            val stopAct = action("music_track_stop") {
+                stopMusicFor(player)
+                MenuV4Toast.info(player, "[green]已停止你的点歌音乐。", 2f)
+                selfMenu.close()
+            }
+
+            responsiveModal(
+                desktopWidth = MenuV4Theme.WIDTH_MODAL,
+                compactWidth = MenuV4Theme.WIDTH_MODAL_COMPACT,
+                margin = 12f,
+            ) {
+                image("whiteui", height = 3f, scaling = Scaling.stretch, color = MenuV4Theme.INFO, cell = { growX(); height(3f); padBottom(8f) })
+                row()
+                table(background = MenuV4Theme.SURFACE_INSET, margin = 10f, cell = { growX(); padBottom(8f) }) {
+                    label("[gold]${track.display}", align = "left", wrap = true, cell = { growX() })
+                    row()
+                    label(
+                        "[lightgray]来源：${track.source}  ·  时长：${track.durationText}  ·  大小：${formatBytes(track.sizeBytes)}",
+                        align = "left",
+                        wrap = true,
+                        cell = { growX(); padTop(3f) },
+                    )
+                    row()
+                    label(
+                        if (isSynced) "[green]状态：本次连接已同步，可直接重播" else "[lightgray]状态：发起投票后，同意者将排队同步并播放",
+                        align = "left",
+                        wrap = true,
+                        cell = { growX(); padTop(3f) },
+                    )
+                }
+                row()
+                actionRow(
+                    title = "[cyan]发起点歌投票",
+                    subtitle = "向全服在线玩家发起点歌投票",
+                    icon = "play",
+                    iconColor = MenuV4Theme.INFO,
+                    minHeight = MenuV4Theme.ROW_HEIGHT_ACTION,
+                    action = voteAct,
+                    cell = { growX(); if (isSynced || isPlaying) padBottom(MenuV4Theme.ROW_GAP) },
+                )
+                if (isSynced) {
+                    row()
+                    actionRow(
+                        title = "[green]立即重播（仅自己）",
+                        subtitle = "已同步过，不再次传输音频文件",
+                        icon = "refresh",
+                        iconColor = MenuV4Theme.SUCCESS,
+                        minHeight = MenuV4Theme.ROW_HEIGHT_ACTION,
+                        action = replayAct,
+                        cell = { growX(); if (isPlaying) padBottom(MenuV4Theme.ROW_GAP) },
+                    )
+                }
+                if (isPlaying) {
+                    row()
+                    actionRow(
+                        title = "[red]停止当前播放",
+                        subtitle = "停止你自己客户端的当前点歌音乐",
+                        icon = "cancel",
+                        iconColor = MenuV4Theme.DANGER,
+                        minHeight = MenuV4Theme.ROW_HEIGHT_ACTION,
+                        action = stopAct,
+                        cell = { growX() },
+                    )
+                }
+            }
+        }
+    }
 }
 
 private suspend fun openTrackListMenu(player: Player, title: String, tracks: List<MusicTrack>, canAdmin: Boolean) {
-    if (tracks.isEmpty()) {
-        MenuBuilder<Unit>(title) {
-            msg = trackListText(title, tracks)
-            option("返回上一菜单") { openMusicMenu(player, canAdmin) }
-            option("关闭") {}
-        }.sendTo(player, 60_000)
-        return
-    }
-    object : PagedMenuBuilder<MusicTrack>(tracks, prePage = 7) {
-        override suspend fun renderItem(item: MusicTrack) {
-            option("[gold]${item.display}\n[gray]${item.durationText} ${formatBytes(item.sizeBytes)}") {
-                openTrackActionMenu(player, item, canAdmin)
+    MenuV4.open(
+        player = player,
+        title = title,
+        fillScreen = true,
+        timeout = 120.seconds,
+        layer = MenuV4Layer.MAIN,
+    ) {
+        var curPage by state(1)
+        ui {
+            val selfMenu = this@open
+            val totalPages = ((tracks.size + MUSIC_PAGE_SIZE - 1) / MUSIC_PAGE_SIZE).coerceAtLeast(1)
+            val safePage = curPage.coerceIn(1, totalPages)
+            curPage = safePage
+            val startIdx = (safePage - 1) * MUSIC_PAGE_SIZE
+            val pageItems = tracks.drop(startIdx).take(MUSIC_PAGE_SIZE)
+
+            table(cell = { grow(); maxWidth(MenuV4Theme.WIDTH_READ); padTop(4f); padLeft(6f); padRight(6f) }) {
+                if (MenuNav.peek(player) != null) {
+                    breadcrumbBar(title)
+                    row()
+                }
+                groupHeading(
+                    text = "$title  ·  共 ${tracks.size} 首",
+                    color = MenuV4Theme.TEXT_SECONDARY,
+                    padTop = 2f,
+                    padBottom = 4f,
+                )
+                row()
+                pane(style = "smallPane", align = "top", cell = { grow() }) {
+                    val trackActions = pageItems.mapIndexed { idx, item ->
+                        action("music_list_item_$idx") {
+                            openTrackActionMenu(player, item, canAdmin)
+                            if (!selfMenu.isClosed) selfMenu.refresh()
+                        }
+                    }
+                    responsiveListColumn(desktopWidth = 780f, mediumWidth = null, compactWidth = 420f, desktopBp = 820) { colWidth ->
+                        if (pageItems.isEmpty()) {
+                            emptyState(
+                                message = if (canAdmin) {
+                                    "[yellow]暂无音乐\n[lightgray]请将音频放入 [white]config/music-jukebox/library"
+                                } else {
+                                    "[yellow]服务器音乐库暂无曲目\n[lightgray]可使用「网易云点歌」或 /music vote <ID/链接> 点歌"
+                                },
+                                icon = "infoCircle",
+                            )
+                        } else {
+                            pageItems.forEachIndexed { idx, item ->
+                                if (idx > 0) row()
+                                renderMusicTrackRow(
+                                    index = startIdx + idx + 1,
+                                    track = item,
+                                    isPlaying = currentPlaying[player.uuid()]?.track?.key == item.key,
+                                    isSynced = isMusicAssetSynced(player, item),
+                                    compact = colWidth < 600f,
+                                    rowAction = trackActions[idx],
+                                )
+                            }
+                        }
+                    }
+                }
+                if (totalPages > 1) {
+                    row()
+                    val prevAct = action("music_list_prev") {
+                        if (safePage > 1) {
+                            curPage = safePage - 1
+                            selfMenu.refresh()
+                        }
+                    }
+                    val nextAct = action("music_list_next") {
+                        if (safePage < totalPages) {
+                            curPage = safePage + 1
+                            selfMenu.refresh()
+                        }
+                    }
+                    pagerBar(
+                        page = safePage,
+                        totalPages = totalPages,
+                        onPrev = prevAct,
+                        onNext = nextAct,
+                        extraText = "共 ${tracks.size} 首",
+                        cell = { growX(); padTop(4f) },
+                    )
+                }
             }
         }
-
-        override suspend fun build() {
-            this.title = title
-            msg = "[gray]点击音乐可发起点歌投票；同意者会进入排队同步队列。"
-            super.build()
-            option("返回上一菜单") { openMusicMenu(player, canAdmin) }
-        }
-    }.sendTo(player, 60_000)
+    }
 }
 
-private suspend fun openSyncedTrackActionMenu(player: Player, track: MusicTrack, canAdmin: Boolean) {
-    MenuBuilder<Unit>("已同步：${track.title}") {
-        msg = "[cyan]${track.display}\n[gray]该音乐已在你本次连接中完成同步，可直接重新播放，不会再次传输文件。"
-        option("[green]立即播放") {
-            playMusicTo(player, track, interrupt = true)
-            player.sendMessage("[green]已手动播放：[gold]${track.display}")
+private suspend fun openSyncedTrackActionMenu(player: Player, track: MusicTrack, @Suppress("UNUSED_PARAMETER") canAdmin: Boolean) {
+    MenuV4.openModal(
+        player = player,
+        title = "已同步：${compactMusicLabel(track.title, 26)}",
+        timeout = 60.seconds,
+        layer = MenuV4Layer.MODAL,
+    ) {
+        ui {
+            val selfMenu = this@openModal
+            val playAct = action("music_synced_play") {
+                playMusicTo(player, track, interrupt = true)
+                player.sendMessage("[green]已手动播放：[gold]${track.display}")
+                selfMenu.close()
+            }
+            val stopAct = action("music_synced_stop") {
+                stopMusicFor(player)
+                player.sendMessage("[green]已停止你的点歌音乐。")
+                selfMenu.close()
+            }
+            val voteAct = action("music_synced_vote") {
+                selfMenu.close()
+                startMusicVote(track, player)
+            }
+
+            responsiveModal(
+                desktopWidth = MenuV4Theme.WIDTH_MODAL,
+                compactWidth = MenuV4Theme.WIDTH_MODAL_COMPACT,
+                margin = 12f,
+            ) {
+                image("whiteui", height = 3f, scaling = Scaling.stretch, color = MenuV4Theme.SUCCESS, cell = { growX(); height(3f); padBottom(8f) })
+                row()
+                table(background = MenuV4Theme.SURFACE_INSET, margin = 10f, cell = { growX(); padBottom(8f) }) {
+                    label("[gold]${track.display}", align = "left", wrap = true, cell = { growX() })
+                    row()
+                    label(
+                        "[lightgray]来源：${track.source}  ·  时长：${track.durationText}  ·  大小：${formatBytes(track.sizeBytes)}",
+                        align = "left",
+                        wrap = true,
+                        cell = { growX(); padTop(3f) },
+                    )
+                    row()
+                    label(
+                        "[green]该音乐已在你本次连接中完成同步，可直接重新播放，不会再次传输文件。",
+                        align = "left",
+                        wrap = true,
+                        cell = { growX(); padTop(3f) },
+                    )
+                }
+                row()
+                actionRow(
+                    title = "[green]立即播放",
+                    subtitle = "在你的客户端本地播放此已同步曲目",
+                    icon = "play",
+                    iconColor = MenuV4Theme.SUCCESS,
+                    minHeight = MenuV4Theme.ROW_HEIGHT_ACTION,
+                    action = playAct,
+                )
+                row()
+                actionRow(
+                    title = "[lightgray]停止音乐",
+                    subtitle = "停止当前点歌音频",
+                    icon = "cancel",
+                    iconColor = MenuV4Theme.WARNING,
+                    minHeight = MenuV4Theme.ROW_HEIGHT_ACTION,
+                    action = stopAct,
+                )
+                row()
+                actionRow(
+                    title = "[cyan]发起全服点歌投票",
+                    subtitle = "推荐给全服在线玩家一起听",
+                    icon = "players",
+                    iconColor = MenuV4Theme.INFO,
+                    minHeight = MenuV4Theme.ROW_HEIGHT_ACTION,
+                    action = voteAct,
+                    cell = { growX() },
+                )
+            }
         }
-        option("停止音乐") {
-            stopMusicFor(player)
-            player.sendMessage("[green]已停止你的点歌音乐。")
+    }
+}
+
+private suspend fun openNeteaseRequestModal(player: Player) {
+    MenuV4.openModal(
+        player = player,
+        title = "网易云点歌",
+        timeout = 90.seconds,
+        layer = MenuV4Layer.MODAL,
+    ) {
+        ui {
+            val selfMenu = this@openModal
+            val submitAct = action("music_netease_submit") { res ->
+                val raw = res.string("neteaseInput", "").trim()
+                if (raw.isBlank()) {
+                    MenuV4Toast.info(player, "[yellow]请输入网易云歌曲/DJ ID 或分享链接。", 2.2f)
+                    return@action
+                }
+                selfMenu.close()
+                prepareAndThen(player, raw, vote = true)
+            }
+
+            responsiveModal(
+                desktopWidth = MenuV4Theme.WIDTH_MODAL,
+                compactWidth = MenuV4Theme.WIDTH_MODAL_COMPACT,
+                margin = 12f,
+            ) {
+                image("whiteui", height = 3f, scaling = Scaling.stretch, color = MenuV4Theme.INFO, cell = { growX(); height(3f); padBottom(8f) })
+                row()
+                label(
+                    "[lightgray]输入网易云歌曲/DJ ID 或分享链接，将发起点歌投票（不会全服强制同步）。\n[lightgray]也可在聊天框使用：[white]/music <ID或链接>",
+                    align = "left",
+                    wrap = true,
+                    cell = { growX(); padBottom(8f) },
+                )
+                row()
+                field(
+                    id = "neteaseInput",
+                    text = "",
+                    hint = "例如：186016 或网易云分享链接...",
+                    maxLength = 512,
+                    style = "defaultField",
+                    onEnter = submitAct,
+                    cell = { growX(); height(MenuV4Theme.FIELD_HEIGHT); padBottom(10f) },
+                )
+                row()
+                iconTextButton(
+                    text = "[cyan]解析并发起点歌投票",
+                    icon = "play",
+                    iconSize = 18f,
+                    iconGap = 8f,
+                    iconColor = MenuV4Theme.INFO,
+                    style = "flatBordert",
+                    action = submitAct,
+                    cell = { growX(); height(MenuV4Theme.ROW_HEIGHT_ACTION) },
+                )
+            }
         }
-        option("返回上一菜单") { openSyncedMusicMenu(player, canAdmin) }
-        option("关闭") {}
-    }.sendTo(player, 60_000)
+    }
+}
+
+private suspend fun openMusicQueueModal(player: Player, canAdmin: Boolean) {
+    MenuV4.openModal(
+        player = player,
+        title = "点歌队列与限制",
+        timeout = 90.seconds,
+        layer = MenuV4Layer.MODAL,
+    ) {
+        ui {
+            val selfMenu = this@openModal
+            val vote = activeVote
+            val connectionStates = onlineMusicPlayers().groupingBy { p ->
+                p.con?.let { con ->
+                    when {
+                        con.determiningAssets -> "协商资产"
+                        con.receivingAssets -> "接收资产"
+                        !con.hasConnected -> "等待世界确认"
+                        else -> "正常"
+                    }
+                } ?: "无连接"
+            }.eachCount()
+            val stateText = connectionStates.entries.joinToString("，") { "${it.key} ${it.value}" }.ifBlank { "无在线玩家" }
+
+            val voteAct = action("music_modal_vote") {
+                val curVote = activeVote
+                if (curVote != null) {
+                    selfMenu.close()
+                    openMusicVoteMenu(player, curVote.id)
+                } else {
+                    MenuV4Toast.info(player, "[yellow]当前没有正在进行的点歌投票。", 2f)
+                }
+            }
+            val cancelVoteAct = action("music_modal_cancel_vote") {
+                if (!canAdmin) return@action
+                val ok = MenuV4.confirm(
+                    player = player,
+                    title = "取消点歌投票",
+                    message = "确定要取消当前的点歌投票吗？",
+                )
+                if (ok) {
+                    activeVote = null
+                    preparingVoteBy = null
+                    MenuV4Toast.info(player, "[green]已取消当前点歌投票。", 2f)
+                    if (!selfMenu.isClosed) selfMenu.refresh()
+                }
+            }
+            val stopAllAct = action("music_modal_stop_all") {
+                if (!canAdmin) return@action
+                val ok = MenuV4.confirm(
+                    player = player,
+                    title = "停止全服点歌",
+                    message = "确定要停止所有玩家的点歌音乐，并清空同步队列与当前投票吗？",
+                )
+                if (ok) {
+                    stopMusicForAll(player.plainName())
+                    MenuV4Toast.info(player, "[green]已停止所有玩家的点歌音乐。", 2f)
+                    if (!selfMenu.isClosed) selfMenu.refresh()
+                }
+            }
+
+            responsiveModal(
+                desktopWidth = MenuV4Theme.WIDTH_MODAL,
+                compactWidth = MenuV4Theme.WIDTH_MODAL_COMPACT,
+                margin = 12f,
+            ) {
+                image("whiteui", height = 3f, scaling = Scaling.stretch, color = MenuV4Theme.INFO, cell = { growX(); height(3f); padBottom(8f) })
+                row()
+                table(background = MenuV4Theme.SURFACE_INSET, margin = 10f, cell = { growX(); padBottom(8f) }) {
+                    label("[cyan]同步队列状态", align = "left", cell = { growX() })
+                    row()
+                    label(
+                        "[lightgray]等待同步：[gold]${musicSyncQueue.size} 人\n" +
+                            "[lightgray]当前传输：[white]${processingMusicAssetPath ?: "无"}\n" +
+                            "[lightgray]正在解析：[white]${preparingVoteBy ?: "无"}\n" +
+                            "[lightgray]连接状态：[white]$stateText",
+                        align = "left",
+                        wrap = true,
+                        cell = { growX(); padTop(3f) },
+                    )
+                    if (vote != null) {
+                        row()
+                        label(
+                            "[accent]当前投票：[gold]${vote.track.display}\n${musicVoteSummary(vote)}",
+                            align = "left",
+                            wrap = true,
+                            cell = { growX(); padTop(5f) },
+                        )
+                    }
+                    row()
+                    val dirLine = if (canAdmin) "\n[lightgray]音乐库目录：[white]config/music-jukebox/library" else ""
+                    label(
+                        "[cyan]点歌限制[lightgray]  单曲 ≤ ${formatBytes(maxMusicBytes)} · 时长 ≤ ${maxDurationSeconds}s · 缓存 ${cacheMaxTracks.coerceAtLeast(1)} 首$dirLine",
+                        align = "left",
+                        wrap = true,
+                        cell = { growX(); padTop(5f) },
+                    )
+                }
+                if (vote != null && player.uuid() in vote.eligibleUuids) {
+                    row()
+                    actionRow(
+                        title = "[green]打开点歌投票窗口",
+                        subtitle = "对当前曲目进行同意 / 中立 / 拒绝表态",
+                        icon = "ok",
+                        iconColor = MenuV4Theme.SUCCESS,
+                        minHeight = MenuV4Theme.ROW_HEIGHT_ACTION,
+                        action = voteAct,
+                    )
+                }
+                if (canAdmin && vote != null) {
+                    row()
+                    actionRow(
+                        title = "[yellow]取消当前点歌投票",
+                        subtitle = "管理员强制结束本次点歌投票",
+                        icon = "cancel",
+                        iconColor = MenuV4Theme.WARNING,
+                        minHeight = MenuV4Theme.ROW_HEIGHT_ACTION,
+                        action = cancelVoteAct,
+                    )
+                }
+                if (canAdmin) {
+                    row()
+                    actionRow(
+                        title = "[red]停止全服音乐",
+                        subtitle = "停止所有玩家音乐并取消队列与投票",
+                        icon = "trash",
+                        iconColor = MenuV4Theme.DANGER,
+                        minHeight = MenuV4Theme.ROW_HEIGHT_ACTION,
+                        action = stopAllAct,
+                        cell = { growX() },
+                    )
+                }
+            }
+        }
+    }
 }
 
 private suspend fun openSyncedMusicMenu(player: Player, canAdmin: Boolean) {
-    val tracks = syncedTracks(player)
-    if (tracks.isEmpty()) {
-        MenuBuilder<Unit>("我的已同步音乐") {
-            msg = "[yellow]你本次连接中还没有完成同步的点歌。\n[gray]同意点歌并完成下载后，会显示在这里。"
-            option("返回上一菜单") { openMusicMenu(player, canAdmin) }
-            option("关闭") {}
-        }.sendTo(player, 60_000)
-        return
-    }
-    object : PagedMenuBuilder<MusicTrack>(tracks, prePage = 7) {
-        override suspend fun renderItem(item: MusicTrack) {
-            option("[gold]${item.display}\n[gray]点击手动播放") {
-                openSyncedTrackActionMenu(player, item, canAdmin)
-            }
-        }
-
-        override suspend fun build() {
-            title = "我的已同步音乐"
-            msg = "[gray]这些歌曲已在你本次连接中完成同步，播放不会再次占用歌曲同步上行。"
-            super.build()
-            option("返回上一菜单") { openMusicMenu(player, canAdmin) }
-        }
-    }.sendTo(player, 60_000)
+    openMusicBrowser(player, canAdmin, initialTab = "synced")
 }
 
 private suspend fun openMusicMenu(player: Player, canAdmin: Boolean) {
-    MenuBuilder<Unit>("服务器点歌") {
-        msg = """
-            |[cyan]网易云投票点歌：[white]/music vote <网易云歌曲/DJ ID或分享链接>
-            |[gray]直接输入 /music <ID/链接> 也会发起投票，不会全服强制同步。
-            |[cyan]手动重播已同步音乐：[white]/music synced
-            |[cyan]停止自己音乐：[white]/music stop
-            |[gray]音乐库目录：[white]${libraryDir.absolutePath}
-        """.trimMargin()
-        option("服务器音乐库") { openTrackListMenu(player, "服务器音乐库", libraryTracks(), canAdmin) }
-        option("最近缓存") { openTrackListMenu(player, "最近点歌缓存", cachedTracks(), canAdmin) }
-        newRow()
-        option("我的已同步音乐") { openSyncedMusicMenu(player, canAdmin) }
-        option("停止我的音乐") { stopMusicFor(player); player.sendMessage("[green]已停止你的点歌音乐。") }
-        if (canAdmin) option("停止全服音乐") {
-            stopMusicForAll(player.plainName())
-            player.sendMessage("[green]已停止所有玩家的点歌音乐。")
+    openMusicBrowser(player, canAdmin, initialTab = "library")
+}
+
+private suspend fun openMusicBrowser(player: Player, canAdmin: Boolean, initialTab: String = "library") {
+    MenuV4.open(
+        player = player,
+        title = "服务器点歌",
+        fillScreen = true,
+        timeout = 240.seconds,
+        layer = MenuV4Layer.MAIN,
+    ) {
+        var activeTab by state(initialTab)
+        var curQuery by state("")
+        var curPage by state(1)
+
+        ui {
+            val selfMenu = this@open
+            val playing = currentPlaying[player.uuid()]
+            val vote = activeVote
+            val syncedSnapshot = syncedTracks(player)
+            val canVoteNow = vote != null && player.uuid() in vote.eligibleUuids
+
+            val requestAct = action("music_hero_request") {
+                openNeteaseRequestModal(player)
+                if (!selfMenu.isClosed) selfMenu.refresh()
+            }
+            val stopSelfAct = action("music_hero_stop") {
+                stopMusicFor(player)
+                MenuV4Toast.info(player, "[green]已停止你的点歌音乐。", 2f)
+                if (!selfMenu.isClosed) selfMenu.refresh()
+            }
+            val queueAct = action("music_hero_queue") {
+                openMusicQueueModal(player, canAdmin)
+                if (!selfMenu.isClosed) selfMenu.refresh()
+            }
+            val voteAct = action("music_hero_vote") {
+                val current = activeVote
+                if (current != null) {
+                    openMusicVoteMenu(player, current.id)
+                    if (!selfMenu.isClosed) selfMenu.refresh()
+                } else {
+                    MenuV4Toast.info(player, "[yellow]当前没有正在进行的点歌投票。", 2f)
+                }
+            }
+            val stopAllAct = action("music_hero_stopall") {
+                val ok = MenuV4.confirm(
+                    player = player,
+                    title = "停止全服音乐",
+                    message = "确定要停止所有玩家的点歌音乐，并取消当前点歌投票与同步队列吗？",
+                )
+                if (ok) {
+                    stopMusicForAll(player.plainName())
+                    MenuV4Toast.info(player, "[green]已停止所有玩家的点歌音乐。", 2f)
+                }
+                if (!selfMenu.isClosed) selfMenu.refresh()
+            }
+            val refreshAct = action("music_hero_refresh") {
+                selfMenu.refresh()
+            }
+            val submitSearch = action("music_search") { res ->
+                curQuery = res.string("musicSearch", curQuery).trim()
+                curPage = 1
+                selfMenu.refresh()
+            }
+            val clearSearch = action("music_clear") {
+                curQuery = ""
+                curPage = 1
+                selfMenu.refresh()
+            }
+
+            table(cell = { growX(); maxWidth(MenuV4Theme.WIDTH_READ); padTop(4f); padLeft(6f); padRight(6f) }) {
+                if (MenuNav.peek(player) != null) {
+                    breadcrumbBar("点歌机")
+                    row()
+                }
+
+                // 紧凑正在播放与状态控制卡（3f 青色顶条 + pane-solid 底板）
+                table(cell = { growX(); padBottom(6f) }) {
+                    image("whiteui", height = 3f, scaling = Scaling.stretch, color = MenuV4Theme.INFO, cell = { growX(); height(3f) })
+                    row()
+                    table(background = MenuV4Theme.SURFACE_TOOLBAR, margin = 10f, cell = { growX() }) {
+                        table(cell = { growX(); padBottom(6f) }) {
+                            table(align = "left", cell = { growX(); align("left") }) {
+                                val primaryStatus = if (playing != null) {
+                                    "[cyan]正在播放：[gold]${compactMusicLabel(playing.track.display, 34)}  [lightgray]${playing.track.durationText}"
+                                } else {
+                                    "[lightgray]当前未在播放点歌  [cyan]·  [lightgray]支持 [white]/music <网易云ID/链接> [lightgray]投票点歌"
+                                }
+                                label(primaryStatus, align = "left", wrap = true, cell = { growX() })
+                                row()
+                                val secondaryStatus = when {
+                                    vote != null -> "[accent]点歌投票中：[gold]${compactMusicLabel(vote.track.display, 24)}  [lightgray]·  ${musicVoteSummary(vote)}"
+                                    preparingVoteBy != null -> "[yellow]正在解析点歌：[white]$preparingVoteBy"
+                                    else -> "[lightgray]同步队列：${musicSyncQueue.size} 人等待  ·  本连接已同步：${syncedSnapshot.size} 首"
+                                }
+                                label(secondaryStatus, align = "left", wrap = true, cell = { growX(); padTop(2f) })
+                            }
+                            imageButton(
+                                icon = "refresh",
+                                style = "clearNonei",
+                                iconSize = 20f,
+                                iconColor = MenuV4Theme.INFO,
+                                action = refreshAct,
+                                cell = { size(36f); padLeft(6f); align("right") },
+                            )
+                        }
+                        row()
+
+                        val fourthText = when {
+                            canVoteNow -> "[green]参与投票"
+                            canAdmin -> "[red]停止全服"
+                            else -> "[cyan]刷新状态"
+                        }
+                        val fourthIcon = when {
+                            canVoteNow -> "ok"
+                            canAdmin -> "trash"
+                            else -> "refresh"
+                        }
+                        val fourthColor = when {
+                            canVoteNow -> MenuV4Theme.SUCCESS
+                            canAdmin -> MenuV4Theme.DANGER
+                            else -> MenuV4Theme.INFO
+                        }
+                        val fourthAction = when {
+                            canVoteNow -> voteAct
+                            canAdmin -> stopAllAct
+                            else -> refreshAct
+                        }
+
+                        condition("width >= 640", cell = { growX() }) {
+                            table(cell = { growX() }) {
+                                defaults { height(38f); pad(3f); uniformX(); growX() }
+                                iconTextButton("网络点歌", icon = "add", iconSize = 18f, iconGap = 6f, iconColor = MenuV4Theme.INFO, style = "flatBordert", action = requestAct)
+                                iconTextButton("停止音乐", icon = "cancel", iconSize = 18f, iconGap = 6f, iconColor = MenuV4Theme.WARNING, style = "flatBordert", action = stopSelfAct)
+                                iconTextButton("队列状态", icon = "info", iconSize = 18f, iconGap = 6f, iconColor = MenuV4Theme.TEXT_SECONDARY, style = "flatBordert", action = queueAct)
+                                iconTextButton(fourthText, icon = fourthIcon, iconSize = 18f, iconGap = 6f, iconColor = fourthColor, style = "flatBordert", action = fourthAction)
+                            }
+                        }
+                        condition("width < 640", cell = { growX() }) {
+                            table(cell = { growX() }) {
+                                defaults { height(38f); pad(3f); uniformX(); growX() }
+                                iconTextButton("网络点歌", icon = "add", iconSize = 18f, iconGap = 6f, iconColor = MenuV4Theme.INFO, style = "flatBordert", action = requestAct)
+                                iconTextButton("停止音乐", icon = "cancel", iconSize = 18f, iconGap = 6f, iconColor = MenuV4Theme.WARNING, style = "flatBordert", action = stopSelfAct)
+                                row()
+                                iconTextButton("队列状态", icon = "info", iconSize = 18f, iconGap = 6f, iconColor = MenuV4Theme.TEXT_SECONDARY, style = "flatBordert", action = queueAct)
+                                iconTextButton(fourthText, icon = fourthIcon, iconSize = 18f, iconGap = 6f, iconColor = fourthColor, style = "flatBordert", action = fourthAction)
+                            }
+                        }
+                    }
+                }
+
+                row()
+
+                searchBar(
+                    fieldId = "musicSearch",
+                    value = curQuery,
+                    hint = "搜索曲名 / 歌手 / 来源...",
+                    maxLength = 48,
+                    onSubmit = submitSearch,
+                    onClear = clearSearch,
+                    cell = { growX(); padBottom(4f) },
+                )
+            }
+
+            row()
+
+            region("musicBody", align = "top", cell = { grow(); maxWidth(MenuV4Theme.WIDTH_READ); padLeft(6f); padRight(6f) }) {
+                val libList = libraryTracks()
+                val cacheList = cachedTracks()
+                val syncedList = syncedTracks(player)
+
+                val chips = listOf(
+                    MenuV4Chip("library", "音乐库 (${libList.size})", "book"),
+                    MenuV4Chip("cache", "最近缓存 (${cacheList.size})", "save"),
+                    MenuV4Chip("synced", "我的已同步 (${syncedList.size})", "ok"),
+                )
+                if (chips.none { it.key == activeTab }) activeTab = "library"
+
+                filterChipBar(
+                    chips = chips,
+                    selectedKeys = setOf(activeTab),
+                    idPrefix = "music_tab_",
+                    chipHeight = MenuV4Theme.CHIP_HEIGHT,
+                    onSelect = { key, _ ->
+                        if (activeTab != key) {
+                            activeTab = key
+                            curPage = 1
+                            selfMenu.updateRegion("musicBody")
+                        }
+                    },
+                    cell = { growX(); padTop(2f); padBottom(2f) },
+                )
+                row()
+
+                val baseList = when (activeTab) {
+                    "cache" -> cacheList
+                    "synced" -> syncedList
+                    else -> libList
+                }
+                val q = curQuery.trim()
+                val filtered = if (q.isEmpty()) {
+                    baseList
+                } else {
+                    baseList.filter { track ->
+                        track.title.contains(q, ignoreCase = true) ||
+                            track.artist.contains(q, ignoreCase = true) ||
+                            track.display.contains(q, ignoreCase = true) ||
+                            track.source.contains(q, ignoreCase = true) ||
+                            track.assetName.contains(q, ignoreCase = true)
+                    }
+                }
+
+                val totalPages = ((filtered.size + MUSIC_PAGE_SIZE - 1) / MUSIC_PAGE_SIZE).coerceAtLeast(1)
+                val safePage = curPage.coerceIn(1, totalPages)
+                curPage = safePage
+                val startIdx = (safePage - 1) * MUSIC_PAGE_SIZE
+                val pageItems = filtered.drop(startIdx).take(MUSIC_PAGE_SIZE)
+
+                val tabHeading = when (activeTab) {
+                    "cache" -> "最近点歌缓存  ·  点击发起点歌投票"
+                    "synced" -> "我的已同步音乐  ·  可直接本地重播（零传输）"
+                    else -> "服务器音乐库  ·  点击发起点歌投票"
+                }
+                groupHeading(
+                    text = "$tabHeading（共 ${filtered.size} 首）",
+                    color = MenuV4Theme.TEXT_SECONDARY,
+                    padTop = 2f,
+                    padBottom = 4f,
+                )
+                row()
+
+                pane(style = "smallPane", align = "top", cell = { grow() }) {
+                    val resetSearchAct = action("music_reset_search") {
+                        curQuery = ""
+                        curPage = 1
+                        selfMenu.refresh()
+                    }
+                    val switchLibraryAct = action("music_switch_library") {
+                        activeTab = "library"
+                        curPage = 1
+                        selfMenu.updateRegion("musicBody")
+                    }
+                    val trackActions = pageItems.mapIndexed { idx, track ->
+                        action("music_track_$idx") {
+                            if (activeTab == "synced") {
+                                openSyncedTrackActionMenu(player, track, canAdmin)
+                            } else {
+                                openTrackActionMenu(player, track, canAdmin)
+                            }
+                            if (!selfMenu.isClosed) selfMenu.refresh()
+                        }
+                    }
+
+                    responsiveListColumn(desktopWidth = 780f, mediumWidth = null, compactWidth = 420f, desktopBp = 820) { colWidth ->
+                        val compact = colWidth < 600f
+                        if (pageItems.isEmpty()) {
+                            when {
+                                q.isNotEmpty() -> emptyState(
+                                    message = "[yellow]未找到匹配“$q”的曲目",
+                                    icon = "zoom",
+                                    actionText = "清空搜索",
+                                    onAction = resetSearchAct,
+                                )
+                                activeTab == "synced" -> emptyState(
+                                    message = "[yellow]你本次连接中还没有完成同步的点歌。\n[lightgray]同意点歌并完成下载后，会显示在这里。",
+                                    icon = "infoCircle",
+                                    actionText = "浏览音乐库",
+                                    onAction = switchLibraryAct,
+                                )
+                                else -> emptyState(
+                                    message = if (canAdmin) {
+                                        "[yellow]暂无音乐\n[lightgray]请将音频放入 [white]config/music-jukebox/library"
+                                    } else {
+                                        "[yellow]服务器音乐库暂无曲目\n[lightgray]可使用上方「网易云点歌」或 /music vote <ID/链接> 点歌"
+                                    },
+                                    icon = "infoCircle",
+                                )
+                            }
+                        } else {
+                            pageItems.forEachIndexed { idx, track ->
+                                if (idx > 0) row()
+                                renderMusicTrackRow(
+                                    index = startIdx + idx + 1,
+                                    track = track,
+                                    isPlaying = currentPlaying[player.uuid()]?.track?.key == track.key,
+                                    isSynced = isMusicAssetSynced(player, track),
+                                    compact = compact,
+                                    rowAction = trackActions[idx],
+                                )
+                            }
+                        }
+                    }
+                }
+
+                if (totalPages > 1) {
+                    row()
+                    val prevAct = action("music_page_prev") {
+                        if (safePage > 1) {
+                            curPage = safePage - 1
+                            selfMenu.updateRegion("musicBody")
+                        }
+                    }
+                    val nextAct = action("music_page_next") {
+                        if (safePage < totalPages) {
+                            curPage = safePage + 1
+                            selfMenu.updateRegion("musicBody")
+                        }
+                    }
+                    pagerBar(
+                        page = safePage,
+                        totalPages = totalPages,
+                        onPrev = prevAct,
+                        onNext = nextAct,
+                        extraText = "共 ${filtered.size} 首",
+                        cell = { growX(); padTop(4f) },
+                    )
+                }
+            }
         }
-        option("关闭") {}
-    }.sendTo(player, 60_000)
+    }
 }
 
 command("music", "服务器点歌/音乐播放") {
@@ -1364,8 +2274,8 @@ command("music", "服务器点歌/音乐播放") {
                     "syncplayers", "syncplayer", "同步人数" -> {
                         reply(
                             (
-                                "[yellow]该限制已移除：[white]在线人数不再阻止点歌同步。\n" +
-                                    "[gray]当前仍由单人串行队列、其他玩家世界同步检查和上行预算保护。"
+                                "[yellow]该限制已移除：[white]在线人数与上行带宽均不再阻止点歌同步。\n" +
+                                    "[gray]当前仅保留单人串行异步排队同步，保证点歌依次稳定下发。"
                                 ).with()
                         )
                     }

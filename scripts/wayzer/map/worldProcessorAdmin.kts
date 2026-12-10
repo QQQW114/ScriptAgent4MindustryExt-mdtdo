@@ -7,9 +7,20 @@
 package wayzer.map
 
 import arc.util.serialization.Jval
-import coreMindustry.MenuBuilder
-import coreMindustry.PagedMenuBuilder
 import coreLibrary.lib.PermissionApi
+import coreMindustry.lib.MenuNav
+import coreMindustry.lib.MenuV4
+import coreMindustry.lib.MenuV4Layer
+import coreMindustry.lib.MenuV4Theme
+import coreMindustry.lib.actionRow
+import coreMindustry.lib.breadcrumbBar
+import coreMindustry.lib.divider
+import coreMindustry.lib.emptyState
+import coreMindustry.lib.groupHeading
+import coreMindustry.lib.pagerBar
+import coreMindustry.lib.pillTag
+import coreMindustry.lib.responsiveListColumn
+import coreMindustry.lib.responsiveModal
 import mindustry.Vars
 import mindustry.content.Blocks
 import mindustry.game.EventType
@@ -22,6 +33,7 @@ import mindustry.world.blocks.defense.turrets.Turret
 import wayzer.user.TrustLevel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlin.time.Duration.Companion.seconds
 
 name = "世界处理器与CP管理"
 
@@ -363,147 +375,888 @@ private fun cpDetailText(index: Int): String {
     """.trimMargin()
 }
 
-private fun cpMenuMsg(): String {
-    val patches = loadedCpPatches()
-    val tagNames = knownCpTagNames()
-    return buildString {
-        appendLine(dataAssetSummaryText())
-        appendLine("[cyan]当前属性Patch：[white]${patches.size} 个")
-        if (tagNames.isNotEmpty()) appendLine("[gray]ContentsTweaker记录名：[white]${tagNames.joinToString("、")}")
-        appendLine("[yellow]临时卸载[gray]：只移出当前已应用CP，重载地图/脚本后可能恢复。")
-        appendLine("[red]禁用并卸载[gray]：同时移除当前地图的CP记录，当前地图生命周期内不再自动恢复。")
-    }.trimEnd()
+private fun paginateSnippet(raw: String, page: Int, chunkSize: Int = 600): Triple<String, Int, Int> {
+    val clean = raw.replace("\r", "")
+    if (clean.isEmpty()) return Triple("", 1, 1)
+    val totalPages = ((clean.length + chunkSize - 1) / chunkSize).coerceAtLeast(1)
+    val safePage = page.coerceIn(1, totalPages)
+    val start = (safePage - 1) * chunkSize
+    val end = (start + chunkSize).coerceAtMost(clean.length)
+    return Triple(clean.substring(start, end), safePage, totalPages)
 }
 
-private suspend fun openCpConfirmMenu(player: Player, info: LoadedCpInfo, disableTags: Boolean) {
-    val nameText = info.name ?: "CP#${info.index}"
-    MenuBuilder<Unit>("确认${if (disableTags) "禁用并卸载" else "临时卸载"}CP") {
-        msg = """
-            |[yellow]目标：[white]$nameText
-            |[gray]编号：${info.index}
-            |[gray]预览：${cpPreview(info.raw, 260)}
-            |
-            |${if (disableTags) "[red]确认后会从当前已应用CP与地图CP记录中移除。" else "[yellow]确认后仅从当前已应用CP中移除。"}
-        """.trimMargin()
-        option("[red]确认执行") {
-            val result = unloadCp(info, disableTags, player.name)
-            player.sendMessage(result.message)
-            openCpPatchListMenu(player)
-        }
-        option("返回详情") { openCpDetailMenu(player, info.index) }
-        newRow()
-        option("关闭") {}
-    }.sendTo(player, 60_000)
+private suspend fun openCpConfirmMenu(player: Player, info: LoadedCpInfo, disableTags: Boolean): Boolean {
+    val nameText = MenuV4Theme.stripColorMarkup(info.name ?: "CP#${info.index}")
+    val previewSafe = MenuV4Theme.stripColorMarkup(cpPreview(info.raw, 200)).replace("[", "[[")
+    val actionLabel = if (disableTags) "禁用并卸载" else "临时卸载"
+    val hintText = if (disableTags) {
+        "[red]确认后会从当前已应用CP与地图CP记录中移除。"
+    } else {
+        "[yellow]确认后仅从当前已应用CP中移除。"
+    }
+    val message = buildString {
+        appendLine("[yellow]目标：[white]$nameText")
+        appendLine("[lightgray]编号：#${info.index}")
+        appendLine("[lightgray]预览：$previewSafe")
+        appendLine()
+        append(hintText)
+    }
+    val confirmed = MenuV4.confirm(
+        player = player,
+        title = "确认${actionLabel}CP",
+        message = message,
+        confirmText = MenuV4Theme.tint(if (disableTags) MenuV4Theme.DANGER else MenuV4Theme.WARNING, "确认执行"),
+        cancelText = MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "取消"),
+        confirmIcon = if (disableTags) "trash" else "ok",
+    )
+    if (!confirmed) return false
+    val result = unloadCp(info, disableTags, player.name)
+    player.sendMessage(result.message)
+    return result.success
 }
 
-private suspend fun openCpDetailMenu(player: Player, index: Int) {
-    val info = loadedCpPatches().getOrNull(index - 1)
-    if (info == null) {
+private suspend fun openCpDetailMenu(player: Player, index: Int, fromList: Boolean = false) {
+    val initialInfo = loadedCpPatches().getOrNull(index - 1)
+    if (initialInfo == null) {
         player.sendMessage("[red]没有编号为 [white]$index[red] 的已加载CP/数据包。")
-        openCpPatchListMenu(player)
+        if (!fromList) openCpPatchListMenu(player)
         return
     }
-    MenuBuilder<Unit>("CP详情 #${info.index}") {
-        msg = cpDetailText(info.index)
-        option("[yellow]临时卸载") { openCpConfirmMenu(player, info, disableTags = false) }
-        option("[red]禁用并卸载") { openCpConfirmMenu(player, info, disableTags = true) }
-        newRow()
-        option("返回Patch列表") { openCpPatchListMenu(player) }
-        option("刷新详情") { openCpDetailMenu(player, info.index) }
-        newRow()
-        option("关闭") {}
-    }.sendTo(player, 60_000)
+    MenuV4.openModal(
+        player = player,
+        title = "CP详情 #${initialInfo.index}",
+        timeout = 120.seconds,
+        layer = MenuV4Layer.MODAL,
+    ) {
+        var codePage by state(1)
+        ui {
+            val selfModal = this@openModal
+            val info = loadedCpPatches().getOrNull(index - 1) ?: initialInfo
+            val nameText = info.name ?: "CP#${info.index}"
+            val (codeSlice, safeCodePage, totalCodePages) = paginateSnippet(info.raw, codePage)
+            codePage = safeCodePage
+
+            val tempUnloadAct = action("wp_cp_unload_temp") {
+                val ok = openCpConfirmMenu(player, info, disableTags = false)
+                if (ok && !selfModal.isClosed) selfModal.close()
+            }
+            val disableUnloadAct = action("wp_cp_unload_disable") {
+                val ok = openCpConfirmMenu(player, info, disableTags = true)
+                if (ok && !selfModal.isClosed) selfModal.close()
+            }
+            val refreshAct = action("wp_cp_detail_refresh") {
+                selfModal.refresh()
+            }
+            val toListAct = action("wp_cp_detail_list") {
+                selfModal.close()
+                openCpPatchListMenu(player)
+            }
+            val codePrevAct = action("wp_cp_code_prev") {
+                if (safeCodePage > 1) {
+                    codePage = safeCodePage - 1
+                    selfModal.refresh()
+                }
+            }
+            val codeNextAct = action("wp_cp_code_next") {
+                if (safeCodePage < totalCodePages) {
+                    codePage = safeCodePage + 1
+                    selfModal.refresh()
+                }
+            }
+
+            responsiveModal(desktopWidth = 560f, compactWidth = 424f) {
+                table(cell = { growX(); padBottom(4f) }) {
+                    monoLabel("#${info.index}", color = MenuV4Theme.TEXT_MUTED, cell = { padRight(8f) })
+                    label("[gold]$nameText", align = "left", wrap = true, cell = { growX() })
+                    when {
+                        info.error -> pillTag(
+                            text = MenuV4Theme.tint(MenuV4Theme.DANGER, "失败"),
+                            bgColor = MenuV4Theme.SURFACE_ALERT_BG,
+                            accentBarColor = MenuV4Theme.DANGER,
+                            cell = { padLeft(6f) },
+                        )
+                        info.warnings.isNotEmpty() -> pillTag(
+                            text = MenuV4Theme.tint(MenuV4Theme.WARNING, "警告 ${info.warnings.size}"),
+                            bgColor = MenuV4Theme.PILL_ACCENT_BG,
+                            accentBarColor = MenuV4Theme.WARNING,
+                            cell = { padLeft(6f) },
+                        )
+                        else -> pillTag(
+                            text = MenuV4Theme.tint(MenuV4Theme.SUCCESS, "正常"),
+                            bgColor = MenuV4Theme.PILL_INFO_BG,
+                            accentBarColor = MenuV4Theme.SUCCESS,
+                            cell = { padLeft(6f) },
+                        )
+                    }
+                }
+                row()
+                divider(color = MenuV4Theme.DIVIDER_SUBTLE, height = 1f, padV = 4f)
+                if (info.warnings.isNotEmpty()) {
+                    row()
+                    label("[cyan]警告（${info.warnings.size}）：", align = "left", cell = { growX(); padBottom(2f) })
+                    row()
+                    val warningText = buildString {
+                        info.warnings.take(6).forEachIndexed { wIdx, w ->
+                            if (wIdx > 0) append('\n')
+                            append("- ").append(w.take(140))
+                        }
+                        if (info.warnings.size > 6) {
+                            append("\n... 还有 ${info.warnings.size - 6} 条警告")
+                        }
+                    }
+                    monoLabel(
+                        text = warningText,
+                        color = MenuV4Theme.WARNING,
+                        align = "left",
+                        wrap = true,
+                        cell = { growX(); padBottom(6f) },
+                    )
+                }
+                row()
+                label(
+                    "[cyan]内容预览（第 $safeCodePage / $totalCodePages 页）：",
+                    align = "left",
+                    cell = { growX(); padBottom(3f) },
+                )
+                row()
+                table(background = MenuV4Theme.SURFACE_INSET, margin = 8f, cell = { growX(); padBottom(6f) }) {
+                    monoLabel(
+                        text = codeSlice.ifEmpty { "(空)" },
+                        color = MenuV4Theme.TEXT_SECONDARY,
+                        align = "left",
+                        wrap = true,
+                        cell = { growX() },
+                    )
+                }
+                if (totalCodePages > 1) {
+                    row()
+                    table(cell = { growX(); padBottom(6f) }) {
+                        defaults { height(36f); pad(3f); uniformX(); growX() }
+                        iconTextButton(
+                            text = "上一段",
+                            icon = "left",
+                            iconSize = 18f,
+                            iconGap = 6f,
+                            style = "flatBordert",
+                            disabled = safeCodePage <= 1,
+                            action = codePrevAct,
+                        )
+                        iconTextButton(
+                            text = "下一段",
+                            icon = "right",
+                            iconRight = true,
+                            iconSize = 18f,
+                            iconGap = 6f,
+                            style = "flatBordert",
+                            disabled = safeCodePage >= totalCodePages,
+                            action = codeNextAct,
+                        )
+                    }
+                }
+                row()
+                table(cell = { growX(); padTop(2f) }) {
+                    defaults { height(MenuV4Theme.ROW_HEIGHT_ACTION); pad(3f); uniformX(); growX() }
+                    iconTextButton(
+                        text = MenuV4Theme.tint(MenuV4Theme.WARNING, "临时卸载"),
+                        icon = "cancel",
+                        iconSize = 18f,
+                        iconGap = 6f,
+                        iconColor = MenuV4Theme.WARNING,
+                        style = "flatBordert",
+                        action = tempUnloadAct,
+                    )
+                    iconTextButton(
+                        text = MenuV4Theme.tint(MenuV4Theme.DANGER, "禁用并卸载"),
+                        icon = "trash",
+                        iconSize = 18f,
+                        iconGap = 6f,
+                        iconColor = MenuV4Theme.DANGER,
+                        style = "flatBordert",
+                        action = disableUnloadAct,
+                    )
+                }
+                row()
+                table(cell = { growX(); padTop(2f) }) {
+                    defaults { height(MenuV4Theme.ROW_HEIGHT_COMPACT); pad(3f); uniformX(); growX() }
+                    iconTextButton(
+                        text = "刷新详情",
+                        icon = "refresh",
+                        iconSize = 18f,
+                        iconGap = 6f,
+                        style = "flatBordert",
+                        action = refreshAct,
+                    )
+                    if (!fromList) {
+                        iconTextButton(
+                            text = "Patch列表",
+                            icon = "list",
+                            iconSize = 18f,
+                            iconGap = 6f,
+                            style = "flatBordert",
+                            action = toListAct,
+                        )
+                    }
+                }
+            }
+        }
+    }
 }
 
 private suspend fun openCpPatchListMenu(player: Player) {
-    val patches = loadedCpPatches()
-    if (patches.isEmpty()) {
-        MenuBuilder<Unit>("属性Patch列表") {
-            msg = "[yellow]当前没有已加载属性Patch。\n${dataAssetSummaryText()}"
-            option("返回CP总览") { openCpRootMenu(player) }
-            option("刷新") { openCpPatchListMenu(player) }
-            newRow()
-            option("关闭") {}
-        }.sendTo(player, 60_000)
-        return
-    }
-    PagedMenuBuilder(patches) { info ->
-        val nameText = info.name ?: "CP#${info.index}"
-        val status = when {
-            info.error -> "[red]失败"
-            info.warnings.isNotEmpty() -> "[yellow]警告${info.warnings.size}"
-            else -> "[green]正常"
+    MenuV4.open(
+        player = player,
+        title = "属性Patch列表",
+        fillScreen = true,
+        timeout = 180.seconds,
+        layer = MenuV4Layer.MAIN,
+    ) {
+        var curPage by state(1)
+        ui {
+            val selfMenu = this@open
+            val patches = loadedCpPatches()
+            val tagNames = knownCpTagNames()
+            val pageSize = 8
+            val totalPages = ((patches.size + pageSize - 1) / pageSize).coerceAtLeast(1)
+            val safePage = curPage.coerceIn(1, totalPages)
+            curPage = safePage
+            val startIdx = (safePage - 1) * pageSize
+            val pageItems = patches.drop(startIdx).take(pageSize)
+
+            val refreshAct = action("wp_patch_refresh") { selfMenu.refresh() }
+            val toRootAct = action("wp_patch_root") {
+                selfMenu.close()
+                openCpRootMenu(player)
+            }
+            val itemActions = pageItems.mapIndexed { idx, info ->
+                action("wp_patch_item_$idx") {
+                    openCpDetailMenu(player, info.index, fromList = true)
+                    if (!selfMenu.isClosed) selfMenu.refresh()
+                }
+            }
+            val prevAct = action("wp_patch_prev") {
+                if (safePage > 1) {
+                    curPage = safePage - 1
+                    selfMenu.refresh()
+                }
+            }
+            val nextAct = action("wp_patch_next") {
+                if (safePage < totalPages) {
+                    curPage = safePage + 1
+                    selfMenu.refresh()
+                }
+            }
+
+            table(cell = { grow(); maxWidth(MenuV4Theme.WIDTH_READ); padTop(4f); padLeft(8f); padRight(8f) }) {
+                if (MenuNav.peek(player) != null) {
+                    breadcrumbBar("世界处理器管理")
+                    row()
+                }
+                table(background = MenuV4Theme.SURFACE_TOOLBAR, margin = 10f, cell = { growX(); padBottom(6f) }) {
+                    table(align = "left", cell = { growX() }) {
+                        label(dataAssetSummaryText(), align = "left", wrap = true, cell = { growX(); padBottom(2f) })
+                        row()
+                        val tagText = if (tagNames.isEmpty()) "无" else tagNames.joinToString("、")
+                        label(
+                            "[cyan]当前属性Patch：[white]${patches.size} 个  [lightgray]|  [cyan]记录名：[white]$tagText",
+                            align = "left",
+                            wrap = true,
+                            cell = { growX(); padBottom(2f) },
+                        )
+                        row()
+                        label(
+                            "[yellow]临时卸载[lightgray]：仅移出当前已应用CP；[red]禁用并卸载[lightgray]：同时移除当前地图CP记录。",
+                            align = "left",
+                            wrap = true,
+                            cell = { growX() },
+                        )
+                    }
+                    table(align = "right", cell = { padLeft(8f); align("top") }) {
+                        iconTextButton(
+                            text = "刷新",
+                            icon = "refresh",
+                            iconSize = 18f,
+                            iconGap = 5f,
+                            style = "flatBordert",
+                            padV = 4f,
+                            padH = 10f,
+                            action = refreshAct,
+                            cell = { height(36f) },
+                        )
+                        if (MenuNav.peek(player) == null) {
+                            row()
+                            iconTextButton(
+                                text = "CP总览",
+                                icon = "left",
+                                iconSize = 18f,
+                                iconGap = 5f,
+                                style = "flatBordert",
+                                padV = 4f,
+                                padH = 10f,
+                                action = toRootAct,
+                                cell = { height(36f); padTop(4f) },
+                            )
+                        }
+                    }
+                }
+                row()
+                pane(style = "smallPane", align = "top", cell = { grow() }) {
+                    responsiveListColumn(desktopWidth = 780f, mediumWidth = null, compactWidth = 420f, desktopBp = 820) { colWidth ->
+                        if (pageItems.isEmpty()) {
+                            emptyState(
+                                message = "[yellow]当前没有已加载属性Patch\n[lightgray]可通过 /cp load 快速加载服务器CP",
+                                icon = "infoCircle",
+                                actionText = if (MenuNav.peek(player) == null) "返回CP总览" else "刷新列表",
+                                onAction = if (MenuNav.peek(player) == null) toRootAct else refreshAct,
+                            )
+                        } else {
+                            pageItems.forEachIndexed { idx, info ->
+                                if (idx > 0) row()
+                                val nameText = info.name ?: "CP#${info.index}"
+                                val snippet = cpPreview(info.raw, if (colWidth < 600f) 56 else 96)
+                                buttonTable(
+                                    style = "flatBordert",
+                                    margin = 10f,
+                                    action = itemActions[idx],
+                                    cell = { growX() },
+                                ) {
+                                    table(cell = { growX() }) {
+                                        monoLabel("#${info.index}", color = MenuV4Theme.TEXT_MUTED, cell = { padRight(8f) })
+                                        label("[gold]$nameText", align = "left", wrap = true, cell = { growX() })
+                                        when {
+                                            info.error -> pillTag(
+                                                text = MenuV4Theme.tint(MenuV4Theme.DANGER, "失败"),
+                                                bgColor = MenuV4Theme.SURFACE_ALERT_BG,
+                                                accentBarColor = MenuV4Theme.DANGER,
+                                                cell = { padLeft(6f) },
+                                            )
+                                            info.warnings.isNotEmpty() -> pillTag(
+                                                text = MenuV4Theme.tint(MenuV4Theme.WARNING, "警告 ${info.warnings.size}"),
+                                                bgColor = MenuV4Theme.PILL_ACCENT_BG,
+                                                accentBarColor = MenuV4Theme.WARNING,
+                                                cell = { padLeft(6f) },
+                                            )
+                                            else -> pillTag(
+                                                text = MenuV4Theme.tint(MenuV4Theme.SUCCESS, "正常"),
+                                                bgColor = MenuV4Theme.PILL_INFO_BG,
+                                                accentBarColor = MenuV4Theme.SUCCESS,
+                                                cell = { padLeft(6f) },
+                                            )
+                                        }
+                                    }
+                                    row()
+                                    monoLabel(
+                                        text = snippet.ifEmpty { "(无预览内容)" },
+                                        color = MenuV4Theme.TEXT_SECONDARY,
+                                        align = "left",
+                                        wrap = true,
+                                        cell = { growX(); padTop(4f) },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                row()
+                pagerBar(
+                    page = safePage,
+                    totalPages = totalPages,
+                    onPrev = prevAct,
+                    onNext = nextAct,
+                    extraText = "共 ${patches.size} 个",
+                    cell = { growX(); padTop(4f) },
+                )
+            }
         }
-        option("[gray]${info.index}. [gold]$nameText [gray]($status[gray])") {
-            openCpDetailMenu(player, info.index)
-        }
-    }.apply {
-        title = "属性Patch列表"
-        msg = cpMenuMsg()
-        sendTo(player, 60_000)
     }
 }
 
-private suspend fun openDataAssetDetailMenu(player: Player, index: Int) {
-    if (loadedDataAssets().getOrNull(index - 1) == null) {
+private suspend fun openDataAssetDetailMenu(player: Player, index: Int, fromList: Boolean = false) {
+    val initialAsset = loadedDataAssets().getOrNull(index - 1)
+    if (initialAsset == null) {
         player.sendMessage("[red]没有编号为 [white]$index[red] 的v159 Data Asset。")
-        openDataAssetListMenu(player)
+        if (!fromList) openDataAssetListMenu(player)
         return
     }
-    MenuBuilder<Unit>("Data Asset #$index") {
-        msg = dataAssetDetailText(index)
-        option("返回DP列表") { openDataAssetListMenu(player) }
-        option("刷新详情") { openDataAssetDetailMenu(player, index) }
-        newRow()
-        option("关闭") {}
-    }.sendTo(player, 60_000)
+    MenuV4.openModal(
+        player = player,
+        title = "Data Asset #${initialAsset.index}",
+        timeout = 120.seconds,
+        layer = MenuV4Layer.MODAL,
+    ) {
+        var previewPage by state(1)
+        ui {
+            val selfModal = this@openModal
+            val asset = loadedDataAssets().getOrNull(index - 1) ?: initialAsset
+            val typeLabel = "${dataAssetTypeName(asset.type)}${asset.contentType?.let { " / $it" }.orEmpty()}"
+            val rawPreview = asset.preview.orEmpty()
+            val (previewSlice, safePreviewPage, totalPreviewPages) = paginateSnippet(rawPreview, previewPage)
+            previewPage = safePreviewPage
+
+            val refreshAct = action("wp_dp_detail_refresh") { selfModal.refresh() }
+            val toListAct = action("wp_dp_detail_list") {
+                selfModal.close()
+                openDataAssetListMenu(player)
+            }
+            val previewPrevAct = action("wp_dp_preview_prev") {
+                if (safePreviewPage > 1) {
+                    previewPage = safePreviewPage - 1
+                    selfModal.refresh()
+                }
+            }
+            val previewNextAct = action("wp_dp_preview_next") {
+                if (safePreviewPage < totalPreviewPages) {
+                    previewPage = safePreviewPage + 1
+                    selfModal.refresh()
+                }
+            }
+
+            responsiveModal(desktopWidth = 560f, compactWidth = 424f) {
+                table(cell = { growX(); padBottom(4f) }) {
+                    monoLabel("#${asset.index}", color = MenuV4Theme.TEXT_MUTED, cell = { padRight(8f) })
+                    label("[gold]$typeLabel", align = "left", wrap = true, cell = { growX() })
+                    when {
+                        asset.error -> pillTag(
+                            text = MenuV4Theme.tint(MenuV4Theme.DANGER, "失败"),
+                            bgColor = MenuV4Theme.SURFACE_ALERT_BG,
+                            accentBarColor = MenuV4Theme.DANGER,
+                            cell = { padLeft(6f) },
+                        )
+                        asset.warnings.isNotEmpty() -> pillTag(
+                            text = MenuV4Theme.tint(MenuV4Theme.WARNING, "警告 ${asset.warnings.size}"),
+                            bgColor = MenuV4Theme.PILL_ACCENT_BG,
+                            accentBarColor = MenuV4Theme.WARNING,
+                            cell = { padLeft(6f) },
+                        )
+                        else -> pillTag(
+                            text = MenuV4Theme.tint(MenuV4Theme.SUCCESS, "正常"),
+                            bgColor = MenuV4Theme.PILL_INFO_BG,
+                            accentBarColor = MenuV4Theme.SUCCESS,
+                            cell = { padLeft(6f) },
+                        )
+                    }
+                }
+                row()
+                divider(color = MenuV4Theme.DIVIDER_SUBTLE, height = 1f, padV = 4f)
+                row()
+                table(background = MenuV4Theme.SURFACE_INSET, margin = 8f, cell = { growX(); padBottom(6f) }) {
+                    val metaText = buildString {
+                        appendLine("路径: ${asset.fullPath.ifBlank { asset.path }}")
+                        appendLine("名称: ${asset.name.ifBlank { "未知" }}")
+                        asset.loadedContent?.let { appendLine("已加载内容: $it") }
+                        asset.cached?.let { appendLine("缓存状态: ${if (it) "已缓存" else "未缓存"}") }
+                        asset.hash?.let { append("SHA-256: $it") }
+                    }.trimEnd()
+                    monoLabel(metaText, color = MenuV4Theme.TEXT_SECONDARY, align = "left", wrap = true, cell = { growX() })
+                }
+                if (asset.warnings.isNotEmpty()) {
+                    row()
+                    label("[cyan]警告（${asset.warnings.size}）：", align = "left", cell = { growX(); padBottom(2f) })
+                    row()
+                    val warningText = buildString {
+                        asset.warnings.take(6).forEachIndexed { wIdx, w ->
+                            if (wIdx > 0) append('\n')
+                            append("- ").append(w.take(140))
+                        }
+                        if (asset.warnings.size > 6) {
+                            append("\n... 还有 ${asset.warnings.size - 6} 条")
+                        }
+                    }
+                    monoLabel(warningText, color = MenuV4Theme.WARNING, align = "left", wrap = true, cell = { growX(); padBottom(6f) })
+                }
+                if (rawPreview.isNotBlank()) {
+                    row()
+                    label(
+                        "[cyan]内容预览（第 $safePreviewPage / $totalPreviewPages 页）：",
+                        align = "left",
+                        cell = { growX(); padBottom(3f) },
+                    )
+                    row()
+                    table(background = MenuV4Theme.SURFACE_INSET, margin = 8f, cell = { growX(); padBottom(6f) }) {
+                        monoLabel(previewSlice, color = MenuV4Theme.TEXT_SECONDARY, align = "left", wrap = true, cell = { growX() })
+                    }
+                    if (totalPreviewPages > 1) {
+                        row()
+                        table(cell = { growX(); padBottom(6f) }) {
+                            defaults { height(36f); pad(3f); uniformX(); growX() }
+                            iconTextButton(
+                                text = "上一段",
+                                icon = "left",
+                                iconSize = 18f,
+                                iconGap = 6f,
+                                style = "flatBordert",
+                                disabled = safePreviewPage <= 1,
+                                action = previewPrevAct,
+                            )
+                            iconTextButton(
+                                text = "下一段",
+                                icon = "right",
+                                iconRight = true,
+                                iconSize = 18f,
+                                iconGap = 6f,
+                                style = "flatBordert",
+                                disabled = safePreviewPage >= totalPreviewPages,
+                                action = previewNextAct,
+                            )
+                        }
+                    }
+                }
+                row()
+                table(cell = { growX(); padTop(2f) }) {
+                    defaults { height(MenuV4Theme.ROW_HEIGHT_COMPACT); pad(3f); uniformX(); growX() }
+                    iconTextButton(
+                        text = "刷新详情",
+                        icon = "refresh",
+                        iconSize = 18f,
+                        iconGap = 6f,
+                        style = "flatBordert",
+                        action = refreshAct,
+                    )
+                    if (!fromList) {
+                        iconTextButton(
+                            text = "DP列表",
+                            icon = "list",
+                            iconSize = 18f,
+                            iconGap = 6f,
+                            style = "flatBordert",
+                            action = toListAct,
+                        )
+                    }
+                }
+            }
+        }
+    }
 }
 
 private suspend fun openDataAssetListMenu(player: Player) {
-    val assets = loadedDataAssets()
-    if (assets.isEmpty()) {
-        MenuBuilder<Unit>("v159 Data Assets") {
-            msg = dataAssetSummaryText()
-            option("返回CP总览") { openCpRootMenu(player) }
-            option("刷新") { openDataAssetListMenu(player) }
-            newRow()
-            option("关闭") {}
-        }.sendTo(player, 60_000)
-        return
+    MenuV4.open(
+        player = player,
+        title = "v159 Data Assets",
+        fillScreen = true,
+        timeout = 180.seconds,
+        layer = MenuV4Layer.MAIN,
+    ) {
+        var curPage by state(1)
+        ui {
+            val selfMenu = this@open
+            val assets = loadedDataAssets()
+            val pageSize = 8
+            val totalPages = ((assets.size + pageSize - 1) / pageSize).coerceAtLeast(1)
+            val safePage = curPage.coerceIn(1, totalPages)
+            curPage = safePage
+            val startIdx = (safePage - 1) * pageSize
+            val pageItems = assets.drop(startIdx).take(pageSize)
+
+            val refreshAct = action("wp_dp_refresh") { selfMenu.refresh() }
+            val toRootAct = action("wp_dp_root") {
+                selfMenu.close()
+                openCpRootMenu(player)
+            }
+            val itemActions = pageItems.mapIndexed { idx, item ->
+                action("wp_dp_item_$idx") {
+                    openDataAssetDetailMenu(player, item.index, fromList = true)
+                }
+            }
+            val prevAct = action("wp_dp_prev") {
+                if (safePage > 1) {
+                    curPage = safePage - 1
+                    selfMenu.refresh()
+                }
+            }
+            val nextAct = action("wp_dp_next") {
+                if (safePage < totalPages) {
+                    curPage = safePage + 1
+                    selfMenu.refresh()
+                }
+            }
+
+            table(cell = { grow(); maxWidth(MenuV4Theme.WIDTH_READ); padTop(4f); padLeft(8f); padRight(8f) }) {
+                if (MenuNav.peek(player) != null) {
+                    breadcrumbBar("世界处理器管理")
+                    row()
+                }
+                table(background = MenuV4Theme.SURFACE_TOOLBAR, margin = 10f, cell = { growX(); padBottom(6f) }) {
+                    table(align = "left", cell = { growX() }) {
+                        label(dataAssetSummaryText(), align = "left", wrap = true, cell = { growX(); padBottom(2f) })
+                        row()
+                        label(
+                            "[lightgray]包含Patch、内容、语言包、贴图、音效与音乐；/cp unload 仅操作属性Patch。",
+                            align = "left",
+                            wrap = true,
+                            cell = { growX() },
+                        )
+                    }
+                    table(align = "right", cell = { padLeft(8f); align("top") }) {
+                        iconTextButton(
+                            text = "刷新",
+                            icon = "refresh",
+                            iconSize = 18f,
+                            iconGap = 5f,
+                            style = "flatBordert",
+                            padV = 4f,
+                            padH = 10f,
+                            action = refreshAct,
+                            cell = { height(36f) },
+                        )
+                        if (MenuNav.peek(player) == null) {
+                            row()
+                            iconTextButton(
+                                text = "CP总览",
+                                icon = "left",
+                                iconSize = 18f,
+                                iconGap = 5f,
+                                style = "flatBordert",
+                                padV = 4f,
+                                padH = 10f,
+                                action = toRootAct,
+                                cell = { height(36f); padTop(4f) },
+                            )
+                        }
+                    }
+                }
+                row()
+                pane(style = "smallPane", align = "top", cell = { grow() }) {
+                    responsiveListColumn(desktopWidth = 780f, mediumWidth = null, compactWidth = 420f, desktopBp = 820) { colWidth ->
+                        if (pageItems.isEmpty()) {
+                            emptyState(
+                                message = dataAssetSummaryText(),
+                                icon = "infoCircle",
+                                actionText = if (MenuNav.peek(player) == null) "返回CP总览" else "刷新列表",
+                                onAction = if (MenuNav.peek(player) == null) toRootAct else refreshAct,
+                            )
+                        } else {
+                            pageItems.forEachIndexed { idx, item ->
+                                if (idx > 0) row()
+                                val typeLabel = "${dataAssetTypeName(item.type)}${item.contentType?.let { " / $it" }.orEmpty()}"
+                                val pathLabel = item.fullPath.ifBlank { item.name }.take(if (colWidth < 600f) 44 else 84)
+                                buttonTable(
+                                    style = "flatBordert",
+                                    margin = 10f,
+                                    action = itemActions[idx],
+                                    cell = { growX() },
+                                ) {
+                                    table(cell = { growX() }) {
+                                        monoLabel("#${item.index}", color = MenuV4Theme.TEXT_MUTED, cell = { padRight(8f) })
+                                        label("[gold]$typeLabel", align = "left", wrap = true, cell = { growX() })
+                                        when {
+                                            item.error -> pillTag(
+                                                text = MenuV4Theme.tint(MenuV4Theme.DANGER, "失败"),
+                                                bgColor = MenuV4Theme.SURFACE_ALERT_BG,
+                                                accentBarColor = MenuV4Theme.DANGER,
+                                                cell = { padLeft(6f) },
+                                            )
+                                            item.warnings.isNotEmpty() -> pillTag(
+                                                text = MenuV4Theme.tint(MenuV4Theme.WARNING, "警告 ${item.warnings.size}"),
+                                                bgColor = MenuV4Theme.PILL_ACCENT_BG,
+                                                accentBarColor = MenuV4Theme.WARNING,
+                                                cell = { padLeft(6f) },
+                                            )
+                                            else -> pillTag(
+                                                text = MenuV4Theme.tint(MenuV4Theme.SUCCESS, "正常"),
+                                                bgColor = MenuV4Theme.PILL_INFO_BG,
+                                                accentBarColor = MenuV4Theme.SUCCESS,
+                                                cell = { padLeft(6f) },
+                                            )
+                                        }
+                                    }
+                                    row()
+                                    monoLabel(
+                                        text = pathLabel.ifEmpty { "(未命名)" },
+                                        color = MenuV4Theme.TEXT_SECONDARY,
+                                        align = "left",
+                                        wrap = true,
+                                        cell = { growX(); padTop(4f) },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                row()
+                pagerBar(
+                    page = safePage,
+                    totalPages = totalPages,
+                    onPrev = prevAct,
+                    onNext = nextAct,
+                    extraText = "共 ${assets.size} 项",
+                    cell = { growX(); padTop(4f) },
+                )
+            }
+        }
     }
-    PagedMenuBuilder(assets, prePage = 7) { item ->
-        val status = when {
-            item.error -> "[red]失败"
-            item.warnings.isNotEmpty() -> "[yellow]警告${item.warnings.size}"
-            else -> "[green]正常"
-        }
-        option("[gray]${item.index}. [gold]${dataAssetTypeName(item.type)}\n[white]${item.fullPath.ifBlank { item.name }.take(42)} [gray]($status[gray])") {
-            openDataAssetDetailMenu(player, item.index)
-        }
-    }.apply {
-        title = "v159 Data Assets"
-        msg = dataAssetSummaryText() + "\n[gray]这里包含Patch、内容、语言包、贴图、音效与音乐；/cp unload只操作属性Patch。"
-    }.sendTo(player, 60_000)
 }
 
 private suspend fun openCpRootMenu(player: Player) {
-    val patches = loadedCpPatches()
-    MenuBuilder<Unit>("CP/数据包管理") {
-        msg = buildString {
-            appendLine(dataAssetSummaryText())
-            appendLine("[cyan]其中属性Patch视图：[white]${patches.size} 个")
-            appendLine("[gray]服务器CP快捷加载复用外部CP系统的v159校验、失败回滚与串行世界重同步，不经过投票。")
-        }.trimEnd()
-        option("属性Patch列表\n[gray]${patches.size} 个/可卸载") { openCpPatchListMenu(player) }
-        option("v159 DP资产列表\n[gray]完整allAssets") { openDataAssetListMenu(player) }
-        newRow()
-        option("服务器内置CP\n[green]管理快速加载") {
-            with(externalCp) { openServerCpManagementMenu(player) }
+    MenuV4.open(
+        player = player,
+        title = "CP/数据包管理",
+        fillScreen = true,
+        timeout = 180.seconds,
+        layer = MenuV4Layer.MAIN,
+    ) {
+        ui {
+            val selfMenu = this@open
+            val patches = loadedCpPatches()
+            val assets = loadedDataAssets()
+            val tagNames = knownCpTagNames()
+            val wpDisabled = state.rules.disableWorldProcessors
+            val wpEditAllowed = state.rules.allowEditWorldProcessors
+
+            val patchesAct = action("wp_root_patches") {
+                MenuNav.push(player, "返回CP总览") { openCpRootMenu(player) }
+                selfMenu.close()
+                openCpPatchListMenu(player)
+            }
+            val dpAct = action("wp_root_dp") {
+                MenuNav.push(player, "返回CP总览") { openCpRootMenu(player) }
+                selfMenu.close()
+                openDataAssetListMenu(player)
+            }
+            val serverCpAct = action("wp_root_server_cp") {
+                selfMenu.close()
+                with(externalCp) { openServerCpManagementMenu(player) }
+            }
+            val refreshAct = action("wp_root_refresh") {
+                selfMenu.refresh()
+            }
+
+            table(cell = { grow(); maxWidth(MenuV4Theme.WIDTH_READ); padTop(4f); padLeft(8f); padRight(8f) }) {
+                if (MenuNav.peek(player) != null) {
+                    breadcrumbBar("世界处理器管理")
+                    row()
+                }
+                pane(style = "smallPane", align = "top", cell = { grow() }) {
+                    responsiveListColumn(desktopWidth = 780f, mediumWidth = null, compactWidth = 420f, desktopBp = 820) { colWidth ->
+                        table(background = MenuV4Theme.SURFACE_TOOLBAR, margin = 12f, cell = { growX(); padBottom(8f) }) {
+                            table(cell = { growX(); padBottom(4f) }) {
+                                label("[gold]CP / 数据包与世界处理器状态", align = "left", cell = { growX() })
+                                if (wpDisabled) {
+                                    pillTag(
+                                        text = MenuV4Theme.tint(MenuV4Theme.DANGER, "世处已关闭"),
+                                        bgColor = MenuV4Theme.SURFACE_ALERT_BG,
+                                        accentBarColor = MenuV4Theme.DANGER,
+                                        cell = { padLeft(6f) },
+                                    )
+                                } else {
+                                    pillTag(
+                                        text = MenuV4Theme.tint(MenuV4Theme.SUCCESS, "世处已开启"),
+                                        bgColor = MenuV4Theme.PILL_INFO_BG,
+                                        accentBarColor = MenuV4Theme.SUCCESS,
+                                        cell = { padLeft(6f) },
+                                    )
+                                }
+                                if (wpEditAllowed) {
+                                    pillTag(
+                                        text = MenuV4Theme.tint(MenuV4Theme.WARNING, "全员可编"),
+                                        bgColor = MenuV4Theme.PILL_ACCENT_BG,
+                                        accentBarColor = MenuV4Theme.WARNING,
+                                        cell = { padLeft(6f) },
+                                    )
+                                } else {
+                                    pillTag(
+                                        text = MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "编辑锁定"),
+                                        bgColor = MenuV4Theme.PILL_MUTED_BG,
+                                        accentBarColor = MenuV4Theme.TEXT_MUTED,
+                                        cell = { padLeft(6f) },
+                                    )
+                                }
+                            }
+                            row()
+                            divider(color = MenuV4Theme.DIVIDER_SUBTLE, height = 1f, padV = 4f)
+                            row()
+                            label(dataAssetSummaryText(), align = "left", wrap = true, cell = { growX(); padBottom(3f) })
+                            row()
+                            val tagSummary = if (tagNames.isEmpty()) "无" else tagNames.joinToString("、")
+                            label(
+                                "[cyan]属性Patch视图：[white]${patches.size} 个  [lightgray]|  [cyan]记录：[white]$tagSummary",
+                                align = "left",
+                                wrap = true,
+                                cell = { growX(); padBottom(4f) },
+                            )
+                            row()
+                            label(
+                                "[lightgray]服务器CP快捷加载复用外部CP系统的v159校验、失败回滚与串行世界重同步，不经过投票。",
+                                align = "left",
+                                wrap = true,
+                                cell = { growX() },
+                            )
+                        }
+                        row()
+                        groupHeading("管理模块", padTop = 4f, padBottom = 4f)
+                        row()
+                        if (colWidth >= 600f) {
+                            table(cell = { growX() }) {
+                                defaults { height(56f); pad(4f); uniformX(); growX() }
+                                buttonTable(style = "flatBordert", margin = 10f, action = patchesAct) {
+                                    table(align = "left", cell = { growX() }) {
+                                        label("[gold]属性Patch列表", align = "left", cell = { growX() })
+                                        row()
+                                        label("[lightgray]${patches.size} 个 / 可卸载或禁用", align = "left", cell = { growX(); padTop(2f) })
+                                    }
+                                }
+                                buttonTable(style = "flatBordert", margin = 10f, action = dpAct) {
+                                    table(align = "left", cell = { growX() }) {
+                                        label("[gold]v159 DP资产列表", align = "left", cell = { growX() })
+                                        row()
+                                        label("[lightgray]完整 allAssets（${assets.size} 项）", align = "left", cell = { growX(); padTop(2f) })
+                                    }
+                                }
+                                row()
+                                buttonTable(style = "flatBordert", margin = 10f, action = serverCpAct) {
+                                    table(align = "left", cell = { growX() }) {
+                                        label("[green]服务器内置CP", align = "left", cell = { growX() })
+                                        row()
+                                        label("[lightgray]管理员快速热加载", align = "left", cell = { growX(); padTop(2f) })
+                                    }
+                                }
+                                buttonTable(style = "flatBordert", margin = 10f, action = refreshAct) {
+                                    table(align = "left", cell = { growX() }) {
+                                        label("刷新当前状态", align = "left", cell = { growX() })
+                                        row()
+                                        label("[lightgray]重新读取已加载CP与资产", align = "left", cell = { growX(); padTop(2f) })
+                                    }
+                                }
+                            }
+                        } else {
+                            table(cell = { growX() }) {
+                                actionRow(
+                                    title = "属性Patch列表",
+                                    subtitle = "${patches.size} 个 / 可卸载或禁用",
+                                    icon = "list",
+                                    iconColor = MenuV4Theme.ACCENT,
+                                    action = patchesAct,
+                                )
+                                row()
+                                actionRow(
+                                    title = "v159 DP资产列表",
+                                    subtitle = "完整 allAssets（${assets.size} 项）",
+                                    icon = "book",
+                                    iconColor = MenuV4Theme.INFO,
+                                    action = dpAct,
+                                )
+                                row()
+                                actionRow(
+                                    title = "服务器内置CP",
+                                    subtitle = "管理员快速热加载",
+                                    icon = "download",
+                                    iconColor = MenuV4Theme.SUCCESS,
+                                    action = serverCpAct,
+                                )
+                                row()
+                                actionRow(
+                                    title = "刷新当前状态",
+                                    subtitle = "重新读取已加载CP与资产",
+                                    icon = "refresh",
+                                    iconColor = MenuV4Theme.TEXT_SECONDARY,
+                                    action = refreshAct,
+                                    cell = { growX(); padBottom(0f) },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
         }
-        option("刷新") { openCpRootMenu(player) }
-        newRow()
-        option("关闭") {}
-    }.sendTo(player, 60_000)
+    }
 }
 
 private fun worldProcessorStatus(): String =

@@ -1,4 +1,5 @@
-@file:Depends("coreMindustry/menu", "MenuV3 抽奖大厅与跨菜单导航")
+@file:Depends("coreMindustry/menu", "MenuV4 抽奖大厅与跨菜单导航")
+@file:Depends("wayzer/mdtDatabase", "跳过动画偏好持久化")
 @file:Depends("coreLibrary/db", "保底与全服共振进度持久化")
 @file:Depends("wayzer/user/trustPoint", "MDC 扣除、奖励发放与全服共振系统红包")
 @file:Depends("wayzer/user/ext/skills", "资历等级校验与技能主菜单入口")
@@ -16,10 +17,30 @@ import coreLibrary.lib.PermissionApi
 import coreLibrary.lib.get
 import coreLibrary.lib.onComplete
 import coreLibrary.lib.requirePermission
-import coreMindustry.MenuV3
 import coreMindustry.lib.ClientOnly
 import coreMindustry.lib.MenuNav
+import coreMindustry.lib.MenuV4
+import coreMindustry.lib.MenuV4Action
+import coreMindustry.lib.MenuV4Chip
+import coreMindustry.lib.MenuV4Layer
+import coreMindustry.lib.MenuV4Textures
+import coreMindustry.lib.MenuV4Theme
+import coreMindustry.lib.MenuV4Toast
 import coreMindustry.lib.RootCommands
+import coreMindustry.lib.UiContainerScope
+import coreMindustry.lib.accentGroupHeading
+import coreMindustry.lib.breadcrumbBar
+import coreMindustry.lib.compactNavTile
+import coreMindustry.lib.divider
+import coreMindustry.lib.emptyState
+import coreMindustry.lib.featuredTile
+import coreMindustry.lib.filterChipBar
+import coreMindustry.lib.kpiTile
+import coreMindustry.lib.pagerBar
+import coreMindustry.lib.pillTag
+import coreMindustry.lib.progressBar
+import coreMindustry.lib.responsiveListColumn
+import coreMindustry.lib.responsiveModal
 import coreMindustry.lib.broadcast
 import coreMindustry.lib.game
 import kotlinx.coroutines.Dispatchers
@@ -43,12 +64,15 @@ import org.jetbrains.exposed.sql.insert
 import org.jetbrains.exposed.sql.selectAll
 import org.jetbrains.exposed.sql.transactions.transaction as exposedTransaction
 import org.jetbrains.exposed.sql.update
+import wayzer.lib.LotteryDrawnEvent
+import wayzer.lib.MdtStorage
 import wayzer.lib.PlayerData
 import java.io.File
 import java.nio.charset.StandardCharsets
 import java.time.LocalDate
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.cos
 import kotlin.math.sin
 import kotlin.random.Random
@@ -77,10 +101,6 @@ private val BANNER_TEXTURE_NAME = "lottery_banner"
 private val BANNER_MAX_BYTES = 64 * 1024
 private val MENU_TIMEOUT_SECONDS = 180L
 private val CHOICE_TIMEOUT_SECONDS = 20L
-private val LOBBY_WIDTH = 560f
-private val GUIDE_WIDTH = 640f
-private val RESULT_WIDTH = 560f
-private val CHOICE_WIDTH = 580f
 
 private val FALLBACK_MDC_T3 = 15
 private val FALLBACK_MDC_CHAOS = 15
@@ -222,6 +242,7 @@ private enum class ChoiceEntryType {
     UNIT_PREVIEW,
     PROTOCOL_SKILL,
     CHAOS_GUN,
+    OVERCLOCK_SHIELD,
     MDC_DIRECT,
     FREE_TICKETS,
 }
@@ -250,6 +271,7 @@ private data class ResolvedDraw(
     val isFallback: Boolean,
     val broadcastPrizeName: String,
     val chosenFromBox: Boolean = false,
+    val unitId: String? = null,
 )
 
 private data class DrawBatchSummary(
@@ -269,7 +291,56 @@ private data class DrawBatchSummary(
 
 private val drawingPlayers = ConcurrentHashMap.newKeySet<String>()
 private val skipAnimPrefs = ConcurrentHashMap<String, Boolean>()
-private val bannerSentGen = ConcurrentHashMap<NetConnection, Int>()
+private val activeLotteryMenus = ConcurrentHashMap.newKeySet<MenuV4>()
+private val lotteryRoundEpoch = AtomicLong(0L)
+private val bannerPinnedConns = ConcurrentHashMap.newKeySet<NetConnection>()
+private val bannerConnEpoch = ConcurrentHashMap<NetConnection, Int>()
+private val bannerWorldEpoch = AtomicInteger(0)
+
+private fun skipAnimSettingKey(uid: String): String = "lottery.skipAnim.$uid"
+
+private suspend fun loadSkipAnimPref(uid: String): Boolean {
+    skipAnimPrefs[uid]?.let { return it }
+    val persisted = withContext(Dispatchers.IO) {
+        runCatching { MdtStorage.getSetting(skipAnimSettingKey(uid)) == "true" }.getOrDefault(false)
+    }
+    skipAnimPrefs[uid] = persisted
+    return persisted
+}
+
+private suspend fun saveSkipAnimPref(uid: String, value: Boolean) {
+    skipAnimPrefs[uid] = value
+    withContext(Dispatchers.IO) {
+        runCatching { MdtStorage.setSetting(skipAnimSettingKey(uid), if (value) "true" else "false") }
+    }
+}
+
+private fun closeAllActiveLotteryMenus(notice: String? = null) {
+    val open = activeLotteryMenus.toList()
+    activeLotteryMenus.clear()
+    open.forEach { menuRef ->
+        runCatching {
+            if (!menuRef.isClosed) {
+                notice?.let { msg -> menuRef.player.sendMessage(msg) }
+                menuRef.close()
+            }
+        }
+    }
+}
+
+private fun requiredPaidCost(freeTickets: Int, drawCount: Int): Int {
+    val actualCount = drawCount.coerceAtLeast(1)
+    val usedTickets = freeTickets.coerceAtMost(actualCount).coerceAtLeast(0)
+    val paidDrawsNeeded = (actualCount - usedTickets).coerceAtLeast(0)
+    return when {
+        paidDrawsNeeded <= 0 -> 0
+        actualCount >= 10 -> {
+            val unitCost = (effectiveTenCost() / 10).coerceAtLeast(1)
+            if (usedTickets == 0) effectiveTenCost() else paidDrawsNeeded * unitCost
+        }
+        else -> paidDrawsNeeded * effectiveSingleCost()
+    }
+}
 private val bannerGenCounter = AtomicInteger(0)
 
 @Volatile
@@ -613,6 +684,7 @@ private fun reloadBannerResource(): String {
         bannerBytes = bytes
         bannerSourcePath = file.path
         bannerGenCounter.incrementAndGet()
+        bannerPinnedConns.clear()
         "已加载 ${bytes.size}B (${file.name})"
     }.onFailure {
         bannerBytes = null
@@ -625,15 +697,10 @@ private fun ensureBannerStreamed(player: Player): Boolean {
     val bytes = bannerBytes ?: return false
     val con = player.con ?: return false
     if (!con.isConnected) return false
-    val gen = bannerGenCounter.get()
-    if (bannerSentGen[con] == gen) return true
-    return runCatching {
-        Vars.netServer.sendTexture(con, BANNER_TEXTURE_NAME, bytes)
-        bannerSentGen[con] = gen
-        true
-    }.onFailure {
-        logger.warning("[Lottery] 下发横幅贴图失败 player=${player.plainName()}: ${it.message}")
-    }.getOrDefault(false)
+    val version = "g${bannerGenCounter.get()}_w${bannerWorldEpoch.get()}_c${bannerConnEpoch.getOrDefault(con, 0)}"
+    val ok = MenuV4Textures.ensurePinnedSent(player, BANNER_TEXTURE_NAME, bytes, version)
+    if (ok) bannerPinnedConns += con
+    return ok
 }
 
 private fun locateJokesFile(): File? {
@@ -867,6 +934,7 @@ private fun buildUnitResolvedDraw(
             isFallback = outcome.capFallback,
             broadcastPrizeName = broadcastName,
             chosenFromBox = chosenFromBox,
+            unitId = outcome.unitId,
         )
     }
 
@@ -1180,11 +1248,10 @@ private suspend fun buildChoiceOptionsForRoll(
             )
             if (list.size < 3) {
                 list += ChoiceOption(
-                    title = "[cyan]+50 MDC 备选补给[]",
-                    subtitle = "直接入账 50 MDC（仅计入当前，不计入累计）",
-                    type = ChoiceEntryType.MDC_DIRECT,
+                    title = "[cyan]✦ 瞬态超频护盾 (即时增益)[]",
+                    subtitle = "立即获得超频加速与最大生命护盾（无单位则折算补偿 MDC）",
+                    type = ChoiceEntryType.OVERCLOCK_SHIELD,
                     quality = q,
-                    mdcAmount = 50,
                 )
             }
         }
@@ -1204,41 +1271,51 @@ private suspend fun buildChoiceOptionsForRoll(
             val unownedLeg = withContext(Dispatchers.IO) {
                 skillShop.unownedProtocolSkills(uid, "legendary").shuffled()
             }
-            if (unownedLeg.isNotEmpty()) {
-                val p = unownedLeg.first()
+            var addedFreeTickets = false
+            unownedLeg.take(2).forEach { p ->
+                if (list.size < 3) {
+                    list += ChoiceOption(
+                        title = "[gold]★ 传说协议：${p.plainName}[]",
+                        subtitle = "${p.description.take(26)} (永久解锁)",
+                        type = ChoiceEntryType.PROTOCOL_SKILL,
+                        quality = q,
+                        protocol = p,
+                    )
+                }
+            }
+            if (list.size < 3 && !addedFreeTickets) {
+                addedFreeTickets = true
                 list += ChoiceOption(
-                    title = "[gold]★ 传说协议：${p.plainName}[]",
-                    subtitle = "${p.description.take(26)} (永久解锁)",
-                    type = ChoiceEntryType.PROTOCOL_SKILL,
-                    quality = q,
-                    protocol = p,
-                )
-            } else {
-                list += ChoiceOption(
-                    title = "[gold]+$LEGENDARY_REWARD_TICKETS 次免费抽（传说协议已集齐）[]",
-                    subtitle = "已解锁全部传说协议，自动折算 $LEGENDARY_REWARD_TICKETS 次免费抽奖",
+                    title = "[gold]★ +$LEGENDARY_REWARD_TICKETS 次免费抽奖[]",
+                    subtitle = "直接获赠 $LEGENDARY_REWARD_TICKETS 次免费抽奖（下次抽奖优先抵扣）",
                     type = ChoiceEntryType.FREE_TICKETS,
                     quality = q,
                     ticketAmount = LEGENDARY_REWARD_TICKETS,
                 )
             }
-            if (list.size < 3 && unownedLeg.size >= 2 && u1 == null) {
-                val p2 = unownedLeg[1]
+            if (list.size < 3) {
+                val excludeIds = u1?.unitPreview?.unitId?.let(::setOf) ?: emptySet()
+                val u2 = unitPreviewOption(5, excludeIds)
+                if (u2 != null) list += u2
+            }
+            if (list.size < 3) {
                 list += ChoiceOption(
-                    title = "[gold]★ 传说协议：${p2.plainName}[]",
-                    subtitle = "${p2.description.take(26)} (永久解锁)",
-                    type = ChoiceEntryType.PROTOCOL_SKILL,
+                    title = "[gold]★ +120 MDC 传说补给[]",
+                    subtitle = "直接入账 120 MDC（仅计入当前，不计入累计）",
+                    type = ChoiceEntryType.MDC_DIRECT,
                     quality = q,
-                    protocol = p2,
+                    mdcAmount = 120,
                 )
             }
-            list += ChoiceOption(
-                title = "[gold]★ +$LEGENDARY_REWARD_TICKETS 次免费抽奖[]",
-                subtitle = "直接获赠 $LEGENDARY_REWARD_TICKETS 次免费抽奖（下次抽奖优先抵扣）",
-                type = ChoiceEntryType.FREE_TICKETS,
-                quality = q,
-                ticketAmount = LEGENDARY_REWARD_TICKETS,
-            )
+            if (list.size < 3) {
+                list += ChoiceOption(
+                    title = "[cyan]✦ 混沌枪膛 · 超载强化 (45s)[]",
+                    subtitle = "开火倾泻 45 秒强力炮台弹幕，时长可叠加",
+                    type = ChoiceEntryType.CHAOS_GUN,
+                    quality = q,
+                    chaosSeconds = 45,
+                )
+            }
         }
         LotteryQuality.TRANSCENDENT -> {
             val unownedTrans = withContext(Dispatchers.IO) {
@@ -1257,16 +1334,28 @@ private suspend fun buildChoiceOptionsForRoll(
                     protocol = p,
                 )
             }
-            var fillIdx = 1
-            while (list.size < 3) {
+            if (list.size < 3) {
                 list += ChoiceOption(
-                    title = "[red]✦ 超越赠礼 +$TRANSCENDENT_REWARD_TICKETS 次免费抽" + (if (fillIdx > 1) " ($fillIdx)" else "") + "[]",
-                    subtitle = "放弃协议槽位，直接领取 $TRANSCENDENT_REWARD_TICKETS 次免费抽奖",
+                    title = "[red]✦ 超越赠礼 +$TRANSCENDENT_REWARD_TICKETS 次免费抽奖[]",
+                    subtitle = "放弃本槽位，直接领取 $TRANSCENDENT_REWARD_TICKETS 次免费抽奖",
                     type = ChoiceEntryType.FREE_TICKETS,
                     quality = q,
                     ticketAmount = TRANSCENDENT_REWARD_TICKETS,
                 )
-                fillIdx++
+            }
+            if (list.size < 3) {
+                val t5Bonus = unitPreviewOption(5, emptySet())
+                if (t5Bonus != null) {
+                    list += t5Bonus
+                } else {
+                    list += ChoiceOption(
+                        title = "[red]✦ +260 MDC 超越资金补给[]",
+                        subtitle = "直接入账 260 MDC（仅计入当前，不计入累计）",
+                        type = ChoiceEntryType.MDC_DIRECT,
+                        quality = q,
+                        mdcAmount = 260,
+                    )
+                }
             }
         }
         LotteryQuality.COMMON -> Unit
@@ -1279,6 +1368,7 @@ private suspend fun resolveChoiceBox(
     uid: String,
     roll: PlannedRoll,
     allowWorld: Boolean,
+    roundEpoch: Long,
 ): ResolvedDraw {
     val options = buildChoiceOptionsForRoll(player, uid, roll, allowWorld)
     if (options.isEmpty()) {
@@ -1296,37 +1386,109 @@ private suspend fun resolveChoiceBox(
     }
 
     var selectedIdx: Int? = null
-    if (isPlayerOnline(player)) {
+    if (isPlayerOnline(player) && lotteryRoundEpoch.get() == roundEpoch && mapRuleDisableReason() == null) {
         val q = roll.reward.quality
-        MenuV3(player) {
-            fillScreen = false
-            wrapInPane = false
-            rootWidth = CHOICE_WIDTH
-            optionHeight = 62f
-            cellPad = 5f
+        var choiceMenuRef: MenuV4? = null
+        try {
+            MenuV4.openModal(
+                player = player,
+                title = "${q.label} · 战术三选一",
+                timeout = CHOICE_TIMEOUT_SECONDS.seconds,
+                layer = MenuV4Layer.MODAL,
+            ) {
+                choiceMenuRef = this
+                activeLotteryMenus += this
+                ui {
+                    val choiceActions = options.indices.map { idx ->
+                        action("lottery_choice_$idx") {
+                            selectedIdx = idx
+                            menu.close()
+                        }
+                    }
+                    val pityTagText = when {
+                        roll.isHardPity300 -> "[red]★ 300 抽超越大保底"
+                        roll.isHardPity80 -> "[gold]★ 80 抽传说保底"
+                        roll.isTenGuarantee -> "[#c084fc]◆ 十连保底"
+                        else -> null
+                    }
 
-            title = "${q.label} · 战术三选一"
-
-            panel("choiceHeader", background = "pane-solid", margin = 8f) {
-                val pityNote = when {
-                    roll.isHardPity300 -> "[red]★ 300 抽个人超越大保底触发！\n"
-                    roll.isHardPity80 -> "[gold]★ 80 抽传说保底触发！\n"
-                    roll.isTenGuarantee -> "[purple]◆ 十连保底触发！\n"
-                    else -> ""
+                    responsiveModal(
+                        desktopWidth = MenuV4Theme.WIDTH_MODAL,
+                        compactWidth = MenuV4Theme.WIDTH_MODAL_COMPACT,
+                        margin = 12f,
+                    ) {
+                        image("whiteui", height = 3f, scaling = Scaling.stretch, color = q.accentHex, cell = { growX(); height(3f) })
+                        row()
+                        table(background = MenuV4Theme.SURFACE_INSET, margin = 8f, cell = { growX(); padTop(4f); padBottom(8f) }) {
+                            if (pityTagText != null) {
+                                pillTag(
+                                    text = pityTagText,
+                                    bgColor = MenuV4Theme.PILL_ACCENT_BG,
+                                    accentBarColor = q.accentHex,
+                                    cell = { padBottom(4f) },
+                                )
+                                row()
+                            }
+                            label(
+                                "${q.colorTag}${q.badge} 恭喜触发【${q.label}】三选一！[]",
+                                align = "center",
+                                wrap = true,
+                                cell = { growX(); padBottom(3f) },
+                            )
+                            row()
+                            label(
+                                "[lightgray]请在 [gold]${CHOICE_TIMEOUT_SECONDS} 秒[lightgray] 内任选 1 项领取；超时或关闭将自动随机发放 1 项。",
+                                align = "center",
+                                wrap = true,
+                                cell = { growX() },
+                            )
+                        }
+                        row()
+                        options.forEachIndexed { idx, opt ->
+                            val (iconRegion, iconPlaceholder, iconColor) = when (opt.type) {
+                                ChoiceEntryType.UNIT_PREVIEW -> Triple(
+                                    MenuV4Theme.unitSprite(opt.unitPreview?.unitId ?: "dagger"),
+                                    "star",
+                                    null,
+                                )
+                                ChoiceEntryType.PROTOCOL_SKILL -> Triple("star", "star", opt.quality.accentHex)
+                                ChoiceEntryType.CHAOS_GUN -> Triple("turret", "effect", MenuV4Theme.INFO)
+                                ChoiceEntryType.OVERCLOCK_SHIELD -> Triple(MenuV4Theme.statusSprite("shielded"), "okSmall", null)
+                                ChoiceEntryType.MDC_DIRECT -> Triple(MenuV4Theme.itemSprite("surge-alloy"), "starSmall", null)
+                                ChoiceEntryType.FREE_TICKETS -> Triple("effect", "star", MenuV4Theme.ACCENT)
+                            }
+                            buttonTable(
+                                style = MenuV4Theme.SURFACE_CARD,
+                                margin = 0f,
+                                action = choiceActions[idx],
+                                cell = { growX(); padBottom(5f) },
+                            ) {
+                                image("whiteui", width = 4f, scaling = Scaling.stretch, color = opt.quality.accentHex, cell = { fillY() })
+                                stack(cell = { size(36f); padLeft(8f); padRight(8f); align("center") }) {
+                                    image("whiteui", scaling = Scaling.stretch, color = MenuV4Theme.SURFACE_SOCKET, cell = { fill() })
+                                    image(
+                                        region = iconRegion,
+                                        size = 24f,
+                                        placeholder = iconPlaceholder,
+                                        scaling = Scaling.fit,
+                                        color = iconColor,
+                                        cell = { align("center") },
+                                    )
+                                }
+                                table(align = "left", cell = { growX(); pad(6f, 4f); padRight(8f); align("left") }) {
+                                    label(opt.title, align = "left", wrap = true, cell = { growX() })
+                                    row()
+                                    label("[lightgray]${opt.subtitle}", align = "left", wrap = true, cell = { growX(); padTop(2f) })
+                                }
+                            }
+                            row()
+                        }
+                    }
                 }
-                val header = "${pityNote}${q.colorTag}${q.badge} 恭喜触发【${q.label}】三选一！[]\n[lightgray]请在 [gold]${CHOICE_TIMEOUT_SECONDS} 秒[lightgray] 内任选 1 项领取；超时或关闭将自动随机发放 1 项。"
-                label(header, align = "center", wrap = true)
             }
-
-            accentBar(q.accentHex, 3f)
-
-            options.forEachIndexed { idx, opt ->
-                option("${opt.title}\n[lightgray]${opt.subtitle}") {
-                    selectedIdx = idx
-                    close()
-                }
-            }
-        }.send().awaitWithTimeout(CHOICE_TIMEOUT_SECONDS.seconds)
+        } finally {
+            choiceMenuRef?.let { activeLotteryMenus.remove(it) }
+        }
     }
 
     val timedOut = selectedIdx == null
@@ -1340,11 +1502,13 @@ private suspend fun resolveChoiceBox(
         }
     }
 
+    val sameRound = lotteryRoundEpoch.get() == roundEpoch
     if (timedOut && isPlayerOnline(player)) {
-        player.sendMessage("[yellow][三选一超时] 已自动为你随机抽取：[white]${arc.util.Strings.stripColors(chosen.title)}[yellow]！")
+        val reasonTag = if (sameRound) "三选一超时" else "换局自动结算"
+        player.sendMessage("[yellow][$reasonTag] 已自动为你随机抽取：[white]${arc.util.Strings.stripColors(chosen.title)}[yellow]！")
     }
 
-    val liveOnline = isPlayerOnline(player) && mapRuleDisableReason() == null
+    val liveOnline = isPlayerOnline(player) && sameRound && mapRuleDisableReason() == null
     return when (chosen.type) {
         ChoiceEntryType.UNIT_PREVIEW -> {
             val preview = chosen.unitPreview!!
@@ -1375,6 +1539,9 @@ private suspend fun resolveChoiceBox(
         ChoiceEntryType.CHAOS_GUN -> resolveInstantBuffOnGameThread(
             player, roll, FALLBACK_MDC_CHAOS, liveOnline, chosenFromBox = true
         ) { unitEngine.applyChaosGun(player, chosen.chaosSeconds) }
+        ChoiceEntryType.OVERCLOCK_SHIELD -> resolveInstantBuffOnGameThread(
+            player, roll, FALLBACK_MDC_CHAOS, liveOnline, chosenFromBox = true
+        ) { unitEngine.applyInstantOverclockShield(player) }
         ChoiceEntryType.MDC_DIRECT -> ResolvedDraw(
             roll = roll,
             quality = roll.reward.quality,
@@ -1641,6 +1808,7 @@ private suspend fun performDraw(player: Player, count: Int, isFreeDraw: Boolean 
         player.sendMessage(err)
         return
     }
+    val drawEpoch = lotteryRoundEpoch.get()
     val uid = PlayerData[player].id
     val actualCount = if (isFreeDraw) 1 else count
     if (!drawingPlayers.add(uid)) {
@@ -1662,15 +1830,7 @@ private suspend fun performDraw(player: Player, count: Int, isFreeDraw: Boolean 
             cost = 0
         } else {
             ticketsUsed = pState.freeTickets.coerceAtMost(actualCount).coerceAtLeast(0)
-            val paidDrawsNeeded = (actualCount - ticketsUsed).coerceAtLeast(0)
-            cost = when {
-                paidDrawsNeeded <= 0 -> 0
-                actualCount >= 10 -> {
-                    val unitCost = (effectiveTenCost() / 10).coerceAtLeast(1)
-                    if (ticketsUsed == 0) effectiveTenCost() else paidDrawsNeeded * unitCost
-                }
-                else -> paidDrawsNeeded * effectiveSingleCost()
-            }
+            cost = requiredPaidCost(pState.freeTickets, actualCount)
             if (cost > 0) {
                 val paid = spendMdc(uid, cost, "Lottery:draw")
                 if (!paid) {
@@ -1724,7 +1884,7 @@ private suspend fun performDraw(player: Player, count: Int, isFreeDraw: Boolean 
         }
 
         val bestPlannedQuality = planned.maxOf { it.reward.quality }
-        val skipAnim = skipAnimPrefs[uid] == true
+        val skipAnim = loadSkipAnimPref(uid)
         val usedJokes = mutableSetOf<Int>()
         val resolvedList = ArrayList<ResolvedDraw>(planned.size)
         val pendingChoiceRolls = ArrayList<PlannedRoll>()
@@ -1733,7 +1893,7 @@ private suspend fun performDraw(player: Player, count: Int, isFreeDraw: Boolean 
 
         if (skipAnim) {
             val online = isPlayerOnline(player)
-            val allowWorld = online && mapRuleDisableReason() == null
+            val allowWorld = online && lotteryRoundEpoch.get() == drawEpoch && mapRuleDisableReason() == null
             val (ax, ay) = playerAnchor(player)
             for (roll in planned) {
                 if (roll.triggerChoiceBox) {
@@ -1768,7 +1928,7 @@ private suspend fun performDraw(player: Player, count: Int, isFreeDraw: Boolean 
             }
         } else {
             // 完整五档变速开奖演出：旋转召唤阵 + 轨道星点 + 紫碎变金 / 金裂转红
-            val onlineStart = isPlayerOnline(player) && mapRuleDisableReason() == null
+            val onlineStart = isPlayerOnline(player) && lotteryRoundEpoch.get() == drawEpoch && mapRuleDisableReason() == null
             val ritualMarkers = mutableListOf<Int>()
             val starMarkers = mutableListOf<Int>()
             var summonRingId = -1
@@ -1868,7 +2028,8 @@ private suspend fun performDraw(player: Player, count: Int, isFreeDraw: Boolean 
 
                 for (roll in planned) {
                     val online = isPlayerOnline(player)
-                    val allowWorld = online && mapRuleDisableReason() == null
+                    val sameRound = lotteryRoundEpoch.get() == drawEpoch
+                    val allowWorld = online && sameRound && mapRuleDisableReason() == null
                     val q = roll.reward.quality
                     val floatLabel: String
                     if (roll.triggerChoiceBox) {
@@ -1947,8 +2108,8 @@ private suspend fun performDraw(player: Player, count: Int, isFreeDraw: Boolean 
                 compareByDescending<PlannedRoll> { it.reward.quality.rank }.thenBy { it.index }
             )
             for (choiceRoll in orderedChoices) {
-                val allowWorld = isPlayerOnline(player) && mapRuleDisableReason() == null
-                val chosenRes = resolveChoiceBox(player, uid, choiceRoll, allowWorld)
+                val allowWorld = isPlayerOnline(player) && lotteryRoundEpoch.get() == drawEpoch && mapRuleDisableReason() == null
+                val chosenRes = resolveChoiceBox(player, uid, choiceRoll, allowWorld, drawEpoch)
                 resolvedList += chosenRes
                 if (chosenRes.mdcGained > 0) {
                     totalMdc += chosenRes.mdcGained
@@ -1971,13 +2132,17 @@ private suspend fun performDraw(player: Player, count: Int, isFreeDraw: Boolean 
             handleGlobalResonanceUpdate(uid, playerName, paidDrawsCount, transcendentHits)
         }
 
+        val bestResolvedRank = resolvedList.maxOfOrNull { it.quality.rank } ?: 0
+        launch { LotteryDrawnEvent(uid, actualCount, bestResolvedRank).emitAsync() }
+
         val balanceAfter = readMdcBalance(uid)
         val freeTicketsAfter = loadPlayerState(uid).freeTickets
         val globalSnap = loadGlobalResonance()
-        if (isPlayerOnline(player)) {
+        val canShowResultModal = isPlayerOnline(player) && lotteryRoundEpoch.get() == drawEpoch && mapRuleDisableReason() == null
+        if (canShowResultModal) {
             delay(260L)
         }
-        if (isPlayerOnline(player)) {
+        if (isPlayerOnline(player) && lotteryRoundEpoch.get() == drawEpoch && mapRuleDisableReason() == null) {
             openResultMenu(
                 player,
                 DrawBatchSummary(
@@ -1993,7 +2158,15 @@ private suspend fun performDraw(player: Player, count: Int, isFreeDraw: Boolean 
                     freeTicketsAfter = freeTicketsAfter,
                     globalSnapshot = globalSnap,
                     results = resolvedList,
-                )
+                ),
+                drawEpoch,
+            )
+        } else if (isPlayerOnline(player)) {
+            player.sendMessage(
+                "[yellow][抽奖已结算] 因地图切换或规则变化未弹出结果窗；本次共 $actualCount 抽" +
+                    (if (totalMdc > 0) "，+$totalMdc MDC" else "") +
+                    (if (totalTicketsGained > 0) "，+$totalTicketsGained 免费抽" else "") +
+                    "（新解锁的协议技能与保底均已自动保存）。"
             )
         }
     } finally {
@@ -2002,20 +2175,15 @@ private suspend fun performDraw(player: Player, count: Int, isFreeDraw: Boolean 
 }
 
 // ---------------------------------------------------------------------------
-// MenuV3 界面（大厅 / 5 页签图鉴 / 结算页）
+// MenuV4 界面（大厅 / 5 页签图鉴 / 结算页）
 // ---------------------------------------------------------------------------
 
-private fun buildProgressBar(current: Int, limit: Int, fillTag: String = "[gold]", slots: Int = 10): String {
-    val safeLimit = limit.coerceAtLeast(1)
-    val filled = ((current.coerceIn(0, safeLimit).toFloat() / safeLimit.toFloat()) * slots).toInt().coerceIn(0, slots)
-    val bar = buildString {
-        append(fillTag)
-        repeat(filled) { append('=') }
-        append("[gray]")
-        repeat(slots - filled) { append('-') }
-        append("[]")
-    }
-    return "$bar [white]$current/$safeLimit"
+private fun qualityPillBg(q: LotteryQuality): String = when (q) {
+    LotteryQuality.TRANSCENDENT -> MenuV4Theme.SURFACE_ALERT_BG
+    LotteryQuality.LEGENDARY -> MenuV4Theme.PILL_ACCENT_BG
+    LotteryQuality.EPIC -> MenuV4Theme.PILL_EPIC_BG
+    LotteryQuality.RARE -> MenuV4Theme.PILL_INFO_BG
+    LotteryQuality.COMMON -> MenuV4Theme.PILL_MUTED_BG
 }
 
 private suspend fun openLotteryLobby(player: Player) {
@@ -2024,131 +2192,395 @@ private suspend fun openLotteryLobby(player: Player) {
         return
     }
     val uid = PlayerData[player].id
+    val lobbyEpoch = lotteryRoundEpoch.get()
+    var lobbyMenuRef: MenuV4? = null
+    try {
+        MenuV4.open(
+            player = player,
+            title = "抽奖大厅",
+            fillScreen = true,
+            timeout = MENU_TIMEOUT_SECONDS.seconds,
+            layer = MenuV4Layer.MAIN,
+        ) {
+            lobbyMenuRef = this
+            activeLotteryMenus += this
+            val balance = readMdcBalance(uid)
+            val pState = loadPlayerState(uid)
+            val globalSnap = loadGlobalResonance()
+            val bannerReady = ensureBannerStreamed(player)
+            unitEngine.ensureAuraTexturesStreamed(player)
 
-    MenuV3(player) {
-        fillScreen = false
-        wrapInPane = false
-        rootWidth = LOBBY_WIDTH
-        optionHeight = 50f
-        cellPad = 4f
+            val limit80 = effectivePityLimit80()
+            val limit300 = effectivePityLimit300()
+            val globalLimit = effectiveGlobalResonanceLimit()
+            val sCost = effectiveSingleCost()
+            val tCost = effectiveTenCost()
+            val skipAnim = loadSkipAnimPref(uid)
+            val globalUnits = unitEngine.activeScriptUnitCount()
+            val globalUnitLimit = unitEngine.activeScriptUnitLimit()
+            val myUnits = unitEngine.playerScriptUnitCount(uid)
+            val myUnitLimit = unitEngine.playerScriptUnitLimit()
+            val freeAvailable = pState.lastFreeDrawDate != todayDateKey()
+            val freeTickets = pState.freeTickets
 
-        val balance = readMdcBalance(uid)
-        val pState = loadPlayerState(uid)
-        val globalSnap = loadGlobalResonance()
-        val bannerReady = ensureBannerStreamed(player)
-        unitEngine.ensureAuraTexturesStreamed(player)
+            ui {
+                suspend fun triggerPaidDraw(drawCount: Int) {
+                    val accessErr = if (lotteryRoundEpoch.get() != lobbyEpoch) {
+                        "[yellow]对局已切换，请重新打开抽奖大厅。"
+                    } else {
+                        checkLotteryAccess(player)
+                    }
+                    if (accessErr != null) {
+                        menu.close()
+                        player.sendMessage(accessErr)
+                        return
+                    }
+                    val (curBalance, curState) = withContext(Dispatchers.IO) {
+                        readMdcBalance(uid) to loadPlayerState(uid)
+                    }
+                    val needCost = requiredPaidCost(curState.freeTickets, drawCount)
+                    if (curBalance < needCost) {
+                        val used = curState.freeTickets.coerceAtMost(drawCount).coerceAtLeast(0)
+                        val note = if (used > 0) "（已抵扣 $used 张免费券）" else ""
+                        MenuV4Toast.info(
+                            player,
+                            "[red]MDC 余额不足：还需 $needCost MDC$note，当前余额 $curBalance MDC。",
+                            3f,
+                        )
+                        return
+                    }
+                    menu.close()
+                    launch(Dispatchers.game) { performDraw(player, drawCount, isFreeDraw = false) }
+                }
 
-        val limit80 = effectivePityLimit80()
-        val limit300 = effectivePityLimit300()
-        val globalLimit = effectiveGlobalResonanceLimit()
-        val sCost = effectiveSingleCost()
-        val tCost = effectiveTenCost()
-        val skipAnim = skipAnimPrefs[uid] == true
-        val globalUnits = unitEngine.activeScriptUnitCount()
-        val globalUnitLimit = unitEngine.activeScriptUnitLimit()
-        val myUnits = unitEngine.playerScriptUnitCount(uid)
-        val myUnitLimit = unitEngine.playerScriptUnitLimit()
-        val freeAvailable = pState.lastFreeDrawDate != todayDateKey()
+                val singleDrawAct = action("lottery_single") { triggerPaidDraw(1) }
+                val tenDrawAct = action("lottery_ten") { triggerPaidDraw(10) }
+                val freeDrawAct = action("lottery_daily_free") {
+                    val accessErr = if (lotteryRoundEpoch.get() != lobbyEpoch) {
+                        "[yellow]对局已切换，请重新打开抽奖大厅。"
+                    } else {
+                        checkLotteryAccess(player)
+                    }
+                    if (accessErr != null) {
+                        menu.close()
+                        player.sendMessage(accessErr)
+                        return@action
+                    }
+                    if (freeAvailable) {
+                        menu.close()
+                        launch(Dispatchers.game) { performDraw(player, 1, isFreeDraw = true) }
+                    } else {
+                        MenuV4Toast.info(player, "[yellow]今日免费抽已使用，明天 00:00 自动刷新。", 3f)
+                    }
+                }
+                val toggleSkipAct = action("lottery_toggle_skip") {
+                    saveSkipAnimPref(uid, !skipAnim)
+                    menu.refresh()
+                }
+                val guideAct = action("lottery_guide") {
+                    menu.close()
+                    launch(Dispatchers.game) { openLotteryGuide(player) }
+                }
+                val shopAct = action("lottery_shop") {
+                    MenuNav.push(player, "返回抽奖大厅") {
+                        launch(Dispatchers.game) { openLotteryLobby(player) }
+                    }
+                    menu.close()
+                    launch(Dispatchers.game) { RootCommands.handleInput("/skillshop protocol", player, "/") }
+                }
+                val refreshAct = action("lottery_refresh") {
+                    if (lotteryRoundEpoch.get() != lobbyEpoch) {
+                        menu.close()
+                        player.sendMessage("[yellow]对局已切换，请重新打开抽奖大厅。")
+                    } else {
+                        menu.refresh()
+                    }
+                }
 
-        title = "抽奖大厅"
-
-        if (bannerReady) {
-            image("net-$BANNER_TEXTURE_NAME", 460f, 92f, placeholder = "whiteui", scaling = Scaling.fit)
-        } else {
-            accentBar("#ffd37f", 3f)
-        }
-
-        val freeTickets = pState.freeTickets
-        val singleBtnLabel = if (freeTickets >= 1) "[green]单抽 · 免费(余${freeTickets})[]" else "[cyan]单抽 · $sCost MDC"
-        val tenBtnLabel = when {
-            freeTickets >= 10 -> "[green]十连 · 免费(余${freeTickets})[]"
-            freeTickets > 0 -> {
-                val remCost = (10 - freeTickets) * (tCost / 10).coerceAtLeast(1)
-                "[gold]十连 · ${freeTickets}免+${remCost}MDC[]"
+            table(align = "top", cell = { growX(); maxWidth(MenuV4Theme.WIDTH_READ); padTop(4f); padLeft(8f); padRight(8f) }) {
+                breadcrumbBar(
+                    currentTitle = "抽奖大厅",
+                    rightContent = {
+                        iconTextButton(
+                            text = "图鉴",
+                            icon = "book",
+                            iconSize = 18f,
+                            iconGap = 5f,
+                            style = "flatBordert",
+                            padV = 4f,
+                            padH = 10f,
+                            action = guideAct,
+                            cell = { height(36f); padRight(4f) },
+                        )
+                        imageButton(
+                            icon = "refresh",
+                            style = "clearNonei",
+                            iconSize = 20f,
+                            iconColor = MenuV4Theme.TEXT_SECONDARY,
+                            action = refreshAct,
+                            cell = { size(36f) },
+                        )
+                    },
+                    cell = { growX(); padBottom(4f) },
+                )
             }
-            else -> "[gold]十连 · $tCost MDC"
-        }
+            row()
 
-        panel("lotteryStats", background = "pane-solid", margin = 8f) {
-            val isMobile = player.con?.mobile == true
-            val summaryText = if (isMobile) {
-                """
-                |[gold]余额：[white]$balance MDC [gray]| [green]免费抽 [white]$freeTickets [gray]| [lightgray]单位 [white]$globalUnits/$globalUnitLimit
-                |[gold]传说：${buildProgressBar(pState.pity80, limit80, "[gold]", 6)}  [red]超越：${buildProgressBar(pState.pity300, limit300, "[red]", 6)}
-                |[red]全服池：${buildProgressBar(globalSnap.count, globalLimit, "[red]", 6)} [gold](满发3波红包)
-                |[red]✦超越0.8% [gold]★传说3% [purple]◆史诗9.2% [cyan]●稀有32%
-                """.trimMargin()
-            } else {
-                """
-                |[gold]余额：[white]$balance MDC [gray]| [green]免费抽奖：[white]$freeTickets 次 [gray]| [lightgray]特化单位 [white]$globalUnits/$globalUnitLimit [gray](我 $myUnits/$myUnitLimit)
-                |[gold]传说保底：${buildProgressBar(pState.pity80, limit80, "[gold]", 8)}  [red]超越大保底：${buildProgressBar(pState.pity300, limit300, "[red]", 8)}
-                |[red]全服共享池：${buildProgressBar(globalSnap.count, globalLimit, "[red]", 10)} [gold](满发3波300-500红包)
-                |[red]✦超越0.8%(必3选1) [gold]★传说3% [purple]◆史诗9.2% [cyan]●稀有32%
-                """.trimMargin()
-            }
-            label(summaryText, align = "center", wrap = true)
-        }
-
-        accentBar("#ffd37f", 3f)
-
-        column(2) {
-            option(singleBtnLabel, icon = "play") {
-                close()
-                launch(Dispatchers.game) { performDraw(player, 1, isFreeDraw = false) }
-            }
-            option(tenBtnLabel, icon = "effect") {
-                close()
-                launch(Dispatchers.game) { performDraw(player, 10, isFreeDraw = false) }
-            }
-        }
-
-        column(2) {
-            option(
-                if (freeAvailable) "[green]每日免费抽 · 剩余 1/1[]" else "[gray]每日免费抽 · 明日刷新[]",
-                icon = "star"
+            pane(
+                style = "smallPane",
+                align = "top",
+                cell = { grow(); maxWidth(MenuV4Theme.WIDTH_READ); padLeft(8f); padRight(8f); padBottom(6f) },
             ) {
-                if (freeAvailable) {
-                    close()
-                    launch(Dispatchers.game) { performDraw(player, 1, isFreeDraw = true) }
-                } else {
-                    player.sendMessage("[yellow]今日免费抽已使用，明天 00:00 自动刷新。")
-                }
-            }
-            option("跳过演出：${if (skipAnim) "[green]开[]" else "[gray]关[]"}", icon = "refresh") {
-                skipAnimPrefs[uid] = !skipAnim
-                refresh()
-            }
-        }
+                responsiveListColumn(desktopWidth = 780f, mediumWidth = null, compactWidth = 420f, desktopBp = 820) { colWidth ->
+                    val isDesktop = colWidth >= 600f
+                    val barW = if (isDesktop) 340f else 260f
 
-        column(2) {
-            option("概率与图鉴 (含协议)", icon = "book") {
-                close()
-                launch(Dispatchers.game) { openLotteryGuide(player) }
-            }
-            option("[gold]协议技能商店", icon = "box") {
-                MenuNav.push(player, "返回抽奖大厅") {
-                    launch(Dispatchers.game) { openLotteryLobby(player) }
-                }
-                close()
-                launch(Dispatchers.game) { RootCommands.handleInput("/skillshop protocol", player, "/") }
-            }
-        }
+                    // Hero 展示区：顶部 3f 金条 + 置顶横幅 + 3 KPI + 双保底与全服共振进度条
+                    image("whiteui", height = 3f, scaling = Scaling.stretch, color = MenuV4Theme.ACCENT, cell = { growX(); height(3f) })
+                    row()
+                    table(background = MenuV4Theme.SURFACE_TOOLBAR, margin = 8f, cell = { growX() }) {
+                        if (bannerReady) {
+                            val bannerW = if (isDesktop) 560f else 396f
+                            val bannerH = if (isDesktop) 112f else 79f
+                            image(
+                                region = MenuV4Textures.netRegion(BANNER_TEXTURE_NAME),
+                                width = bannerW,
+                                height = bannerH,
+                                placeholder = "nomap",
+                                scaling = Scaling.fit,
+                                cell = { align("center"); padBottom(6f) },
+                            )
+                            row()
+                        }
 
-        if (MenuNav.peek(player) != null) {
-            option("返回上一页", icon = "left") {
-                val navTarget = MenuNav.take(player)
-                close()
-                navTarget?.let { target ->
-                    runCatching { target.action() }.onFailure {
-                        logger.warning("[Lottery] 返回上一页失败: ${it.message}")
+                        table(cell = { growX(); padBottom(6f) }) {
+                            defaults { uniformX(); growX(); pad(2f) }
+                            kpiTile(
+                                caption = "当前 MDC",
+                                valueMarkup = if (freeTickets > 0) {
+                                    "${MenuV4Theme.tint(MenuV4Theme.ACCENT, "$balance")} [green]+${freeTickets}券[]"
+                                } else {
+                                    MenuV4Theme.tint(MenuV4Theme.ACCENT, "$balance")
+                                },
+                                accentColor = MenuV4Theme.ACCENT,
+                                icon = MenuV4Theme.itemSprite("surge-alloy"),
+                                iconPlaceholder = "starSmall",
+                                margin = 4f,
+                            )
+                            kpiTile(
+                                caption = "本轮贡献",
+                                valueMarkup = "${MenuV4Theme.tint(MenuV4Theme.INFO, "${pState.roundDraws}")}[gray] 抽[]",
+                                accentColor = MenuV4Theme.INFO,
+                                icon = "star",
+                                iconColor = MenuV4Theme.INFO,
+                                margin = 4f,
+                            )
+                            kpiTile(
+                                caption = "全服共振",
+                                valueMarkup = "${MenuV4Theme.tint(MenuV4Theme.DANGER, "${globalSnap.count}")}[gray]/$globalLimit[]",
+                                accentColor = MenuV4Theme.DANGER,
+                                icon = "effect",
+                                iconColor = MenuV4Theme.DANGER,
+                                margin = 4f,
+                            )
+                        }
+                        row()
+
+                        val labelW = if (isDesktop) 128f else 104f
+                        table(cell = { growX() }) {
+                            table(cell = { growX(); padBottom(4f) }) {
+                                label("[gold]传说保底[]", align = "left", cell = { width(labelW); align("left"); padRight(6f) })
+                                progressBar(
+                                    ratio = pState.pity80.toFloat() / limit80.toFloat(),
+                                    text = "${pState.pity80} / $limit80",
+                                    barWidth = barW,
+                                    height = 24f,
+                                    barColor = MenuV4Theme.ACCENT,
+                                )
+                            }
+                            row()
+                            table(cell = { growX(); padBottom(4f) }) {
+                                label("[#ff4d5a]超越大保底[]", align = "left", cell = { width(labelW); align("left"); padRight(6f) })
+                                progressBar(
+                                    ratio = pState.pity300.toFloat() / limit300.toFloat(),
+                                    text = "${pState.pity300} / $limit300",
+                                    barWidth = barW,
+                                    height = 24f,
+                                    barColor = "#ff4d5a",
+                                )
+                            }
+                            row()
+                            table(cell = { growX() }) {
+                                label("[#e55454]全服共享池[]", align = "left", cell = { width(labelW); align("left"); padRight(6f) })
+                                progressBar(
+                                    ratio = globalSnap.count.toFloat() / globalLimit.toFloat(),
+                                    text = if (isDesktop) {
+                                        "${globalSnap.count} / $globalLimit (满发3波红包)"
+                                    } else {
+                                        "${globalSnap.count} / $globalLimit"
+                                    },
+                                    barWidth = barW,
+                                    height = 24f,
+                                    barColor = MenuV4Theme.DANGER,
+                                )
+                            }
+                        }
+                        row()
+
+                        label(
+                            text = if (isDesktop) {
+                                "[#ff4d5a]✦超越0.8%(必3选1)[]  [gold]★传说3%[]  [#c084fc]◆史诗9.2%[]  [cyan]●稀有32%[]  [lightgray]·  特化单位 $globalUnits/$globalUnitLimit (我 $myUnits/$myUnitLimit)"
+                            } else {
+                                "[#ff4d5a]✦0.8%[] [gold]★3%[] [#c084fc]◆9.2%[] [cyan]●32%[] [lightgray]· 单位 $globalUnits/$globalUnitLimit (我 $myUnits/$myUnitLimit)"
+                            },
+                            align = "center",
+                            wrap = true,
+                            cell = { growX(); padTop(6f) },
+                        )
+                        if (globalSnap.lastTriggerInfo.isNotBlank()) {
+                            row()
+                            label(
+                                text = "[lightgray]上轮全服共振：${globalSnap.lastTriggerInfo}",
+                                align = "center",
+                                wrap = true,
+                                cell = { growX(); padTop(3f) },
+                            )
+                        }
+                    }
+                    row()
+
+                    // 主推抽奖入口（均匀 2 列）
+                    accentGroupHeading(
+                        text = "开启补给",
+                        accentColor = MenuV4Theme.ACCENT,
+                        rightHint = if (freeTickets > 0) "优先抵扣免费抽奖券 ($freeTickets 张)" else "十连享 9 折优惠",
+                        padTop = 8f,
+                        padBottom = 3f,
+                    )
+                    row()
+                    table(cell = { growX(); padBottom(4f) }) {
+                        defaults { uniformX(); growX(); pad(3f) }
+                        featuredTile(
+                            title = if (freeTickets >= 1) "[green]单抽 · 免费抵扣" else "[cyan]单抽",
+                            subtitle = if (freeTickets >= 1) "消耗 1 券 (余 $freeTickets)" else "$sCost MDC",
+                            accentColor = if (freeTickets >= 1) MenuV4Theme.SUCCESS else MenuV4Theme.INFO,
+                            icon = "play",
+                            iconColor = if (freeTickets >= 1) MenuV4Theme.SUCCESS else MenuV4Theme.INFO,
+                            height = 56f,
+                            action = singleDrawAct,
+                        )
+                        featuredTile(
+                            title = if (freeTickets >= 10) "[green]十连 · 免费抵扣" else "[gold]十连抽",
+                            subtitle = when {
+                                freeTickets >= 10 -> "消耗 10 券 (余 $freeTickets)"
+                                freeTickets > 0 -> "${freeTickets}券 + ${(10 - freeTickets) * (tCost / 10).coerceAtLeast(1)} MDC"
+                                else -> "$tCost MDC"
+                            },
+                            accentColor = MenuV4Theme.ACCENT,
+                            icon = "effect",
+                            iconColor = MenuV4Theme.ACCENT,
+                            height = 56f,
+                            action = tenDrawAct,
+                        )
+                    }
+                    row()
+
+                    // 次级功能（均匀 2x2 网格）
+                    accentGroupHeading(
+                        text = "快捷功能",
+                        accentColor = MenuV4Theme.INFO,
+                        padTop = 6f,
+                        padBottom = 3f,
+                    )
+                    row()
+                    table(cell = { growX() }) {
+                        defaults { uniformX(); growX(); pad(3f) }
+                        if (freeAvailable) {
+                            buttonTable(
+                                style = MenuV4Theme.SURFACE_CARD,
+                                margin = 0f,
+                                action = freeDrawAct,
+                                cell = { height(40f) },
+                            ) {
+                                image(
+                                    region = "whiteui",
+                                    width = 3f,
+                                    scaling = Scaling.stretch,
+                                    color = MenuV4Theme.ACCENT,
+                                    cell = { fillY() },
+                                )
+                                table(align = "left", cell = { growX(); pad(3f, 9f) }) {
+                                    image(
+                                        region = MenuV4Theme.preferSmallIcon("star"),
+                                        size = 18f,
+                                        placeholder = "star",
+                                        scaling = Scaling.fit,
+                                        color = MenuV4Theme.ACCENT,
+                                        cell = { padRight(7f); align("center") },
+                                    )
+                                    label(
+                                        text = "[#f2f4f8]每日免费抽[]",
+                                        align = "left",
+                                        cell = { growX() },
+                                    )
+                                    pillTag(
+                                        text = MenuV4Theme.tint(MenuV4Theme.ACCENT, "免费 1/1"),
+                                        bgColor = MenuV4Theme.PILL_ACCENT_BG,
+                                        padH = 5f,
+                                        padV = 1f,
+                                        cell = { padLeft(4f); align("right") },
+                                    )
+                                }
+                            }
+                        } else {
+                            compactNavTile(
+                                title = "[gray]每日免费抽",
+                                trailing = "[gray]已领",
+                                icon = "star",
+                                iconColor = MenuV4Theme.TEXT_MUTED,
+                                action = freeDrawAct,
+                            )
+                        }
+                        compactNavTile(
+                            title = "跳过演出",
+                            trailing = if (skipAnim) "[green]开" else "[gray]关",
+                            icon = "refresh",
+                            iconColor = if (skipAnim) MenuV4Theme.SUCCESS else MenuV4Theme.TEXT_SECONDARY,
+                            action = toggleSkipAct,
+                        )
+                        row()
+                        compactNavTile(
+                            title = "概率与图鉴",
+                            trailing = "[cyan]5页签",
+                            icon = "book",
+                            iconColor = MenuV4Theme.INFO,
+                            action = guideAct,
+                        )
+                        compactNavTile(
+                            title = "[gold]协议技能商店",
+                            trailing = if (isDesktop) "[gold]/skillshop" else "[gold]直购",
+                            icon = "box",
+                            iconColor = MenuV4Theme.ACCENT,
+                            action = shopAct,
+                        )
                     }
                 }
             }
         }
-    }.send().awaitWithTimeout(MENU_TIMEOUT_SECONDS.seconds)
+        }
+    } finally {
+        lobbyMenuRef?.let { activeLotteryMenus.remove(it) }
+    }
 }
 
-private fun formatGuideRulesText(): String {
+private data class GuideRuleCard(
+    val title: String,
+    val badge: String,
+    val accentHex: String,
+    val lines: List<String>,
+)
+
+private fun buildGuideRuleCards(): List<GuideRuleCard> {
     val sCost = effectiveSingleCost()
     val tCost = effectiveTenCost()
     val limit80 = effectivePityLimit80()
@@ -2157,279 +2589,696 @@ private fun formatGuideRulesText(): String {
     val transBonus = effectiveGlobalTranscendentBonus()
     val globalUnitLimit = unitEngine.activeScriptUnitLimit()
     val perPlayerLimit = unitEngine.playerScriptUnitLimit()
-    return """
-        |[gold]=== 基础规则与每日免费抽 ===
-        |[white]• 消耗：[cyan]单抽 $sCost MDC[white] / [gold]十连 $tCost MDC[white]（十连 9 折；持有[green]免费抽奖次数[white]时优先抵扣）
-        |[white]• [green]每日免费抽[white]：已登录且资历 ≥ 2 级每日免费 1 抽，史诗/传说/超越概率降至正常池 1/3（史诗 3.07% / 传说 1.00% / 超越 0.27%）；计入个人 80/300 保底，[orange]不计入全服 300 抽共享池[white]。
-        |[white]• [cyan]MDC 产出规则[white]：仅[cyan]稀有[white]档位产出 MDC，且抽奖获得的 MDC [orange]仅计入当前余额，不增加累计 MDC[white]。
-        |[white]• 地图限制：PVP、@noSkills、@pure、@pureNoLevel3Skills 禁用；沙盒/编辑正常开放。
-        |
-        |[gold]=== 五档公示概率（严格独立随机）===
-        |[red]✦ 超越（0.8%）：[white]100% 必触发超越协议技能 3 选 1（6 项超越协议优先未拥有，集齐折算 +$TRANSCENDENT_REWARD_TICKETS 次免费抽）
-        |[gold]★ 传说（3.0%）：[lightgray]5 模块限时 180s T5 单位（1.50%） · 传说协议技能（1.05%，集齐折算 +$LEGENDARY_REWARD_TICKETS 次免费抽） · +$LEGENDARY_REWARD_TICKETS 次免费抽（0.45%）
-        |[purple]◆ 史诗（9.2%）：[lightgray]3 模块招牌/随机 T4 单位（9.20%）
-        |[cyan]● 稀有（32.0%）：[lightgray]3 模块特色 T3 单位（17.0%） · 混沌枪膛 12s（7.0%） · +50 MDC（8.0%）
-        |[white]○ 普通（55.0%）：[lightgray]幸运冷笑话（35%） · 超频护盾 25s（11%） · 战地急救（9%）
-        |
-        |[gold]=== 3 选 1 弹窗与三层保底 ===
-        |[white]• [cyan]战术 3 选 1[white]：稀有 15% / 史诗 20% / 传说 25% / 超越 100% 触发；20 秒内自选 1 项，超时自动随机发 1 项。
-        |[white]• [gold]80 抽个人传说保底[white]：第 [gold]$limit80[white] 抽必出传说及以上（出金重置 80，不重置 300）。
-        |[white]• [red]300 抽个人超越大保底[white]：第 [red]$limit300[white] 抽必出超越协议 3 选 1（提前出红同时重置 300 与 80）。
-        |[white]• [red]全服共享 $globalLimit 抽保底[white]：仅实际消耗 MDC 的付费抽共同累积（付费出超越额外 [gold]+$transBonus 抽[white]），满 $globalLimit 抽分 3 波发放 [gold]300~500 MDC[white] 系统红包，所有已登录玩家 [cyan]/grab <ID>[white] 即可领！
-        |[white]• [orange]容量与折算[white]：全场特化上限 [white]$globalUnitLimit[white]（单人 [white]$perPlayerLimit[white]）；T3/混沌无法生效折算 +$FALLBACK_MDC_T3 MDC，T4 满员降级常规强化，T5 满员/无法投放折算 +$FALLBACK_TICKETS_T5 次免费抽。
-    """.trimMargin()
-}
-
-private fun formatGuideProtocolsText(ownedCodes: Set<String>): String {
-    val all = runCatching { skillShop.allProtocolSkills() }.getOrDefault(emptyList())
-    if (all.isEmpty()) return "[gray]暂无已注册协议技能。"
-    val trans = all.filter { it.tier == "transcendent" }
-    val leg = all.filter { it.tier == "legendary" }
-    return buildString {
-        append("[red]=== 超越级协议技能（0.8% / 300抽大保底必出 3 选 1）===")
-        append("\n[gray]全部协议与 /skillshop 商店高价直购互通，解锁后在 /skill shop 协议分区使用（需资历2级）。")
-        trans.forEach { p ->
-            val owned = p.code in ownedCodes
-            val tag = if (owned) " [green][已解锁][]" else " [gray][未解锁][]"
-            append("\n\n[red]✦ ${p.plainName}[]$tag  [gold]商店直购 ${p.buyPrice} MDC")
-            append("\n[white]  效果：${p.description}")
-            append("\n[gray]  规则：${p.ruleText}")
-        }
-        append("\n\n[gold]=== 传说级协议技能（3.0% 传说池 / 80抽保底可出）===")
-        leg.forEach { p ->
-            val owned = p.code in ownedCodes
-            val tag = if (owned) " [green][已解锁][]" else " [gray][未解锁][]"
-            append("\n\n[gold]★ ${p.plainName}[]$tag  [gold]商店直购 ${p.buyPrice} MDC")
-            append("\n[white]  效果：${p.description}")
-            append("\n[gray]  规则：${p.ruleText}")
-        }
-    }
-}
-
-private fun formatModuleListByKind(modules: List<SkillsLotteryUnits.ModuleInfo>, kindTitle: String): String {
-    if (modules.isEmpty()) return "[gray]暂无已注册${kindTitle}模块信息。"
-    val grouped = listOf(
-        Triple(SkillsLotteryUnits.ModuleTier.LEGENDARY, "[gold]=== 传说$kindTitle（T4≤1 · T5 1~2）===", "[gold]"),
-        Triple(SkillsLotteryUnits.ModuleTier.EPIC, "[purple]=== 史诗$kindTitle（T3 至多1个 / T4·T5 可组合）===", "[purple]"),
-        Triple(SkillsLotteryUnits.ModuleTier.COMMON, "[white]=== 普通$kindTitle（全阶通用）===", "[white]"),
+    return listOf(
+        GuideRuleCard(
+            title = "基础规则与每日免费抽",
+            badge = "规则",
+            accentHex = MenuV4Theme.ACCENT,
+            lines = listOf(
+                "[white]• 消耗：[cyan]单抽 $sCost MDC[white] / [gold]十连 $tCost MDC[white]（十连 9 折；持有[green]免费抽奖次数[white]时优先抵扣）",
+                "[white]• [green]每日免费抽[white]：已登录且资历 ≥ 2 级每日免费 1 抽，史诗/传说/超越概率降至正常池 1/3（史诗 3.07% / 传说 1.00% / 超越 0.27%）；计入个人 80/300 保底，[orange]不计入全服 300 抽共享池[white]。",
+                "[white]• [cyan]MDC 产出规则[white]：仅[cyan]稀有[white]档位产出 MDC，且抽奖获得的 MDC [orange]仅计入当前余额，不增加累计 MDC[white]。",
+                "[white]• 地图限制：PVP、@noSkills、@pure、@pureNoLevel3Skills 禁用；沙盒/编辑正常开放。",
+            ),
+        ),
+        GuideRuleCard(
+            title = "五档公示概率（严格独立随机）",
+            badge = "概率",
+            accentHex = "#ff4d5a",
+            lines = listOf(
+                "[red]✦ 超越（0.8%）：[white]100% 必触发超越协议技能 3 选 1（6 项超越协议优先未拥有，集齐折算 +$TRANSCENDENT_REWARD_TICKETS 次免费抽）",
+                "[gold]★ 传说（3.0%）：[lightgray]5 模块限时 180s T5 单位（1.50%） · 传说协议技能（1.05%，集齐折算 +$LEGENDARY_REWARD_TICKETS 次免费抽） · +$LEGENDARY_REWARD_TICKETS 次免费抽（0.45%）",
+                "[#c084fc]◆ 史诗（9.2%）：[lightgray]3 模块招牌/随机 T4 单位（9.20%）",
+                "[cyan]● 稀有（32.0%）：[lightgray]3 模块特色 T3 单位（17.0%） · 混沌枪膛 12s（7.0%） · +50 MDC（8.0%）",
+                "[white]○ 普通（55.0%）：[lightgray]幸运冷笑话（35%） · 超频护盾 25s（11%） · 战地急救（9%）",
+            ),
+        ),
+        GuideRuleCard(
+            title = "3 选 1 弹窗与三层保底",
+            badge = "保底",
+            accentHex = MenuV4Theme.INFO,
+            lines = listOf(
+                "[white]• [cyan]战术 3 选 1[white]：稀有 15% / 史诗 20% / 传说 25% / 超越 100% 触发；20 秒内自选 1 项，超时自动随机发 1 项。",
+                "[white]• [gold]80 抽个人传说保底[white]：第 [gold]$limit80[white] 抽必出传说及以上（出金重置 80，不重置 300）。",
+                "[white]• [red]300 抽个人超越大保底[white]：第 [red]$limit300[white] 抽必出超越协议 3 选 1（提前出红同时重置 300 与 80）。",
+                "[white]• [red]全服共享 $globalLimit 抽保底[white]：仅实际消耗 MDC 的付费抽共同累积（付费出超越额外 [gold]+$transBonus 抽[white]），满 $globalLimit 抽分 3 波发放 [gold]300~500 MDC[white] 系统红包，所有已登录玩家 [cyan]/grab <ID>[white] 即可领！",
+            ),
+        ),
+        GuideRuleCard(
+            title = "场内单位容量与折算",
+            badge = "上限",
+            accentHex = MenuV4Theme.WARNING,
+            lines = listOf(
+                "[white]• [orange]容量与折算[white]：全场特化上限 [white]$globalUnitLimit[white]（单人 [white]$perPlayerLimit[white]）；T3/混沌无法生效折算 +$FALLBACK_MDC_T3 MDC，T4 满员降级常规强化，T5 满员/无法投放折算 +$FALLBACK_TICKETS_T5 次免费抽。",
+            ),
+        ),
     )
-    return buildString {
-        grouped.forEachIndexed { idx, (tier, header, color) ->
-            val list = modules.filter { it.tier == tier }
-            if (list.isEmpty()) return@forEachIndexed
-            if (idx > 0 && isNotEmpty()) append("\n\n")
-            append(header)
-            list.forEach { m ->
-                val engineTag = if (m.needsScript) "[cyan][主动]" else "[gray][强化]"
-                append("\n$color• ${m.name}[] $engineTag [lightgray]${m.roleDesc}")
-                append("\n[gray]  ${m.desc}")
+}
+
+private fun UiContainerScope.codexPillStrip(
+    pills: List<Triple<String, String, String?>>,
+    perRow: Int = 3,
+    align: String = "left",
+) {
+    if (pills.isEmpty()) return
+    table(align = align, cell = { growX(); padBottom(3f) }) {
+        pills.chunked(perRow.coerceAtLeast(1)).forEachIndexed { rowIdx, rowPills ->
+            if (rowIdx > 0) row()
+            table(align = align, cell = { growX() }) {
+                rowPills.forEach { (text, bg, barColor) ->
+                    pillTag(text = text, bgColor = bg, accentBarColor = barColor, cell = { padRight(5f); padBottom(2f) })
+                }
+                if (align == "left") {
+                    space(cell = { growX() })
+                }
             }
         }
     }
 }
 
-private fun formatGuideAbilityModulesText(): String {
-    val modules = runCatching { unitEngine.abilityModuleInfos() }.getOrDefault(emptyList())
-    return formatModuleListByKind(modules, "能力模块")
-}
-
-private fun formatGuideWeaponModulesText(): String {
-    val modules = runCatching { unitEngine.weaponModuleInfos() }.getOrDefault(emptyList())
-    return formatModuleListByKind(modules, "武器模块")
-}
-
-private fun formatGuideSignaturesText(): String {
-    val presets = runCatching { unitEngine.allSignaturePresets() }.getOrDefault(emptyList())
-    if (presets.isEmpty()) return "[gray]暂无招牌单位预设。"
-    val sorted = presets.sortedByDescending { it.tier }
-    return buildString {
-        append("[gold]=== 招牌特化单位一览（共 ${presets.size} 台）===")
-        append("\n[gray]抽取对应阶位单位时有 35% 概率直接召唤以下定型招牌机，自带专属发光法阵与协同模块。")
-        sorted.forEach { p ->
-            val tierColor = when (p.tier) {
-                5 -> "[gold]"
-                4 -> "[purple]"
-                else -> "[cyan]"
+private fun UiContainerScope.codexCard(
+    accentHex: String,
+    title: String,
+    unitId: String? = null,
+    pills: List<Triple<String, String, String?>> = emptyList(),
+    bodyLines: List<String> = emptyList(),
+    compact: Boolean = false,
+    onClick: MenuV4Action? = null,
+) {
+    val content: UiContainerScope.() -> Unit = {
+        image("whiteui", width = 4f, scaling = Scaling.stretch, color = accentHex, cell = { fillY() })
+        if (unitId != null) {
+            stack(cell = { size(44f); padLeft(8f); padRight(4f); align("center") }) {
+                image("whiteui", scaling = Scaling.stretch, color = MenuV4Theme.SURFACE_SOCKET, cell = { fill() })
+                image(
+                    region = MenuV4Theme.unitSprite(unitId),
+                    size = 34f,
+                    placeholder = "star",
+                    scaling = Scaling.fit,
+                    cell = { align("center") },
+                )
             }
-            val timed = if (p.timedSeconds > 0) " [yellow]限时${p.timedSeconds}s" else ""
-            val abilText = if (p.abilityNames.isNotEmpty()) p.abilityNames.joinToString(" · ") else "无"
-            val wpnText = if (p.weaponNames.isNotEmpty()) p.weaponNames.joinToString(" · ") else "无"
-            append("\n\n$tierColor★ [T${p.tier}] ${p.name}[] [white](${p.unitCnName})$timed")
-            append("\n[cyan]  搭载能力：[white]$abilText  [orange]|  搭载武器：[white]$wpnText")
-            append("\n[gray]  ${p.summary}")
+        }
+        table(align = "left", margin = 8f, cell = { growX(); align("left") }) {
+            if (pills.isNotEmpty()) {
+                codexPillStrip(pills, perRow = if (compact) 2 else 3)
+                row()
+            }
+            label(title, align = "left", wrap = true, cell = { growX() })
+            bodyLines.forEach { line ->
+                if (line.isNotBlank()) {
+                    row()
+                    label(line, align = "left", wrap = true, cell = { growX(); padTop(3f) })
+                }
+            }
         }
     }
+    if (onClick != null) {
+        buttonTable(
+            style = MenuV4Theme.SURFACE_CARD,
+            margin = 0f,
+            action = onClick,
+            cell = { growX(); padBottom(6f) },
+            content = content,
+        )
+    } else {
+        table(
+            background = MenuV4Theme.SURFACE_TOOLBAR,
+            margin = 0f,
+            cell = { growX(); padBottom(6f) },
+            content = content,
+        )
+    }
+    row()
 }
 
 private suspend fun openLotteryGuide(player: Player) {
     val uid = PlayerData[player].id
-    MenuV3(player) {
-        fillScreen = false
-        wrapInPane = false
-        rootWidth = GUIDE_WIDTH
-        optionHeight = 46f
-        cellPad = 4f
+    val ownedProtocols = withContext(Dispatchers.IO) {
+        runCatching {
+            skillShop.allProtocolSkills().filter { skillShop.isProtocolSkillOwned(uid, it.code) }.map { it.code }.toSet()
+        }.getOrDefault(emptySet())
+    }
+    val allProtocols = runCatching { skillShop.allProtocolSkills() }.getOrDefault(emptyList())
+    val abilityModules = runCatching { unitEngine.abilityModuleInfos() }.getOrDefault(emptyList())
+    val weaponModules = runCatching { unitEngine.weaponModuleInfos() }.getOrDefault(emptyList())
+    val signaturePresets = runCatching { unitEngine.allSignaturePresets() }.getOrDefault(emptyList())
+        .sortedByDescending { it.tier }
 
-        var tab by stateKey(0, keyPrefix = "lotteryGuideTab")
-        title = "概率、协议与模块图鉴"
+    var guideMenuRef: MenuV4? = null
+    try {
+        MenuV4.open(
+            player = player,
+            title = "概率、协议与模块图鉴",
+            fillScreen = true,
+            timeout = MENU_TIMEOUT_SECONDS.seconds,
+            layer = MenuV4Layer.MAIN,
+        ) {
+            guideMenuRef = this
+            activeLotteryMenus += this
+            var activeTab by state("rules", keyPrefix = "lotteryGuideTab")
+            var protoFilter by state("all", keyPrefix = "lotteryProtoFilter")
+            var page by state(1, keyPrefix = "lotteryGuidePage")
 
-        column(5) {
-            option(if (tab == 0) "[gold]▶ 概率[]" else "[lightgray]概率规则") {
-                tab = 0
-                refresh()
-            }
-            option(if (tab == 1) "[red]▶ 协议[]" else "[lightgray]协议技能") {
-                tab = 1
-                refresh()
-            }
-            option(if (tab == 2) "[cyan]▶ 能力[]" else "[lightgray]能力模块") {
-                tab = 2
-                refresh()
-            }
-            option(if (tab == 3) "[orange]▶ 武器[]" else "[lightgray]武器模块") {
-                tab = 3
-                refresh()
-            }
-            option(if (tab == 4) "[purple]▶ 招牌[]" else "[lightgray]招牌单位") {
-                tab = 4
-                refresh()
-            }
-        }
+            ui {
+                val backHallAct = action("lottery_guide_back") {
+                    menu.close()
+                    if (checkLotteryAccess(player) == null) {
+                        launch(Dispatchers.game) { openLotteryLobby(player) }
+                    }
+                }
+                val refreshAct = action("lottery_guide_refresh") {
+                    menu.updateRegion("lotteryCodexBody")
+                }
 
-        val barHex = when (tab) {
-            1 -> "#ff4d5a"
-            2 -> "#5ce1e6"
-            3 -> "#ff9f5a"
-            4 -> "#c084fc"
-            else -> "#ffd37f"
-        }
-        accentBar(barHex, 3f)
+                table(align = "top", cell = { growX(); maxWidth(MenuV4Theme.WIDTH_READ); padTop(4f); padLeft(8f); padRight(8f) }) {
+                    table(cell = { growX(); padBottom(4f) }) {
+                        iconTextButton(
+                            text = MenuV4Theme.tint(MenuV4Theme.ACCENT_SOFT, "返回抽奖大厅"),
+                            icon = "leftSmall",
+                            iconSize = 18f,
+                            iconGap = 6f,
+                            iconColor = MenuV4Theme.ACCENT_SOFT,
+                            style = "flatBordert",
+                            padV = 4f,
+                            padH = 10f,
+                            action = backHallAct,
+                            cell = { height(36f); padRight(8f) },
+                        )
+                        label(
+                            MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "概率与图鉴"),
+                            align = "left",
+                            cell = { growX() },
+                        )
+                        imageButton(
+                            icon = "refresh",
+                            style = "clearNonei",
+                            iconSize = 20f,
+                            iconColor = MenuV4Theme.TEXT_SECONDARY,
+                            action = refreshAct,
+                            cell = { size(36f) },
+                        )
+                    }
+                    row()
+                    filterChipBar(
+                        chips = listOf(
+                            MenuV4Chip("rules", "概率规则", "infoCircle"),
+                            MenuV4Chip("protocols", "协议技能", "star"),
+                            MenuV4Chip("abilities", "能力模块", "players"),
+                            MenuV4Chip("weapons", "武器模块", "turret"),
+                            MenuV4Chip("signatures", "招牌单位", "units"),
+                        ),
+                        selectedKeys = setOf(activeTab),
+                        group = "lotteryGuideTabs",
+                        idPrefix = "lottery_guide_tab_",
+                        style = "flatTogglet",
+                        chipHeight = 36f,
+                        onSelect = { key, _ ->
+                            if (key != activeTab) {
+                                activeTab = key
+                                page = 1
+                                menu.updateRegion("lotteryCodexBody")
+                            }
+                        },
+                        cell = { growX(); padBottom(3f) },
+                    )
+                    row()
+                    divider(color = MenuV4Theme.ACCENT, height = 2f, padV = 1f)
+                }
+                row()
 
-        val ownedProtocols = withContext(Dispatchers.IO) {
-            runCatching {
-                skillShop.allProtocolSkills().filter { skillShop.isProtocolSkillOwned(uid, it.code) }.map { it.code }.toSet()
-            }.getOrDefault(emptySet())
-        }
-        val bodyText = when (tab) {
-            1 -> formatGuideProtocolsText(ownedProtocols)
-            2 -> formatGuideAbilityModulesText()
-            3 -> formatGuideWeaponModulesText()
-            4 -> formatGuideSignaturesText()
-            else -> formatGuideRulesText()
-        }
-        pane("lotteryGuidePane", 350f) {
-            label(bodyText, align = "left", wrap = true)
-        }
+                region(
+                    id = "lotteryCodexBody",
+                    align = "top",
+                    cell = { grow(); maxWidth(MenuV4Theme.WIDTH_READ); padLeft(8f); padRight(8f); padBottom(6f) },
+                ) {
+                    val filteredProtocols = when (protoFilter) {
+                        "unowned" -> allProtocols.filter { it.code !in ownedProtocols }
+                        "legendary" -> allProtocols.filter { it.tier == "legendary" }
+                        "transcendent" -> allProtocols.filter { it.tier == "transcendent" }
+                        else -> allProtocols
+                    }
+                    val pageSize = when (activeTab) {
+                        "protocols" -> 5
+                        "abilities", "weapons" -> 6
+                        "signatures" -> 5
+                        else -> 10
+                    }
+                    val totalItems = when (activeTab) {
+                        "protocols" -> filteredProtocols.size
+                        "abilities" -> abilityModules.size
+                        "weapons" -> weaponModules.size
+                        "signatures" -> signaturePresets.size
+                        else -> 4
+                    }
+                    val totalPages = ((totalItems + pageSize - 1) / pageSize).coerceAtLeast(1)
+                    val safePage = page.coerceIn(1, totalPages)
+                    if (safePage != page) page = safePage
+                    val fromIdx = ((safePage - 1) * pageSize).coerceAtMost(totalItems)
+                    val toIdx = (fromIdx + pageSize).coerceAtMost(totalItems)
 
-        option("返回抽奖大厅", icon = "left") {
-            close()
-            launch(Dispatchers.game) { openLotteryLobby(player) }
+                    val prevPageAct = action("lottery_codex_prev") {
+                        if (page > 1) {
+                            page -= 1
+                            menu.updateRegion("lotteryCodexBody")
+                        }
+                    }
+                    val nextPageAct = action("lottery_codex_next") {
+                        if (page < totalPages) {
+                            page += 1
+                            menu.updateRegion("lotteryCodexBody")
+                        }
+                    }
+
+                    if (activeTab == "protocols") {
+                        filterChipBar(
+                            chips = listOf(
+                                MenuV4Chip("all", "全部 (${allProtocols.size})"),
+                                MenuV4Chip("unowned", "未解锁 (${allProtocols.count { it.code !in ownedProtocols }})"),
+                                MenuV4Chip("legendary", "传说 (${allProtocols.count { it.tier == "legendary" }})"),
+                                MenuV4Chip("transcendent", "超越 (${allProtocols.count { it.tier == "transcendent" }})"),
+                            ),
+                            selectedKeys = setOf(protoFilter),
+                            group = "lotteryProtoFilterGroup",
+                            idPrefix = "lottery_proto_f_",
+                            style = "flatTogglet",
+                            chipHeight = 32f,
+                            onSelect = { key, _ ->
+                                if (key != protoFilter) {
+                                    protoFilter = key
+                                    page = 1
+                                    menu.updateRegion("lotteryCodexBody")
+                                }
+                            },
+                            cell = { growX(); padBottom(4f) },
+                        )
+                        row()
+                    }
+
+                    pane(style = "smallPane", align = "top", cell = { grow() }) {
+                        responsiveListColumn(desktopWidth = 780f, mediumWidth = null, compactWidth = 420f, desktopBp = 820) { colWidth ->
+                            val isCompact = colWidth <= 460f
+                            when (activeTab) {
+                                "protocols" -> {
+                                    if (filteredProtocols.isEmpty()) {
+                                        emptyState("当前筛选条件下没有协议技能。", icon = "star")
+                                    } else {
+                                        filteredProtocols.subList(fromIdx, toIdx).forEach { p ->
+                                            val isTrans = p.tier == "transcendent"
+                                            val accentHex = if (isTrans) LotteryQuality.TRANSCENDENT.accentHex else LotteryQuality.LEGENDARY.accentHex
+                                            val owned = p.code in ownedProtocols
+                                            val jumpAct = action("lottery_proto_jump_${p.code}") {
+                                                MenuNav.push(player, "返回概率与图鉴") {
+                                                    launch(Dispatchers.game) { openLotteryGuide(player) }
+                                                }
+                                                menu.close()
+                                                val cmd = if (owned) "/skill protocol" else "/skillshop protocol"
+                                                launch(Dispatchers.game) { RootCommands.handleInput(cmd, player, "/") }
+                                            }
+                                            val pills = listOf(
+                                                Triple(
+                                                    if (isTrans) "[red]✦ 超越 (0.8%)" else "[gold]★ 传说 (3.0%)",
+                                                    if (isTrans) MenuV4Theme.SURFACE_ALERT_BG else MenuV4Theme.PILL_ACCENT_BG,
+                                                    accentHex,
+                                                ),
+                                                Triple(
+                                                    if (owned) "[green]已解锁·点击去使用" else "[lightgray]未解锁·点击去直购",
+                                                    if (owned) "#163322e0" else MenuV4Theme.PILL_MUTED_BG,
+                                                    if (owned) MenuV4Theme.SUCCESS else MenuV4Theme.TEXT_MUTED,
+                                                ),
+                                                Triple(
+                                                    "[gold]直购 ${p.buyPrice} MDC",
+                                                    MenuV4Theme.PILL_ACCENT_BG,
+                                                    null,
+                                                ),
+                                            )
+                                            codexCard(
+                                                accentHex = accentHex,
+                                                title = "${if (isTrans) "[red]✦" else "[gold]★"} ${p.plainName}[]",
+                                                pills = pills,
+                                                bodyLines = listOf(
+                                                    "[white]效果：${p.description}",
+                                                    "[lightgray]规则：${p.ruleText}",
+                                                ),
+                                                compact = isCompact,
+                                                onClick = jumpAct,
+                                            )
+                                        }
+                                    }
+                                }
+                            "abilities", "weapons" -> {
+                                val list = if (activeTab == "abilities") abilityModules else weaponModules
+                                if (list.isEmpty()) {
+                                    emptyState("暂无已注册模块信息。", icon = "box")
+                                } else {
+                                    list.subList(fromIdx, toIdx).forEach { m ->
+                                        val (tierLabel, accentHex, pillBg) = when (m.tier) {
+                                            SkillsLotteryUnits.ModuleTier.LEGENDARY -> Triple("[gold]★ 传说模块", LotteryQuality.LEGENDARY.accentHex, MenuV4Theme.PILL_ACCENT_BG)
+                                            SkillsLotteryUnits.ModuleTier.EPIC -> Triple("[#c084fc]◆ 史诗模块", LotteryQuality.EPIC.accentHex, MenuV4Theme.PILL_EPIC_BG)
+                                            SkillsLotteryUnits.ModuleTier.COMMON -> Triple("[white]○ 普通模块", LotteryQuality.COMMON.accentHex, MenuV4Theme.PILL_MUTED_BG)
+                                        }
+                                        val pills = listOf(
+                                            Triple(tierLabel, pillBg, accentHex),
+                                            Triple(
+                                                if (m.needsScript) "[cyan]主动" else "[lightgray]强化",
+                                                if (m.needsScript) MenuV4Theme.PILL_INFO_BG else MenuV4Theme.PILL_MUTED_BG,
+                                                null,
+                                            ),
+                                            Triple("[lightgray]${m.roleDesc}", MenuV4Theme.PILL_MUTED_BG, null),
+                                        )
+                                        codexCard(
+                                            accentHex = accentHex,
+                                            title = "[white]${m.name}",
+                                            pills = pills,
+                                            bodyLines = listOf("[lightgray]${m.desc}"),
+                                            compact = isCompact,
+                                        )
+                                    }
+                                }
+                            }
+                            "signatures" -> {
+                                if (signaturePresets.isEmpty()) {
+                                    emptyState("暂无招牌单位预设。", icon = "units")
+                                } else {
+                                    signaturePresets.subList(fromIdx, toIdx).forEach { p ->
+                                        val q = when (p.tier) {
+                                            5 -> LotteryQuality.LEGENDARY
+                                            4 -> LotteryQuality.EPIC
+                                            else -> LotteryQuality.RARE
+                                        }
+                                        val pills = buildList {
+                                            add(Triple("${q.colorTag}${q.badge} T${p.tier} 招牌 (35%)", qualityPillBg(q), q.accentHex))
+                                            if (p.timedSeconds > 0) {
+                                                add(Triple("[yellow]限时 ${p.timedSeconds}s", MenuV4Theme.PILL_ACCENT_BG, null))
+                                            }
+                                            add(Triple("[lightgray]${p.unitCnName}", MenuV4Theme.PILL_MUTED_BG, null))
+                                        }
+                                        val abilText = if (p.abilityNames.isNotEmpty()) p.abilityNames.joinToString(" · ") else "无"
+                                        val wpnText = if (p.weaponNames.isNotEmpty()) p.weaponNames.joinToString(" · ") else "无"
+                                        codexCard(
+                                            accentHex = q.accentHex,
+                                            title = "${q.colorTag}★ ${p.name}[] [white](${p.unitCnName})",
+                                            unitId = p.unitId,
+                                            pills = pills,
+                                            bodyLines = listOf(
+                                                "[cyan]搭载能力：[white]$abilText  [orange]|  [cyan]搭载武器：[white]$wpnText",
+                                                "[lightgray]${p.summary}",
+                                            ),
+                                            compact = isCompact,
+                                        )
+                                    }
+                                }
+                            }
+                            else -> {
+                                buildGuideRuleCards().forEach { card ->
+                                    codexCard(
+                                        accentHex = card.accentHex,
+                                        title = "[gold]${card.title}",
+                                        pills = listOf(Triple("[gold]${card.badge}", MenuV4Theme.PILL_ACCENT_BG, card.accentHex)),
+                                        bodyLines = card.lines,
+                                        compact = isCompact,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                if (totalPages > 1) {
+                    row()
+                    pagerBar(
+                        page = safePage,
+                        totalPages = totalPages,
+                        onPrev = prevPageAct,
+                        onNext = nextPageAct,
+                        extraText = "共 $totalItems 项",
+                        cell = { growX(); padTop(4f) },
+                    )
+                }
+            }
         }
-    }.send().awaitWithTimeout(MENU_TIMEOUT_SECONDS.seconds)
+        }
+    } finally {
+        guideMenuRef?.let { activeLotteryMenus.remove(it) }
+    }
 }
 
 private fun resultHeadline(best: LotteryQuality): String = when (best) {
     LotteryQuality.TRANSCENDENT -> "[red]✦✦ 超越天启！红光降世！✦✦"
     LotteryQuality.LEGENDARY -> "[gold]★ 金光降临！天选欧皇！"
-    LotteryQuality.EPIC -> "[purple]◆ 紫气东来！高阶出货！"
+    LotteryQuality.EPIC -> "[#c084fc]◆ 紫气东来！高阶出货！"
     LotteryQuality.RARE -> "[cyan]● 稀有入列！战力升级！"
     LotteryQuality.COMMON -> "[lightgray]○ 小试牛刀，下次必出金！"
 }
 
-private fun formatResultEntries(results: List<ResolvedDraw>): String {
-    val sorted = results.sortedWith(
-        compareByDescending<ResolvedDraw> { it.quality.rank }.thenBy { it.roll.index }
-    )
-    return buildString {
-        sorted.forEachIndexed { idx, item ->
-            if (idx > 0) append("\n")
-            val tags = buildString {
-                if (item.roll.isHardPity300) append(" [red][300抽保底]")
-                else if (item.roll.isHardPity80) append(" [yellow][80抽保底]")
-                if (item.roll.isTenGuarantee) append(" [purple][十连保底]")
-                if (item.chosenFromBox) append(" [cyan][三选一]")
-                if (item.isFallback) append(" [orange][折算补偿]")
-            }
-            append("${item.quality.colorTag}${item.quality.badge} [${item.quality.label}] ${item.title}[]$tags")
-            if (item.detail.isNotBlank()) {
-                append("\n[gray]  └ ${item.detail}")
-            }
-            if (!item.joke.isNullOrBlank()) {
-                append("\n[lightgray]  「${item.joke}」")
-            }
-        }
-    }
-}
-
-private suspend fun openResultMenu(player: Player, summary: DrawBatchSummary) {
+private suspend fun openResultMenu(player: Player, summary: DrawBatchSummary, drawEpoch: Long = lotteryRoundEpoch.get()) {
+    val uid = PlayerData[player].id
     val best = summary.results.maxOfOrNull { it.quality } ?: LotteryQuality.COMMON
     val limit80 = effectivePityLimit80()
     val limit300 = effectivePityLimit300()
     val globalLimit = effectiveGlobalResonanceLimit()
     val sCost = effectiveSingleCost()
     val tCost = effectiveTenCost()
-
-    MenuV3(player) {
-        fillScreen = false
-        wrapInPane = false
-        rootWidth = RESULT_WIDTH
-        optionHeight = 48f
-        cellPad = 4f
-
-        title = if (summary.isFreeDraw) "每日免费抽结果" else "抽奖结果"
-
-        panel("lotteryResultHeader", background = "pane-solid", margin = 8f) {
-            val costText = when {
-                summary.isFreeDraw -> "[green]每日免费"
-                summary.ticketsUsed > 0 && summary.cost > 0 -> "[green]${summary.ticketsUsed}免[white]+${summary.cost}MDC"
-                summary.ticketsUsed > 0 -> "[green]${summary.ticketsUsed}次免费抽"
-                else -> "[white]${summary.cost} MDC"
-            }
-            val gainParts = buildList {
-                if (summary.totalMdcGained > 0) add("[green]+${summary.totalMdcGained} MDC")
-                if (summary.totalTicketsGained > 0) add("[cyan]+${summary.totalTicketsGained} 免费抽")
-            }
-            val gainText = if (gainParts.isNotEmpty()) gainParts.joinToString(" ") else "[gray]无额外返还"
-            val headerText = """
-                |${resultHeadline(best)}
-                |[gray]消耗 $costText [gray]| $gainText [gray]| [gold]余 [white]${summary.balanceAfter} [green](${summary.freeTicketsAfter}免)
-                |[gold]传说保底 [white]${summary.newPity80}/$limit80  [gray]|  [red]超越保底 [white]${summary.newPity300}/$limit300  [gray]|  [red]全服池 [white]${summary.globalSnapshot.count}/$globalLimit
-            """.trimMargin()
-            label(headerText, align = "center", wrap = true)
-        }
-
-        accentBar(best.accentHex, 3f)
-
-        pane("lotteryResultPane", 280f) {
-            label(formatResultEntries(summary.results), align = "left", wrap = true)
-        }
-
-        val freeTicketsNow = summary.freeTicketsAfter
-        val againSingleLabel = if (freeTicketsNow >= 1) "[green]再抽 · 免费(${freeTicketsNow})[]" else "[cyan]再抽一次 · $sCost"
-        val againTenLabel = when {
-            freeTicketsNow >= 10 -> "[green]十连 · 免费(${freeTicketsNow})[]"
+    val sorted = summary.results.sortedWith(
+        compareByDescending<ResolvedDraw> { it.quality.rank }.thenBy { it.roll.index }
+    )
+    val isTenMode = summary.count >= 10
+    val hasNewProtocol = summary.results.any { !it.isFallback && it.title.startsWith("解锁协议：") }
+    val rarityCounts = LotteryQuality.entries.reversed().mapNotNull { q ->
+        val cnt = summary.results.count { it.quality == q }
+        if (cnt > 0) q to cnt else null
+    }
+    val freeTicketsNow = summary.freeTicketsAfter
+    val againText = if (isTenMode) {
+        when {
+            freeTicketsNow >= 10 -> "[green]再来十连 · 免费(${freeTicketsNow})"
             freeTicketsNow > 0 -> {
                 val remCost = (10 - freeTicketsNow) * (tCost / 10).coerceAtLeast(1)
-                "[gold]十连 · ${freeTicketsNow}免+${remCost}[]"
+                "[gold]再来十连 · ${freeTicketsNow}免+${remCost}"
             }
-            else -> "[gold]再来十连 · $tCost"
+            else -> "[gold]再来十连 · $tCost MDC"
         }
-        column(2) {
-            option(againSingleLabel, icon = "play") {
-                close()
-                launch(Dispatchers.game) { performDraw(player, 1, isFreeDraw = false) }
-            }
-            option(againTenLabel, icon = "effect") {
-                close()
-                launch(Dispatchers.game) { performDraw(player, 10, isFreeDraw = false) }
-            }
-        }
+    } else {
+        if (freeTicketsNow >= 1) "[green]再抽一次 · 免费(${freeTicketsNow})" else "[cyan]再抽一次 · $sCost MDC"
+    }
 
-        option("返回抽奖大厅", icon = "left") {
-            close()
-            launch(Dispatchers.game) { openLotteryLobby(player) }
+    var resultMenuRef: MenuV4? = null
+    try {
+        MenuV4.openModal(
+            player = player,
+            title = if (summary.isFreeDraw) "每日免费抽结果" else "抽奖结果",
+            timeout = MENU_TIMEOUT_SECONDS.seconds,
+            layer = MenuV4Layer.MODAL,
+        ) {
+            resultMenuRef = this
+            activeLotteryMenus += this
+            fillScreen = true
+            rootAlign = "top"
+
+            ui {
+                val againAct = action("lottery_result_again") {
+                    val accessErr = if (lotteryRoundEpoch.get() != drawEpoch) {
+                        "[yellow]对局已切换，本次抽奖结果页已失效。"
+                    } else {
+                        checkLotteryAccess(player)
+                    }
+                    if (accessErr != null) {
+                        menu.close()
+                        player.sendMessage(accessErr)
+                        return@action
+                    }
+                    val targetCount = if (isTenMode) 10 else 1
+                    val (curBal, curState) = withContext(Dispatchers.IO) {
+                        readMdcBalance(uid) to loadPlayerState(uid)
+                    }
+                    val needCost = requiredPaidCost(curState.freeTickets, targetCount)
+                    if (curBal < needCost) {
+                        MenuV4Toast.info(
+                            player,
+                            "[red]MDC 余额不足：还需 $needCost MDC，当前余额 $curBal MDC。",
+                            3f,
+                        )
+                        return@action
+                    }
+                    menu.close()
+                    launch(Dispatchers.game) {
+                        performDraw(player, targetCount, isFreeDraw = false)
+                    }
+                }
+                val guideShortcutAct = action("lottery_result_guide") {
+                    menu.close()
+                    launch(Dispatchers.game) { openLotteryGuide(player) }
+                }
+                val skillProtoAct = action("lottery_result_skill_proto") {
+                    menu.close()
+                    launch(Dispatchers.game) { RootCommands.handleInput("/skill protocol", player, "/") }
+                }
+                val backLobbyAct = action("lottery_result_lobby") {
+                    menu.close()
+                    if (checkLotteryAccess(player) == null) {
+                        launch(Dispatchers.game) { openLotteryLobby(player) }
+                    } else {
+                        player.sendMessage("[yellow]当前地图已不可抽奖，未返回抽奖大厅。")
+                    }
+                }
+
+                val costText = when {
+                    summary.isFreeDraw -> "[green]每日免费"
+                    summary.ticketsUsed > 0 && summary.cost > 0 -> "[green]${summary.ticketsUsed}免[white]+${summary.cost}MDC"
+                    summary.ticketsUsed > 0 -> "[green]${summary.ticketsUsed}次免费抽"
+                    else -> "[white]${summary.cost} MDC"
+                }
+                val gainParts = buildList {
+                    if (summary.totalMdcGained > 0) add("[green]+${summary.totalMdcGained} MDC")
+                    if (summary.totalTicketsGained > 0) add("[cyan]+${summary.totalTicketsGained} 免费抽")
+                }
+                val gainText = if (gainParts.isNotEmpty()) gainParts.joinToString(" ") else "[lightgray]无额外返还"
+
+                // 顶栏汇总
+                table(align = "top", cell = { growX(); maxWidth(MenuV4Theme.WIDTH_READ); padTop(4f); padLeft(8f); padRight(8f) }) {
+                    image("whiteui", height = 3f, scaling = Scaling.stretch, color = best.accentHex, cell = { growX(); height(3f) })
+                    row()
+                    table(background = MenuV4Theme.SURFACE_TOOLBAR, margin = 8f, cell = { growX(); padBottom(4f) }) {
+                        label(resultHeadline(best), align = "center", wrap = true, cell = { growX(); padBottom(3f) })
+                        if (rarityCounts.isNotEmpty()) {
+                            row()
+                            codexPillStrip(
+                                pills = rarityCounts.map { (q, cnt) ->
+                                    Triple("${q.colorTag}${q.badge}${q.label}×$cnt[]", qualityPillBg(q), q.accentHex)
+                                },
+                                perRow = 3,
+                                align = "center",
+                            )
+                        }
+                        row()
+                        label(
+                            "[lightgray]消耗 $costText [lightgray]| $gainText [lightgray]| [gold]余 [white]${summary.balanceAfter} [green](${summary.freeTicketsAfter}免)",
+                            align = "center",
+                            wrap = true,
+                            cell = { growX(); padBottom(2f) },
+                        )
+                        row()
+                        label(
+                            "[gold]传说保底 [white]${summary.newPity80}/$limit80  [lightgray]|  [red]超越保底 [white]${summary.newPity300}/$limit300  [lightgray]|  [red]全服池 [white]${summary.globalSnapshot.count}/$globalLimit",
+                            align = "center",
+                            wrap = true,
+                            cell = { growX() },
+                        )
+                    }
+                }
+                row()
+
+            // 结果列表（支持 10 连在 720p 与窄屏手机上自由滚动，不溢出）
+            pane(
+                style = "smallPane",
+                align = "top",
+                cell = { grow(); maxWidth(MenuV4Theme.WIDTH_READ); padLeft(8f); padRight(8f) },
+            ) {
+                responsiveListColumn(desktopWidth = 780f, mediumWidth = null, compactWidth = 420f, desktopBp = 820) { colWidth ->
+                    val isCompactResult = colWidth <= 460f
+                    sorted.forEach { item ->
+                        val q = item.quality
+                        val isNewProtocol = !item.isFallback && item.title.startsWith("解锁协议：")
+                        val pills = buildList {
+                            add(Triple("${q.colorTag}${q.badge} ${q.label}[]", qualityPillBg(q), q.accentHex))
+                            if (isNewProtocol) {
+                                add(Triple("[green]NEW", MenuV4Theme.PILL_ACCENT_BG, MenuV4Theme.SUCCESS))
+                            }
+                            if (item.isFallback) {
+                                val convertText = if (item.title.contains("已拥有") || item.title.contains("集齐")) "重复转化" else "折算补偿"
+                                add(Triple("[orange]$convertText", MenuV4Theme.PILL_ACCENT_BG, MenuV4Theme.WARNING))
+                            }
+                            when {
+                                item.roll.isHardPity300 -> add(Triple("[red]300抽保底", MenuV4Theme.SURFACE_ALERT_BG, null))
+                                item.roll.isHardPity80 -> add(Triple("[gold]80抽保底", MenuV4Theme.PILL_ACCENT_BG, null))
+                                item.roll.isTenGuarantee -> add(Triple("[#c084fc]十连保底", MenuV4Theme.PILL_EPIC_BG, null))
+                            }
+                            if (item.chosenFromBox) {
+                                add(Triple("[cyan]三选一", MenuV4Theme.PILL_INFO_BG, null))
+                            }
+                        }
+
+                        table(background = MenuV4Theme.SURFACE_TOOLBAR, margin = 0f, cell = { growX(); padBottom(5f) }) {
+                            image("whiteui", width = 4f, scaling = Scaling.stretch, color = q.accentHex, cell = { fillY() })
+                            if (item.unitId != null) {
+                                stack(cell = { size(40f); padLeft(8f); padRight(4f); align("center") }) {
+                                    image("whiteui", scaling = Scaling.stretch, color = MenuV4Theme.SURFACE_SOCKET, cell = { fill() })
+                                    image(
+                                        region = MenuV4Theme.unitSprite(item.unitId),
+                                        size = 30f,
+                                        placeholder = "star",
+                                        scaling = Scaling.fit,
+                                        cell = { align("center") },
+                                    )
+                                }
+                            }
+                            table(align = "left", margin = 8f, cell = { growX(); align("left") }) {
+                                codexPillStrip(pills, perRow = if (isCompactResult) 2 else 3)
+                                row()
+                                label("${q.colorTag}${item.title}[]", align = "left", wrap = true, cell = { growX() })
+                                if (item.detail.isNotBlank()) {
+                                    row()
+                                    label("[lightgray]${item.detail}", align = "left", wrap = true, cell = { growX(); padTop(2f) })
+                                }
+                                if (!item.joke.isNullOrBlank()) {
+                                    row()
+                                    label("[#ffe2a8]「${item.joke}」", align = "left", wrap = true, cell = { growX(); padTop(2f) })
+                                }
+                            }
+                        }
+                        row()
+                    }
+                }
+            }
+            row()
+
+            // 底部统一操作行
+            table(align = "bottom", cell = { growX(); maxWidth(MenuV4Theme.WIDTH_READ); pad(6f, 8f) }) {
+                defaults { uniformX(); growX(); height(MenuV4Theme.ROW_HEIGHT_ACTION); pad(3f) }
+                iconTextButton(
+                    text = againText,
+                    icon = if (isTenMode) "effect" else "play",
+                    iconSize = 18f,
+                    iconGap = 7f,
+                    iconColor = if (isTenMode) MenuV4Theme.ACCENT else MenuV4Theme.INFO,
+                    style = "flatBordert",
+                    action = againAct,
+                )
+                if (hasNewProtocol) {
+                    iconTextButton(
+                        text = "[gold]使用新协议",
+                        icon = "star",
+                        iconSize = 18f,
+                        iconGap = 6f,
+                        iconColor = MenuV4Theme.ACCENT,
+                        style = "flatBordert",
+                        action = skillProtoAct,
+                    )
+                } else {
+                    iconTextButton(
+                        text = "图鉴",
+                        icon = "book",
+                        iconSize = 18f,
+                        iconGap = 6f,
+                        iconColor = MenuV4Theme.INFO,
+                        style = "flatBordert",
+                        action = guideShortcutAct,
+                    )
+                }
+                iconTextButton(
+                    text = "返回大厅",
+                    icon = "left",
+                    iconSize = 18f,
+                    iconGap = 7f,
+                    iconColor = MenuV4Theme.TEXT_SECONDARY,
+                    style = "flatBordert",
+                    action = backLobbyAct,
+                )
+            }
         }
-    }.send().awaitWithTimeout(MENU_TIMEOUT_SECONDS.seconds)
+        }
+    } finally {
+        resultMenuRef?.let { activeLotteryMenus.remove(it) }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2437,12 +3286,16 @@ private suspend fun openResultMenu(player: Player, summary: DrawBatchSummary) {
 // ---------------------------------------------------------------------------
 
 listen<EventType.ResetEvent> {
-    bannerSentGen.clear()
+    lotteryRoundEpoch.incrementAndGet()
+    closeAllActiveLotteryMenus("[yellow]地图已切换或重置，已自动关闭上一局的抽奖窗口。")
+    bannerWorldEpoch.incrementAndGet()
+    bannerPinnedConns.clear()
 }
 
 listen<EventType.WorldLoadEvent> {
     // 客户端换图时 DataImagePacker.unload() 会清空 net-lottery_banner，延迟 1.5s 主动补推
-    bannerSentGen.clear()
+    bannerWorldEpoch.incrementAndGet()
+    bannerPinnedConns.clear()
     launch(Dispatchers.game) {
         delay(1_500L)
         if (!Vars.state.isGame) return@launch
@@ -2455,13 +3308,18 @@ listen<EventType.WorldLoadEvent> {
 }
 
 listen<EventType.PlayerConnectionConfirmed> { event ->
-    // /sync 或世界重同步后客户端会清空 net-lottery_banner，清除发送缓存以便下次打开抽奖大厅自动重推
-    event.player.con?.let { bannerSentGen.remove(it) }
+    // /sync 或世界重同步后客户端会清空 net-lottery_banner，推进连接同步代次以便下次打开抽奖大厅自动重推
+    event.player.con?.let { con ->
+        bannerConnEpoch.merge(con, 1, Int::plus)
+        bannerPinnedConns.remove(con)
+    }
 }
 
 listen<EventType.PlayerLeave> { event ->
-    event.player.con?.let { bannerSentGen.remove(it) }
-    skipAnimPrefs.remove(PlayerData[event.player].id)
+    event.player.con?.let { con ->
+        bannerConnEpoch.remove(con)
+        bannerPinnedConns.remove(con)
+    }
 }
 
 onEnable {
@@ -2486,8 +3344,10 @@ onEnable {
 
 onDisable {
     SkillMainMenuRegistry.unregister("lottery_hall")
+    closeAllActiveLotteryMenus()
     drawingPlayers.clear()
-    bannerSentGen.clear()
+    bannerPinnedConns.clear()
+    bannerConnEpoch.clear()
     skipAnimPrefs.clear()
 }
 
@@ -2527,7 +3387,7 @@ command("lotteryadmin", "抽奖管理：status/toggle/reload") {
                         |[cyan]全局开关：[white]${if (lotteryEnabled) "[green]开启" else "[red]关闭"}  [cyan]当前地图：[white]$mapState
                         |[cyan]经济参数：[white]单抽 ${effectiveSingleCost()} / 十连 ${effectiveTenCost()} / 个人保底 ${effectivePityLimit80()}·${effectivePityLimit300()}
                         |[cyan]全服共享池：[white]${globalSnap.count}/${effectiveGlobalResonanceLimit()} [gray](已完成 ${globalSnap.round} 轮，超越+${effectiveGlobalTranscendentBonus()}抽)
-                        |[cyan]协议技能库：[white]$protoCount 项  [cyan]横幅贴图：[white]$bannerInfo [gray](已下发 ${bannerSentGen.size})
+                        |[cyan]协议技能库：[white]$protoCount 项  [cyan]横幅贴图：[white]$bannerInfo [gray](pinned 已下发 ${bannerPinnedConns.size})
                         |[cyan]笑话词库：[white]$jokesSourceLabel  [cyan]正在开奖：[white]${drawingPlayers.size} 人
                         |[cyan]单位引擎：[white]$engineLine
                     """.trimMargin().with()

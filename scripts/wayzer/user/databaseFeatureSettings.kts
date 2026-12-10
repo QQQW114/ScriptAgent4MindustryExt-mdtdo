@@ -31,6 +31,7 @@ private class DatabaseFeatureSettingsService(
     }
 
     fun loadFromDatabase() {
+        val before = effectiveSnapshot()
         master = loadMasterSetting()
         val keys = DatabaseFeature.entries.associateWith(::settingKey)
         val values = MdtStorage.getSettings(keys.values)
@@ -41,6 +42,7 @@ private class DatabaseFeatureSettingsService(
             if (values[key] != enabled.toString()) normalized[key] = enabled.toString()
         }
         if (normalized.isNotEmpty()) MdtStorage.setSettings(normalized)
+        emitEffectiveChanges(before, System.currentTimeMillis())
     }
 
     override fun masterEnabled(): Boolean = master
@@ -83,7 +85,7 @@ private class DatabaseFeatureSettingsService(
         val configuredEnabled = configuredEnabled(feature)
         return when {
             enabled(feature) -> "[green]开启"
-            !master && configuredEnabled -> "[gray]总开关暂停[light_gray]（子项原为开启）"
+            !master && configuredEnabled -> "[gray]总开关暂停[lightgray]（子项原为开启）"
             else -> "[red]关闭"
         }
     }
@@ -110,8 +112,12 @@ private val databaseFeatureSettings = DatabaseFeatureSettingsService(
 )
 
 onEnable {
-    runCatching { databaseFeatureSettings.loadFromDatabase() }
-        .onFailure { logger.warning("数据库业务功能设置读取失败，暂用默认开启状态：${it.message}") }
     DatabaseFeatureSettingsApi.provide(this, databaseFeatureSettings)
-    logger.info("数据库业务功能设置已加载：${databaseFeatureSettings.statusText().replace('\n', ' ')}")
+    launch(Dispatchers.IO) {
+        runCatching { databaseFeatureSettings.loadFromDatabase() }
+            .onSuccess {
+                logger.info("数据库业务功能设置已加载：${databaseFeatureSettings.statusText().replace('\n', ' ')}")
+            }
+            .onFailure { logger.warning("数据库业务功能设置读取失败，暂用默认开启状态：${it.message}") }
+    }
 }

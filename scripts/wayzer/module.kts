@@ -6,6 +6,8 @@
 package wayzer
 
 import arc.Core
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import mindustry.net.Packets
 import mindustry.net.Packets.ConnectPacket
 import java.security.MessageDigest
@@ -99,7 +101,7 @@ listenPacket2ServerAsync<ConnectPacket> { con, packet ->
     }
 
     val rawIp = normalizeConnectIp(con.address)
-    val binding = runCatching { MdtStorage.getDeviceBindingInfo(packet.uuid) }.getOrNull()
+    val binding = withContext(Dispatchers.IO) { runCatching { MdtStorage.getDeviceBindingInfo(packet.uuid) }.getOrNull() }
     val trustedUsid = binding != null && !binding.lastUsid.isNullOrBlank() && binding.lastUsid == packet.usid
     if (binding != null && !trustedUsid && isIpJumped(binding.lastIp, rawIp)) {
         val claimedUuid = packet.uuid

@@ -643,6 +643,10 @@ table.data tr:hover td { background: rgba(255, 211, 127, 0.03); }
 table.data td.num { text-align: right; font-family: var(--mono); font-variant-numeric: tabular-nums; white-space: nowrap; }
 table.data .actions { display: flex; gap: 6px; justify-content: flex-end; flex-wrap: wrap; }
 .table-empty { padding: 28px 16px; text-align: center; color: var(--dim); font-size: 13px; }
+table.leaderboard-table { min-width: 0; }
+.leaderboard-table th:first-child { width: 1%; }
+.leaderboard-table td:nth-child(2) { overflow-wrap: anywhere; }
+.leaderboard-table th:last-child { text-align: right; }
 
 .card-tabs { display: flex; gap: 6px; flex-wrap: wrap; }
 

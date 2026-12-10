@@ -224,9 +224,9 @@ FQ_NAME wayzer.user.ext.WhiteList
 
 ID wayzer/user/lang
 FQ_NAME wayzer.user.Lang
-+DEPENDS coreLibrary/extApi/KVStore 储存语言设置
 +DEPENDS coreLibrary/lang 多语言支持-核心
 +DEPENDS wayzer module
++DEPENDS wayzer/mdtDatabase MDT数据库持久化
 
 ID wayzer/user/nameExt
 FQ_NAME wayzer.user.NameExt

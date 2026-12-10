@@ -30,6 +30,7 @@ $modules = @(
     "portal-logs.ps1",
     "portal-history.ps1",
     "portal-metrics.ps1",
+    "portal-db.ps1",
     "portal-api.ps1",
     "portal-server.ps1"
 )

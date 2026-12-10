@@ -6,10 +6,23 @@ package wayzer.ext
 
 import arc.audio.Sound
 import arc.files.Fi
+import arc.util.Scaling
 import coreLibrary.lib.PermissionApi
-import coreMindustry.MenuBuilder
-import coreMindustry.PagedMenuBuilder
+import coreMindustry.lib.MenuV4
+import coreMindustry.lib.MenuV4Chip
+import coreMindustry.lib.MenuV4Layer
+import coreMindustry.lib.MenuV4Theme
+import coreMindustry.lib.MenuV4Toast
+import coreMindustry.lib.breadcrumbBar
 import coreMindustry.lib.broadcast
+import coreMindustry.lib.divider
+import coreMindustry.lib.emptyState
+import coreMindustry.lib.filterChipBar
+import coreMindustry.lib.pagerBar
+import coreMindustry.lib.pillTag
+import coreMindustry.lib.responsiveListColumn
+import coreMindustry.lib.responsiveModal
+import coreMindustry.lib.searchBar
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import mindustry.Vars
@@ -18,6 +31,7 @@ import mindustry.gen.Groups
 import mindustry.gen.Player
 import java.io.File
 import java.util.Arrays
+import kotlin.time.Duration.Companion.seconds
 
 name = "服务器小音效菜单"
 
@@ -485,42 +499,558 @@ private fun syncSoundAssetsToPlayers(operator: String, notify: Player? = null) {
     }
 }
 
-private suspend fun openSoundEffectMenu(player: Player) {
-    val entries = loadedSoundEffects()
-    if (entries.isEmpty()) {
-        MenuBuilder<Unit>("服务器小音效") {
-            msg = soundEffectListText()
-            option("刷新") { openSoundEffectMenu(player) }
-            option("[red]强制重发资产") { syncSoundAssetsToPlayers(player.name, player); openSoundEffectMenu(player) }
-            option("关闭") {}
-        }.sendTo(player, 60_000)
-        return
-    }
+private val sfxMenuPageSize = 8
 
-    object : PagedMenuBuilder<SoundEffectEntry>(entries, prePage = 8) {
-        override suspend fun renderItem(item: SoundEffectEntry) {
-            option("[gold]${item.displayName}\n[gray]#${item.index} ${if (playViaMusicPacket) item.musicName else "id=${item.id}"}") {
-                val result = playSoundEffect(item, player.name)
-                player.sendMessage(result.message)
-                openSoundEffectMenu(player)
+private fun buildSoundFilterChips(entries: List<SoundEffectEntry>): List<MenuV4Chip> {
+    val chips = mutableListOf(
+        MenuV4Chip(key = "all", label = "全部 (${entries.size})", icon = "list"),
+    )
+    val dirs = entries.asSequence()
+        .mapNotNull { entry ->
+            val slash = entry.path.indexOf('/')
+            if (slash > 0) entry.path.substring(0, slash) else null
+        }
+        .distinct()
+        .sorted()
+        .take(5)
+        .toList()
+    dirs.forEach { dir ->
+        chips += MenuV4Chip(key = "dir:$dir", label = dir, icon = "folder")
+    }
+    if (entries.any { it.path.endsWith(".ogg", ignoreCase = true) }) {
+        chips += MenuV4Chip(key = "ext:ogg", label = "OGG", icon = "play")
+    }
+    if (entries.any { it.path.endsWith(".mp3", ignoreCase = true) }) {
+        chips += MenuV4Chip(key = "ext:mp3", label = "MP3", icon = "play")
+    }
+    return chips
+}
+
+private fun filterSoundEntries(
+    entries: List<SoundEffectEntry>,
+    categoryKey: String,
+    query: String,
+): List<SoundEffectEntry> {
+    val byCat = when {
+        categoryKey.startsWith("dir:") -> {
+            val prefix = "${categoryKey.removePrefix("dir:")}/"
+            entries.filter { it.path.startsWith(prefix) }
+        }
+        categoryKey == "ext:ogg" -> entries.filter { it.path.endsWith(".ogg", ignoreCase = true) }
+        categoryKey == "ext:mp3" -> entries.filter { it.path.endsWith(".mp3", ignoreCase = true) }
+        else -> entries
+    }
+    val q = query.trim().lowercase()
+    if (q.isEmpty()) return byCat
+    return byCat.filter { entry ->
+        q in entry.displayName.lowercase() ||
+            q in entry.name.lowercase() ||
+            q in entry.path.lowercase() ||
+            q in entry.musicName.lowercase() ||
+            q == entry.index.toString()
+    }
+}
+
+private suspend fun openSoundSettingsModal(
+    player: Player,
+    currentVolume: Float,
+    currentPitch: Float,
+    onApply: (Float, Float) -> Unit,
+) {
+    val maxVol = maxOf(4f, defaultVolume.toFloat())
+    val maxPitch = maxOf(2f, defaultPitch.toFloat())
+    MenuV4.openModal(
+        player = player,
+        title = "播放参数与资产说明",
+        timeout = 120.seconds,
+        layer = MenuV4Layer.MODAL,
+    ) {
+        val selfModal = this
+        ui {
+            val applyAct = action("sfx_modal_apply") { res ->
+                val nextVol = res.float("sfx_slider_volume", currentVolume).coerceIn(0f, 8f)
+                val nextPitch = res.float("sfx_slider_pitch", currentPitch).coerceIn(0.05f, 20f)
+                selfModal.close()
+                onApply(nextVol, nextPitch)
+            }
+            val resetAct = action("sfx_modal_reset") {
+                selfModal.close()
+                onApply(
+                    defaultVolume.toFloat().coerceIn(0f, 8f),
+                    defaultPitch.toFloat().coerceIn(0.05f, 20f),
+                )
+            }
+
+            responsiveModal(
+                desktopWidth = MenuV4Theme.WIDTH_MODAL,
+                compactWidth = MenuV4Theme.WIDTH_MODAL_COMPACT,
+                breakpoint = MenuV4Theme.BP_COMPACT_MODAL,
+                margin = 14f,
+            ) {
+                label(
+                    text = MenuV4Theme.tint(MenuV4Theme.ACCENT, "播放通道与目录信息"),
+                    align = "left",
+                    cell = { growX(); padBottom(4f) },
+                )
+                row()
+                table(background = MenuV4Theme.SURFACE_INSET, margin = 8f, cell = { growX(); padBottom(8f) }) {
+                    val channelDesc = if (playViaMusicPacket) {
+                        "playMusic 字符串通道（受客户端音乐音量控制）"
+                    } else {
+                        "Call.sound 通道（使用下方音量/音高参数）"
+                    }
+                    label(
+                        text = "[lightgray]当前通道：[white]$channelDesc[]",
+                        align = "left",
+                        wrap = true,
+                        cell = { growX(); padBottom(3f) },
+                    )
+                    row()
+                    label(
+                        text = "[lightgray]资产目录：[]",
+                        align = "left",
+                        cell = { growX() },
+                    )
+                    row()
+                    monoLabel(
+                        text = "config/assets/sounds",
+                        color = MenuV4Theme.TEXT_SECONDARY,
+                        align = "left",
+                        wrap = true,
+                        cell = { growX(); padBottom(4f) },
+                    )
+                    row()
+                    label(
+                        text = "[yellow]提示：官方 v159 中途重发资产会让客户端重载世界，播放时不会自动同步；新放入 .ogg/.mp3 后点击“刷新列表”或执行 /sfx reload。[]",
+                        align = "left",
+                        wrap = true,
+                        cell = { growX() },
+                    )
+                }
+
+                if (lastDiskSoundWarnings.isNotEmpty()) {
+                    row()
+                    label(
+                        text = MenuV4Theme.tint(MenuV4Theme.DANGER, "音频文件警告 (${lastDiskSoundWarnings.size})"),
+                        align = "left",
+                        cell = { growX(); padBottom(3f) },
+                    )
+                    row()
+                    table(background = MenuV4Theme.SURFACE_ALERT_BG, margin = 8f, cell = { growX(); padBottom(8f) }) {
+                        lastDiskSoundWarnings.take(4).forEachIndexed { idx, warn ->
+                            if (idx > 0) row()
+                            label(
+                                text = "[yellow]- $warn[]",
+                                align = "left",
+                                wrap = true,
+                                cell = { growX(); padBottom(2f) },
+                            )
+                        }
+                        if (lastDiskSoundWarnings.size > 4) {
+                            row()
+                            label(
+                                text = "[lightgray]……另有 ${lastDiskSoundWarnings.size - 4} 条警告，请使用 /sfx list 查看。[]",
+                                align = "left",
+                                wrap = true,
+                                cell = { growX() },
+                            )
+                        }
+                    }
+                }
+
+                row()
+                divider(color = MenuV4Theme.DIVIDER_SUBTLE, height = 1f, padV = 4f)
+                row()
+
+                label(
+                    text = MenuV4Theme.tint(MenuV4Theme.ACCENT, "Call.sound 播放参数") +
+                        if (playViaMusicPacket) " [lightgray]（当前为 playMusic 通道，参数仅作备用）[]" else "",
+                    align = "left",
+                    wrap = true,
+                    cell = { growX(); padBottom(4f) },
+                )
+                row()
+                slider(
+                    id = "sfx_slider_volume",
+                    min = 0f,
+                    max = maxVol,
+                    step = 0.1f,
+                    value = currentVolume.coerceIn(0f, maxVol),
+                    label = "播放音量",
+                    height = 42f,
+                    cell = { growX(); padBottom(8f) },
+                )
+                row()
+                slider(
+                    id = "sfx_slider_pitch",
+                    min = 0.5f,
+                    max = maxPitch,
+                    step = 0.05f,
+                    value = currentPitch.coerceIn(0.5f, maxPitch),
+                    label = "播放音高",
+                    height = 42f,
+                    cell = { growX(); padBottom(10f) },
+                )
+
+                row()
+                table(cell = { growX() }) {
+                    defaults { height(MenuV4Theme.ROW_HEIGHT_ACTION); pad(4f); uniformX(); growX() }
+                    iconTextButton(
+                        text = MenuV4Theme.tint(MenuV4Theme.SUCCESS, "应用设置"),
+                        icon = "ok",
+                        iconSize = 18f,
+                        iconGap = 6f,
+                        iconColor = MenuV4Theme.SUCCESS,
+                        style = "defaultt",
+                        action = applyAct,
+                    )
+                    iconTextButton(
+                        text = MenuV4Theme.tint(MenuV4Theme.WARNING, "恢复默认"),
+                        icon = "refresh",
+                        iconSize = 18f,
+                        iconGap = 6f,
+                        iconColor = MenuV4Theme.WARNING,
+                        style = "flatBordert",
+                        action = resetAct,
+                    )
+                }
             }
         }
+    }
+}
 
-        override suspend fun build() {
-            title = "服务器小音效"
-            msg = """
-                |[cyan]点击条目会立即向全服播放。
-                |[gray]目录：[white]${soundAssetDir().absolutePath}
-                |[gray]新放入音频后点“刷新列表”或使用 /sfx reload。
-                |[yellow]注意：官方v159中途重发资产会让客户端重载世界，播放时不会自动同步；/sfx sync 仅排障时手动使用。
-                |[gray]当前播放通道：[white]${if (playViaMusicPacket) "playMusic(受客户端音乐音量影响)" else "Call.sound"}
-            """.trimMargin()
-            option("刷新列表") { openSoundEffectMenu(player) }
-            option("[red]强制重发资产") { syncSoundAssetsToPlayers(player.name, player); refresh() }
-            newRow()
-            super.build()
+private suspend fun openSoundEffectMenu(player: Player) {
+    MenuV4.open(
+        player = player,
+        title = "音效面板",
+        fillScreen = true,
+        timeout = 180.seconds,
+        layer = MenuV4Layer.MAIN,
+    ) {
+        var selectedPage by state(1, keyPrefix = "sfxPage")
+        var searchQuery by state("", keyPrefix = "sfxSearch")
+        var selectedCategory by state("all", keyPrefix = "sfxCategory")
+        var playVolume by state(defaultVolume.toFloat().coerceIn(0f, 8f), keyPrefix = "sfxVolume")
+        var playPitch by state(defaultPitch.toFloat().coerceIn(0.05f, 20f), keyPrefix = "sfxPitch")
+
+        val entries = loadedSoundEffects()
+        val chips = buildSoundFilterChips(entries)
+        if (chips.none { it.key == selectedCategory }) {
+            selectedCategory = "all"
         }
-    }.sendTo(player, 60_000)
+
+        ui {
+            val searchSubmitAct = action("sfx_search_submit") { res ->
+                searchQuery = res.string("sfx_search_field", "").trim()
+                selectedPage = 1
+                menu.refresh()
+            }
+            val searchClearAct = action("sfx_search_clear") {
+                searchQuery = ""
+                selectedPage = 1
+                menu.refresh()
+            }
+            val refreshListAct = action("sfx_refresh_list") {
+                MenuV4Toast.info(player, "[green]已刷新小音效列表[]", 2f)
+                menu.refresh()
+            }
+            val openSettingsAct = action("sfx_open_settings") {
+                openSoundSettingsModal(
+                    player = player,
+                    currentVolume = playVolume,
+                    currentPitch = playPitch,
+                ) { nextVol, nextPitch ->
+                    playVolume = nextVol
+                    playPitch = nextPitch
+                    MenuV4Toast.info(
+                        player,
+                        "[green]已更新播放参数：音量 %.1f · 音高 %.2f[]".format(nextVol, nextPitch),
+                        2.5f,
+                    )
+                }
+                if (!menu.isClosed) menu.refresh()
+            }
+            val resyncAssetsAct = action("sfx_resync_assets") {
+                val confirmed = MenuV4.confirm(
+                    player = player,
+                    title = "强制重发小音效资产",
+                    message = "[yellow]确定要向在线玩家重发世界与小音效资产吗？[]\n\n" +
+                        "[lightgray]官方 v159 中途重发资产会让客户端重载世界，可能短暂丢失单位/核心机显示；仅建议排障时手动使用，且受安全人数上限(${maxManualSyncPlayers.coerceAtLeast(1)}人)限制。[]",
+                    confirmText = MenuV4Theme.tint(MenuV4Theme.DANGER, "确认重发"),
+                    cancelText = MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "取消"),
+                    confirmIcon = "upload",
+                )
+                if (confirmed) {
+                    syncSoundAssetsToPlayers(player.name, player)
+                }
+                if (!menu.isClosed) menu.refresh()
+            }
+
+            table(align = "top", cell = { growX(); maxWidth(MenuV4Theme.WIDTH_READ); padTop(4f); padLeft(8f); padRight(8f) }) {
+                breadcrumbBar(
+                    currentTitle = "音效面板",
+                    cell = { growX(); padBottom(4f) },
+                )
+                row()
+                table(cell = { growX(); padBottom(4f) }) {
+                    image(
+                        region = "whiteui",
+                        height = 3f,
+                        scaling = Scaling.stretch,
+                        color = MenuV4Theme.ACCENT,
+                        cell = { growX(); height(3f) },
+                    )
+                    row()
+                    table(background = MenuV4Theme.SURFACE_TOOLBAR, margin = 10f, cell = { growX() }) {
+                        table(align = "left", cell = { growX(); align("left") }) {
+                            table(align = "left", cell = { growX(); align("left") }) {
+                                pillTag(
+                                    text = MenuV4Theme.tint(
+                                        MenuV4Theme.INFO,
+                                        if (playViaMusicPacket) "playMusic 通道" else "Call.sound 通道",
+                                    ),
+                                    bgColor = MenuV4Theme.PILL_INFO_BG,
+                                    accentBarColor = MenuV4Theme.INFO,
+                                    padH = 8f,
+                                    padV = 2f,
+                                )
+                                if (lastDiskSoundWarnings.isNotEmpty()) {
+                                    pillTag(
+                                        text = MenuV4Theme.tint(MenuV4Theme.DANGER, "警告 ${lastDiskSoundWarnings.size}"),
+                                        bgColor = MenuV4Theme.SURFACE_ALERT_BG,
+                                        accentBarColor = MenuV4Theme.DANGER,
+                                        padH = 8f,
+                                        padV = 2f,
+                                    )
+                                }
+                                label(
+                                    text = "[#b6beca]共 [white]${entries.size}[#b6beca] 个可用音效[]",
+                                    align = "left",
+                                    cell = { padLeft(4f); growX() },
+                                )
+                            }
+                            row()
+                            val subHint = if (playViaMusicPacket) {
+                                "点击条目向全服播放 · 音乐通道受客户端音乐音量影响"
+                            } else {
+                                "点击条目向全服播放 · 音量 %.1f · 音高 %.2f".format(playVolume, playPitch)
+                            }
+                            label(
+                                text = MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, subHint),
+                                align = "left",
+                                wrap = true,
+                                cell = { growX(); padTop(4f) },
+                            )
+                        }
+                    }
+                }
+
+                if (entries.size > 8 || searchQuery.isNotBlank()) {
+                    row()
+                    searchBar(
+                        fieldId = "sfx_search_field",
+                        value = searchQuery,
+                        hint = "搜索音效名称、编号或路径（回车提交）...",
+                        onSubmit = searchSubmitAct,
+                        onClear = searchClearAct,
+                        cell = { growX(); padBottom(4f) },
+                    )
+                }
+
+                if (chips.size > 1) {
+                    row()
+                    filterChipBar(
+                        chips = chips,
+                        selectedKeys = setOf(selectedCategory),
+                        group = "sfxCategoryGroup",
+                        idPrefix = "sfx_cat_",
+                        style = "flatTogglet",
+                        chipHeight = MenuV4Theme.CHIP_HEIGHT,
+                        onSelect = { key, _ ->
+                            if (key != selectedCategory) {
+                                selectedCategory = key
+                                selectedPage = 1
+                                menu.updateRegion("sfxBody")
+                            }
+                        },
+                        cell = { growX(); padBottom(3f) },
+                    )
+                }
+
+                row()
+                divider(color = MenuV4Theme.ACCENT, height = 2f, padV = 1f)
+            }
+
+            row()
+
+            region(
+                id = "sfxBody",
+                align = "top",
+                cell = { grow(); maxWidth(MenuV4Theme.WIDTH_READ); padLeft(8f); padRight(8f) },
+            ) {
+                val filteredEntries = filterSoundEntries(entries, selectedCategory, searchQuery)
+                val totalPages = maxOf(1, (filteredEntries.size + sfxMenuPageSize - 1) / sfxMenuPageSize)
+                val curPage = selectedPage.coerceIn(1, totalPages)
+                selectedPage = curPage
+                val start = (curPage - 1) * sfxMenuPageSize
+                val pageItems = filteredEntries.drop(start).take(sfxMenuPageSize)
+
+                val playActions = pageItems.mapIndexed { idx, entry ->
+                    action("sfx_play_$idx") {
+                        val result = playSoundEffect(
+                            entry = entry,
+                            operator = player.name,
+                            volume = playVolume,
+                            pitch = playPitch,
+                        )
+                        player.sendMessage(result.message)
+                        MenuV4Toast.info(player, result.message, 2.5f)
+                    }
+                }
+                val emptyRefreshAct = action("sfx_empty_refresh") { menu.refresh() }
+                val emptyClearAct = action("sfx_empty_clear") {
+                    searchQuery = ""
+                    selectedCategory = "all"
+                    selectedPage = 1
+                    menu.refresh()
+                }
+                val prevPageAct = action("sfx_page_prev") {
+                    if (curPage > 1) {
+                        selectedPage = curPage - 1
+                        menu.updateRegion("sfxBody")
+                    }
+                }
+                val nextPageAct = action("sfx_page_next") {
+                    if (curPage < totalPages) {
+                        selectedPage = curPage + 1
+                        menu.updateRegion("sfxBody")
+                    }
+                }
+
+                pane(style = "smallPane", align = "top", cell = { grow() }) {
+                    responsiveListColumn(
+                        desktopWidth = 780f,
+                        mediumWidth = null,
+                        compactWidth = 420f,
+                        desktopBp = 820,
+                    ) { colWidth ->
+                        val isCompact = colWidth < 600f
+                        if (entries.isEmpty()) {
+                            emptyState(
+                                message = "[yellow]当前没有可播放音效[]\n${MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "请将 .ogg 或 .mp3 放入 assets/sounds 后刷新列表。")}",
+                                icon = "infoCircle",
+                                actionText = "刷新列表",
+                                onAction = emptyRefreshAct,
+                                cell = { growX(); padTop(14f) },
+                            )
+                        } else if (filteredEntries.isEmpty()) {
+                            emptyState(
+                                message = "[yellow]未找到匹配的音效[]\n${MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "请尝试切换分类或清空搜索条件。")}",
+                                icon = "zoom",
+                                actionText = "重置筛选",
+                                onAction = emptyClearAct,
+                                cell = { growX(); padTop(14f) },
+                            )
+                        } else {
+                            pageItems.forEachIndexed { idx, entry ->
+                                if (idx > 0) row()
+                                val metaText = "#${entry.index}  ${if (playViaMusicPacket) entry.musicName else "id=${entry.id}"}  ${entry.path}"
+                                buttonTable(
+                                    style = "flatBordert",
+                                    margin = 0f,
+                                    action = playActions[idx],
+                                    cell = { growX(); minHeight(MenuV4Theme.ROW_HEIGHT); padBottom(MenuV4Theme.ROW_GAP) },
+                                ) {
+                                    image(
+                                        region = "whiteui",
+                                        width = 3f,
+                                        scaling = Scaling.stretch,
+                                        color = MenuV4Theme.ACCENT,
+                                        cell = { fillY() },
+                                    )
+                                    table(align = "left", cell = { growX(); pad(8f, 10f); align("left") }) {
+                                        table(align = "left", cell = { growX(); align("left") }) {
+                                            label(
+                                                text = "[${MenuV4Theme.ACCENT}]${entry.displayName}[]",
+                                                align = "left",
+                                                wrap = true,
+                                                cell = { growX() },
+                                            )
+                                            row()
+                                            monoLabel(
+                                                text = metaText,
+                                                color = MenuV4Theme.TEXT_MUTED,
+                                                align = "left",
+                                                wrap = isCompact,
+                                                cell = { growX(); padTop(2f) },
+                                            )
+                                        }
+                                        image(
+                                            region = "playSmall",
+                                            size = 18f,
+                                            placeholder = "play",
+                                            color = MenuV4Theme.ACCENT,
+                                            cell = { padLeft(8f); padRight(4f); align("center") },
+                                        )
+                                        label(
+                                            text = MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "播放"),
+                                            align = "right",
+                                            cell = { align("right") },
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (totalPages > 1) {
+                    row()
+                    pagerBar(
+                        page = curPage,
+                        totalPages = totalPages,
+                        onPrev = prevPageAct,
+                        onNext = nextPageAct,
+                        extraText = "共 ${filteredEntries.size} 个",
+                        cell = { growX(); padTop(4f); padBottom(2f) },
+                    )
+                }
+            }
+
+            row()
+
+            table(cell = { growX(); maxWidth(MenuV4Theme.WIDTH_READ); padLeft(8f); padRight(8f); padTop(4f); padBottom(4f) }) {
+                defaults { height(MenuV4Theme.ROW_HEIGHT_ACTION); pad(3f); uniformX(); growX() }
+                iconTextButton(
+                    text = "刷新列表",
+                    icon = "refresh",
+                    iconSize = 18f,
+                    iconGap = 6f,
+                    iconColor = MenuV4Theme.INFO,
+                    style = "flatBordert",
+                    action = refreshListAct,
+                )
+                iconTextButton(
+                    text = "播放设置",
+                    icon = "settings",
+                    iconSize = 18f,
+                    iconGap = 6f,
+                    iconColor = MenuV4Theme.ACCENT,
+                    style = "flatBordert",
+                    action = openSettingsAct,
+                )
+                iconTextButton(
+                    text = MenuV4Theme.tint(MenuV4Theme.DANGER, "重发资产"),
+                    icon = "upload",
+                    iconSize = 18f,
+                    iconGap = 6f,
+                    iconColor = MenuV4Theme.DANGER,
+                    style = "flatBordert",
+                    action = resyncAssetsAct,
+                )
+            }
+        }
+    }
 }
 
 // 在脚本加载阶段先注册一次；onEnable/WorldLoadEvent 还会再兜底注册。

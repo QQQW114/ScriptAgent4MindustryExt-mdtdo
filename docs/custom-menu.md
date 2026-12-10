@@ -52,7 +52,7 @@
 >    2026-09-19 实测中招的是 `wiki.kts` 阅读页的"最近修改"；论坛各入口此前已写 `close()` 所以没露出。
 
 
-> **现行状态**：`MenuV3`（`coreMindustry/lib/menuV3.kt`）与跨菜单导航 `MenuNav`（`coreMindustry/lib/menuNav.kt`）已稳定投入使用，当前已接入成就页、Wiki 阅读/列表页、帖子系统与最近玩家面板（详见下方「已接入的页面」）。本文档记录设计要点、原版协议约束与踩坑经验。
+> **现行状态**：全服业务菜单已统一迁移至 `MenuV4`（`coreMindustry/lib/menuV4.kt`、`menuV4Theme.kt`、`menuV4Components.kt`、`menuV4Textures.kt`）与多级栈式 `MenuNav`（`coreMindustry/lib/menuNav.kt`，深度上限 5、TTL 3 分钟），逻辑尺寸交由客户端原生 `Scl.scl()` 缩放，`coreMindustry/lib/menuV3.kt` 已移除。`coreMindustry/menu.lib.kt`、`coreMindustry/menu.new.kt` 与 `wayzer/vote.lib.kt` 保持冻结兼容，仅服务于 `mapScript/*` 与轻量投票弹窗。新增或修改菜单时须遵守原版约束：`monoLabel`/`techLabel` 禁止内联色标；小尺寸图文按钮走 `iconTextButton()` / `preferSmallIcon()` 避免 30 sp 图标压字；纯图标按钮走 `imageButton()`；`pane` 内列表/网格使用 `responsiveListColumn()` / `responsiveGrid()`（嵌套单比较 `condition`，勿放无约束 `WrapTable`）；`/shop` 由 `wayzer/user/shopList.kts` 的 `registerShopTab` 提供统一标签页承载。
 
 ## 结论（2026-09-13 更新）
 

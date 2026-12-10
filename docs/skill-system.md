@@ -26,7 +26,8 @@
 - `/skill common`：打开通用技能。
 - `/skill level2`：打开 2 级技能。
 - `/skill level3`：打开 3 级技能。
-- `/skill shop`：打开特殊/商店技能（MenuV3 双页签：`常规商店技能` | `协议技能`）。
+- `/skill shop [protocol]`：打开特殊/商店或协议技能分类（默认常规商店，带 `protocol` 切到协议分区）。
+- `/skill protocol`：直接打开协议技能分区。
 - `/skill admin`：打开管理员技能。
 - `/skill hybrid`：打开杂交菜单。
 - `/skill godmenu`：打开神权菜单。
@@ -39,9 +40,9 @@
 ## 技能分类与规则
 
 - 通用技能：任何玩家可查看/使用；全部受 PVP 与 `@noSkills` 限制；无 MDC 消耗；大多 120 秒冷却，个别技能另行标注。
-- 2级技能：资历2级及以上玩家可查看/使用；全部受 PVP 与 `@noSkills` 限制。
-- 3级技能：资历3级及以上玩家可查看/使用；默认不受普通 `@noSkills` 限制，但仍受 PVP 限制；纯净模式（投票、管理员或地图 `[@pure]` 标签）会额外添加 `@pureNoLevel3Skills`，此时 3级技能也被禁用。
-- 特殊/商店技能：分类对所有玩家可见，采用 MenuV3 双页签隔离显示「常规商店技能」与「协议技能」；具体技能仅在已购买/抽中解锁且满足资历/认可等使用条件时显示。常规商店技能默认受 PVP 与 `@noSkills` 限制；协议技能除 `烟花庆祝协议` 外均受 PVP、`@noSkills` 与 `@pure` 限制。
+- 2级技能：资历2级及以上玩家可查看/使用；除娱乐技能 `fortune`（查看今日运势）全图/PVP/死亡均可用外，其余受 PVP 与 `@noSkills` 限制。
+- 3级技能：资历3级及以上玩家可查看/使用；除不直接影响战局的 `gaokao`、`omg` 全图/PVP/死亡均可用外，其余默认不受普通 `@noSkills` 限制但受 PVP 限制，并在纯净模式（`@pureNoLevel3Skills`）下禁用。
+- 特殊/商店技能：分类对所有玩家可见，与协议技能在 `/skill` 分标签展示；具体技能仅在已购买/抽中解锁且满足资历/认可等使用条件时显示。常规商店技能默认受 PVP 与 `@noSkills` 限制（其中 `banme`、`facephd`、`imcute`、`lottery` 及协议里的 `烟花庆祝协议` 支持全图与观战/死亡状态使用）。
 - 管理员技能：资历4级玩家可查看/使用；信任4级或已登录的 Mindustry 原生 admin 默认视为资历4级；不受 PVP、`@noSkills`、MDC 消耗和冷却限制。信任3++属于有限协管，即使资历被手动设为4也不能使用管理员技能。
 - 杂交菜单：不放入“2级技能”分类页，而是作为 `/skill` 主菜单顶层入口；资历3级及以上可见，也可通过 `/skill hybrid` 直接打开。单位杂交6 MDC；基因杂交成功后消耗25 MDC且20%玩法失败不扣费；自选基因杂交成功后消耗78 MDC，目标同意后可从目标当前武器/能力列表中手动选择一个基因；基因清洗成功后消耗10 MDC，可清理当前附身单位类型的全部基因。
 - 抽奖菜单：不放入普通技能分类页，而是通过 `SkillMainMenuRegistry` 注册为 `/skill` 主菜单顶层入口（`lottery_hall`，与杂交并列）；已登录账号且资历 2 级解锁，也可通过 `/lottery`、`/抽奖` 直接打开，详见 [docs/lottery-system.md](lottery-system.md)。
@@ -168,8 +169,8 @@
 | `9` | `teleportation` | 传送 | 60 MDC，最低资历1级 | 使用4 MDC，冷却300秒，传送10个随机单位到自己位置 |
 | `10` | `rain` | 唤雨 | 10 MDC，最低资历1级 | 使用0 MDC，冷却240秒，下雨60秒；不受PVP/noskill限制 |
 | `11` | `kickmebutoct` | 踢自己送oct | 60 MDC，最低资历1级 | 使用10 MDC，一局一次；踢出自己并给本队召唤 oct |
-| `12` | `imcute` | 我很可爱 | 1 MDC，最低资历1级 | 使用0 MDC，一局一次；给自己 +2 MDC；不受PVP/noskill限制 |
-| `13` | `lottery` | 抽奖 | 20 MDC，最低资历1级 | 使用5 MDC，一局一次；随机获得 MDC，菜单介绍不显示概率；不受PVP/noskill限制 |
+| `12` | `imcute` | 我很可爱 | 1 MDC，最低资历1级 | 使用0 MDC，一局一次；给自己 +2 MDC；全图/PVP/死亡可用 |
+| `13` | `lottery` | 抽奖 | 20 MDC，最低资历1级 | 使用5 MDC，一局一次；随机获得 MDC，菜单介绍不显示概率；全图/PVP/死亡可用 |
 | `14` | `randomunit` | 随机单位 | 60 MDC，最低资历1级 | 使用10 MDC，一局一次；从当前内容列表可召唤单位中抽取一个 |
 | `15` | `ultirandom` | `[purple]终极随机` | 200 MDC，最低资历1级 | 使用66 MDC，冷却20秒；倒计时后随机触发加MDC、启用玩法脚本、击杀单位、伤害建筑、踢出自己、假关服、涩图禁令替换逻辑显示为太阳能板、开放全部科技、立即跳10波、全员猫娘、添加 `@noSkills`、扣除使用者100MDC（不足清零）、“砸哇路多”静止全单位15秒或“反客为主”转投场上其它有效队伍 |
 | `16` | `missilestorm` | 导弹风暴 | 100 MDC，最低资历1级 | 使用20 MDC，冷却300秒；5秒内每0.5秒在玩家周围召唤5个随机导弹单位，可随机 `scathe-missile`、`scathe-missile-phase`、`scathe-missile-surge`、`scathe-missile-surge-split` |
@@ -186,7 +187,7 @@
 | `20` | 传说 | `proto_full_battery` | `[gold]能源满充协议` | 5000 MDC | 45 MDC，一局一次 | 瞬间充满当前队伍所有有效电池储备（无特效） |
 | `21` | 传说 | `proto_overdrive600` | `[gold]过充超速协议` | 5000 MDC | 25 MDC，冷却 500s | 为玩家脚下己方建筑施加 600% 效率超速（`applyBoost(6.0f, 7200f)` + `syncTile`），持续 120 秒 |
 | `22` | 传说 | `proto_last_breath` | `[gold]最后一息协议` | 8000 MDC | 60 MDC，一局一次 | 为己方核心张开 120 秒无敌保护罩（复刻原版 `BaseShield` 半径 200px 吸弹+击退敌军 + `Layer.shields` 六边形护盾圈 + 核心免疫掉血） |
-| `23` | 传说 | `proto_fireworks` | `[gold]烟花庆祝协议` | 1500 MDC | 50 MDC，冷却 500s | 广播「XXX 正在绽放绚丽烟花！」并在玩家周围绽放多波纯特效零伤害绚丽烟花；**PVP / `@noSkills` / `@pure` 均不禁用** |
+| `23` | 传说 | `proto_fireworks` | `[gold]烟花庆祝协议` | 1500 MDC | 50 MDC，冷却 500s | 广播「XXX 正在绽放绚丽烟花！」并在玩家周围绽放多波纯特效零伤害绚丽烟花；**PVP / `@noSkills` / `@pure` / 死亡观战均不禁用** |
 | `24` | 传说 | `proto_res_supply` | `[gold]资源补充协议` | 5000 MDC | 60 MDC，冷却 500s | 为当前队伍核心添加 1500 铜与 1500 铍 |
 | `25` | 超越 | `proto_turtle` | `[red]王八协议` | 8888 MDC | 100 MDC，冷却 1000s | 复用队伍规则将本队 `blockHealthMultiplier` 提升至当前值的 1.5 倍并通过 `Call.setRules` 同步，120 秒后精确还原 |
 | `26` | 超越 | `proto_hunter` | `[red]猎击协议` | 10888 MDC | 100 MDC，冷却 600s | 在鼠标位置召唤半径 30 格巨型反装甲炮击区（World Markers 动态准星与脉冲光环），持续 300 秒，每 1.5 秒锁定区内最高血量敌军造成 10% 最大生命 + 800 伤害 |

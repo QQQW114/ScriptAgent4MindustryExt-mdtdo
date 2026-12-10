@@ -1,16 +1,42 @@
 @file:Depends("wayzer/mdtDatabase", "MDT数据库持久化")
 @file:Depends("wayzer/user/databaseFeatureSettings", "数据库业务功能开关")
+@file:Depends("coreMindustry/menu", "红包 MenuV4 界面")
 
 package wayzer.user
 
+import arc.util.Scaling
+import coreMindustry.lib.MenuNav
+import coreMindustry.lib.MenuV4
+import coreMindustry.lib.MenuV4Chip
+import coreMindustry.lib.MenuV4Layer
+import coreMindustry.lib.MenuV4Theme
+import coreMindustry.lib.MenuV4Toast
+import coreMindustry.lib.UiContainerScope
+import coreMindustry.lib.breadcrumbBar
+import coreMindustry.lib.divider
+import coreMindustry.lib.emptyState
+import coreMindustry.lib.filterChipBar
+import coreMindustry.lib.kpiTile
+import coreMindustry.lib.pillTag
+import coreMindustry.lib.responsiveListColumn
+import coreMindustry.lib.responsiveModal
+import com.google.common.cache.Cache
+import com.google.common.cache.CacheBuilder
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import wayzer.lib.DatabaseFeature
 import wayzer.lib.MdcGrantedEvent
 import wayzer.lib.MdtStorage
 import wayzer.lib.PlayerData
+import wayzer.lib.RedPacketClaimedEvent
+import wayzer.lib.RedPacketSentEvent
 import wayzer.lib.TrustPointChangedEvent
 import wayzer.lib.isDatabaseFeatureEnabled
 import java.time.Duration
 import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import kotlin.time.Duration.Companion.seconds
 
 private val CREDIT_SHORT_NAME = "MDC"
 private val CREDIT_FULL_NAME = "MDT DO Credit"
@@ -24,7 +50,12 @@ private val notifyMdcChange by config.key(true, "MDC变化时是否给在线玩�
 private fun credit(amount: Int): String = "$amount $CREDIT_SHORT_NAME"
 private fun creditName(): String = "$CREDIT_SHORT_NAME（$CREDIT_FULL_NAME）"
 
-private val currentPointCache = java.util.concurrent.ConcurrentHashMap<String, Int>()
+private val currentPointCache: Cache<String, Int> = CacheBuilder.newBuilder()
+    .maximumSize(4096)
+    .build()
+private val totalPointCache: Cache<String, Int> = CacheBuilder.newBuilder()
+    .maximumSize(4096)
+    .build()
 
 private fun mdcTransferEnabled(): Boolean =
     isDatabaseFeatureEnabled(DatabaseFeature.MdcTransferAndRedPacket)
@@ -50,8 +81,40 @@ fun getTrustPoints(uid: String): Int =
 fun getTotalTrustPoints(uid: String): Int =
     if (isMdcAccountUid(uid)) MdtStorage.getTotalTrustPoints(uid) else 0
 
-fun getCachedTrustPoints(uid: String): Int =
-    if (isMdcAccountUid(uid)) currentPointCache.getOrPut(uid) { MdtStorage.getTrustPoints(uid) } else 0
+fun getCachedTrustPoints(uid: String): Int {
+    if (!isMdcAccountUid(uid)) return 0
+    currentPointCache.getIfPresent(uid)?.let { return it }
+    if (Thread.currentThread().name == "HeadlessApplication") {
+        preloadTrustPointCacheAsync(uid)
+        return 0
+    }
+    return loadTrustPointCacheSync(uid).current
+}
+
+fun getCachedTotalTrustPoints(uid: String): Int {
+    if (!isMdcAccountUid(uid)) return 0
+    totalPointCache.getIfPresent(uid)?.let { return it }
+    if (Thread.currentThread().name == "HeadlessApplication") {
+        preloadTrustPointCacheAsync(uid)
+        return 0
+    }
+    return loadTrustPointCacheSync(uid).total
+}
+
+private fun loadTrustPointCacheSync(uid: String): MdtStorage.TrustPointCounts {
+    val counts = MdtStorage.getTrustPointCounts(uid)
+    currentPointCache.put(uid, counts.current)
+    totalPointCache.put(uid, counts.total)
+    return counts
+}
+
+private fun preloadTrustPointCacheAsync(uid: String) {
+    if (!isMdcAccountUid(uid)) return
+    launch(Dispatchers.IO) {
+        runCatching { loadTrustPointCacheSync(uid) }
+            .onFailure { logger.warning("[MDC] 异步预加载MDC缓存失败 uid=$uid: ${it.message}") }
+    }
+}
 
 /**
  * 仅当调用方已确认 gameUuid 原先就绑定在 targetAccountUid 下（如自动登录匹配 UUID+USID，
@@ -65,8 +128,10 @@ fun migrateBoundUuidMdcToAccount(gameUuid: String, targetAccountUid: String): Md
     val result = runCatching { MdtStorage.migrateTrustPoints(gameUuid, targetAccountUid) }
         .onFailure { logger.warning("[MDC] 并回历史残留失败 uuid=$gameUuid account=$targetAccountUid: ${it.message}") }
         .getOrNull() ?: return null
-    currentPointCache.remove(gameUuid)
-    currentPointCache.remove(targetAccountUid)
+    currentPointCache.invalidate(gameUuid)
+    currentPointCache.invalidate(targetAccountUid)
+    totalPointCache.invalidate(gameUuid)
+    totalPointCache.invalidate(targetAccountUid)
     if (result.changed) emitTrustPointChanged(setOf(gameUuid, targetAccountUid))
     return result
 }
@@ -77,6 +142,14 @@ private fun emitTrustPointChanged(uid: String) {
 
 private fun emitTrustPointChanged(uids: Set<String>) {
     if (uids.isNotEmpty()) launch { TrustPointChangedEvent(uids).emitAsync() }
+}
+
+private fun emitRedPacketSent(uid: String, packetId: Int, totalAmount: Int) {
+    if (uid.startsWith("account:")) launch { RedPacketSentEvent(uid, packetId, totalAmount).emitAsync() }
+}
+
+private fun emitRedPacketClaimed(uid: String, packetId: Int, amount: Int, isSystem: Boolean) {
+    if (uid.startsWith("account:")) launch { RedPacketClaimedEvent(uid, packetId, amount, isSystem).emitAsync() }
 }
 
 /**
@@ -126,7 +199,12 @@ private fun notifyMdcChanged(uid: String, amount: Int, desc: String, newPoints: 
 }
 
 private fun setCachedTrustPoints(uid: String, value: Int) {
-    currentPointCache[uid] = value
+    currentPointCache.put(uid, value)
+}
+
+private fun bumpCachedTotalTrustPoints(uid: String, delta: Int) {
+    if (delta <= 0) return
+    totalPointCache.getIfPresent(uid)?.let { totalPointCache.put(uid, it + delta) }
 }
 
 fun addTrustPoints(uid: String, amount: Int, desc: String = ""): Int {
@@ -134,6 +212,7 @@ fun addTrustPoints(uid: String, amount: Int, desc: String = ""): Int {
     val oldPoints = getCachedTrustPoints(uid)
     val newPoints = MdtStorage.addTrustPoints(uid, amount)
     setCachedTrustPoints(uid, newPoints)
+    bumpCachedTotalTrustPoints(uid, amount)
     notifyMdcChanged(uid, newPoints - oldPoints, desc, newPoints)
     emitMdcGranted(uid, amount, desc)
     emitTrustPointChanged(uid)
@@ -146,6 +225,7 @@ fun addTrustPointsBatch(rewards: Map<String, Int>, desc: String = ""): Map<Strin
     val newPoints = MdtStorage.addTrustPointsBatch(fixed)
     newPoints.forEach { (uid, newValue) ->
         setCachedTrustPoints(uid, newValue)
+        bumpCachedTotalTrustPoints(uid, fixed[uid] ?: 0)
         notifyMdcChanged(uid, fixed[uid] ?: 0, desc, newValue)
         emitMdcGranted(uid, fixed[uid] ?: 0, desc)
     }
@@ -212,6 +292,7 @@ fun setTrustPoints(uid: String, value: Int): Int {
 fun setTotalTrustPoints(uid: String, value: Int): Int {
     if (!isMdcAccountUid(uid)) return 0
     val newValue = MdtStorage.setTotalTrustPoints(uid, value)
+    totalPointCache.put(uid, newValue)
     emitTrustPointChanged(uid)
     return newValue
 }
@@ -333,6 +414,10 @@ command("points", "查看自己的MDC余额") {
             returnReply(GUEST_MDC_REQUIRED_MSG.with())
         }
         val uid = PlayerData[p].id
+        val (currentMdc, totalMdc) = withContext(Dispatchers.IO) {
+            val counts = loadTrustPointCacheSync(uid)
+            counts.current to counts.total
+        }
         val transactionText = if (mdcTransferEnabled()) {
             "[gray]转账：/pay <玩家3位ID> <数量> [留言]\n[gray]红包：/redpacket <总MDC> <份数> [留言]；/grab <红包ID>"
         } else {
@@ -341,8 +426,8 @@ command("points", "查看自己的MDC余额") {
         reply(
             """
                 |[cyan]货币：[white]${creditName()}
-                |[cyan]当前MDC：[white]${getTrustPoints(uid)}
-                |[cyan]累计MDC：[white]${getTotalTrustPoints(uid)}
+                |[cyan]当前MDC：[white]$currentMdc
+                |[cyan]累计MDC：[white]$totalMdc
                 |$transactionText
             """.trimMargin().with()
         )
@@ -368,10 +453,15 @@ command("pay", "向其他玩家转账MDC") {
         }
         val amount = positiveIntOrNull(arg[1]) ?: returnReply("[red]数量必须是正整数".with())
         if (senderData.id == targetData.id) returnReply("[red]不能给自己转账".with())
-        if (getTrustPoints(senderData.id) < amount) {
-            returnReply("[red]MDC不足：需要 ${credit(amount)}，当前 ${credit(getTrustPoints(senderData.id))}".with())
+        val (currentBalance, transferred) = withContext(Dispatchers.IO) {
+            val bal = getTrustPoints(senderData.id)
+            if (bal < amount) bal to false
+            else bal to transferTrustPoints(senderData.id, targetData.id, amount, "transfer")
         }
-        if (!transferTrustPoints(senderData.id, targetData.id, amount, "transfer")) {
+        if (currentBalance < amount) {
+            returnReply("[red]MDC不足：需要 ${credit(amount)}，当前 ${credit(currentBalance)}".with())
+        }
+        if (!transferred) {
             returnReply("[red]转账失败，请确认余额和目标玩家".with())
         }
         val note = arg.drop(2).joinToString(" ").trim()
@@ -383,49 +473,536 @@ command("pay", "向其他玩家转账MDC") {
     }
 }
 
+private fun createAndBroadcastRedPacket(
+    sender: Player,
+    total: Int,
+    shares: Int,
+    rawMessage: String,
+): Pair<Boolean, String> {
+    if (!mdcTransferEnabled()) return false to mdcTransferDisabledMessage()
+    if (!isMdcAuthed(sender)) {
+        return false to "[yellow]未登录游客无法发红包，请先使用 [gold]/login[] 登录或 [gold]/register[] 注册。"
+    }
+    if (total <= 0 || shares <= 0) return false to "[red]总MDC与份数必须是正整数"
+    if (total > MAX_RED_PACKET_TOTAL) return false to "[red]单个红包最多 ${credit(MAX_RED_PACKET_TOTAL)}"
+    if (shares > MAX_RED_PACKET_SHARES) return false to "[red]单个红包最多 $MAX_RED_PACKET_SHARES 份"
+    if (total < shares) return false to "[red]总MDC不能小于份数，否则无法保证每份至少 1 MDC"
+    val senderUid = PlayerData[sender].id
+    val current = getTrustPoints(senderUid)
+    if (current < total) return false to "[red]MDC不足：需要 ${credit(total)}，当前 ${credit(current)}"
+
+    val message = rawMessage.trim().ifBlank { "恭喜发财，大吉大利" }
+    val expireAt = Instant.now().plusMillis(RED_PACKET_EXPIRE_MILLIS)
+    val packet = MdtStorage.createRedPacket(senderUid, sender.plainName(), total, shares, message, expireAt)
+        ?: return false to "[red]红包创建失败，请确认MDC余额、数量和份数"
+    val newPoints = getTrustPoints(senderUid)
+    setCachedTrustPoints(senderUid, newPoints)
+    notifyMdcChanged(senderUid, -total, "RedPacket:send", newPoints)
+    emitTrustPointChanged(senderUid)
+    emitRedPacketSent(senderUid, packet.id, total)
+    broadcast(
+        """
+            |[gold]{sender}[yellow] 发了一个 MDC 红包！
+            |[cyan]编号：[white]#{id}  [cyan]总额：[white]{total}  [cyan]份数：[white]{shares}
+            |[gray]留言：{msg}
+            |[green]输入 [white]/grab {id}[green] 或打开 [white]/redpackets[green] 抢红包，10分钟后未抢完自动退回。
+        """.trimMargin().with(
+            "sender" to sender.name,
+            "id" to packet.id,
+            "total" to credit(total),
+            "shares" to shares,
+            "msg" to packet.message,
+        )
+    )
+    return true to "[green]已发出红包 #${packet.id}（${credit(total)} / ${shares}份）"
+}
+
+private fun claimRedPacketForPlayer(player: Player, id: Int): Pair<Boolean, String> {
+    val transferOn = mdcTransferEnabled()
+    val targetPacket = MdtStorage.getRedPacket(id)
+    if (!transferOn && (targetPacket == null || !isLotterySystemRedPacket(targetPacket))) {
+        return false to mdcTransferDisabledMessage()
+    }
+    if (!isMdcAuthed(player)) {
+        return false to "[yellow]游客不能抢红包，请先使用 [gold]/login[] 登录或 [gold]/register[] 注册。"
+    }
+    val data = PlayerData[player]
+    val result = MdtStorage.claimRedPacket(id, data.id, player.plainName())
+    val claim = result.claim
+    val packet = result.packet
+    return when {
+        result.success && claim != null && packet != null -> {
+            val newPoints = getTrustPoints(data.id)
+            setCachedTrustPoints(data.id, newPoints)
+            val isSystem = isLotterySystemRedPacket(packet)
+            val reason = if (isSystem) "Lottery:redpacket" else "RedPacket:grab"
+            notifyMdcChanged(data.id, claim.amount, reason, newPoints)
+            emitTrustPointChanged(data.id)
+            emitRedPacketClaimed(data.id, id, claim.amount, isSystem)
+            if (packet.status == "finished") {
+                val claims = MdtStorage.listRedPacketClaims(id)
+                broadcast("{text}".with("text" to redPacketSettlementMessage(id, claims)))
+            }
+            true to "[green]你抢到了红包 #[white]$id[green]：[yellow]${credit(claim.amount)}"
+        }
+        result.reason == "self" -> false to "[yellow]不能抢自己发的红包哦"
+        result.reason == "claimed" -> false to "[yellow]你已经抢过这个红包了"
+        result.reason == "not_found" -> false to "[red]红包不存在：#$id"
+        result.reason == "expired" -> false to "[yellow]红包已过期"
+        result.reason == "finished" || result.reason == "empty" -> false to "[yellow]红包已经被抢完了"
+        else -> false to "[red]抢红包失败：${result.reason}"
+    }
+}
+
+private val redPacketTimeFmt = DateTimeFormatter.ofPattern("HH:mm:ss").withZone(ZoneId.systemDefault())
+
+private suspend fun openRedPacketDetailModal(player: Player, packetId: Int) {
+    val (packet, claims) = withContext(Dispatchers.IO) {
+        MdtStorage.getRedPacket(packetId) to MdtStorage.listRedPacketClaims(packetId)
+    }
+    if (packet == null) {
+        player.sendMessage("[red]未找到红包 #$packetId。")
+        return
+    }
+    val ranking = claims.sortedWith(
+        compareByDescending<MdtStorage.RedPacketClaimRecord> { it.amount }.thenBy { it.claimedAt }
+    )
+    val luckyId = if (packet.status == "finished") ranking.firstOrNull()?.id else null
+    val statusText = when (packet.status) {
+        "active" -> MenuV4Theme.tint(MenuV4Theme.SUCCESS, "可领取")
+        "finished" -> MenuV4Theme.tint(MenuV4Theme.ACCENT, "已抢完")
+        "expired" -> MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, "已过期")
+        else -> MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, packet.status)
+    }
+
+    MenuV4.openModal(
+        player = player,
+        title = "红包 #${packet.id} 详情",
+        timeout = 120.seconds,
+        layer = MenuV4Layer.MODAL,
+    ) {
+        ui {
+            val isSystem = isLotterySystemRedPacket(packet)
+            responsiveModal(
+                desktopWidth = MenuV4Theme.WIDTH_MODAL,
+                compactWidth = MenuV4Theme.WIDTH_MODAL_COMPACT,
+                margin = 12f,
+            ) {
+                image(
+                    "whiteui",
+                    height = 3f,
+                    scaling = Scaling.stretch,
+                    color = if (isSystem) MenuV4Theme.ACCENT else MenuV4Theme.DANGER,
+                    cell = { growX(); height(3f); padBottom(8f) },
+                )
+                row()
+                table(background = MenuV4Theme.SURFACE_INSET, margin = 10f, cell = { growX(); padBottom(8f) }) {
+                    label(
+                        "[white]${packet.senderName} 的红包  $statusText",
+                        align = "left",
+                        wrap = true,
+                        cell = { growX(); padBottom(4f) },
+                    )
+                    row()
+                    label(
+                        "[cyan]剩余份数：[white]${packet.remainingShares}/${packet.totalShares}  [cyan]剩余金额：[gold]${packet.remainingAmount}/${packet.totalAmount} MDC",
+                        align = "left",
+                        wrap = true,
+                        cell = { growX(); padBottom(3f) },
+                    )
+                    row()
+                    label(
+                        "[lightgray]留言：${packet.message.ifBlank { "恭喜发财，大吉大利" }}",
+                        align = "left",
+                        wrap = true,
+                        cell = { growX() },
+                    )
+                }
+                row()
+                if (ranking.isEmpty()) {
+                    emptyState("暂无领取记录", icon = "chat")
+                } else {
+                    pane(style = "smallPane", align = "top", cell = { growX(); maxHeight(320f) }) {
+                        responsiveListColumn(
+                            desktopWidth = 480f,
+                            mediumWidth = null,
+                            compactWidth = 368f,
+                            desktopBp = MenuV4Theme.BP_COMPACT_MODAL,
+                            padTop = 0f,
+                        ) { _ ->
+                            ranking.forEachIndexed { idx, claim ->
+                                if (idx > 0) row()
+                                val isKing = luckyId != null && claim.id == luckyId
+                                table(background = MenuV4Theme.SURFACE_CARD_BG, margin = 8f, cell = { growX(); padBottom(4f) }) {
+                                    label(
+                                        (if (isKing) "[gold]★手气王[] " else "[gray]#${idx + 1}[] ") +
+                                            "[white]${claim.claimerName} [lightgray](${redPacketTimeFmt.format(claim.claimedAt)})",
+                                        align = "left",
+                                        wrap = true,
+                                        cell = { growX(); minWidth(0f) },
+                                    )
+                                    label(
+                                        "[gold]+${claim.amount} MDC",
+                                        align = "right",
+                                        cell = { padLeft(8f); align("right") },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private suspend fun openSendRedPacketModal(player: Player, onSent: suspend () -> Unit) {
+    val uid = PlayerData[player].id
+    val currentMdc = withContext(Dispatchers.IO) { getTrustPoints(uid) }
+    MenuV4.openModal(
+        player = player,
+        title = "发 MDC 红包",
+        timeout = 120.seconds,
+        layer = MenuV4Layer.MODAL,
+    ) {
+        ui {
+            val selfMenu = this@openModal
+            val submitAct = action("rp_send_submit") { res ->
+                val total = res.string("rpTotal", "").trim().toIntOrNull()?.takeIf { it > 0 }
+                val shares = res.string("rpShares", "").trim().toIntOrNull()?.takeIf { it > 0 }
+                val note = res.string("rpNote", "").trim()
+                if (total == null || shares == null) {
+                    MenuV4Toast.info(player, "[red]总 MDC 与份数都必须填写正整数。", 2.5f)
+                    return@action
+                }
+                val (ok, msg) = withContext(Dispatchers.IO) {
+                    createAndBroadcastRedPacket(player, total, shares, note)
+                }
+                if (!ok) {
+                    MenuV4Toast.info(player, msg, 2.8f)
+                    return@action
+                }
+                selfMenu.close()
+                player.sendMessage(msg)
+                onSent()
+            }
+
+            responsiveModal(
+                desktopWidth = MenuV4Theme.WIDTH_MODAL,
+                compactWidth = MenuV4Theme.WIDTH_MODAL_COMPACT,
+                margin = 12f,
+            ) {
+                image("whiteui", height = 3f, scaling = Scaling.stretch, color = MenuV4Theme.DANGER, cell = { growX(); height(3f); padBottom(8f) })
+                row()
+                label(
+                    "[cyan]当前可用余额：[gold]$currentMdc MDC  [gray](单个上限 $MAX_RED_PACKET_TOTAL MDC / $MAX_RED_PACKET_SHARES 份，10分钟未抢完自动退回)",
+                    align = "left",
+                    wrap = true,
+                    cell = { growX(); padBottom(8f) },
+                )
+                row()
+                field(
+                    id = "rpTotal",
+                    text = "",
+                    hint = "总 MDC 数量（例如：50）",
+                    maxLength = 12,
+                    style = "defaultField",
+                    cell = { growX(); height(MenuV4Theme.FIELD_HEIGHT); padBottom(6f) },
+                )
+                row()
+                field(
+                    id = "rpShares",
+                    text = "",
+                    hint = "红包份数（例如：5）",
+                    maxLength = 6,
+                    style = "defaultField",
+                    cell = { growX(); height(MenuV4Theme.FIELD_HEIGHT); padBottom(6f) },
+                )
+                row()
+                field(
+                    id = "rpNote",
+                    text = "",
+                    hint = "祝福留言（可选，默认：恭喜发财，大吉大利）",
+                    maxLength = 60,
+                    style = "defaultField",
+                    onEnter = submitAct,
+                    cell = { growX(); height(MenuV4Theme.FIELD_HEIGHT); padBottom(10f) },
+                )
+                row()
+                iconTextButton(
+                    text = "[gold]立即塞钱发红包",
+                    icon = "ok",
+                    iconSize = 18f,
+                    iconGap = 8f,
+                    iconColor = MenuV4Theme.ACCENT,
+                    style = "flatBordert",
+                    padV = 8f,
+                    padH = 12f,
+                    action = submitAct,
+                    cell = { growX(); height(MenuV4Theme.ROW_HEIGHT_COMPACT) },
+                )
+            }
+        }
+    }
+}
+
+private suspend fun openRedPacketMenu(player: Player, initialIncludeClosed: Boolean = false) {
+    val authed = isMdcAuthed(player)
+    val viewerUid = PlayerData[player].id
+
+    data class RedPacketUiSnapshot(
+        val transferOn: Boolean,
+        val balance: Int,
+        val packets: List<MdtStorage.RedPacketRecord>,
+        val claimedAmounts: Map<Int, Int>,
+    )
+
+    suspend fun loadSnapshot(includeClosed: Boolean): RedPacketUiSnapshot = withContext(Dispatchers.IO) {
+        expireRedPacketsAndNotify()
+        val transferOn = mdcTransferEnabled()
+        val allPackets = MdtStorage.listRedPackets(20, includeClosed = includeClosed)
+        val visible = if (transferOn) allPackets else allPackets.filter(::isLotterySystemRedPacket)
+        val claimed = if (authed) {
+            MdtStorage.getClaimedRedPacketAmounts(viewerUid, visible.map { it.id })
+        } else emptyMap()
+        val bal = if (authed) getTrustPoints(viewerUid) else 0
+        RedPacketUiSnapshot(transferOn, bal, visible, claimed)
+    }
+
+    var currentSnap = loadSnapshot(initialIncludeClosed)
+
+    MenuV4.open(
+        player = player,
+        title = "MDC 红包大厅",
+        fillScreen = true,
+        timeout = 180.seconds,
+    ) {
+        val selfMenu = this
+        var tabKey by state(if (initialIncludeClosed) "history" else "active", keyPrefix = "rpTab")
+
+        suspend fun reloadAndRefresh(includeClosed: Boolean) {
+            currentSnap = loadSnapshot(includeClosed)
+            selfMenu.updateRegion("rpBody")
+        }
+
+        ui {
+            val sendAct = action("rp_open_send") {
+                if (!currentSnap.transferOn) {
+                    MenuV4Toast.info(player, "[yellow]当前个人 MDC 转账与红包功能已关闭。", 2.5f)
+                    return@action
+                }
+                if (!isMdcAuthed(player)) {
+                    MenuV4Toast.info(player, "[yellow]未登录游客无法发红包，请先 /login 或 /register。", 2.5f)
+                    return@action
+                }
+                openSendRedPacketModal(player) {
+                    reloadAndRefresh(tabKey == "history")
+                }
+            }
+            val refreshAct = action("rp_refresh") {
+                reloadAndRefresh(tabKey == "history")
+                MenuV4Toast.info(player, "[cyan]已刷新红包列表。", 1.5f)
+            }
+
+            table(align = "top", cell = { growX(); maxWidth(MenuV4Theme.WIDTH_READ); padTop(4f); padLeft(8f); padRight(8f) }) {
+                if (MenuNav.peek(player) != null) {
+                    breadcrumbBar("红包大厅")
+                    row()
+                }
+                table(cell = { growX(); padBottom(4f) }) {
+                    filterChipBar(
+                        chips = listOf(
+                            MenuV4Chip("active", "可抢红包", "star"),
+                            MenuV4Chip("history", "全部记录", "list"),
+                        ),
+                        selectedKeys = setOf(tabKey),
+                        group = "rpFilterGroup",
+                        idPrefix = "rp_tab_",
+                        style = "flatTogglet",
+                        chipHeight = 36f,
+                        onSelect = { key, _ ->
+                            if (key != tabKey) {
+                                tabKey = key
+                                reloadAndRefresh(tabKey == "history")
+                            }
+                        },
+                        cell = { growX() },
+                    )
+                    iconTextButton(
+                        text = "[gold]发红包",
+                        icon = "add",
+                        iconSize = 18f,
+                        iconGap = 5f,
+                        iconColor = MenuV4Theme.ACCENT,
+                        style = "flatBordert",
+                        padV = 4f,
+                        padH = 10f,
+                        action = sendAct,
+                        cell = { height(36f); padLeft(6f) },
+                    )
+                    imageButton(
+                        icon = "refresh",
+                        style = "clearNonei",
+                        iconSize = 20f,
+                        iconColor = MenuV4Theme.TEXT_SECONDARY,
+                        action = refreshAct,
+                        cell = { size(36f); padLeft(4f) },
+                    )
+                }
+                row()
+                divider(color = MenuV4Theme.DANGER, height = 2f, padV = 2f)
+            }
+            row()
+
+            region("rpBody", align = "top", cell = { grow(); maxWidth(MenuV4Theme.WIDTH_READ); padLeft(8f); padRight(8f); padBottom(6f) }) {
+                val snap = currentSnap
+                val activeCount = snap.packets.count { it.status == "active" }
+                table(cell = { growX(); padTop(2f); padBottom(6f) }) {
+                    defaults { uniformX(); growX(); pad(2f) }
+                    kpiTile(
+                        caption = "当前 MDC",
+                        valueMarkup = if (authed) MenuV4Theme.tint(MenuV4Theme.ACCENT, "${snap.balance}") else MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, "未登录"),
+                        accentColor = MenuV4Theme.ACCENT,
+                        icon = MenuV4Theme.itemSprite("surge-alloy"),
+                        iconPlaceholder = "starSmall",
+                        margin = 4f,
+                    )
+                    kpiTile(
+                        caption = if (tabKey == "history") "记录总数" else "可抢红包",
+                        valueMarkup = MenuV4Theme.tint(MenuV4Theme.DANGER, "${if (tabKey == "history") snap.packets.size else activeCount}"),
+                        accentColor = MenuV4Theme.DANGER,
+                        icon = "star",
+                        iconColor = MenuV4Theme.DANGER,
+                        margin = 4f,
+                    )
+                }
+                row()
+
+                if (!snap.transferOn && snap.packets.isEmpty()) {
+                    emptyState(
+                        message = "[yellow]当前个人红包已关闭，且暂无全服共振红包。",
+                        icon = "info",
+                    )
+                } else if (snap.packets.isEmpty()) {
+                    emptyState(
+                        message = if (tabKey == "history") "[lightgray]暂无红包记录" else "[lightgray]当前暂无可抢红包，点击右上角「发红包」试试看！",
+                        icon = "star",
+                        actionText = "刷新",
+                        onAction = refreshAct,
+                    )
+                } else {
+                    pane(style = "smallPane", align = "top", cell = { grow() }) {
+                        responsiveListColumn(desktopWidth = 780f, mediumWidth = null, compactWidth = 420f, desktopBp = 820) { _ ->
+                            snap.packets.forEachIndexed { idx, pkt ->
+                                if (idx > 0) row()
+                                val isSystem = isLotterySystemRedPacket(pkt)
+                                val claimedAmount = snap.claimedAmounts[pkt.id]
+                                val isSelf = pkt.senderUid == viewerUid
+                                val canClaimNow = pkt.status == "active" && !isSelf && claimedAmount == null
+                                val stripeColor = when {
+                                    isSystem && pkt.status == "active" -> MenuV4Theme.ACCENT
+                                    pkt.status == "active" -> MenuV4Theme.DANGER
+                                    else -> MenuV4Theme.DIVIDER_SUBTLE
+                                }
+                                val rowAction = action("rp_row_${pkt.id}") {
+                                    if (canClaimNow) {
+                                        val (_, msg) = withContext(Dispatchers.IO) {
+                                            claimRedPacketForPlayer(player, pkt.id)
+                                        }
+                                        MenuV4Toast.info(player, msg, 2.5f)
+                                        reloadAndRefresh(tabKey == "history")
+                                    } else {
+                                        openRedPacketDetailModal(player, pkt.id)
+                                    }
+                                }
+
+                                buttonTable(
+                                    style = if (canClaimNow) MenuV4Theme.SURFACE_CARD else "flatBordert",
+                                    margin = 0f,
+                                    action = rowAction,
+                                    cell = { growX(); padBottom(MenuV4Theme.ROW_GAP) },
+                                ) {
+                                    image(
+                                        region = "whiteui",
+                                        width = 4f,
+                                        scaling = Scaling.stretch,
+                                        color = stripeColor,
+                                        cell = { width(4f); fillY() },
+                                    )
+                                    table(align = "left", margin = 8f, cell = { growX(); align("left") }) {
+                                        table(cell = { growX() }) {
+                                            label(
+                                                (if (isSystem) "[gold]★ " else "[crimson]● ") +
+                                                    "[white]#${pkt.id} ${pkt.senderName}[]",
+                                                align = "left",
+                                                wrap = true,
+                                                cell = { growX() },
+                                            )
+                                            when {
+                                                claimedAmount != null -> pillTag(
+                                                    text = MenuV4Theme.tint(MenuV4Theme.SUCCESS, "已领 +$claimedAmount"),
+                                                    bgColor = "#163322e0",
+                                                    accentBarColor = MenuV4Theme.SUCCESS,
+                                                    cell = { align("right"); padLeft(6f) },
+                                                )
+                                                isSelf && pkt.status == "active" -> pillTag(
+                                                    text = MenuV4Theme.tint(MenuV4Theme.INFO, "我发的·看手气"),
+                                                    bgColor = MenuV4Theme.PILL_INFO_BG,
+                                                    cell = { align("right"); padLeft(6f) },
+                                                )
+                                                canClaimNow -> pillTag(
+                                                    text = MenuV4Theme.tint(MenuV4Theme.ACCENT, "点击开抢"),
+                                                    bgColor = MenuV4Theme.PILL_ACCENT_BG,
+                                                    accentBarColor = MenuV4Theme.ACCENT,
+                                                    cell = { align("right"); padLeft(6f) },
+                                                )
+                                                pkt.status == "finished" -> pillTag(
+                                                    text = MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, "已抢完·看详情"),
+                                                    bgColor = MenuV4Theme.PILL_MUTED_BG,
+                                                    cell = { align("right"); padLeft(6f) },
+                                                )
+                                                else -> pillTag(
+                                                    text = MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, "已过期"),
+                                                    bgColor = MenuV4Theme.PILL_MUTED_BG,
+                                                    cell = { align("right"); padLeft(6f) },
+                                                )
+                                            }
+                                        }
+                                        row()
+                                        label(
+                                            "[lightgray]${pkt.message.ifBlank { "恭喜发财，大吉大利" }}  [cyan]· 份数 ${pkt.remainingShares}/${pkt.totalShares}  [gold]· ${pkt.remainingAmount}/${pkt.totalAmount} MDC",
+                                            align = "left",
+                                            wrap = true,
+                                            cell = { growX(); padTop(3f) },
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 command("redpacket", "发MDC红包") {
     usage = "<总MDC> <份数> [留言]"
     aliases = listOf("hongbao", "hb", "红包", "发红包")
     attr(ClientOnly)
     body {
         if (!mdcTransferEnabled()) returnReply(mdcTransferDisabledMessage().with())
-        if (arg.size < 2) replyUsage()
         val sender = player!!
-        val senderData = PlayerData[sender]
-        if (!isMdcAuthed(sender)) {
-            returnReply("[yellow]未登录游客无法发红包，请先使用 [gold]/login[] 登录或 [gold]/register[] 注册。".with())
+        if (arg.isEmpty()) {
+            openRedPacketMenu(sender, initialIncludeClosed = false)
+            return@body
         }
-        val senderUid = senderData.id
+        if (arg.size < 2) replyUsage()
         val total = positiveIntOrNull(arg[0]) ?: returnReply("[red]总MDC必须是正整数".with())
         val shares = positiveIntOrNull(arg[1]) ?: returnReply("[red]份数必须是正整数".with())
-        if (total > MAX_RED_PACKET_TOTAL) returnReply("[red]单个红包最多 ${credit(MAX_RED_PACKET_TOTAL)}".with())
-        if (shares > MAX_RED_PACKET_SHARES) returnReply("[red]单个红包最多 ${MAX_RED_PACKET_SHARES} 份".with())
-        if (total < shares) returnReply("[red]总MDC不能小于份数，否则无法保证每份至少 1 MDC".with())
-        if (getTrustPoints(senderUid) < total) {
-            returnReply("[red]MDC不足：需要 ${credit(total)}，当前 ${credit(getTrustPoints(senderUid))}".with())
-        }
-        val message = arg.drop(2).joinToString(" ").trim().ifBlank { "恭喜发财，大吉大利" }
-        val expireAt = Instant.now().plusMillis(RED_PACKET_EXPIRE_MILLIS)
-        val packet = MdtStorage.createRedPacket(senderUid, sender.plainName(), total, shares, message, expireAt)
-            ?: returnReply("[red]红包创建失败，请确认MDC余额、数量和份数".with())
-        val newPoints = getTrustPoints(senderUid)
-        setCachedTrustPoints(senderUid, newPoints)
-        notifyMdcChanged(senderUid, -total, "RedPacket:send", newPoints)
-        emitTrustPointChanged(senderUid)
-        broadcast(
-            """
-                |[gold]{sender}[yellow] 发了一个 MDC 红包！
-                |[cyan]编号：[white]#{id}  [cyan]总额：[white]{total}  [cyan]份数：[white]{shares}
-                |[gray]留言：{msg}
-                |[green]输入 [white]/grab {id}[green] 抢红包，10分钟后未抢完自动退回。
-            """.trimMargin().with(
-                "sender" to sender.name,
-                "id" to packet.id,
-                "total" to credit(total),
-                "shares" to shares,
-                "msg" to packet.message,
-            )
-        )
+        val message = arg.drop(2).joinToString(" ")
+        val (ok, replyMsg) = withContext(Dispatchers.IO) { createAndBroadcastRedPacket(sender, total, shares, message) }
+        if (!ok) returnReply(replyMsg.with())
     }
 }
 
@@ -457,76 +1034,41 @@ fun createLotterySystemRedPacket(
             |$wavePrefix[gold]★ 系统发放了全服共振 MDC 红包！（手气更平均）
             |[cyan]编号：[white]#${packet.id}  [cyan]总额：[white]${credit(safeTotal)}  [cyan]份数：[white]$safeShares
             |[gray]寄语：${packet.message}
-            |[green]所有已登录玩家输入 [white]/grab ${packet.id}[green] 即可领取！
+            |[green]所有已登录玩家输入 [white]/grab ${packet.id}[green] 或打开 [white]/redpackets[green] 即可领取！
         """.trimMargin().with()
     )
     return packet
 }
 
 command("grab", "抢MDC红包") {
-    usage = "<红包ID>"
+    usage = "[红包ID]"
     aliases = listOf("抢红包", "开红包", "抢", "grabredpacket")
     attr(ClientOnly)
     body {
-        expireRedPacketsAndNotify()
-        val transferOn = mdcTransferEnabled()
+        withContext(Dispatchers.IO) { expireRedPacketsAndNotify() }
+        val p = player!!
         if (arg.isEmpty()) {
-            val allPackets = MdtStorage.listRedPackets(8, includeClosed = false)
-            val visible = if (transferOn) allPackets else allPackets.filter(::isLotterySystemRedPacket)
-            if (visible.isEmpty()) {
-                returnReply((if (transferOn) "[yellow]当前没有可抢的红包" else mdcTransferDisabledMessage()).with())
-            }
-            returnReply(
-                "{text}".with(
-                    "text" to visible.joinToString("\n", prefix = "[cyan]当前可抢红包：\n") {
-                        "[white]${redPacketBrief(it)} [gray]/grab ${it.id}"
-                    }
-                )
-            )
+            openRedPacketMenu(p, initialIncludeClosed = false)
+            return@body
         }
         val id = arg[0].removePrefix("#").toIntOrNull() ?: returnReply("[red]红包ID必须是数字".with())
-        val targetPacket = MdtStorage.getRedPacket(id)
-        if (!transferOn && (targetPacket == null || !isLotterySystemRedPacket(targetPacket))) {
-            returnReply(mdcTransferDisabledMessage().with())
-        }
-        val p = player!!
-        val data = PlayerData[p]
-        if (!isMdcAuthed(p)) {
-            returnReply("[yellow]游客不能抢红包，请先使用 [gold]/login[] 登录或 [gold]/register[] 注册。".with())
-        }
-        val result = MdtStorage.claimRedPacket(id, data.id, p.plainName())
-        val claim = result.claim
-        val packet = result.packet
-        when {
-            result.success && claim != null && packet != null -> {
-                val newPoints = getTrustPoints(data.id)
-                setCachedTrustPoints(data.id, newPoints)
-                val reason = if (isLotterySystemRedPacket(packet)) "Lottery:redpacket" else "RedPacket:grab"
-                notifyMdcChanged(data.id, claim.amount, reason, newPoints)
-                emitTrustPointChanged(data.id)
-                p.sendMessage("[green]你抢到了红包 #[white]$id[green]：[yellow]${credit(claim.amount)}")
-                if (packet.status == "finished") {
-                    val claims = MdtStorage.listRedPacketClaims(id)
-                    broadcast("{text}".with("text" to redPacketSettlementMessage(id, claims)))
-                }
-            }
-            result.reason == "self" -> p.sendMessage("[yellow]不能抢自己发的红包哦")
-            result.reason == "claimed" -> p.sendMessage("[yellow]你已经抢过这个红包了")
-            result.reason == "not_found" -> p.sendMessage("[red]红包不存在：#$id")
-            result.reason == "expired" -> p.sendMessage("[yellow]红包已过期")
-            result.reason == "finished" || result.reason == "empty" -> p.sendMessage("[yellow]红包已经被抢完了")
-            else -> p.sendMessage("[red]抢红包失败：${result.reason}")
-        }
+        val (_, msg) = withContext(Dispatchers.IO) { claimRedPacketForPlayer(p, id) }
+        p.sendMessage(msg)
     }
 }
 
 command("redpackets", "查看MDC红包列表") {
     aliases = listOf("红包列表", "hblist")
     body {
-        expireRedPacketsAndNotify()
+        withContext(Dispatchers.IO) { expireRedPacketsAndNotify() }
         val transferOn = mdcTransferEnabled()
         val includeClosed = arg.firstOrNull()?.lowercase() in setOf("all", "全部")
-        val allPackets = MdtStorage.listRedPackets(12, includeClosed = includeClosed)
+        val p = player
+        if (p != null) {
+            openRedPacketMenu(p, initialIncludeClosed = includeClosed)
+            return@body
+        }
+        val allPackets = withContext(Dispatchers.IO) { MdtStorage.listRedPackets(12, includeClosed = includeClosed) }
         val packets = if (transferOn) allPackets else allPackets.filter(::isLotterySystemRedPacket)
         if (!transferOn && packets.isEmpty()) returnReply(mdcTransferDisabledMessage().with())
         if (packets.isEmpty()) returnReply("[yellow]当前没有红包记录".with())
@@ -549,13 +1091,13 @@ command("trustpoint", "管理指令：查看/修改玩家MDC") {
             returnReply("[red]权限不足：需要MDC管理权限".with())
         }
         if (arg.isEmpty()) replyUsage()
-        val target = resolveAdminPointTarget(arg[0])
+        val target = withContext(Dispatchers.IO) { resolveAdminPointTarget(arg[0]) }
         val targetUid = target.uid
         val targetName = target.name
         val mappedNote = if (target.mappedFromGameUuid) " [gray](已由游戏UUID自动定位到账号)" else ""
         if (arg.size == 1) {
             if (!isMdcAccountUid(targetUid)) {
-                val legacy = MdtStorage.getTrustPointCounts(target.rawInputUid)
+                val legacy = withContext(Dispatchers.IO) { MdtStorage.getTrustPointCounts(target.rawInputUid) }
                 returnReply(
                     """
                         |[cyan]玩家：[white]$targetName
@@ -564,12 +1106,13 @@ command("trustpoint", "管理指令：查看/修改玩家MDC") {
                     """.trimMargin().with()
                 )
             }
+            val counts = withContext(Dispatchers.IO) { MdtStorage.getTrustPointCounts(targetUid) }
             returnReply(
                 """
                     |[cyan]玩家：[white]$targetName
                     |[cyan]UID：[white]$targetUid$mappedNote
-                    |[cyan]当前MDC：[white]${getTrustPoints(targetUid)}
-                    |[cyan]累计MDC：[white]${getTotalTrustPoints(targetUid)}
+                    |[cyan]当前MDC：[white]${counts.current}
+                    |[cyan]累计MDC：[white]${counts.total}
                 """.trimMargin().with()
             )
         }
@@ -588,21 +1131,25 @@ command("trustpoint", "管理指令：查看/修改玩家MDC") {
         if (op in setOf("spend", "消费", "扣") && value <= 0) {
             returnReply("[red]spend 扣减数量必须是正整数".with())
         }
-        val oldCurrent = getTrustPoints(targetUid)
-        val oldTotal = getTotalTrustPoints(targetUid)
-        when (op) {
-            "set", "设置" -> setTrustPoints(targetUid, value)
-            "add", "增加", "加" -> addTrustPoints(targetUid, value, "admin")
-            "spend", "消费", "扣" -> addTrustPoints(targetUid, -value, "admin")
-            "totalset", "settotal", "累计设置" -> setTotalTrustPoints(targetUid, value)
-            "totaladd", "addtotal", "累计增加" -> setTotalTrustPoints(targetUid, oldTotal + value)
-            else -> returnReply("[red]操作错误，请使用 set/add/spend/totalSet/totalAdd".with())
+        if (op !in setOf("set", "设置", "add", "增加", "加", "spend", "消费", "扣", "totalset", "settotal", "累计设置", "totaladd", "addtotal", "累计增加")) {
+            returnReply("[red]操作错误，请使用 set/add/spend/totalSet/totalAdd".with())
+        }
+        val (oldCounts, newCounts) = withContext(Dispatchers.IO) {
+            val oldSnapshot = MdtStorage.getTrustPointCounts(targetUid)
+            when (op) {
+                "set", "设置" -> setTrustPoints(targetUid, value)
+                "add", "增加", "加" -> addTrustPoints(targetUid, value, "admin")
+                "spend", "消费", "扣" -> addTrustPoints(targetUid, -value, "admin")
+                "totalset", "settotal", "累计设置" -> setTotalTrustPoints(targetUid, value)
+                "totaladd", "addtotal", "累计增加" -> setTotalTrustPoints(targetUid, oldSnapshot.total + value)
+            }
+            oldSnapshot to MdtStorage.getTrustPointCounts(targetUid)
         }
         reply(
             """
                 |[green]已修改 [white]$targetName[green] 的MDC [gray]($targetUid)$mappedNote
-                |[cyan]当前MDC：[yellow]$oldCurrent[green] -> [yellow]${getTrustPoints(targetUid)}
-                |[cyan]累计MDC：[yellow]$oldTotal[green] -> [yellow]${getTotalTrustPoints(targetUid)}
+                |[cyan]当前MDC：[yellow]${oldCounts.current}[green] -> [yellow]${newCounts.current}
+                |[cyan]累计MDC：[yellow]${oldCounts.total}[green] -> [yellow]${newCounts.total}
             """.trimMargin().with()
         )
     }
@@ -612,10 +1159,16 @@ PermissionApi.registerDefault("wayzer.admin.trustPoint", group = "@admin")
 
 registerVarForType<Player>().apply {
     registerChild("mdc", "当前MDC") { getCachedTrustPoints(PlayerData[it].id) }
-    registerChild("mdcTotal", "累计MDC") { getTotalTrustPoints(PlayerData[it].id) }
+    registerChild("mdcTotal", "累计MDC") { getCachedTotalTrustPoints(PlayerData[it].id) }
+}
+
+listen<EventType.PlayerJoin> {
+    preloadTrustPointCacheAsync(PlayerData[it.player].id)
 }
 
 listen<EventType.PlayerLeave> {
-    currentPointCache.remove(it.player.uuid())
-    currentPointCache.remove(PlayerData[it.player].id)
+    currentPointCache.invalidate(it.player.uuid())
+    currentPointCache.invalidate(PlayerData[it.player].id)
+    totalPointCache.invalidate(it.player.uuid())
+    totalPointCache.invalidate(PlayerData[it.player].id)
 }

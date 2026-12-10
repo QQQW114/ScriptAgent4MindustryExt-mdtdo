@@ -52,18 +52,17 @@ private fun requestPressureRestore() { restoreRequestVersion++ }
 
 fun performanceMode(): String {
     if (roundDisabledByVote) return "off"
-    performanceModeCache?.let { return it }
-    val mode = MdtStorage.getSetting(PERFORMANCE_MODE_KEY)?.lowercase() ?: "normal"
-    performanceModeCache = mode
-    return mode
+    return performanceModeCache ?: "normal"
 }
 
 fun isConservativeMode(): Boolean = performanceMode() == "normal"
 
 fun setPerformanceMode(mode: String) {
     val normalized = mode.lowercase()
-    MdtStorage.setSetting(PERFORMANCE_MODE_KEY, normalized)
     performanceModeCache = normalized
+    launch(Dispatchers.IO) {
+        runCatching { MdtStorage.setSetting(PERFORMANCE_MODE_KEY, normalized) }
+    }
 }
 
 private fun canManagePerf(operator: Player?): Boolean {
@@ -324,11 +323,14 @@ onDisable {
 }
 
 onEnable {
-    val storedMode = MdtStorage.getSetting(PERFORMANCE_MODE_KEY)?.lowercase()
-    if (storedMode.isNullOrBlank() || storedMode == "experimental") {
-        setPerformanceMode("normal")
-    } else {
-        performanceModeCache = storedMode
+    launch(Dispatchers.IO) {
+        val storedMode = runCatching { MdtStorage.getSetting(PERFORMANCE_MODE_KEY)?.lowercase() }.getOrNull()
+        if (storedMode.isNullOrBlank() || storedMode == "experimental") {
+            performanceModeCache = "normal"
+            runCatching { MdtStorage.setSetting(PERFORMANCE_MODE_KEY, "normal") }
+        } else {
+            performanceModeCache = storedMode
+        }
     }
     if (legacyLocalLoopEnabled) {
         launch(Dispatchers.game) {

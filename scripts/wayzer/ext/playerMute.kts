@@ -5,6 +5,8 @@
 
 package wayzer.ext
 
+import com.google.common.cache.Cache
+import com.google.common.cache.CacheBuilder
 import cf.wayzer.scriptAgent.Event
 import coreMindustry.UtilNextChat.OnChat
 import coreMindustry.lib.SelectorSyntaxException
@@ -14,14 +16,20 @@ import wayzer.lib.MdtStorage
 import wayzer.lib.PlayerData
 import wayzer.lib.PlayerMuteChangedEvent
 import wayzer.user.TrustLevel
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 
 private val trustLevel = contextScript<TrustLevel>()
 
 private val NO_MUTE = "\u0000"
-private val muteReasonCache = java.util.concurrent.ConcurrentHashMap<String, String>()
+private val muteReasonCache: Cache<String, String> = CacheBuilder.newBuilder()
+    .maximumSize(4096)
+    .build()
 private data class TemporaryMute(val reason: String, val untilMillis: Long)
-private val temporaryMutes = java.util.concurrent.ConcurrentHashMap<String, TemporaryMute>()
+private val temporaryMutes: Cache<String, TemporaryMute> = CacheBuilder.newBuilder()
+    .maximumSize(4096)
+    .expireAfterWrite(4, TimeUnit.DAYS)
+    .build()
 
 private fun emitMuteChanged(uids: Set<String>) {
     launch { PlayerMuteChangedEvent(uids).emitAsync() }
@@ -123,11 +131,8 @@ fun permanentReportStrikeThresholdValue(): Int = permanentDirectBanStrikesValue(
 fun punishRepeatCooldownMillisValue(): Long = punishRepeatCooldownHours.coerceAtLeast(0).toLong() * 3_600_000L
 
 // ---------- 持久化状态：检举封禁 + 24h 冷却 ----------
-// 用 MdtStorage 的 MdtSettings 键值表（与安全风控 IP 封禁同口径），跨重启保留。
-// 不用新建 Exposed 表：新表需要在启动期注册/建表，热重载场景不可靠。
+// 用 MdtPunishmentReports + MdtKvExpirable 增量异步读写，跨重启保留。
 
-private val BAN_SETTING_KEY = "punishment.report.bans"
-private val COOLDOWN_SETTING_KEY = "punishment.report.cooldowns"
 private val PERMANENT_UNTIL = Long.MAX_VALUE
 private val PUNISH_LOCK = Any()
 
@@ -161,9 +166,10 @@ private var punishStateLoadInFlight = false
 private var lastPunishLoadWarnAt = 0L
 private var lastPunishPersistWarnAt = 0L
 private var punishPersistSuccessLogged = false
-// 异步落库：锁内只生成“最新全量快照”，由单个 IO 协程串行写，后写覆盖先写，避免乱序。
-private var pendingBanSnapshot: String? = null
-private var pendingCooldownSnapshot: String? = null
+// 异步落库：锁内仅记录待提交的增量键，由单个 IO 协程串行 upsert/delete，避免全量覆盖或乱序。
+private val pendingUpsertBans = linkedMapOf<String, RestrictionBanInfo>()
+private val pendingDeleteBans = linkedSetOf<String>()
+private val pendingUpsertCooldowns = linkedMapOf<String, Long>()
 private var punishPersistInFlight = false
 
 private fun sanitizePersistText(text: String): String =
@@ -173,33 +179,28 @@ private fun sanitizePersistText(text: String): String =
 fun isPunishStateLoaded(): Boolean = punishStateLoaded
 
 /**
- * 解析 DB 中的检举封禁/冷却记录（只在 Dispatchers.IO 调用）。
+ * 读取 DB 中的检举封禁/冷却记录（只在 Dispatchers.IO 调用）。
  * 与游戏线程可能已写入的早期状态合并：内存里已有的键优先，避免加载覆盖刚发生的记录。
  */
 private fun loadPunishStateFromDb(): Pair<Int, Int> {
-    val banRaw = MdtStorage.getSetting(BAN_SETTING_KEY)
-    val cooldownRaw = MdtStorage.getSetting(COOLDOWN_SETTING_KEY)
+    val dbBans = MdtStorage.loadAllPunishmentReports()
+    val dbCooldowns = MdtStorage.loadActivePunishmentCooldowns(System.currentTimeMillis())
     synchronized(PUNISH_LOCK) {
-        banRaw?.lineSequence()?.forEach { line ->
-            val parts = line.split('|')
-            if (parts.size < 4) return@forEach
-            val uid = parts[0].trim()
+        dbBans.forEach { row ->
+            val uid = row.uid.trim()
             if (uid.isEmpty() || restrictionBans.containsKey(uid)) return@forEach
-            val until = parts[1].toLongOrNull() ?: return@forEach
-            val strikes = parts[2].toIntOrNull() ?: 0
-            // 兼容旧格式 `uid|until|strikes|name`；新格式多一个 voteStartUntil：`uid|until|strikes|voteStart|name`。
-            // name 在写入时已把 '|' 替换为 '/'，所以按字段数即可安全区分新旧格式。
-            val voteStartUntil = if (parts.size >= 5) parts[3].toLongOrNull() ?: 0L else 0L
-            val name = parts.drop(if (parts.size >= 5) 4 else 3).joinToString("|")
-            restrictionBans[uid] = RestrictionBanInfo(uid, name, until, strikes, voteStartUntil)
+            restrictionBans[uid] = RestrictionBanInfo(
+                uid = uid,
+                name = row.name,
+                untilMillis = row.untilMillis,
+                strikeCount = row.strikeCount,
+                voteStartUntilMillis = row.voteStartUntilMillis,
+            )
         }
-        cooldownRaw?.lineSequence()?.forEach { line ->
-            val parts = line.split('|')
-            if (parts.size < 3) return@forEach
-            val key = "${parts[0]}|${parts[1]}"
-            if (punishCooldowns.containsKey(key)) return@forEach
-            val until = parts[2].toLongOrNull() ?: return@forEach
-            punishCooldowns[key] = until
+        dbCooldowns.forEach { (key, until) ->
+            if (!punishCooldowns.containsKey(key)) {
+                punishCooldowns[key] = until
+            }
         }
         return restrictionBans.size to punishCooldowns.size
     }
@@ -237,28 +238,43 @@ private fun requestPunishStateLoad() {
 }
 
 /**
- * 在锁内生成最新全量快照并调度异步落库（调用方需已持有 PUNISH_LOCK）。
- * 用“单 IO 协程串行写 + 最后快照覆盖”保证不会乱序；写失败只限频记录日志，不阻塞游戏线程。
+ * 在锁内排入增量变更并调度异步落库（调用方需已持有 PUNISH_LOCK）。
+ * 用“单 IO 协程串行执行增量 upsert/delete”保证不乱序、不阻塞游戏线程。
  */
-private fun schedulePunishPersistLocked() {
-    pendingBanSnapshot = restrictionBans.values.joinToString("\n") {
-        "${it.uid}|${it.untilMillis}|${it.strikeCount}|${it.voteStartUntilMillis}|${sanitizePersistText(it.name)}"
-    }
-    pendingCooldownSnapshot = punishCooldowns.entries.joinToString("\n") { "${it.key}|${it.value}" }
+private fun startPunishPersistLocked() {
     if (punishPersistInFlight) return
     punishPersistInFlight = true
     launch(Dispatchers.IO) {
         while (true) {
-            val snapshot = synchronized(PUNISH_LOCK) {
-                val ban = pendingBanSnapshot
-                val cooldown = pendingCooldownSnapshot
-                pendingBanSnapshot = null
-                pendingCooldownSnapshot = null
-                if (ban == null && cooldown == null) null else ban to cooldown
+            val batch = synchronized(PUNISH_LOCK) {
+                if (pendingUpsertBans.isEmpty() && pendingDeleteBans.isEmpty() && pendingUpsertCooldowns.isEmpty()) {
+                    null
+                } else {
+                    val upserts = pendingUpsertBans.values.toList()
+                    val deletes = pendingDeleteBans.toList()
+                    val cooldowns = pendingUpsertCooldowns.entries.map { it.key to it.value }
+                    pendingUpsertBans.clear()
+                    pendingDeleteBans.clear()
+                    pendingUpsertCooldowns.clear()
+                    Triple(upserts, deletes, cooldowns)
+                }
             } ?: break
             runCatching {
-                snapshot.first?.let { MdtStorage.setSetting(BAN_SETTING_KEY, it) }
-                snapshot.second?.let { MdtStorage.setSetting(COOLDOWN_SETTING_KEY, it) }
+                batch.second.forEach { uid -> MdtStorage.deletePunishmentReport(uid) }
+                batch.first.forEach { info ->
+                    MdtStorage.upsertPunishmentReport(
+                        MdtStorage.PunishmentReportRecord(
+                            uid = info.uid,
+                            name = sanitizePersistText(info.name),
+                            untilMillis = info.untilMillis,
+                            strikeCount = info.strikeCount,
+                            voteStartUntilMillis = info.voteStartUntilMillis,
+                        )
+                    )
+                }
+                batch.third.forEach { (pairKey, untilMillis) ->
+                    MdtStorage.upsertPunishmentCooldown(pairKey, untilMillis)
+                }
             }.onSuccess {
                 if (!punishPersistSuccessLogged) {
                     punishPersistSuccessLogged = true
@@ -278,6 +294,23 @@ private fun schedulePunishPersistLocked() {
         }
         synchronized(PUNISH_LOCK) { punishPersistInFlight = false }
     }
+}
+
+private fun queueBanUpsertLocked(key: String, info: RestrictionBanInfo) {
+    pendingDeleteBans.remove(key)
+    pendingUpsertBans[key] = info
+    startPunishPersistLocked()
+}
+
+private fun queueBanDeleteLocked(key: String) {
+    pendingUpsertBans.remove(key)
+    pendingDeleteBans += key
+    startPunishPersistLocked()
+}
+
+private fun queueCooldownUpsertLocked(pairKey: String, until: Long) {
+    pendingUpsertCooldowns[pairKey] = until
+    startPunishPersistLocked()
 }
 
 // ---------- 等级/时长/冷却/封禁 规则函数 ----------
@@ -459,10 +492,14 @@ private fun markPunishmentApplied(operatorUids: Iterable<String>, targetUids: It
     val now = System.currentTimeMillis()
     synchronized(PUNISH_LOCK) {
         punishCooldowns.entries.removeIf { it.value <= now }
+        val until = now + cooldown
         opKeys.forEach { op ->
-            targetKeys.forEach { target -> punishCooldowns["$op|$target"] = now + cooldown }
+            targetKeys.forEach { target ->
+                val pairKey = "$op|$target"
+                punishCooldowns[pairKey] = until
+                queueCooldownUpsertLocked(pairKey, until)
+            }
         }
-        schedulePunishPersistLocked()
     }
 }
 
@@ -638,7 +675,7 @@ private fun applyReportStrikeInternal(
             voteStartUntilMillis = voteUntil,
         )
         keys.forEach { restrictionBans[it] = record }
-        schedulePunishPersistLocked()
+        queueBanUpsertLocked(primary, record)
         return ReportStrikeResult(
             uid = record.uid,
             name = record.name,
@@ -658,10 +695,16 @@ fun clearRestrictionBan(uids: Iterable<String>): Boolean {
     if (keys.isEmpty()) return false
     if (!punishStateLoaded) requestPunishStateLoad()
     synchronized(PUNISH_LOCK) {
+        val matchedKeys = restrictionBans.entries
+            .filter { (k, info) -> k in keys || info.uid in keys }
+            .map { it.key }
+        val deleteIds = (keys + matchedKeys + matchedKeys.mapNotNull { restrictionBans[it]?.uid }).toSet()
         var removed = false
-        keys.forEach { if (restrictionBans.remove(it) != null) removed = true }
-        if (removed) schedulePunishPersistLocked()
-        return removed
+        matchedKeys.forEach { k ->
+            if (restrictionBans.remove(k) != null) removed = true
+        }
+        deleteIds.forEach { queueBanDeleteLocked(it) }
+        return removed || deleteIds.isNotEmpty()
     }
 }
 
@@ -735,25 +778,41 @@ fun emitPunishmentApplied(
 
 /** 检举通过后按 uid 解除禁言（目标可能已离线）；返回是否确实清除了禁言状态。 */
 fun liftMuteByUids(uids: Set<String>, targetUuid: String): Boolean {
+    val cleanUids = uids.filter { it.isNotBlank() }.toSet()
     var removed = false
-    uids.filter { it.isNotBlank() }.forEach { uid ->
-        if (temporaryMutes.remove(uid) != null) removed = true
-        if (MdtStorage.clearMute(uid)) removed = true
+    cleanUids.forEach { uid ->
+        if (temporaryMutes.getIfPresent(uid) != null) {
+            temporaryMutes.invalidate(uid)
+            removed = true
+        }
     }
-    val player = Groups.player.find { it.uuid() == targetUuid }
-        ?: Groups.player.find { p -> runCatching { PlayerData[p].ids.any { it in uids } }.getOrDefault(false) }
-    if (player != null) {
-        muteReasonCache.remove(player.uuid())
-        if (removed) player.sendMessage("[green]你受到的禁言惩罚已被检举投票解除。")
+    if (targetUuid.isNotBlank()) muteReasonCache.invalidate(targetUuid)
+    if (Thread.currentThread().name == "HeadlessApplication") {
+        launch(Dispatchers.IO) {
+            runCatching { cleanUids.forEach { MdtStorage.clearMute(it) } }
+                .onFailure { logger.warning("异步解除检举禁言失败: ${it.message}") }
+        }
+    } else {
+        cleanUids.forEach { uid ->
+            if (MdtStorage.clearMute(uid)) removed = true
+        }
     }
-    if (removed) emitMuteChanged(uids)
+    launch(Dispatchers.game) {
+        val player = Groups.player.find { it.uuid() == targetUuid }
+            ?: Groups.player.find { p -> runCatching { PlayerData[p].ids.any { it in cleanUids } }.getOrDefault(false) }
+        if (player != null) {
+            muteReasonCache.put(player.uuid(), NO_MUTE)
+            if (removed) player.sendMessage("[green]你受到的禁言惩罚已被检举投票解除。")
+        }
+    }
+    if (removed) emitMuteChanged(cleanUids)
     return removed
 }
 
 listenTo<PunishmentLiftedEvent> {
     if (kind != "mute") return@listenTo
     val lifted = this
-    launch(Dispatchers.game) {
+    launch(Dispatchers.IO) {
         runCatching { liftMuteByUids(lifted.targetUids, lifted.targetUuid) }
             .onFailure { logger.warning("检举解除禁言失败: ${it.message}") }
     }
@@ -781,9 +840,9 @@ private fun temporaryMuteReason(data: PlayerData): String? {
     val keys = affectedKeys(data)
     var result: String? = null
     keys.forEach { key ->
-        val mute = temporaryMutes[key] ?: return@forEach
+        val mute = temporaryMutes.getIfPresent(key) ?: return@forEach
         if (mute.untilMillis <= now) {
-            temporaryMutes.remove(key, mute)
+            temporaryMutes.invalidate(key)
         } else if (result == null) {
             result = mute.reason
         }
@@ -792,13 +851,25 @@ private fun temporaryMuteReason(data: PlayerData): String? {
 }
 
 private fun cacheMuteReason(uuid: String, reason: String?) {
-    muteReasonCache[uuid] = reason ?: NO_MUTE
+    muteReasonCache.put(uuid, reason ?: NO_MUTE)
+}
+
+private fun preloadMuteReasonAsync(uuid: String, data: PlayerData) {
+    launch(Dispatchers.IO) {
+        runCatching { cacheMuteReason(uuid, loadMuteReason(data)) }
+            .onFailure { logger.warning("异步加载玩家禁言状态失败: ${data.name} ${it.message}") }
+    }
 }
 
 fun muteReason(player: Player): String? {
     temporaryMuteReason(PlayerData[player])?.let { return it }
-    muteReasonCache[player.uuid()]?.let { return it.takeIf { reason -> reason != NO_MUTE } }
-    val reason = loadMuteReason(PlayerData[player])
+    muteReasonCache.getIfPresent(player.uuid())?.let { return it.takeIf { reason -> reason != NO_MUTE } }
+    val data = PlayerData[player]
+    if (Thread.currentThread().name == "HeadlessApplication") {
+        preloadMuteReasonAsync(player.uuid(), data)
+        return null
+    }
+    val reason = loadMuteReason(data)
     cacheMuteReason(player.uuid(), reason)
     return reason
 }
@@ -812,12 +883,17 @@ fun isMuted(target: Player): Boolean = muteReason(target) != null
  * 供 /vote quitMute 自救投票判断口径 —— 永久禁言不允许自救解除，需管理员处理。
  */
 fun isPermanentMuted(target: Player): Boolean {
-    val data = runCatching { PlayerData[target] }.getOrNull() ?: return false
-    for (id in affectedKeys(data)) {
-        val reason = runCatching { MdtStorage.getMuteReason(id) }.getOrNull() ?: continue
-        if (reason.isNotBlank()) return true
+    muteReasonCache.getIfPresent(target.uuid())?.let { cached ->
+        return cached != NO_MUTE && cached.isNotBlank()
     }
-    return false
+    val data = runCatching { PlayerData[target] }.getOrNull() ?: return false
+    if (Thread.currentThread().name == "HeadlessApplication") {
+        preloadMuteReasonAsync(target.uuid(), data)
+        return false
+    }
+    val reason = runCatching { loadMuteReason(data) }.getOrNull()
+    cacheMuteReason(target.uuid(), reason)
+    return !reason.isNullOrBlank()
 }
 
 fun canManagePlayerMute(operator: Player, target: Player): Boolean =
@@ -846,7 +922,10 @@ fun mutePlayer(target: Player, reason: String, operator: Player? = null): Boolea
     }
 
     val finalReason = reason.trim().ifEmpty { "未填写理由" }
-    affectedUids.forEach { MdtStorage.setMute(it, finalReason, operatorUid) }
+    launch(Dispatchers.IO) {
+        runCatching { affectedUids.forEach { MdtStorage.setMute(it, finalReason, operatorUid) } }
+            .onFailure { logger.warning("异步保存禁言状态失败: ${it.message}") }
+    }
 
     val operatorName = operator?.name ?: "系统"
     target.sendMessage(
@@ -885,8 +964,8 @@ private fun applyTemporaryMute(
     val targetData = PlayerData[target]
     val affectedUids = affectedKeys(targetData)
     val record = TemporaryMute(finalReason, until)
-    affectedUids.forEach { temporaryMutes[it] = record }
-    muteReasonCache.remove(target.uuid())
+    affectedUids.forEach { temporaryMutes.put(it, record) }
+    // 保留 muteReasonCache 中的永久禁言快照，避免临时禁言触发主线程查库或误判永久状态。
 
     target.sendMessage(
         """
@@ -992,10 +1071,22 @@ fun mutePlayerTemporaryByVote(
 fun unmutePlayer(target: Player, operator: Player? = null): Boolean {
     if (operator != null && !canManagePlayerMute(operator, target)) return false
     val data = PlayerData[target]
+    val affected = affectedKeys(data)
     var removed = false
-    affectedKeys(data).forEach {
-        if (temporaryMutes.remove(it) != null) removed = true
-        if (MdtStorage.clearMute(it)) removed = true
+    affected.forEach {
+        if (temporaryMutes.getIfPresent(it) != null) {
+            temporaryMutes.invalidate(it)
+            removed = true
+        }
+    }
+    val cached = muteReasonCache.getIfPresent(target.uuid())
+    val hadPersistentMute = cached != null && cached != NO_MUTE
+    if (hadPersistentMute || cached == null) {
+        if (hadPersistentMute) removed = true
+        launch(Dispatchers.IO) {
+            runCatching { affected.forEach { MdtStorage.clearMute(it) } }
+                .onFailure { logger.warning("异步解除禁言失败: ${it.message}") }
+        }
     }
     if (!removed) return false
 
@@ -1051,7 +1142,7 @@ listen<EventType.PlayerJoin> {
 }
 
 listen<EventType.PlayerLeave> {
-    muteReasonCache.remove(it.player.uuid())
+    muteReasonCache.invalidate(it.player.uuid())
 }
 
 command("playermute", "管理指令：禁言玩家") {

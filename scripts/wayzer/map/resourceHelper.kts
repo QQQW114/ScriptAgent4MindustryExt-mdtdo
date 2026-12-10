@@ -7,6 +7,7 @@ import arc.util.Strings
 import arc.util.serialization.JsonReader
 import arc.util.serialization.JsonValue
 import com.google.common.cache.CacheBuilder
+import coreMindustry.lib.MenuV4Textures
 import kotlinx.coroutines.CancellationException
 import mindustry.game.Gamemode
 import mindustry.io.MapIO
@@ -146,7 +147,14 @@ MapRegistry.register(this, object : MapProvider() {
                         provider, id,
                         Gamemode.all.find { it.name.equals(mode, ignoreCase = true) } ?: Gamemode.survival,
                         meta = info.toStringMap().apply {
-                            (this as MutableMap).put("description", remove("desc").orEmpty())
+                            val m = this as MutableMap
+                            m["description"] = m.remove("desc").orEmpty()
+                            val w = info.getInt("width", 0)
+                            val h = info.getInt("height", 0)
+                            if (w > 0 && h > 0) {
+                                m["width"] = w.toString()
+                                m["height"] = h.toString()
+                            }
                         }
                     )
                 }
@@ -167,7 +175,16 @@ MapRegistry.register(this, object : MapProvider() {
             return MapInfo(
                 this, id,
                 Gamemode.all.find { it.name.equals(mode, ignoreCase = true) } ?: Gamemode.survival,
-                meta = info.get("tags").toStringMap(),
+                meta = info.get("tags").toStringMap().apply {
+                    val m = this as MutableMap
+                    info.getString("preview", null)?.takeIf { it.isNotBlank() }?.let { m["preview"] = it }
+                    val w = info.getInt("width", 0)
+                    val h = info.getInt("height", 0)
+                    if (w > 0 && h > 0) {
+                        m["width"] = w.toString()
+                        m["height"] = h.toString()
+                    }
+                },
             )
         } catch (e: Exception) {
             logger.log(Level.WARNING, "Fail to findById($id)", e)
@@ -252,3 +269,18 @@ command("resourceproxy", "管理指令：设置资源站本机代理") {
 }
 
 PermissionApi.registerDefault("wayzer.map.resourceProxy", group = "@admin")
+
+private val previewFetcherHook: suspend (String) -> ByteArray? = { url ->
+    httpGet(url, retry = 1)
+}
+
+onEnable {
+    MenuV4Textures.allowRemoteHostFromUrl(webRoot)
+    MenuV4Textures.remoteFetcher = previewFetcherHook
+}
+
+onDisable {
+    if (MenuV4Textures.remoteFetcher === previewFetcherHook) {
+        MenuV4Textures.remoteFetcher = null
+    }
+}

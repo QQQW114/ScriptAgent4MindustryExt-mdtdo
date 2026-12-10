@@ -2,19 +2,34 @@
 @file:Depends("wayzer/user/trustLevel", "管理员层级判定")
 @file:Depends("wayzer/ext/playerMute", "惩罚规则/事件/共享状态")
 @file:Depends("coreMindustry/menu", "检举提示弹窗")
-@file:Depends("coreMindustry/utilTextInput", "检举理由自定义输入")
 
 package wayzer.user
 
-import coreMindustry.MenuBuilder
+import coreMindustry.lib.MenuNav
+import coreMindustry.lib.MenuV4
+import coreMindustry.lib.MenuV4Layer
+import coreMindustry.lib.MenuV4Theme
+import coreMindustry.lib.MenuV4Toast
+import coreMindustry.lib.actionRow
+import coreMindustry.lib.breadcrumbBar
 import coreMindustry.lib.broadcast
+import coreMindustry.lib.divider
+import coreMindustry.lib.emptyState
+import coreMindustry.lib.pagerBar
+import coreMindustry.lib.pillTag
+import coreMindustry.lib.responsiveListColumn
+import coreMindustry.lib.responsiveModal
+import coreMindustry.lib.searchBar
+import coreMindustry.lib.sectionHeader
 import mindustry.gen.Groups
 import mindustry.gen.Player
 import wayzer.VoteEvent
 import wayzer.ext.PlayerMute
 import wayzer.ext.PlayerMute.PunishmentAppliedEvent
 import wayzer.ext.PlayerMute.PunishmentLiftedEvent
+import wayzer.ext.PlayerMute.RestrictionBanInfo
 import wayzer.lib.PlayerData
+import kotlin.time.Duration.Companion.seconds
 
 /**
  * 惩罚检举系统（2026-10-17 初版；2026-10-18 第二阶段改造）。
@@ -38,7 +53,6 @@ private val trustLevel = contextScript<TrustLevel>()
 
 // playerMute 用懒加载解析：本脚本大量逻辑失败时只影响检举功能，不拖垮惩罚入口脚本。
 private val playerMute by lazy { contextScript<PlayerMute>() }
-private val textInput by lazy { contextScript<coreMindustry.UtilTextInput>() }
 
 // ---------- 配置 ----------
 
@@ -166,25 +180,130 @@ private fun handlePunishmentApplied(ev: PunishmentAppliedEvent) {
 }
 
 private suspend fun showReportPrompt(reporter: Player, ev: PunishmentAppliedEvent) {
+    if (!Groups.player.contains(reporter)) return
     val passRate = passRatePercent.coerceIn(1, 100)
     val strikes = operatorStrikeCount(ev)
-    val msgText = buildString {
-        appendLine("[red]你被 [white]${ev.operatorName ?: "未知玩家"}[red] ${kindDisplay(ev.kind)}了！")
-        appendLine("[yellow]惩罚原因：[white]${ev.reason}")
-        if (ev.fromVote) appendLine("[yellow]施加方式：[white]由玩家投票通过（发起者：${ev.operatorName ?: "未知玩家"}）")
-        appendLine()
-        appendLine("[gray]如果你认为该惩罚不合理，可以发起检举投票（需要已绑定玩家中 $passRate% 赞成）。")
-        appendLine("[yellow]检举说明：[white]本检举投票的发起者认为对方滥用权力，如果检举成功会禁止其一天使用权力。")
-        appendLine("[yellow]此人已被成功检举了 [white]${strikes}[yellow] 次。")
-        appendLine("[gray]${ruleSummaryText()}")
-        append("[gray]仅已绑定玩家可发起/参与投票，被检举者本人不能参与；关闭后可用 [gold]/punishreport[] 重新打开本提示。")
+    val operatorName = ev.operatorName ?: "未知玩家"
+    val sourceText = if (ev.fromVote) {
+        "由玩家投票通过（发起者：$operatorName）"
+    } else {
+        "直接限制"
     }
     var start = false
-    MenuBuilder<Unit>("[gold]惩罚检举") {
-        msg = msgText
-        option("[green]发起检举投票\n[gray]仅已绑定玩家；需 $passRate% 同意") { start = true }
-        option("[gray]暂不检举") {}
-    }.sendTo(reporter, 90_000)
+    MenuV4.open(
+        player = reporter,
+        title = "惩罚检举",
+        fillScreen = false,
+        timeout = 90.seconds,
+        layer = MenuV4Layer.MAIN,
+    ) {
+        rootAlign = "center"
+        ui {
+            val selfMenu = this@open
+            val startAct = action("report_prompt_start") {
+                start = true
+                selfMenu.close()
+            }
+            val skipAct = action("report_prompt_skip") {
+                selfMenu.close()
+            }
+
+            responsiveModal(desktopWidth = 540f, compactWidth = 420f) {
+                if (MenuNav.peek(reporter) != null) {
+                    breadcrumbBar("惩罚检举")
+                    row()
+                }
+                sectionHeader(
+                    title = "${MenuV4Theme.tint(MenuV4Theme.DANGER, "你被 ")}[white]$operatorName[]${MenuV4Theme.tint(MenuV4Theme.DANGER, " ${kindDisplay(ev.kind)}了")}",
+                    subtitle = "施加方式：$sourceText",
+                )
+                row()
+                table(align = "left", cell = { growX(); padTop(2f); padBottom(4f) }) {
+                    monoLabel(
+                        text = "RECORD #${ev.recordId}",
+                        color = MenuV4Theme.TEXT_MUTED,
+                        align = "left",
+                        cell = { padRight(12f) },
+                    )
+                    ev.operatorUid?.takeIf { it.isNotBlank() }?.let { uid ->
+                        monoLabel(
+                            text = "UID: ${MenuV4Theme.stripColorMarkup(uid)}",
+                            color = MenuV4Theme.TEXT_MUTED,
+                            align = "left",
+                        )
+                    }
+                }
+                row()
+                divider(color = MenuV4Theme.DIVIDER_SUBTLE, height = 1f, padV = 4f)
+                row()
+                table(background = MenuV4Theme.SURFACE_INSET, margin = 10f, cell = { growX(); padBottom(10f) }) {
+                    label(
+                        text = "${MenuV4Theme.tint(MenuV4Theme.WARNING, "惩罚原因：")}[white]${ev.reason}",
+                        align = "left",
+                        wrap = true,
+                        cell = { growX(); padBottom(6f) },
+                    )
+                    row()
+                    label(
+                        text = "${MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "如果你认为该惩罚不合理，可以发起检举投票（需要已绑定玩家中 ")}${MenuV4Theme.tint(MenuV4Theme.ACCENT, "$passRate%")}${MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, " 赞成）。")}",
+                        align = "left",
+                        wrap = true,
+                        cell = { growX(); padBottom(4f) },
+                    )
+                    row()
+                    label(
+                        text = "${MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "检举说明：")}本检举投票的发起者认为对方滥用权力，如果检举成功会禁止其一天使用权力。",
+                        align = "left",
+                        wrap = true,
+                        cell = { growX(); padBottom(4f) },
+                    )
+                    row()
+                    label(
+                        text = "${MenuV4Theme.tint(MenuV4Theme.WARNING, "此人已被成功检举：")}[white]${strikes} 次",
+                        align = "left",
+                        wrap = true,
+                        cell = { growX(); padBottom(4f) },
+                    )
+                    row()
+                    label(
+                        text = MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, ruleSummaryText()),
+                        align = "left",
+                        wrap = true,
+                        cell = { growX(); padBottom(4f) },
+                    )
+                    row()
+                    label(
+                        text = "[lightgray]仅已绑定玩家可发起/参与投票，被检举者本人不能参与；关闭后可用 [gold]/punishreport[lightgray] 重新打开本提示。",
+                        align = "left",
+                        wrap = true,
+                        cell = { growX() },
+                    )
+                }
+                row()
+                table(cell = { growX() }) {
+                    defaults { height(MenuV4Theme.ROW_HEIGHT_ACTION); pad(4f); uniformX(); growX() }
+                    iconTextButton(
+                        text = MenuV4Theme.tint(MenuV4Theme.SUCCESS, "发起检举投票"),
+                        icon = "ok",
+                        iconSize = 18f,
+                        iconGap = 8f,
+                        iconColor = MenuV4Theme.SUCCESS,
+                        style = "defaultt",
+                        action = startAct,
+                    )
+                    iconTextButton(
+                        text = MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "暂不检举"),
+                        icon = "cancel",
+                        iconSize = 18f,
+                        iconGap = 8f,
+                        iconColor = MenuV4Theme.TEXT_SECONDARY,
+                        style = "flatBordert",
+                        action = skipAct,
+                    )
+                }
+            }
+        }
+    }
     if (!start) return
     // 入口 b（投票限制）：先让被罚者选检举理由（第二个菜单），再发起检举投票。
     val reportReason = if (ev.fromVote) {
@@ -195,25 +314,147 @@ private suspend fun showReportPrompt(reporter: Player, ev: PunishmentAppliedEven
     startReportVote(reporter, ev, reportReason)
 }
 
+private suspend fun askCustomVoteReportReason(reporter: Player): String? {
+    var submitted: String? = null
+    MenuV4.openModal(
+        player = reporter,
+        title = "自定义检举理由",
+        timeout = 60.seconds,
+        layer = MenuV4Layer.MODAL,
+    ) {
+        ui {
+            val selfModal = this@openModal
+            val submitAct = action("custom_reason_submit") { res ->
+                val text = res.string("custom_reason_input")?.trim().orEmpty()
+                if (text.isEmpty()) {
+                    MenuV4Toast.info(reporter, "[yellow]请输入检举理由后再提交")
+                    return@action
+                }
+                submitted = text
+                selfModal.close()
+            }
+            val cancelAct = action("custom_reason_cancel") {
+                selfModal.close()
+            }
+
+            responsiveModal(desktopWidth = 540f, compactWidth = 420f) {
+                label(
+                    text = MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "请输入检举理由（最多 48 字，回车提交；留空无法提交）。"),
+                    align = "left",
+                    wrap = true,
+                    cell = { growX(); padBottom(8f) },
+                )
+                row()
+                field(
+                    id = "custom_reason_input",
+                    hint = "输入检举理由（最多 48 字）...",
+                    maxLength = 48,
+                    style = "defaultField",
+                    onEnter = submitAct,
+                    cell = { growX(); height(MenuV4Theme.FIELD_HEIGHT); padBottom(12f) },
+                )
+                row()
+                table(cell = { growX() }) {
+                    defaults { height(MenuV4Theme.ROW_HEIGHT_ACTION); pad(4f); uniformX(); growX() }
+                    iconTextButton(
+                        text = MenuV4Theme.tint(MenuV4Theme.SUCCESS, "确认提交"),
+                        icon = "ok",
+                        iconSize = 18f,
+                        iconGap = 8f,
+                        iconColor = MenuV4Theme.SUCCESS,
+                        style = "defaultt",
+                        action = submitAct,
+                    )
+                    iconTextButton(
+                        text = MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "取消"),
+                        icon = "cancel",
+                        iconSize = 18f,
+                        iconGap = 8f,
+                        iconColor = MenuV4Theme.TEXT_SECONDARY,
+                        style = "flatBordert",
+                        action = cancelAct,
+                    )
+                }
+            }
+        }
+    }
+    return submitted
+}
+
 /** 投票类限制的检举理由菜单（固定选项 + 自定义文本输入）；取消返回 null。 */
 private suspend fun askVoteReportReason(reporter: Player): String? {
     val options = voteReportReasonOptions.filter { it.isNotBlank() }
     var choice: String? = null
     var custom = false
-    MenuBuilder<Unit>("[gold]选择检举理由") {
-        msg = buildString {
-            appendLine("[yellow]请选择你对这次投票限制的检举理由：")
-            append("[gray]（选择“自定义理由”后输入文本；也可以取消本次检举）")
+    MenuV4.openModal(
+        player = reporter,
+        title = "选择检举理由",
+        timeout = 60.seconds,
+        layer = MenuV4Layer.MODAL,
+    ) {
+        ui {
+            val selfModal = this@openModal
+            val optionActions = options.mapIndexed { idx, opt ->
+                action("reason_opt_$idx") {
+                    choice = opt
+                    selfModal.close()
+                }
+            }
+            val customAct = action("reason_custom") {
+                custom = true
+                selfModal.close()
+            }
+            val cancelAct = action("reason_cancel") {
+                selfModal.close()
+            }
+
+            responsiveModal(desktopWidth = 540f, compactWidth = 420f) {
+                label(
+                    text = "${MenuV4Theme.tint(MenuV4Theme.WARNING, "请选择你对这次投票限制的检举理由：")}\n[lightgray]选择预设理由或自定义输入，也可以取消本次检举。",
+                    align = "left",
+                    wrap = true,
+                    cell = { growX(); padBottom(8f) },
+                )
+                row()
+                options.forEachIndexed { idx, opt ->
+                    actionRow(
+                        title = opt,
+                        icon = "edit",
+                        iconColor = MenuV4Theme.ACCENT,
+                        minHeight = MenuV4Theme.ROW_HEIGHT_COMPACT,
+                        action = optionActions[idx],
+                        cell = { growX(); padBottom(4f) },
+                    )
+                    row()
+                }
+                divider(color = MenuV4Theme.DIVIDER_SUBTLE, height = 1f, padV = 4f)
+                row()
+                table(cell = { growX() }) {
+                    defaults { height(MenuV4Theme.ROW_HEIGHT_ACTION); pad(4f); uniformX(); growX() }
+                    iconTextButton(
+                        text = MenuV4Theme.tint(MenuV4Theme.WARNING, "自定义理由"),
+                        icon = "edit",
+                        iconSize = 18f,
+                        iconGap = 8f,
+                        iconColor = MenuV4Theme.WARNING,
+                        style = "flatBordert",
+                        action = customAct,
+                    )
+                    iconTextButton(
+                        text = MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "取消"),
+                        icon = "cancel",
+                        iconSize = 18f,
+                        iconGap = 8f,
+                        iconColor = MenuV4Theme.TEXT_SECONDARY,
+                        style = "flatBordert",
+                        action = cancelAct,
+                    )
+                }
+            }
         }
-        options.forEach { option(it) { choice = it } }
-        newRow()
-        option("[orange]自定义理由（文本输入）") { custom = true }
-        option("[gray]取消") {}
-    }.sendTo(reporter, 60_000)
+    }
     if (custom) {
-        val input = runCatching {
-            with(textInput) { textInput(reporter, "请输入检举理由（60 秒内）", "检举理由", lengthLimit = 48) }
-        }.getOrNull()?.trim()
+        val input = askCustomVoteReportReason(reporter)
         if (input.isNullOrEmpty()) {
             reporter.sendMessage("[yellow]未输入检举理由，已取消。")
             return null
@@ -510,6 +751,322 @@ private fun resetText(text: String): String {
     else "[yellow]没有找到 [white]${text}[yellow] 的检举封禁记录。"
 }
 
+private suspend fun openRestrictionBanDetailModal(
+    viewer: Player,
+    ban: RestrictionBanInfo,
+    canClear: Boolean,
+): Boolean {
+    var cleared = false
+    val now = System.currentTimeMillis()
+    val directStatus = when {
+        ban.permanent -> MenuV4Theme.tint(MenuV4Theme.DANGER, "永久封禁")
+        !ban.active(now) -> MenuV4Theme.tint(MenuV4Theme.SUCCESS, "正常")
+        else -> MenuV4Theme.tint(MenuV4Theme.WARNING, "封禁中（剩余 ${formatLeft(ban.untilMillis - now)}）")
+    }
+    val voteStatus = when {
+        ban.voteStartPermanent -> MenuV4Theme.tint(MenuV4Theme.DANGER, "永久封禁")
+        !ban.voteStartActive(now) -> MenuV4Theme.tint(MenuV4Theme.SUCCESS, "正常")
+        else -> MenuV4Theme.tint(MenuV4Theme.WARNING, "封禁中（剩余 ${formatLeft(ban.voteStartUntilMillis - now)}）")
+    }
+    val cleanUid = MenuV4Theme.stripColorMarkup(ban.uid)
+
+    MenuV4.openModal(
+        player = viewer,
+        title = "检举封禁详情",
+        timeout = 120.seconds,
+        layer = MenuV4Layer.MODAL,
+    ) {
+        ui {
+            val selfModal = this@openModal
+            val copyUidAct = action("ban_detail_copy_uid") {
+                MenuV4Toast.copy(viewer, ban.uid)
+                MenuV4Toast.info(viewer, "[green]已复制 UID：$cleanUid")
+            }
+            val clearAct = action("ban_detail_clear") {
+                if (!hasAdminAccess(viewer)) {
+                    MenuV4Toast.info(viewer, "[red]权限不足：只有 4 级管理员可以清除检举封禁。")
+                    return@action
+                }
+                val ok = MenuV4.confirm(
+                    player = viewer,
+                    title = "确认清除检举封禁",
+                    message = "确定清除 [white]${ban.name}[]（累计 ${ban.strikeCount} 次）的检举封禁记录与成功检举次数吗？",
+                    confirmText = MenuV4Theme.tint(MenuV4Theme.DANGER, "确认清除"),
+                    cancelText = MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "取消"),
+                    confirmIcon = "ok",
+                )
+                if (ok) {
+                    val removed = runCatching {
+                        with(playerMute) { clearRestrictionBan(listOf(ban.uid)) }
+                    }.getOrNull() ?: false
+                    if (removed) {
+                        MenuV4Toast.info(viewer, "[green]已清除 ${ban.name} 的检举封禁记录。")
+                        cleared = true
+                        selfModal.close()
+                    } else {
+                        MenuV4Toast.info(viewer, "[yellow]未找到该玩家的检举封禁记录。")
+                    }
+                }
+            }
+
+            responsiveModal(desktopWidth = 540f, compactWidth = 420f) {
+                sectionHeader(
+                    title = "[white]${ban.name}[]",
+                    subtitle = "累计被成功检举 ${ban.strikeCount} 次",
+                )
+                row()
+                monoLabel(
+                    text = "UID: $cleanUid",
+                    color = MenuV4Theme.TEXT_SECONDARY,
+                    align = "left",
+                    cell = { growX(); padTop(2f); padBottom(6f) },
+                )
+                row()
+                divider(color = MenuV4Theme.DIVIDER_SUBTLE, height = 1f, padV = 4f)
+                row()
+                table(background = MenuV4Theme.SURFACE_INSET, margin = 10f, cell = { growX(); padBottom(10f) }) {
+                    label(
+                        text = "${MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "直接限制权限：")}$directStatus",
+                        align = "left",
+                        wrap = true,
+                        cell = { growX(); padBottom(4f) },
+                    )
+                    row()
+                    label(
+                        text = "${MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "发起限制类投票：")}$voteStatus",
+                        align = "left",
+                        wrap = true,
+                        cell = { growX(); padBottom(6f) },
+                    )
+                    row()
+                    label(
+                        text = MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, ruleSummaryText()),
+                        align = "left",
+                        wrap = true,
+                        cell = { growX() },
+                    )
+                }
+                row()
+                table(cell = { growX() }) {
+                    defaults { height(MenuV4Theme.ROW_HEIGHT_ACTION); pad(4f); uniformX(); growX() }
+                    iconTextButton(
+                        text = MenuV4Theme.tint(MenuV4Theme.INFO, "复制 UID"),
+                        icon = "copy",
+                        iconSize = 18f,
+                        iconGap = 8f,
+                        iconColor = MenuV4Theme.INFO,
+                        style = "flatBordert",
+                        action = copyUidAct,
+                    )
+                    if (canClear) {
+                        iconTextButton(
+                            text = MenuV4Theme.tint(MenuV4Theme.DANGER, "清除封禁记录"),
+                            icon = "trash",
+                            iconSize = 18f,
+                            iconGap = 8f,
+                            iconColor = MenuV4Theme.DANGER,
+                            style = "flatBordert",
+                            action = clearAct,
+                        )
+                    }
+                }
+            }
+        }
+    }
+    return cleared
+}
+
+private suspend fun openRestrictionBansPanel(viewer: Player) {
+    val canClear = hasAdminAccess(viewer)
+    val pageSize = 8
+    MenuV4.open(
+        player = viewer,
+        title = "检举封禁管理",
+        fillScreen = true,
+        timeout = 180.seconds,
+        layer = MenuV4Layer.MAIN,
+    ) {
+        var page by state(1)
+        var query by state("")
+
+        ui {
+            val selfMenu = this@open
+            val allBans = runCatching { with(playerMute) { activeRestrictionBans() } }.getOrNull() ?: emptyList()
+            val trimmed = query.trim()
+            val filtered = if (trimmed.isEmpty()) {
+                allBans
+            } else {
+                allBans.filter { ban ->
+                    ban.name.contains(trimmed, ignoreCase = true) ||
+                        ban.uid.contains(trimmed, ignoreCase = true)
+                }
+            }
+            val totalPages = ((filtered.size + pageSize - 1) / pageSize).coerceAtLeast(1)
+            val curPage = page.coerceIn(1, totalPages)
+            page = curPage
+            val pageItems = filtered.drop((curPage - 1) * pageSize).take(pageSize)
+            val now = System.currentTimeMillis()
+
+            val searchAct = action("bans_search_submit") { res ->
+                query = res.string("bans_search_input")?.trim().orEmpty()
+                page = 1
+                if (!selfMenu.isClosed) selfMenu.refresh()
+            }
+            val clearSearchAct = action("bans_search_clear") {
+                query = ""
+                page = 1
+                if (!selfMenu.isClosed) selfMenu.refresh()
+            }
+            val refreshAct = action("bans_refresh") {
+                if (!selfMenu.isClosed) selfMenu.refresh()
+            }
+            val prevAct = action("bans_page_prev") {
+                if (curPage > 1) {
+                    page = curPage - 1
+                    if (!selfMenu.isClosed) selfMenu.refresh()
+                }
+            }
+            val nextAct = action("bans_page_next") {
+                if (curPage < totalPages) {
+                    page = curPage + 1
+                    if (!selfMenu.isClosed) selfMenu.refresh()
+                }
+            }
+
+            table(align = "top", cell = { grow(); maxWidth(MenuV4Theme.WIDTH_READ); pad(8f) }) {
+                if (MenuNav.peek(viewer) != null) {
+                    breadcrumbBar("检举封禁管理")
+                    row()
+                }
+                sectionHeader(
+                    title = "[#f2f4f8]惩罚检举封禁列表[]",
+                    subtitle = if (canClear) "4 级权限：点击条目可复核详情或清除封禁" else "3++ 只读复核：点击条目可查看详情与复制 UID",
+                    rightContent = {
+                        iconTextButton(
+                            text = "刷新",
+                            icon = "refresh",
+                            iconSize = 18f,
+                            iconGap = 6f,
+                            style = "flatBordert",
+                            padV = 4f,
+                            padH = 10f,
+                            action = refreshAct,
+                            cell = { height(36f) },
+                        )
+                    },
+                )
+                row()
+                searchBar(
+                    fieldId = "bans_search_input",
+                    value = query,
+                    hint = "按玩家名或 UID 搜索（回车过滤）...",
+                    maxLength = 48,
+                    onSubmit = searchAct,
+                    onClear = clearSearchAct,
+                )
+                row()
+                table(align = "left", cell = { growX(); padBottom(4f) }) {
+                    label(
+                        text = MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "生效封禁 ${filtered.size} / ${allBans.size} 条"),
+                        align = "left",
+                        cell = { growX() },
+                    )
+                    monoLabel(
+                        text = "PAGE $curPage/$totalPages",
+                        color = MenuV4Theme.TEXT_MUTED,
+                        align = "right",
+                    )
+                }
+                row()
+                pane(style = "smallPane", align = "top", cell = { grow() }) {
+                    val itemActions = pageItems.mapIndexed { idx, ban ->
+                        action("bans_item_$idx") {
+                            val changed = openRestrictionBanDetailModal(viewer, ban, canClear)
+                            if (changed && !selfMenu.isClosed) {
+                                selfMenu.refresh()
+                            }
+                        }
+                    }
+                    responsiveListColumn(desktopWidth = 780f, mediumWidth = null, compactWidth = 420f, desktopBp = 820) {
+                        if (pageItems.isEmpty()) {
+                            emptyState(
+                                message = if (trimmed.isEmpty()) {
+                                    MenuV4Theme.tint(MenuV4Theme.SUCCESS, "当前没有被检举封禁（限制性权限）的玩家。")
+                                } else {
+                                    "[yellow]未找到匹配的检举封禁记录。"
+                                },
+                                icon = "infoCircle",
+                                actionText = if (trimmed.isNotEmpty()) "显示全部" else "刷新列表",
+                                onAction = if (trimmed.isNotEmpty()) clearSearchAct else refreshAct,
+                            )
+                        } else {
+                            pageItems.forEachIndexed { idx, ban ->
+                                if (idx > 0) row()
+                                val directStatus = when {
+                                    ban.permanent -> MenuV4Theme.tint(MenuV4Theme.DANGER, "永久")
+                                    !ban.active(now) -> MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, "无")
+                                    else -> MenuV4Theme.tint(MenuV4Theme.WARNING, "剩余 ${formatLeft(ban.untilMillis - now)}")
+                                }
+                                val voteStatus = when {
+                                    ban.voteStartPermanent -> MenuV4Theme.tint(MenuV4Theme.DANGER, "永久")
+                                    !ban.voteStartActive(now) -> MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, "无")
+                                    else -> MenuV4Theme.tint(MenuV4Theme.WARNING, "剩余 ${formatLeft(ban.voteStartUntilMillis - now)}")
+                                }
+                                val cleanUid = MenuV4Theme.stripColorMarkup(ban.uid)
+                                buttonTable(
+                                    style = "flatBordert",
+                                    margin = 10f,
+                                    action = itemActions[idx],
+                                    cell = { growX(); padBottom(MenuV4Theme.ROW_GAP) },
+                                ) {
+                                    table(align = "left", cell = { growX() }) {
+                                        table(align = "left", cell = { growX(); padBottom(3f) }) {
+                                            label(
+                                                text = "[white]${ban.name}[]",
+                                                align = "left",
+                                                wrap = true,
+                                                cell = { growX() },
+                                            )
+                                            pillTag(
+                                                text = MenuV4Theme.tint(MenuV4Theme.WARNING, "累计 ${ban.strikeCount} 次"),
+                                                bgColor = MenuV4Theme.PILL_ACCENT_BG,
+                                                accentBarColor = MenuV4Theme.WARNING,
+                                                cell = { padLeft(8f) },
+                                            )
+                                        }
+                                        row()
+                                        monoLabel(
+                                            text = "UID: $cleanUid",
+                                            color = MenuV4Theme.TEXT_MUTED,
+                                            align = "left",
+                                            cell = { growX(); padBottom(4f) },
+                                        )
+                                        row()
+                                        label(
+                                            text = "${MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "直接限制：")}$directStatus  [gray]|[]  ${MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "限制投票：")}$voteStatus",
+                                            align = "left",
+                                            wrap = true,
+                                            cell = { growX() },
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                row()
+                pagerBar(
+                    page = curPage,
+                    totalPages = totalPages,
+                    onPrev = prevAct,
+                    onNext = nextAct,
+                    extraText = "共 ${filtered.size} 条",
+                )
+            }
+        }
+    }
+}
+
 private suspend fun reportLatestPunishment(reporter: Player) {
     val stored = lastPunishments[reporter.uuid()]
     if (stored == null) {
@@ -521,13 +1078,7 @@ private suspend fun reportLatestPunishment(reporter: Player) {
         reporter.sendMessage("[yellow]最近一次惩罚已超过 ${contextValidMinutes} 分钟，无法再通过命令发起检举。")
         return
     }
-    val ev = stored.event
-    val reportReason = if (ev.fromVote) {
-        askVoteReportReason(reporter) ?: return
-    } else {
-        "认为该直接限制不合理"
-    }
-    startReportVote(reporter, ev, reportReason)
+    showReportPrompt(reporter, stored.event)
 }
 
 command("punishreport", "惩罚检举：玩家检举最近一次限制性惩罚；协管查看/清理检举封禁") {
@@ -543,7 +1094,12 @@ command("punishreport", "惩罚检举：玩家检举最近一次限制性惩罚�
 
             "bans", "list", "列表", "封禁列表" -> {
                 if (!hasStaffAccess(player)) returnReply("[red]权限不足：需要 3++ 协管及以上。".with())
-                reply(bansText().with())
+                val viewer = player
+                if (viewer == null) {
+                    reply(bansText().with())
+                } else {
+                    openRestrictionBansPanel(viewer)
+                }
             }
 
             "status", "状态", "info" -> {
