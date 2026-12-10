@@ -4738,7 +4738,9 @@ object MdtStorage {
             .where {
                 (MailMessages.senderUid eq senderUid) and
                     (MailMessages.sentAt greaterEq dayStart) and
-                    (MailMessages.perPersonMdc greater 0)
+                    (MailMessages.perPersonMdc greater 0) and
+                    (MailMessages.status neq "FAILED") and
+                    (MailMessages.deleted eq false)
             }
             .firstOrNull()
             ?.get(sumCol) ?: 0
@@ -4883,5 +4885,462 @@ object MdtStorage {
             )
         }
         result
+    }
+
+    // Mail system P1 admin dispatch & recall
+    data class MailRewardSpec(
+        val rewardType: String,
+        val amount: Int,
+        val metaJson: String = "",
+    )
+
+    data class MailRewardRecord(
+        val id: Int,
+        val mailId: Int,
+        val rewardType: String,
+        val amount: Int,
+        val metaJson: String,
+        val sortOrder: Int,
+    )
+
+    data class MailMessageRecord(
+        val id: Int,
+        val title: String,
+        val body: String,
+        val templateKey: String?,
+        val slotsJson: String,
+        val senderUid: String,
+        val senderName: String,
+        val senderLevel: String,
+        val senderMode: String,
+        val targetMode: String,
+        val targetCount: Int,
+        val perPersonMdc: Int,
+        val backfillPolicy: String,
+        val claimDeadline: Instant?,
+        val status: String,
+        val sentAt: Instant,
+        val recalledAt: Instant?,
+        val recalledByUid: String?,
+        val recalledByName: String?,
+        val deleted: Boolean,
+        val rewards: List<MailRewardRecord> = emptyList(),
+    )
+
+    data class MailAdminSummaryRecord(
+        val mail: MailMessageRecord,
+        val totalRecipients: Int,
+        val claimedCount: Int,
+        val unclaimedCount: Int,
+    )
+
+    data class MailTargetInfo(
+        val uid: String,
+        val label: String,
+    )
+
+    data class MailCreateResult(
+        val success: Boolean,
+        val code: String,
+        val message: String,
+        val mail: MailMessageRecord? = null,
+        val dispatchedCount: Int = 0,
+    )
+
+    data class MailRecallResult(
+        val success: Boolean,
+        val code: String,
+        val message: String,
+        val mail: MailMessageRecord? = null,
+    )
+
+    private fun ResultRow.toMailRewardRecord() = MailRewardRecord(
+        id = get(MailRewards.id).value,
+        mailId = get(MailRewards.mailId),
+        rewardType = get(MailRewards.rewardType),
+        amount = get(MailRewards.amount),
+        metaJson = get(MailRewards.metaJson),
+        sortOrder = get(MailRewards.sortOrder),
+    )
+
+    private fun ResultRow.toMailMessageRecord(rewards: List<MailRewardRecord> = emptyList()) = MailMessageRecord(
+        id = get(MailMessages.id).value,
+        title = get(MailMessages.title),
+        body = get(MailMessages.body),
+        templateKey = get(MailMessages.templateKey),
+        slotsJson = get(MailMessages.slotsJson),
+        senderUid = get(MailMessages.senderUid),
+        senderName = get(MailMessages.senderName),
+        senderLevel = get(MailMessages.senderLevel),
+        senderMode = get(MailMessages.senderMode),
+        targetMode = get(MailMessages.targetMode),
+        targetCount = get(MailMessages.targetCount),
+        perPersonMdc = get(MailMessages.perPersonMdc),
+        backfillPolicy = get(MailMessages.backfillPolicy),
+        claimDeadline = get(MailMessages.claimDeadline),
+        status = get(MailMessages.status),
+        sentAt = get(MailMessages.sentAt),
+        recalledAt = get(MailMessages.recalledAt),
+        recalledByUid = get(MailMessages.recalledByUid),
+        recalledByName = get(MailMessages.recalledByName),
+        deleted = get(MailMessages.deleted),
+        rewards = rewards,
+    )
+
+    private fun loadMailRewardsMapInTx(mailIds: List<Int>): Map<Int, List<MailRewardRecord>> {
+        if (mailIds.isEmpty()) return emptyMap()
+        return MailRewards.selectAll()
+            .where { MailRewards.mailId inList mailIds }
+            .orderBy(MailRewards.sortOrder to SortOrder.ASC, MailRewards.id to SortOrder.ASC)
+            .map { it.toMailRewardRecord() }
+            .groupBy { it.mailId }
+    }
+
+    fun resolveMailTargetByQuery(query: String): MailTargetInfo? = transaction {
+        val raw = query.trim()
+        if (raw.isBlank()) return@transaction null
+        if (raw.startsWith("account:")) {
+            val id = raw.substringAfter("account:").toIntOrNull() ?: return@transaction null
+            val acc = findAccountByIdInTx(id)?.takeIf { it.status == "normal" } ?: return@transaction null
+            return@transaction MailTargetInfo(accountSubjectUid(acc.id), "账号#${acc.id} (${acc.qq})")
+        }
+        if (raw.startsWith("#")) {
+            val id = raw.removePrefix("#").toIntOrNull() ?: return@transaction null
+            val acc = findAccountByIdInTx(id)?.takeIf { it.status == "normal" } ?: return@transaction null
+            return@transaction MailTargetInfo(accountSubjectUid(acc.id), "账号#${acc.id} (${acc.qq})")
+        }
+        if (raw.startsWith(STAFF_UID_PREFIX)) {
+            val uuid = raw.removePrefix(STAFF_UID_PREFIX)
+            val cred = MailStaffCredentials.selectAll()
+                .where { (MailStaffCredentials.id eq uuid) and (MailStaffCredentials.enabled eq true) }
+                .firstOrNull()
+                ?.toMailStaffCredentialRecord()
+                ?: return@transaction null
+            return@transaction MailTargetInfo(staffSubjectUid(cred.uuid), "管理员凭证(${cred.levelCode})")
+        }
+        val byUsername = Accounts.selectAll()
+            .where { (Accounts.username eq raw) and (Accounts.status eq "normal") }
+            .firstOrNull()
+            ?.toAccountRecord()
+        if (byUsername != null) {
+            return@transaction MailTargetInfo(accountSubjectUid(byUsername.id), "账号#${byUsername.id} (${byUsername.qq})")
+        }
+        raw.toIntOrNull()?.let { numId ->
+            val byId = findAccountByIdInTx(numId)?.takeIf { it.status == "normal" }
+            if (byId != null) {
+                return@transaction MailTargetInfo(accountSubjectUid(byId.id), "账号#${byId.id} (${byId.qq})")
+            }
+        }
+        val subjectRow = PlayerSubjects.selectAll()
+            .where { PlayerSubjects.id eq raw }
+            .firstOrNull()
+        val mappedAccount = subjectRow?.get(PlayerSubjects.account)?.value
+        if (mappedAccount != null) {
+            val acc = findAccountByIdInTx(mappedAccount)?.takeIf { it.status == "normal" }
+            if (acc != null) {
+                return@transaction MailTargetInfo(accountSubjectUid(acc.id), "账号#${acc.id} (${acc.qq})")
+            }
+        }
+        val staffCred = MailStaffCredentials.selectAll()
+            .where { (MailStaffCredentials.id eq raw) and (MailStaffCredentials.enabled eq true) }
+            .firstOrNull()
+            ?.toMailStaffCredentialRecord()
+        if (staffCred != null) {
+            return@transaction MailTargetInfo(staffSubjectUid(staffCred.uuid), "管理员凭证(${staffCred.levelCode})")
+        }
+        null
+    }
+
+    fun listAllMailTargetUids(extraOnlineStaffUids: Collection<String> = emptyList()): List<String> = transaction {
+        val result = LinkedHashSet<String>()
+        Accounts.select(Accounts.id)
+            .where { Accounts.status eq "normal" }
+            .forEach { result += accountSubjectUid(it[Accounts.id].value) }
+        MailStaffCredentials.select(MailStaffCredentials.id)
+            .where { MailStaffCredentials.enabled eq true }
+            .forEach { result += staffSubjectUid(it[MailStaffCredentials.id].value) }
+        extraOnlineStaffUids.filter(::isStaffSubjectUid).forEach { result += it }
+        result.toList()
+    }
+
+    fun createMailAndDispatch(
+        title: String,
+        body: String,
+        templateKey: String?,
+        slotsJson: String,
+        senderUid: String,
+        senderName: String,
+        senderLevel: String,
+        senderMode: String,
+        targetMode: String,
+        explicitTargetUids: List<String>,
+        extraOnlineStaffUids: Collection<String>,
+        perPersonMdc: Int,
+        rewards: List<MailRewardSpec>,
+        backfillPolicy: String,
+        claimDeadline: Instant?,
+    ): MailCreateResult {
+        val cleanTitle = title.trim().take(128)
+        val cleanBody = body.trim()
+        if (cleanTitle.isBlank()) {
+            return MailCreateResult(false, "empty_title", "邮件标题不能为空。")
+        }
+        if (cleanBody.isBlank()) {
+            return MailCreateResult(false, "empty_body", "邮件正文不能为空。")
+        }
+        if (!isMailEligibleUid(senderUid)) {
+            return MailCreateResult(false, "invalid_sender", "发送者主体无效，未通过账号或双因子核验。")
+        }
+        if (perPersonMdc < 0 || perPersonMdc > DAILY_MAIL_MDC_LIMIT) {
+            return MailCreateResult(false, "invalid_mdc", "单人单次 MDC 额度必须在 0~${DAILY_MAIL_MDC_LIMIT} 之间。")
+        }
+        if (backfillPolicy !in setOf("NONE", "ALLOWED")) {
+            return MailCreateResult(false, "invalid_backfill", "无效的补发策略。")
+        }
+        if (backfillPolicy == "ALLOWED" && claimDeadline == null) {
+            return MailCreateResult(false, "backfill_requires_deadline", "允许登录补发与永久有效硬性互斥，请设置截止时间。")
+        }
+        if (targetMode !in setOf("ALL", "SELECTED")) {
+            return MailCreateResult(false, "invalid_target_mode", "无效的发送目标模式。")
+        }
+
+        val cleanRewards = rewards
+            .mapNotNull { spec ->
+                val type = spec.rewardType.trim().uppercase().take(32)
+                if (type.isBlank() || spec.amount <= 0) null
+                else MailRewardSpec(type, spec.amount, spec.metaJson)
+            }
+
+        val targets = if (targetMode == "ALL") {
+            listAllMailTargetUids(extraOnlineStaffUids)
+        } else {
+            explicitTargetUids.filter(::isMailEligibleUid).distinct()
+        }
+        if (targets.isEmpty() && backfillPolicy != "ALLOWED") {
+            return MailCreateResult(false, "no_targets", "没有符合条件的有效收件人。")
+        }
+
+        val createdMailId = try {
+            transaction {
+                val ts = now()
+                // PG 行锁同一发送者主体，防止毫秒级并发连发突破每日 500 MDC 上限。
+                ensureTrustProfile(senderUid)
+                TrustProfiles.update({ TrustProfiles.id eq senderUid }) {
+                    it[updatedAt] = ts
+                }
+                val usedToday = getDailyMailMdcUsedInTx(senderUid, ts)
+                if (perPersonMdc > 0 && usedToday + perPersonMdc > DAILY_MAIL_MDC_LIMIT) {
+                    return@transaction -1
+                }
+                val mailId = MailMessages.insertAndGetId {
+                    it[MailMessages.title] = cleanTitle
+                    it[MailMessages.body] = cleanBody
+                    it[MailMessages.templateKey] = templateKey?.trim()?.take(64)?.takeIf { k -> k.isNotEmpty() }
+                    it[MailMessages.slotsJson] = slotsJson
+                    it[MailMessages.senderUid] = senderUid.take(UID_LENGTH)
+                    it[MailMessages.senderName] = senderName.trim().take(64).ifBlank { "未知管理" }
+                    it[MailMessages.senderLevel] = senderLevel.trim().take(16)
+                    it[MailMessages.senderMode] = senderMode.trim().take(16).ifBlank { "SERVER" }
+                    it[MailMessages.targetMode] = targetMode
+                    it[MailMessages.targetCount] = targets.size
+                    it[MailMessages.perPersonMdc] = perPersonMdc
+                    it[MailMessages.backfillPolicy] = backfillPolicy
+                    it[MailMessages.claimDeadline] = claimDeadline
+                    it[MailMessages.status] = "DISPATCHING"
+                    it[MailMessages.sentAt] = ts
+                    it[MailMessages.deleted] = false
+                }.value
+
+                cleanRewards.forEachIndexed { idx, spec ->
+                    MailRewards.insert {
+                        it[MailRewards.mailId] = mailId
+                        it[MailRewards.rewardType] = spec.rewardType
+                        it[MailRewards.amount] = spec.amount
+                        it[MailRewards.metaJson] = spec.metaJson
+                        it[MailRewards.sortOrder] = idx
+                    }
+                }
+                mailId
+            }
+        } catch (t: Throwable) {
+            return MailCreateResult(false, "db_error", "创建邮件失败：${t.message ?: t.javaClass.simpleName}")
+        }
+
+        if (createdMailId <= 0) {
+            val remaining = getDailyMailMdcRemaining(senderUid)
+            return MailCreateResult(
+                false,
+                "quota_exceeded",
+                "今日剩余发信 MDC 额度不足（剩余 $remaining / $DAILY_MAIL_MDC_LIMIT，本次需要 $perPersonMdc）。",
+            )
+        }
+
+        return try {
+            val batchTs = now()
+            targets.chunked(300).forEach { chunk ->
+                transaction {
+                    MailRecipients.batchInsert(chunk, ignore = true) { uid ->
+                        this[MailRecipients.mailId] = createdMailId
+                        this[MailRecipients.recipientUid] = uid
+                        this[MailRecipients.status] = "UNCLAIMED"
+                        this[MailRecipients.isBackfilled] = false
+                        this[MailRecipients.deleted] = false
+                        this[MailRecipients.createdAt] = batchTs
+                    }
+                }
+            }
+            val finalMail = transaction {
+                MailMessages.update({ MailMessages.id eq createdMailId }) {
+                    it[status] = "ACTIVE"
+                    it[targetCount] = targets.size
+                }
+                appendMailAuditInTx(
+                    action = "SEND",
+                    actorUid = senderUid,
+                    actorName = senderName,
+                    mailId = createdMailId,
+                    targetUid = if (targetMode == "SELECTED" && targets.size == 1) targets.first() else null,
+                    detail = "mode=$targetMode,targets=${targets.size},mdc=$perPersonMdc,backfill=$backfillPolicy",
+                )
+                val rewardsMap = loadMailRewardsMapInTx(listOf(createdMailId))
+                MailMessages.selectAll().where { MailMessages.id eq createdMailId }.first()
+                    .toMailMessageRecord(rewardsMap[createdMailId].orEmpty())
+            }
+            MailCreateResult(true, "ok", "邮件 #$createdMailId 已发送，共覆盖 ${targets.size} 个账号。", finalMail, targets.size)
+        } catch (t: Throwable) {
+            runCatching {
+                transaction {
+                    MailMessages.update({ MailMessages.id eq createdMailId }) {
+                        it[status] = "FAILED"
+                        it[deleted] = true
+                    }
+                    appendMailAuditInTx(
+                        action = "SEND_FAILED",
+                        actorUid = senderUid,
+                        actorName = senderName,
+                        mailId = createdMailId,
+                        detail = (t.message ?: t.javaClass.simpleName).take(256),
+                    )
+                }
+            }
+            MailCreateResult(false, "dispatch_failed", "批写收件人失败，已自动作废该邮件：${t.message ?: t.javaClass.simpleName}")
+        }
+    }
+
+    private fun buildMailRecipientStatsMapInTx(mailIds: List<Int>): Map<Int, Pair<Int, Int>> {
+        if (mailIds.isEmpty()) return emptyMap()
+        val countExpr = MailRecipients.id.count()
+        val map = HashMap<Int, Pair<Int, Int>>()
+        MailRecipients.select(MailRecipients.mailId, MailRecipients.status, countExpr)
+            .where { (MailRecipients.mailId inList mailIds) and (MailRecipients.deleted eq false) }
+            .groupBy(MailRecipients.mailId, MailRecipients.status)
+            .forEach { row ->
+                val mid = row[MailRecipients.mailId]
+                val st = row[MailRecipients.status]
+                val cnt = row[countExpr].toInt()
+                val prev = map[mid] ?: (0 to 0)
+                map[mid] = when (st) {
+                    "CLAIMED" -> (prev.first + cnt) to prev.second
+                    else -> prev.first to (prev.second + cnt)
+                }
+            }
+        return map
+    }
+
+    fun listAdminMailsPaged(
+        senderUidFilter: String? = null,
+        offset: Int = 0,
+        limit: Int = 6,
+    ): Pair<List<MailAdminSummaryRecord>, Int> = transaction {
+        val cond = if (senderUidFilter != null) {
+            (MailMessages.deleted eq false) and (MailMessages.status neq "FAILED") and (MailMessages.senderUid eq senderUidFilter)
+        } else {
+            (MailMessages.deleted eq false) and (MailMessages.status neq "FAILED")
+        }
+        val total = MailMessages.select(MailMessages.id).where { cond }.count().toInt()
+        if (total == 0) return@transaction emptyList<MailAdminSummaryRecord>() to 0
+        val rows = MailMessages.selectAll()
+            .where { cond }
+            .orderBy(MailMessages.id to SortOrder.DESC)
+            .limit(limit.coerceAtLeast(1))
+            .offset(offset.coerceAtLeast(0).toLong())
+            .toList()
+        val mailIds = rows.map { it[MailMessages.id].value }
+        val rewardsMap = loadMailRewardsMapInTx(mailIds)
+        val statsMap = buildMailRecipientStatsMapInTx(mailIds)
+        val items = rows.map { row ->
+            val mid = row[MailMessages.id].value
+            val mail = row.toMailMessageRecord(rewardsMap[mid].orEmpty())
+            val stats = statsMap[mid] ?: (0 to 0)
+            MailAdminSummaryRecord(
+                mail = mail,
+                totalRecipients = stats.first + stats.second,
+                claimedCount = stats.first,
+                unclaimedCount = stats.second,
+            )
+        }
+        items to total
+    }
+
+    fun getMailAdminSummary(mailId: Int): MailAdminSummaryRecord? = transaction {
+        val row = MailMessages.selectAll()
+            .where { (MailMessages.id eq mailId) and (MailMessages.deleted eq false) }
+            .firstOrNull() ?: return@transaction null
+        val rewardsMap = loadMailRewardsMapInTx(listOf(mailId))
+        val stats = buildMailRecipientStatsMapInTx(listOf(mailId))[mailId] ?: (0 to 0)
+        MailAdminSummaryRecord(
+            mail = row.toMailMessageRecord(rewardsMap[mailId].orEmpty()),
+            totalRecipients = stats.first + stats.second,
+            claimedCount = stats.first,
+            unclaimedCount = stats.second,
+        )
+    }
+
+    fun recallMail(
+        mailId: Int,
+        operatorUid: String,
+        operatorName: String,
+        canRecallAny: Boolean,
+    ): MailRecallResult = transaction {
+        if (!isMailEligibleUid(operatorUid)) {
+            return@transaction MailRecallResult(false, "invalid_operator", "操作者身份未通过核验。")
+        }
+        val row = MailMessages.selectAll()
+            .where { (MailMessages.id eq mailId) and (MailMessages.deleted eq false) }
+            .firstOrNull() ?: return@transaction MailRecallResult(false, "not_found", "邮件 #$mailId 不存在。")
+        val senderUid = row[MailMessages.senderUid]
+        if (!canRecallAny && senderUid != operatorUid) {
+            return@transaction MailRecallResult(false, "forbidden", "3++ 管理员只能撤回自己发送的邮件。")
+        }
+        val curStatus = row[MailMessages.status]
+        if (curStatus == "RECALLED") {
+            return@transaction MailRecallResult(false, "already_recalled", "邮件 #$mailId 已经被撤回。")
+        }
+        if (curStatus != "ACTIVE") {
+            return@transaction MailRecallResult(false, "invalid_status", "邮件 #$mailId 当前状态($curStatus)不可撤回。")
+        }
+        val ts = now()
+        val updated = MailMessages.update({
+            (MailMessages.id eq mailId) and (MailMessages.status eq "ACTIVE")
+        }) {
+            it[status] = "RECALLED"
+            it[recalledAt] = ts
+            it[recalledByUid] = operatorUid.take(UID_LENGTH)
+            it[recalledByName] = operatorName.trim().take(64).ifBlank { "未知管理" }
+        }
+        if (updated <= 0) {
+            return@transaction MailRecallResult(false, "busy", "邮件状态已变化，请刷新后重试。")
+        }
+        appendMailAuditInTx(
+            action = "RECALL",
+            actorUid = operatorUid,
+            actorName = operatorName,
+            mailId = mailId,
+            detail = "previousStatus=$curStatus",
+        )
+        val rewardsMap = loadMailRewardsMapInTx(listOf(mailId))
+        val updatedMail = MailMessages.selectAll().where { MailMessages.id eq mailId }.first()
+            .toMailMessageRecord(rewardsMap[mailId].orEmpty())
+        MailRecallResult(true, "ok", "邮件 #$mailId 已撤回；未领取玩家将无法领取，已到账奖励不会追回。", updatedMail)
     }
 }
