@@ -33,6 +33,16 @@ import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 import mindustry.ui.builder.MenuBuilder as MTMenuBuilder
 
+/** MenuV4 手机横屏/短屏适配模式。 */
+enum class MenuV4MobileLayoutMode {
+    /** 自动：手机玩家（player.con.mobile == true）自动启用横屏适配，桌面保持标准排版 */
+    AUTO,
+    /** 强制开启手机横屏适配（桌面端也可一键切换预览与对照效果） */
+    LANDSCAPE,
+    /** 强制使用原版标准排版（手机端也可切回原版作对照） */
+    STANDARD,
+}
+
 /**
  * MenuV4 对话框分层槽位。
  *
@@ -89,26 +99,52 @@ annotation class MenuV4Dsl
 
 /** 对应 Arc Cell 全部 20 项布局与视觉属性的配置器。 */
 @MenuV4Dsl
-class UiCellConfig internal constructor(private val target: NodeBuilder<*>) {
+class UiCellConfig internal constructor(
+    private val target: NodeBuilder<*>,
+    private val flattenPaneMode: Boolean = false,
+) {
     fun id(value: String) { target.id(value) }
     fun condition(expr: String) { target.condition(expr) }
-    fun grow() { target.grow() }
+    fun grow() {
+        if (flattenPaneMode) target.growX() else target.grow()
+    }
     fun growX() { target.growX() }
-    fun growY() { target.growY() }
-    fun fill() { target.fill() }
+    fun growY() {
+        if (!flattenPaneMode) target.growY()
+    }
+    fun fill() {
+        if (flattenPaneMode) target.fillX() else target.fill()
+    }
     fun fillX() { target.fillX() }
-    fun fillY() { target.fillY() }
-    fun expand() { target.expand() }
+    fun fillY() {
+        if (!flattenPaneMode) target.fillY()
+    }
+    fun expand() {
+        if (flattenPaneMode) target.expandX() else target.expand()
+    }
     fun expandX() { target.expandX() }
-    fun expandY() { target.expandY() }
+    fun expandY() {
+        if (!flattenPaneMode) target.expandY()
+    }
     fun width(w: Float) { target.width(w) }
-    fun height(h: Float) { target.height(h) }
-    fun size(s: Float) { target.size(s) }
-    fun size(w: Float, h: Float) { target.width(w); target.height(h) }
+    fun height(h: Float) {
+        if (!flattenPaneMode) target.height(h)
+    }
+    fun size(s: Float) {
+        if (flattenPaneMode) target.width(s) else target.size(s)
+    }
+    fun size(w: Float, h: Float) {
+        target.width(w)
+        if (!flattenPaneMode) target.height(h)
+    }
     fun minWidth(w: Float) { target.minWidth(w) }
     fun maxWidth(w: Float) { target.maxWidth(w) }
-    fun minHeight(h: Float) { target.minHeight(h) }
-    fun maxHeight(h: Float) { target.maxHeight(h) }
+    fun minHeight(h: Float) {
+        if (!flattenPaneMode) target.minHeight(h)
+    }
+    fun maxHeight(h: Float) {
+        if (!flattenPaneMode) target.maxHeight(h)
+    }
     fun pad(p: Float) { target.pad(p) }
     fun pad(v: Float, h: Float) {
         target.padTop(v)
@@ -220,6 +256,15 @@ class UiContainerScope internal constructor(
         cell: UiCellConfig.() -> Unit = { grow() },
         content: UiContainerScope.() -> Unit,
     ) {
+        if (menu.flattenInnerPanes) {
+            val node = UiBuilder.table()
+            if (id != null) node.id(id)
+            if (align != null) node.align(align)
+            UiCellConfig(node, flattenPaneMode = true).cell()
+            UiContainerScope(menu, node, scopeKey).content()
+            container.add(node)
+            return
+        }
         val node = UiBuilder.pane()
         if (id != null) node.id(id)
         if (style != null) node.style(style)
@@ -279,6 +324,14 @@ class UiContainerScope internal constructor(
     ) {
         val regionScope = MenuV4.regionScopeKey(id)
         menu.registerRegion(id, scopeKey, content)
+        if (menu.flattenInnerPanes) {
+            val node = UiBuilder.table().id(id)
+            if (align != null) node.align(align)
+            UiCellConfig(node, flattenPaneMode = true).cell()
+            UiContainerScope(menu, node, regionScope).content()
+            container.add(node)
+            return
+        }
         val node = UiBuilder.pane().id(id)
         if (style != null) node.style(style)
         if (align != null) node.align(align)
@@ -707,6 +760,47 @@ private fun quoteDslString(raw: String): String {
     return sb.toString()
 }
 
+private fun UiContainerScope.emitMobileLayoutToggleBar(
+    mobileActive: Boolean,
+    maxBarWidth: Float,
+) {
+    val toggleAct = action("mv4_mobile_layout_toggle") {
+        MenuV4.toggleMobileLayoutMode(menu.player)
+        val activeNow = MenuV4.isMobileLayoutActive(menu.player)
+        MenuV4Toast.info(
+            menu.player,
+            if (activeNow) {
+                "[green]已开启手机横屏模式（弹窗可滚 + 整页一体滚动）"
+            } else {
+                "[yellow]已切回原版标准模式（可点击切换按钮或输入 /uimode 恢复）"
+            },
+            2.5f,
+        )
+        menu.refresh()
+    }
+    val btnText = if (mobileActive) {
+        "${MenuV4Theme.tint(MenuV4Theme.SUCCESS, "横屏模式: 开")}  ${MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, "切原版")}"
+    } else {
+        "${MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "横屏模式: 关")}  ${MenuV4Theme.tint(MenuV4Theme.ACCENT, "切横屏")}"
+    }
+    table(align = "right", cell = { growX(); maxWidth(maxBarWidth); padTop(2f); padLeft(8f); padRight(8f); padBottom(2f) }) {
+        space(growX = true)
+        iconTextButton(
+            id = "mv4_mobile_layout_toggle",
+            text = btnText,
+            icon = "resizeSmall",
+            iconSize = 18f,
+            iconGap = 5f,
+            iconColor = if (mobileActive) MenuV4Theme.SUCCESS else MenuV4Theme.TEXT_SECONDARY,
+            style = "flatBordert",
+            padV = 2f,
+            padH = 10f,
+            action = toggleAct,
+            cell = { height(28f); minWidth(164f); align("right") },
+        )
+    }
+}
+
 /**
  * MenuV4：面向 Mindustry v160+ 的原版能力最大化服务端菜单框架。
  *
@@ -739,9 +833,13 @@ open class MenuV4(
     var rootMargin: Float? = null
     var rootBackground: String? = null
     var allowDuringGuestLock: Boolean = false
+    var showMobileLayoutToggle: Boolean = true
 
     val sessionState = mutableMapOf<String, Any?>()
     var onCancel: suspend () -> Unit = {}
+
+    internal var flattenInnerPanes: Boolean = false
+    val isMobileLayoutActiveNow: Boolean get() = isMobileLayoutActive(player)
 
     private val callbacks = LinkedHashMap<String, CallbackEntry>()
     private val regions = LinkedHashMap<String, UiContainerScope.() -> Unit>()
@@ -831,12 +929,48 @@ open class MenuV4(
 
     protected open suspend fun prepare() = renderBlock()
 
-    private fun buildRootNode(): TableBuilder {
-        val root = UiBuilder.table().align(rootAlign)
+    private fun buildRootNode(mobileActive: Boolean): TableBuilder {
+        val declaredFillScreen = fillScreen
+        val effectiveRootAlign = if (mobileActive) "top" else rootAlign
+        val root = UiBuilder.table().align(effectiveRootAlign)
         rootMargin?.let { root.margin(it) }
         rootBackground?.let { root.background(normalizeDrawableBackground(it)) }
         val block = rootContentBlock ?: return root
-        UiContainerScope(this, root, ROOT_SCOPE).block()
+        val showToggle = showMobileLayoutToggle && layer == MenuV4Layer.MAIN
+
+        if (mobileActive) {
+            val outerPane = UiBuilder.pane()
+                .id(OUTER_PANE_ID)
+                .style("smallPane")
+                .align("top")
+                .grow()
+            val minWidthDefaults = UiBuilder.defaults().minWidth(0f)
+            outerPane.add(minWidthDefaults)
+            val paneScope = UiContainerScope(this, outerPane, ROOT_SCOPE)
+            if (showToggle) {
+                val toggleMaxW = if (declaredFillScreen) MenuV4Theme.WIDTH_READ else MenuV4Theme.WIDTH_MODAL
+                paneScope.emitMobileLayoutToggleBar(mobileActive = true, maxBarWidth = toggleMaxW)
+                paneScope.row()
+            }
+            paneScope.block()
+            root.add(outerPane)
+            return root
+        }
+
+        val rootScope = UiContainerScope(this, root, ROOT_SCOPE)
+        if (showToggle) {
+            if (declaredFillScreen) {
+                rootScope.emitMobileLayoutToggleBar(mobileActive = false, maxBarWidth = MenuV4Theme.WIDTH_READ)
+                rootScope.row()
+            } else {
+                // 非全屏居中页在标准模式下若高度接近 720p 上限则隐去顶行，避免桌面小窗溢出
+                rootScope.condition("height >= 750", align = "right", cell = { growX() }) {
+                    emitMobileLayoutToggleBar(mobileActive = false, maxBarWidth = MenuV4Theme.WIDTH_MODAL)
+                }
+                rootScope.row()
+            }
+        }
+        rootScope.block()
         return root
     }
 
@@ -864,7 +998,10 @@ open class MenuV4(
             return this
         }
 
-        val rootNode = buildRootNode()
+        val mobileActive = isMobileLayoutActive(player)
+        flattenInnerPanes = mobileActive
+        val packetFillScreen = fillScreen || mobileActive
+        val rootNode = buildRootNode(mobileActive)
         warnIfPacketLarge("send($title)", rootNode)
 
 
@@ -892,7 +1029,7 @@ open class MenuV4(
             .title(title.ifEmpty { null })
             .hideOnClick(hideOnClick)
             .hideExisting(true)
-            .fillScreen(fillScreen)
+            .fillScreen(packetFillScreen)
             .show(player)
 
         return this
@@ -1008,11 +1145,47 @@ open class MenuV4(
 
     companion object {
         private const val ROOT_SCOPE = "r"
+        private const val OUTER_PANE_ID = "__mv4_mobile_scroll"
         private const val WIRE_WARN_BYTES = 28_000
+        private const val MAX_LAYOUT_OVERRIDES = 2048
         private val script = thisContextScript()
         private val tokenSeq = AtomicLong(System.nanoTime() xor 0x4D563400L)
         private val activeSessions = ConcurrentHashMap<Long, MenuV4>()
+        private val mobileLayoutOverrides = ConcurrentHashMap<String, MenuV4MobileLayoutMode>()
         private val warnedPlainFontKeys = ConcurrentHashMap.newKeySet<String>()
+
+        fun getMobileLayoutMode(player: Player): MenuV4MobileLayoutMode =
+            mobileLayoutOverrides[player.uuid()] ?: MenuV4MobileLayoutMode.AUTO
+
+        fun setMobileLayoutMode(player: Player, mode: MenuV4MobileLayoutMode) {
+            val uuid = player.uuid()
+            if (mode == MenuV4MobileLayoutMode.AUTO) {
+                mobileLayoutOverrides.remove(uuid)
+            } else {
+                if (mobileLayoutOverrides.size >= MAX_LAYOUT_OVERRIDES) {
+                    mobileLayoutOverrides.clear()
+                }
+                mobileLayoutOverrides[uuid] = mode
+            }
+        }
+
+        fun isMobileLayoutActive(player: Player): Boolean = when (getMobileLayoutMode(player)) {
+            MenuV4MobileLayoutMode.LANDSCAPE -> true
+            MenuV4MobileLayoutMode.STANDARD -> false
+            MenuV4MobileLayoutMode.AUTO -> player.con?.mobile == true
+        }
+
+        fun toggleMobileLayoutMode(player: Player): MenuV4MobileLayoutMode {
+            val next = if (isMobileLayoutActive(player)) {
+                MenuV4MobileLayoutMode.STANDARD
+            } else if (player.con?.mobile == true) {
+                MenuV4MobileLayoutMode.AUTO
+            } else {
+                MenuV4MobileLayoutMode.LANDSCAPE
+            }
+            setMobileLayoutMode(player, next)
+            return next
+        }
 
         internal fun warnPlainFontMarkupOnce(style: String, text: String) {
             val key = "$style:${text.take(40)}"

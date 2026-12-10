@@ -11,7 +11,7 @@
 | **经济与社区** | 标准结算倍率与完整帖子/社区功能 | 货币（MDC）收入倍率调高（经济自由），运营侧关闭部分帖子系统 |
 | **生产更新脚本** | `updater/update-mainserver.bat`（或仅插件版） | `updater/update-subserver.bat`（默认拉取 `mdc-do` 分支） |
 
-> 帖子开关（`/forumtoggle`）、MDC 结算倍率（`/mdcmultiplier`）等属于**运行期数据库配置**，保存在各服自己的 `config/scripts/data/`，不通过代码分支硬编码区分。分支差异仅集中在「是否包含邮箱绑定与邮件服务」。
+> 帖子开关（`/forumtoggle`）、MDC 结算倍率（`/mdcmultiplier`）等由各服数据库各自保存。两服分别维护数据库连接、业务数据和门户配置。
 
 ---
 
@@ -21,9 +21,11 @@
 
 - `scripts/**` 中的通用玩法、命令、地图标签、贴图资源、安全风控、性能保护、惩罚检举与 Bug 修复；
 - `assets/**` 中的通用服务器贴图与小音效资源（`sounds/` 等）；
-- `stats-web/**` 门户 Web 的功能与安全加固；
-- `tools/**` 开发调试工具与通用文档（`AGENTS.md`、`CONTRIBUTING.md`、`CHANGELOG.md`、`docs/**` 中的通用文档）；
+- `stats-web/**` 门户代码与静态资源，包含 `server/leaderboards.sql` 和随门户分发的 `libs/` 驱动；
+- `tools/**` 通用开发调试工具（含 `db-migration/`）和通用文档（`AGENTS.md`、`CONTRIBUTING.md`、`CHANGELOG.md`、`docs/**` 中的通用文档）；
 - `updater/**` 中除主服邮件更新脚本外的通用改进。
+
+门户通过独立的 Web 更新器分发。游戏服数据库连接、门户 `web-config.json`、数据库备份和运行数据由各服单独保管。
 
 ### 严禁同步到 `mdc-do` 的专属路径
 

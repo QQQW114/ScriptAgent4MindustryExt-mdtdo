@@ -16,7 +16,7 @@ mdtserver/config/scripts/wayzer/user/leaderboard.kts
 
 ## 当前排行榜
 
-排行榜读取已落盘的 MDT 数据库统计，最多显示前 10 名：
+排行榜读取已落盘的 MDT 数据库统计（全榜单统一过滤已登录账号 `account:<id>` 且排除 `account:0`），最多显示前 10 名并在状态栏展示查看者当前全服排名与数值：
 
 - MDC排行：当前持有 MDC。
 - 累计MDC排行：历史累计获得 MDC。
@@ -27,6 +27,10 @@ mdtserver/config/scripts/wayzer/user/leaderboard.kts
 - 送出踩排行。
 - 被认可排行。
 - 认可他人排行。
+- 在线时长排行：累计在线游戏时长。
+- 成就数排行：累计解锁成就数量。
+- 称号数排行：累计拥有称号数量。
+- 发红包排行：历史发出个人 MDC 红包总额。
 
 ## 显示规则
 

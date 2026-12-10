@@ -16,7 +16,7 @@ MDT DO 是一套完整的 Mindustry 专服产品，统一维护游戏服务端�
 | `stats-web/` | `stats-web/` | 独立门户 Web（三页静态前端 + Windows PowerShell HttpListener 后端，默认 `127.0.0.1:8090`） |
 | `email-service/` | `email-service/` | 仅主服本地发信服务（`127.0.0.1:40150`，阿里云 DirectMail，只发 QQ 邮箱验证码） |
 | `updater/` | `updater/` | 生产自动更新器（主服 `main` / 分服 `mdc-do`、运行中热更新、自动备份与回滚） |
-| `tools/` | `tools/` | 统一本地静态体检、冷启动与热重载调试 CLI（`mdt-dev.ps1`、`scan-nested-block-comment.ps1`）及 AI Agent 菜单可视化预览工具（`menu-preview/`） |
+| `tools/` | `tools/` | 本地检查与调试（`mdt-dev.ps1`）、菜单可视化预览（`menu-preview/`）、数据库离线迁移与核验（`db-migration/`） |
 | `docs/` | `docs/` | 现行架构、工作流、调试运维手册与各系统规范文档 |
 | `.scratch/` | `.scratch/` | 本地临时草稿箱（`.gitignore` 忽略，存放测试计划与排查笔记，永不入库） |
 
@@ -27,6 +27,7 @@ MDT DO 是一套完整的 Mindustry 专服产品，统一维护游戏服务端�
 - **游戏服务端**：Mindustry **v160.7** / MindustryX `prerelease-2026.10.10.B509`（`server-2026.10.10.B509.jar`）。
 - **脚本引擎**：ScriptAgent4MindustryExt 3.4.0 维护者竞态修复构建（运行时标识 `ScriptAgent c2823c1`，位于 `mdtserver/config/mods/ScriptAgent4MindustryExt-3.4.0-allInOne.jar`）。
 - **操作系统约束**：**仅支持 Windows**（`wayzer/reGrief/trafficMonitor.kts` 通过 Windows `netstat -e` 采集网卡累计出口字节；Web 门户与更新器均基于 Windows PowerShell 5.1 / 7+）。
+- **数据库**：游戏服支持 PostgreSQL 17 + HikariCP 和 H2 文件库。门户通过独立的 PostgreSQL 只读角色读取公开排行榜视图。
 - **服务端兼容性事实**：当前脚本树**不再硬依赖 MindustryX 专有包事件**（`trafficMonitor.kts` 已改用 `netstat -e`）；全仓仅 `wayzer/reGrief/limitLogicPacket.kts` 一处以可选反射读取 `mindustryX.events.SendPacketEvent`（缺失时安全降级）。生产与开发仍统一采用 MindustryX 构建作为当前运行基线。
 - **脚本加载基线**（2026-11-28 `main` 实测）：共 169 脚本、加载 165、启用 160、出错 0；根指令 163。
 
@@ -66,7 +67,7 @@ MDT DO 是一套完整的 Mindustry 专服产品，统一维护游戏服务端�
 | 邮箱发信服务（主服） | `email-service/` | [email-service.md](email-service.md) / [../email-service/README.md](../email-service/README.md) |
 | 信任、资历与 MDC 经济 | `scripts/wayzer/user/trust*.kts`、`seniority*.kts`、`playerTitle.kts` | [trust-system.md](trust-system.md) |
 | 惩罚与检举体系 | `scripts/wayzer/ext/playerMute.kts`、`playerBuildBan.kts`、`cmds/voteOb.kts`、`voteMute.kts`、`user/punishmentReport.kts` | [punishment-system-design.md](punishment-system-design.md) |
-| 数据库与持久化 | `scripts/coreLibrary/db/`、`DBConnector.kts`、`wayzer/lib/MdtStorage.kt`、`databaseFeatureSettings.kts` | [database-system.md](database-system.md) |
+| 数据库与持久化 | `scripts/coreLibrary/db/`、`DBConnector.kts`、`wayzer/lib/MdtStorage.kt`、`tools/db-migration/` | [database-system.md](database-system.md) |
 | 技能系统 | `scripts/wayzer/user/ext/skills*.kts`、`wayzer/user/skillShop.kts` | [skill-system.md](skill-system.md) |
 | 抽奖系统 | `scripts/wayzer/user/ext/skillsLottery.kts`、`skillsLotteryUnits.kts` | [lottery-system.md](lottery-system.md) |
 | 商店系统 | `scripts/wayzer/user/shopCore.kts`、`titleShop.kts`、`skillShop.kts` | [shop-system.md](shop-system.md) |
@@ -99,7 +100,7 @@ MDT DO 是一套完整的 Mindustry 专服产品，统一维护游戏服务端�
 | `/help` 分区帮助菜单 | `scripts/coreMindustry/menu.kts` | [help-menu.md](help-menu.md) |
 | MenuV3 服务端菜单与跨菜单导航 | `scripts/coreMindustry/lib/menuV3.kt`、`menuNav.kt` | [custom-menu.md](custom-menu.md) |
 | Agent 菜单可视化预览与布局体检 | `tools/menu-preview/**`、`scripts/wayzer/cmds/menuPreviewCapture.kts` | [../tools/menu-preview/README.md](../tools/menu-preview/README.md) |
-| 门户 Web（状态/上传/审核/日志） | `stats-web/**` | [web-portal.md](web-portal.md) / [../stats-web/README.md](../stats-web/README.md) |
+| 门户 Web（实时状态/公开榜单/上传/审核/日志） | `stats-web/**` | [web-portal.md](web-portal.md) / [../stats-web/README.md](../stats-web/README.md) |
 | 服务器状态统计 JSON 契约 | `scripts/wayzer/ext/serverStats.kts` | [server-status-stats.md](server-status-stats.md) |
 | 游戏内实时事件流 JSONL 契约 | `scripts/wayzer/ext/liveEventFeed.kts` | [live-events-feed.md](live-events-feed.md) |
 | 生产自动更新器 | `updater/**` | [../updater/README.md](../updater/README.md) |
@@ -111,8 +112,8 @@ MDT DO 是一套完整的 Mindustry 专服产品，统一维护游戏服务端�
 1. **稳定性与状态正确性优先**：不破坏原生连接/重生/可靠包语义；关键状态（建筑血量、死亡、生成）绝不降级为不可靠 UDP，实体快照绝不改成可靠 TCP。
 2. **网络压力与游戏性能分层**：世界流、资产、音乐、CP 传输尖峰不得触发清单位、暂停玩法或阻塞入服；极端换图仅在当前与平均 TPS 同时低于 5 且持续 120 秒时触发。
 3. **失败可恢复，优先放行**：门控、队列、反射与异步任务必须有界、有超时、异常时回退或放行，绝不永久锁死主循环或新玩家入服。
-4. **游戏主线程零阻塞 IO**：数据库查询与文件写入统一放 `Dispatchers.IO` 协程或事件队列单写者，热路径禁止同步 DB 与 `Groups.all` 全实体遍历。
-5. **零外部依赖、单职责执行者**：脚本与门户 Web 不引入第三方外部依赖或遥测；性能清理、菜单导航、惩罚规则各自只保留一个权威执行者。
+4. **游戏主线程零阻塞 IO**。禁止在 `HeadlessApplication` 同步读写数据库。数据库事务在 `Dispatchers.IO` 执行，主线程直接读取有界缓存，缓存未命中时异步回填。热路径禁止 `Groups.all` 全实体遍历。
+5. **数据与执行职责独立**。`MdtSettings` 只存系统标量配置，结构化业务数据使用独立表与索引。脚本与门户不接入外部遥测。性能清理、菜单导航、惩罚规则各自只保留一个权威执行者。
 6. **核心模块库与运行数据隔离**：`coreLibrary/db` 严禁暴露 H2 驱动（防与 `KVStore` 产生 `LinkageError`）；`data/`、`external-cp/`、`cache/`、`web-data/`、`config.json` 与源码严格分离。
 
 ---

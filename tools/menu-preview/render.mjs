@@ -23,6 +23,10 @@ const VIEWPORT_PRESETS = {
   'desktop-1080p-125': { name: 'desktop-1080p-125', width: 1920, height: 1080, scl: 1.25 },
   'mobile-portrait': { name: 'mobile-portrait', width: 720, height: 1280, scl: 1.0 },
   'mobile-hi': { name: 'mobile-hi', width: 1080, height: 2400, scl: 1.5 },
+  'mobile-compact': { name: 'mobile-compact', width: 1080, height: 2400, scl: 2.25 },
+  'mobile-landscape': { name: 'mobile-landscape', width: 2400, height: 1080, scl: 2.0 },
+  'mobile-landscape-720': { name: 'mobile-landscape-720', width: 1600, height: 720, scl: 1.5 },
+  'mobile-landscape-hi': { name: 'mobile-landscape-hi', width: 2400, height: 1080, scl: 2.5 },
 };
 
 const RENDERABLE_KINDS = new Set(['menu', 'followUpMenu', 'menuBuilder', 'textInput', 'infoMessage']);
@@ -204,7 +208,7 @@ function loadSnapshot(inputPath, args) {
   };
 }
 
-function startAssetServer(coreDir) {
+function startAssetServer(coreDir, captureTexDir) {
   const templateHtml = fs.readFileSync(path.join(__dirname, 'template.html'), 'utf8');
   const fontsDir = coreDir ? path.join(coreDir, 'assets', 'fonts') : null;
   const uiDir = coreDir ? path.join(coreDir, 'assets-raw', 'sprites', 'ui') : null;
@@ -236,6 +240,15 @@ function startAssetServer(coreDir) {
     if (urlPath.startsWith('/assets/ui/') && uiDir) {
       const name = path.basename(urlPath);
       const fp = path.join(uiDir, name);
+      if (fs.existsSync(fp)) {
+        res.writeHead(200, { 'Content-Type': mime['.png'] });
+        fs.createReadStream(fp).pipe(res);
+        return;
+      }
+    }
+    if (urlPath.startsWith('/capture-textures/') && captureTexDir) {
+      const name = path.basename(decodeURIComponent(urlPath));
+      const fp = path.join(captureTexDir, name);
       if (fs.existsSync(fp)) {
         res.writeHead(200, { 'Content-Type': mime['.png'] });
         fs.createReadStream(fp).pipe(res);
@@ -389,6 +402,49 @@ function summarizeIssues(m) {
   }
   for (const mi of m.missingIcons) {
     issues.push({ level: 'error', code: 'missing_icon_or_region', msg: `未在原版图标/UI图集中找到贴图 "${mi.name}" (${mi.context})` });
+  }
+  for (const pf of (m.markupOnPlainFonts || [])) {
+    issues.push({ level: 'error', code: 'markup_on_plain_font', msg: `${pf.style} 在客户端关闭了 markupEnabled，内联标签会明文露出: "${pf.sample}"` });
+  }
+  for (const tf of (m.nonAsciiOnTechFonts || [])) {
+    issues.push({ level: 'error', code: 'non_ascii_on_tech_font', msg: `techLabel 仅含 ASCII 字形且无回退字体，非 ASCII 文本会缺字: "${tf.sample}"` });
+  }
+  for (const ib of (m.imageButtonStyleWipes || [])) {
+    issues.push({ level: 'error', code: 'image_button_style_wipes_icon', msg: `原版 UiTreeBuilder 中 imageButton 同时设置 icon="${ib.icon}" 与 style="${ib.style}" 会清空图标（请改用 buttonTable + image）` });
+  }
+  for (const wt of (m.wrapTablesInPane || [])) {
+    issues.push({ level: 'error', code: 'wrap_table_in_scroll_pane', msg: `ScrollPane 内嵌无固定宽度的 WrapTable 在 Arc 客户端不会折行，会退化为单行横滑带（请改用显式 row() 的 responsiveGrid）` });
+  }
+  const bareBtns = m.unconstrainedButtonTables || [];
+  if (bareBtns.length > 0) {
+    const sample = bareBtns.slice(0, 3).map(x => x.id || x.style).join(', ');
+    issues.push({ level: 'warn', code: 'unconstrained_button_table', msg: `${bareBtns.length} 处裸 buttonTable 未声明 minWidth/maxWidth/width/size，在 Arc 客户端可能被折行 Label 撑爆列宽 (${sample})` });
+  }
+  for (const sp of (m.scrollPanes || [])) {
+    if ((sp.hiddenX || 0) > 4 && sp.style !== 'horizontalPane') {
+      issues.push({ level: 'warn', code: 'scroll_pane_overflow_x', msg: `ScrollPane(${sp.id || '#' + sp.index}) 发生横向溢出 ${sp.hiddenX}px，真机会出现意外左右滑动` });
+    }
+  }
+  const dr = m.dialogRect;
+  const isFullScreenDialog = dr && m.viewport &&
+    Math.abs(dr.width - m.viewport.width) <= 4 &&
+    Math.abs(dr.height - m.viewport.height) <= 4;
+  if (isFullScreenDialog && (m.scrollPanes || []).length > 0) {
+    const primaryPane = m.scrollPanes.reduce((best, cur) => (!best || cur.clientHeight > best.clientHeight) ? cur : best, null);
+    if (primaryPane && primaryPane.scrollHeight > primaryPane.clientHeight + 8) {
+      const pct = Math.round((primaryPane.clientHeight / Math.max(1, m.viewport.height)) * 100);
+      const minComfortPx = Math.round(100 * (m.viewport.scl || 1));
+      if (primaryPane.clientHeight < Math.round(40 * (m.viewport.scl || 1))) {
+        issues.push({ level: 'error', code: 'scroll_pane_starved', msg: `主滚动区被压缩至 ${primaryPane.clientHeight}px（占视口 ${pct}%），内容几乎不可见` });
+      } else if (primaryPane.clientHeight < m.viewport.height * 0.25 && primaryPane.clientHeight < minComfortPx) {
+        issues.push({ level: 'warn', code: 'scroll_pane_starved', msg: `主滚动区高度仅 ${primaryPane.clientHeight}px（占视口 ${pct}%），固定头尾栏占用过高` });
+      }
+    }
+  }
+  const unstreamed = m.unstreamedNetTextures || [];
+  if (unstreamed.length > 0) {
+    const sample = unstreamed.slice(0, 4).map(x => x.name).join(', ');
+    issues.push({ level: 'warn', code: 'unstreamed_net_texture', msg: `${unstreamed.length} 处动态贴图未捕获到 sendTexture 流（已按占位图显示）: ${sample}` });
   }
   if (m.emptyButtons > 0) {
     issues.push({ level: 'info', code: 'empty_padding_buttons', msg: `包含 ${m.emptyButtons} 个空文案占位按钮（V2 / PagedMenuBuilder 特性）` });
@@ -550,7 +606,8 @@ async function main() {
     process.exit(0);
   }
 
-  const { server, baseUrl } = await startAssetServer(coreDir);
+  const captureTexDir = path.join(path.dirname(path.resolve(args.input)), 'textures');
+  const { server, baseUrl } = await startAssetServer(coreDir, fs.existsSync(captureTexDir) ? captureTexDir : null);
   const browser = await launchBrowserCdp(browserPath);
 
   const report = {
@@ -600,6 +657,7 @@ async function main() {
           iconCodes,
           knownUiSprites,
           assetFlags,
+          capturedTextures: snapshot.textures || {},
           captureWarnings: fIdx === 0 ? (snapshot.warnings || []) : [],
         };
 

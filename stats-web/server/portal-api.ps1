@@ -888,6 +888,11 @@ function Handle-PortalApiRequest {
         return
     }
     switch ($PathLower) {
+        "/api/public/leaderboards" {
+            if ($Method -ne "GET") { Send-PortalApiError -Context $Context -StatusCode 405 -Code "METHOD_NOT_ALLOWED" -Message "只支持 GET"; return }
+            Handle-PortalLeaderboardRequest -Context $Context
+            return
+        }
         "/api/status" {
             if ($Method -ne "GET" -and $Method -ne "HEAD") { Send-PortalApiError -Context $Context -StatusCode 405 -Code "METHOD_NOT_ALLOWED" -Message "只支持 GET"; return }
             Handle-PortalApiStatus -Context $Context -Config $Config

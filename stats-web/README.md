@@ -1,10 +1,8 @@
 # MDT DO 服务器门户 Web（stats-web）
 
-> 由原「服务器状态页」升级为**服务器门户**（2026-10-17）：欢迎页 + 状态/图表 + 游戏内实时消息事件流 +
-> DP/地图投稿审核 + 管理员后台。后端是独立于游戏服务器的 PowerShell HttpListener 进程，零外部依赖、无需联网。
-> **2026-10-18 第二期**：服务器日志面板 + 历史消息查询 + 上行带宽卡 + 玩家名上限放宽 + 生产日志噪声修复。
+> 门户首页提供服务器状态、趋势图、实时消息和全服公开排行榜，另有 DP/地图投稿及管理员审核后台。后端是独立于游戏服务器的 PowerShell HttpListener 进程，排行榜启用时读取本机 PostgreSQL。
 >
-> **权威文档：[`../docs/web-portal.md`](../docs/web-portal.md)**（架构/API 契约/完整配置表/安全设计/审核流程/事件流/自测记录/排障）。
+> [门户配置、HTTP 接口与运维说明](../docs/web-portal.md)
 >
 > **开源仓库**：[`QQQW114/ScriptAgent4MindustryExt-mdtdo`](https://github.com/QQQW114/ScriptAgent4MindustryExt-mdtdo) 的 `stats-web/` 目录（public，含全部前端/后端/文档；运行时数据 `web-data/` 不入库；默认管理员凭据只是占位，部署后必须修改）。
 
@@ -25,17 +23,15 @@ cd stats-web
 .\start-web.ps1 -GenPasswordHash "你的新密码"
 ```
 
-停止：运行窗口 `Ctrl+C`。环境要求：Windows + Windows PowerShell 5.1（系统自带）或 PowerShell 7；不需要安装 Node/Python/任何包。
+在运行窗口按 `Ctrl+C` 停止。门户支持 Windows PowerShell 5.1 或 PowerShell 7，Npgsql 和依赖 DLL 随 `libs/` 分发。
 
 ## 默认配置与安全（部署前必读）
 
 - **主配置**：`web-config.json`（监听地址/端口、管理员账号密码、上传限制、DP/地图目录、热重载开关等；相对路径以本目录为基准，改完重启生效）；
-  **第二期新增 `logs`/`bandwidth`/`events` 三段**（日志列表/下载限额、带宽采样、历史查询上限）——**旧配置缺这些键会自动用默认值**，
-  升级时仍不要用仓库默认 `web-config.json` 覆盖生产配置；
+  `logs`、`bandwidth`、`events` 和 `pg` 缺失时使用默认值。升级时保留部署机的 `web-config.json`。
   `web-config.ps1` 仅用于**旧部署自动迁移**：没有 `web-config.json` 时启动会读取它的 `$WebBind/$WebPort/$WebStatsJson`
   自动生成 `web-config.json`，并把旧文件改名 `web-config.ps1.bak-<时间>` 备份（幂等；失败回退旧配置启动）。
-  **生产旧部署升级**：替换新版文件后直接启动，确认日志 `[升级] 已把旧配置迁移到…`、监听地址/端口与旧站一致，
-  然后**立即修改默认管理员密码**即可（详见 [`../docs/web-portal.md`](../docs/web-portal.md) §3.4）。
+- **公开排行榜**默认关闭。启用前用数据库管理员在游戏库执行 `server/leaderboards.sql`，为 `web_readonly` 设置 SCRAM 密码和本机登录规则，再填写本机 `web-config.json` 的 `pg` 段并重启。SQL 会收回当前库 `PUBLIC` 的默认临时表权限。 [启用步骤和配置字段](../docs/web-portal.md#23-启用本机-postgresql-公开排行榜)
 - **默认管理员：`admin / ChangeMe_123456` —— 部署后第一件事就是修改它！** 启动横幅会持续红色警告；
   推荐改用 `admin.passwordHash`（见上面的 `-GenPasswordHash`）。
 - `admin.passwordHash` 优先于明文 `admin.password`；**部署后请把 `admin.password` 置空**，只保留哈希。
@@ -45,7 +41,7 @@ cd stats-web
 
 ## 功能一览
 
-- **页面**：`/` 门户首页（欢迎页 + 服务器状态卡 + 折线图 + 实时消息事件流）、`/upload.html` 公开投稿、
+- **页面**：`/` 门户首页（欢迎页 + 服务器状态卡 + 折线图 + 实时消息事件流 + 公开排行榜）、`/upload.html` 公开投稿、
   `/admin.html` 管理员登录与审核后台；全部本地静态资源，无外网 CDN。
 - **每日一言**：首页欢迎区显示随机句子，**45 秒自动轮换、点击换一条**；内置本地语料
   `assets/data/quotes.json`（**1484 条**，六类：游戏 / 文学 / 诗词 / 哲学 / 影视 / 动画，来源
@@ -73,18 +69,20 @@ cd stats-web
 - **状态统计**：`/api/status` 规范化输出 + 兼容旧入口 `/server-status.json`；数据源仍是
   `wayzer/ext/serverStats.kts` 输出的 `mdtserver\config\stats\server-status.json`（口径见
   [`../docs/server-status-stats.md`](../docs/server-status-stats.md)）。
+- **全服公开排行榜**可切换当前 MDC、游玩时长、成就、发帖和获赞。`/api/public/leaderboards` 使用 `web_readonly` 查询脱敏视图，按分类缓存 30 秒。关闭榜单或 PostgreSQL 暂不可用时，首页显示榜单暂不可用，实时状态和消息流照常加载。
 - **DP 语义**：外部 CP/数据资产包格式与热重载机制见 [`../docs/v159-data-assets-hot-reload.md`](../docs/v159-data-assets-hot-reload.md)。
-- 前端资源版本 **`20261204a`**（改 `assets/**` 后需手工 bump `?v=`）。
+- 改动前端资源后更新引用处的 `?v=` 版本号。
 
 ## 文件说明
 
 | 文件/目录 | 说明 |
 | --- | --- |
-| `index.html` | 门户首页（欢迎页 + 状态 + 图表 + 实时事件流） |
+| `index.html` | 门户首页（欢迎页 + 状态 + 图表 + 实时事件流 + 公开排行榜） |
 | `upload.html` | 公开上传页（DP / 地图投稿） |
 | `admin.html` | 管理员登录 + 审核后台 |
 | `assets/` | 前端 css/js/mock 资源（纯本地、无构建）；`assets/data/quotes.json` 为每日一言本地语料 |
-| `server/` | 后端模块（`portal-core/http/store/console/api/server.ps1` + 第二期 `portal-logs/history/metrics.ps1`） |
+| `server/` | HTTP 后端、排行榜查询 `portal-db.ps1` 和只读视图部署脚本 `leaderboards.sql` |
+| `libs/` | Npgsql 和所需的运行时 DLL |
 | `start-web.ps1` / `start-web.bat` | 启动入口（bat 双击，参数透传） |
 | `web-config.json` | ★ 主配置（含默认管理员凭据，务必修改） |
 | `web-config.ps1` | 旧版配置兜底（仅在没有 web-config.json 时生效） |
@@ -92,29 +90,26 @@ cd stats-web
 
 ## 分发 / 复制到其它机器
 
-- 生产同步推荐直接使用 `updater/update-web.bat`（自动镜像并保护 `web-config.json` 与 `web-data/`）。
-- 如需手工部署，请**整目录复制**以下内容到目标机器的同一目录（缺一不可）：
+- `updater/update-web.bat` 镜像门户代码和 `libs/`，保留部署机的 `web-config.json`、`web-config.ps1` 和 `web-data/`。
+- 手工部署时，将以下内容复制到目标机器的同一目录。
 
   ```
   stats-web\
   ├─ index.html  upload.html  admin.html
   ├─ assets\                 （整个目录）
+  ├─ libs\                   （整个目录）
   ├─ server\                 （整个目录）
-  ├─ start-web.ps1  start-web.bat
-  └─ web-config.json  web-config.ps1
+  └─ start-web.ps1  start-web.bat
   ```
 
-  不要在分发内容里包含 `web-data\`（运行数据）。
-- 分发内容包含 `server/portal-logs.ps1`/`portal-history.ps1`/`portal-metrics.ps1` 与 `web-config.json` 的
-  `logs`/`bandwidth`/`events` 三段；**旧配置文件缺这些段会自动用默认值**（升级后重启 Web 生效），但升级仍不要用仓库
-  默认 `web-config.json` 覆盖生产配置。
-- PowerShell 打包示例（在仓库根目录执行；先暂存并排除运行数据，产物解压后顶层就是 `stats-web\`）：
+  配置在部署机创建或更新。打包时排除配置和 `web-data/`，以免分发管理员及数据库凭据。
+- 在仓库根目录执行以下 PowerShell 命令打包。解压后的顶层目录是 `stats-web/`。
 
   ```powershell
-  # 1) 暂存一份干净副本（robocopy 排除 web-data；退出码 1 表示"已复制"属正常）
+  # 1) 暂存分发文件（robocopy 退出码 1 表示已复制）
   $stage = Join-Path $env:TEMP 'stats-web-pkg'
   Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue
-  robocopy .\stats-web (Join-Path $stage 'stats-web') /E /XD web-data /NFL /NDL /NJH /NJS /NP | Out-Null
+  robocopy .\stats-web (Join-Path $stage 'stats-web') /E /XD web-data /XF 'web-config.*' /NFL /NDL /NJH /NJS /NP | Out-Null
   # 2) 打包（传 staging 目录的绝对路径，压缩包内顶层为 stats-web\）
   Compress-Archive -Force -DestinationPath .\stats-web-portal.zip -Path (Join-Path $stage 'stats-web')
   # 3) 清理暂存
@@ -130,20 +125,15 @@ cd stats-web
     [System.IO.Compression.CompressionLevel]::Optimal, $true)
   ```
 
-- 到目标机器把压缩包解压到部署目录（压缩包顶层即 `stats-web\`），先改 `web-config.json`（管理员密码、监听地址/端口、
+- 到目标机器把压缩包解压到部署目录（压缩包顶层即 `stats-web\`），先配置本机 `web-config.json`（管理员密码、监听地址/端口、
   DP/地图/统计/事件文件路径），再双击 `start-web.bat`。路径默认按 `stats-web` 相对 `mdtserver` 同级目录组织
   （如与默认不同请改 `statsJson`/`eventsJsonl`/`dirs.*`）。
-- **旧部署升级（已有旧版 `web-config.ps1`、没有 `web-config.json`）**：解压后请**删除/不要复制**压缩包里的默认
-  `web-config.json`，保留线上旧 `web-config.ps1`，首次启动会自动迁移（生成 json、旧文件改名 `.bak-<时间>`、
-  控制台打印 `[升级]` 日志）；否则默认 json 会优先生效而**不再迁移**，公网监听地址/端口会退回默认。
-  详见 [`../docs/web-portal.md`](../docs/web-portal.md) §3.4 生产升级步骤。
+- 旧部署只有 `web-config.ps1` 时，保留该文件。首次启动会迁移生成 `web-config.json`，将旧文件改名为 `.bak-<时间>`，并记录 `[升级]` 日志。 [配置说明](../docs/web-portal.md#2-启动公网部署与配置)
 
 ## 与游戏服务器的关系
 
 - Web 是**独立进程**，可随时启动/停止，不占用游戏主线程，也不要求游戏在线（离线时显示最后数据/空事件）；
-- 游戏侧只做两件事：`serverStats.kts` 定时写状态 JSON、`liveEventFeed.kts` 用 IO 协程批量 append 事件 JSONL
-  （第二期起保留 **12 份**旋转历史，`.1` 最新；玩家名上限默认 256 字符）；日志面板只读 `mdtserver\config\logs\` 白名单文件，
-  带宽卡读宿主机网卡计数器，二者都不需要游戏脚本参与；
+- `serverStats.kts` 定时写 `server-status.json`，`liveEventFeed.kts` 批量追加 `live-events.jsonl`。状态卡、图表和实时消息读取这两个文件，公开排行榜查询 PostgreSQL 的脱敏视图。日志面板读取白名单日志文件，带宽卡读取宿主机网卡计数器。
 - 审核通过后的可选游戏侧动作通过**控制台 Socket（127.0.0.1:6859，需 `server.properties` 的 `socketInput=true`）**发送：
   DP 热重载 `externalcp load <文件名>`（默认关闭，后台勾选或配置开启）、地图列表刷新 `maps`（默认开启）；
   命令为异步、尽力而为，失败只记录到 `web-data/console-actions.log`，不影响审核结果。**控制台是可选增强：不开端口属正常状态。**
@@ -155,6 +145,7 @@ cd stats-web
 | 启动报监听失败 / conflicts with an existing registration | 端口被占用（`netstat -ano | findstr :8090`）或 0.0.0.0 未执行 `-InstallAcl` |
 | `/api/status` 返回 `available:false` | 游戏服未运行或 `serverStats.kts` 未输出；游戏内 `/serverstats status` 检查 |
 | `/api/events` 为空 / `available:false` | `liveEventFeed.kts` 未加载或还没产生事件；控制台 `scriptdiag state wayzer/ext/liveEventFeed` |
+| 公开排行榜暂不可用 | 检查本机 `pg` 配置、`libs/`、数据库登录规则和 `v_public_leaderboards` 视图 |
 | 审核通过地图后服务器 `/maps` 看不到 | 检查地图目录配置、`console.enabled`、6859 是否监听；看 `web-data/console-actions.log`；也可游戏内手动 `/maps` |
 | 管理员登录失败 | `admin.password` 与 `admin.passwordHash` 只保留一个（hash 非空时优先）；改完需重启 Web |
 | `/api/logs` 返回 401 | 日志默认需管理员登录：先登录拿 token，列表/下载用 `Authorization: Bearer`；浏览器直链可拼 `?token=<token>` |

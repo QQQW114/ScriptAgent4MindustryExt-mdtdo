@@ -51,44 +51,50 @@ fun UiContainerScope.searchBar(
     extraRight: (UiContainerScope.() -> Unit)? = null,
     cell: UiCellConfig.() -> Unit = { growX(); padBottom(4f) },
 ) {
-    table(background = "pane-solid", margin = 6f, cell = cell) {
-        image("zoom", size = 28f, color = "#ffd37f", cell = { padLeft(4f); padRight(6f) })
+    val compactMobile = menu.isMobileLayoutActiveNow
+    val boxMargin = if (compactMobile) 4f else 6f
+    val zoomSize = if (compactMobile) 22f else 28f
+    val ctrlHeight = if (compactMobile) MenuV4Theme.FIELD_HEIGHT_LANDSCAPE else MenuV4Theme.FIELD_HEIGHT
+    val btnIconSize = if (compactMobile) 19f else 22f
+    val resolvedHint = if (compactMobile && hint == "输入关键词搜索（回车提交）...") "输入关键词搜索..." else hint
+    table(background = "pane-solid", margin = boxMargin, cell = cell) {
+        image("zoom", size = zoomSize, color = "#ffd37f", cell = { padLeft(4f); padRight(6f) })
         field(
             id = fieldId,
             text = value,
-            hint = hint,
+            hint = resolvedHint,
             maxLength = maxLength,
             style = "defaultField",
             onEnter = onSubmit,
-            cell = { growX(); height(42f); padRight(4f) },
+            cell = { growX(); height(ctrlHeight); padRight(4f) },
         )
         imageButton(
             icon = "zoom",
             style = "clearNonei",
-            iconSize = 22f,
+            iconSize = btnIconSize,
             iconColor = MenuV4Theme.TEXT_PRIMARY,
             action = onSubmit,
-            cell = { size(42f); padLeft(2f) },
+            cell = { size(ctrlHeight); padLeft(2f) },
         )
         if (onClear != null && value.isNotEmpty()) {
             imageButton(
                 icon = "cancel",
                 style = "clearNonei",
-                iconSize = 20f,
+                iconSize = if (compactMobile) 18f else 20f,
                 iconColor = MenuV4Theme.TEXT_SECONDARY,
                 action = onClear,
-                cell = { size(42f); padLeft(2f) },
+                cell = { size(ctrlHeight); padLeft(2f) },
             )
         }
         if (onFilter != null) {
             imageButton(
                 icon = "filter",
                 style = if (filterActive) "squareTogglei" else "clearNonei",
-                iconSize = 21f,
+                iconSize = if (compactMobile) 19f else 21f,
                 iconColor = if (filterActive) MenuV4Theme.ACCENT else MenuV4Theme.TEXT_PRIMARY,
                 checked = filterActive,
                 action = onFilter,
-                cell = { size(42f); padLeft(2f) },
+                cell = { size(ctrlHeight); padLeft(2f) },
             )
         }
         if (extraRight != null) {
@@ -110,8 +116,35 @@ data class MenuV4Chip(
     val icon: String? = null,
 )
 
+private val CHIP_COLOR_TAG_REGEX = Regex("\\[[^\\]]*]")
+
+private fun estimatePlainTextWidth(text: String): Float {
+    val plain = CHIP_COLOR_TAG_REGEX.replace(text, "")
+    var w = 0f
+    for (ch in plain) {
+        w += when {
+            ch.code > 0x7F -> 20f
+            ch.isUpperCase() -> 12f
+            ch == ' ' -> 6f
+            else -> 10f
+        }
+    }
+    return w
+}
+
+private fun estimateChipWidth(
+    chip: MenuV4Chip,
+    effMinW: Float,
+    effPadH: Float,
+    effPad: Float,
+): Float {
+    val iconW = if (chip.icon != null) 24f else 0f
+    val raw = estimatePlainTextWidth(chip.label) + iconW + effPadH * 2f + effPad * 2f + 10f
+    return maxOf(effMinW, raw)
+}
+
 /**
- * 原版风单选/多选筛选芯片条（支持自动折行 WrapTable，兼容手机与宽屏）。
+ * 原版风单选/多选筛选芯片条（支持自动折行 WrapTable，兼容手机与宽屏；横屏整体滚动模式下自动降级为显式响应式分行避免 Arc ScrollPane 单行拉宽）。
  *
  * - 当 onSelect != null 时：点击芯片立即触发服务端回调（推荐配合 menu.updateRegion 做零闪烁筛选）。
  * - 当 onSelect == null 时：纯客户端零延迟 Toggle 芯片（点击仅改选中态，随表单/搜索提交通过 MenuV4Result.bool("${idPrefix}${key}") 读取）。
@@ -127,34 +160,96 @@ fun UiContainerScope.filterChipBar(
     onSelect: (suspend (String, MenuV4Result) -> Unit)? = null,
     cell: UiCellConfig.() -> Unit = { growX(); padBottom(4f) },
 ) {
+    val compactMobile = menu.isMobileLayoutActiveNow
+    val effHeight = if (compactMobile) minOf(chipHeight, MenuV4Theme.CHIP_HEIGHT_LANDSCAPE) else chipHeight
+    val effPad = if (compactMobile) 2f else 3f
+    val effPadV = if (compactMobile) 3f else 4f
+    val effPadH = if (compactMobile) 9f else 11f
+    val effMinW = if (compactMobile) 64f else 76f
+    val actions = chips.map { chip ->
+        if (onSelect != null) {
+            action("${idPrefix}click_${chip.key}") { res -> onSelect(chip.key, res) }
+        } else {
+            null
+        }
+    }
+
+    fun UiContainerScope.emitChipButton(chip: MenuV4Chip, act: MenuV4Action?) {
+        val isSelected = chip.key in selectedKeys
+        iconTextButton(
+            id = "$idPrefix${chip.key}",
+            text = chip.label,
+            icon = chip.icon,
+            iconSize = 18f,
+            iconGap = 6f,
+            iconColor = if (isSelected) MenuV4Theme.ACCENT else MenuV4Theme.TEXT_SECONDARY,
+            style = style,
+            padV = effPadV,
+            padH = effPadH,
+            checked = isSelected,
+            group = group,
+            action = act,
+            cell = { minWidth(effMinW) },
+        )
+    }
+
+    fun UiContainerScope.emitChunkedChipRows(maxRowWidth: Float) {
+        val rows = mutableListOf<MutableList<Pair<MenuV4Chip, MenuV4Action?>>>()
+        var currentRow = mutableListOf<Pair<MenuV4Chip, MenuV4Action?>>()
+        var currentWidth = 0f
+        chips.forEachIndexed { idx, chip ->
+            val chipW = estimateChipWidth(chip, effMinW, effPadH, effPad)
+            if (currentRow.isNotEmpty() && currentWidth + chipW > maxRowWidth) {
+                rows.add(currentRow)
+                currentRow = mutableListOf()
+                currentWidth = 0f
+            }
+            currentRow.add(chip to actions[idx])
+            currentWidth += chipW
+        }
+        if (currentRow.isNotEmpty()) rows.add(currentRow)
+
+        table(align = "left", cell = { growX() }) {
+            rows.forEachIndexed { rIdx, rowChips ->
+                if (rIdx > 0) row()
+                table(align = "left", cell = { align("left") }) {
+                    defaults { height(effHeight); pad(effPad) }
+                    rowChips.forEach { (chip, act) ->
+                        emitChipButton(chip, act)
+                    }
+                }
+            }
+        }
+    }
+
     table(cell = cell) {
         if (!prefixLabel.isNullOrEmpty()) {
             label(prefixLabel, align = "left", color = "#b0b0b0", cell = { padRight(6f) })
         }
-        wrapGrid(align = "left", cell = { growX() }) {
-            defaults { height(chipHeight); pad(3f) }
-            chips.forEach { chip ->
-                val isSelected = chip.key in selectedKeys
-                val act = if (onSelect != null) {
-                    action("${idPrefix}click_${chip.key}") { res -> onSelect(chip.key, res) }
-                } else {
-                    null
+        if (menu.flattenInnerPanes) {
+            val prefixW = if (!prefixLabel.isNullOrEmpty()) estimatePlainTextWidth(prefixLabel) + 16f else 0f
+            val wideBudget = ((if (menu.fillScreen) 740f else 480f) - prefixW).coerceAtLeast(320f)
+            val tabletBudget = (580f - prefixW).coerceAtLeast(300f)
+            val narrowBudget = (420f - prefixW).coerceAtLeast(240f)
+            table(align = "left", cell = { growX() }) {
+                condition("width >= 860", align = "left", cell = { growX() }) {
+                    emitChunkedChipRows(wideBudget)
                 }
-                iconTextButton(
-                    id = "$idPrefix${chip.key}",
-                    text = chip.label,
-                    icon = chip.icon,
-                    iconSize = 18f,
-                    iconGap = 6f,
-                    iconColor = if (isSelected) MenuV4Theme.ACCENT else MenuV4Theme.TEXT_SECONDARY,
-                    style = style,
-                    padV = 4f,
-                    padH = 11f,
-                    checked = isSelected,
-                    group = group,
-                    action = act,
-                    cell = { minWidth(76f) },
-                )
+                condition("width < 860", align = "left", cell = { growX() }) {
+                    condition("width >= 600", align = "left", cell = { growX() }) {
+                        emitChunkedChipRows(tabletBudget)
+                    }
+                    condition("width < 600", align = "left", cell = { growX() }) {
+                        emitChunkedChipRows(narrowBudget)
+                    }
+                }
+            }
+        } else {
+            wrapGrid(align = "left", cell = { growX() }) {
+                defaults { height(effHeight); pad(effPad) }
+                chips.forEachIndexed { idx, chip ->
+                    emitChipButton(chip, actions[idx])
+                }
             }
         }
     }
@@ -233,10 +328,11 @@ fun UiContainerScope.kpiTile(
     margin: Float = 5f,
     cell: UiCellConfig.() -> Unit = {},
 ) {
+    val effMargin = if (menu.isMobileLayoutActiveNow) minOf(margin, 3f) else margin
     table(cell = cell) {
         image("whiteui", height = 2f, scaling = Scaling.stretch, color = accentColor, cell = { growX(); height(2f) })
         row()
-        table(background = MenuV4Theme.SURFACE_INSET, margin = margin, cell = { growX() }) {
+        table(background = MenuV4Theme.SURFACE_INSET, margin = effMargin, cell = { growX() }) {
             table(align = "center") {
                 if (icon != null) {
                     val resolved = if (MenuV4Theme.isScaledAtlasSprite(icon)) icon else MenuV4Theme.preferSmallIcon(icon)
@@ -430,8 +526,14 @@ fun UiContainerScope.pagerBar(
 ) {
     val safeTotal = totalPages.coerceAtLeast(1)
     val safePage = page.coerceIn(1, safeTotal)
+    val compactMobile = menu.isMobileLayoutActiveNow
+    val barH = if (compactMobile) MenuV4Theme.PAGER_HEIGHT_LANDSCAPE else 42f
+    val btnPad = if (compactMobile) 2f else 3f
+    val btnPadH = if (compactMobile) 10f else 14f
+    val btnMinW = if (compactMobile) 102f else 116f
+    val centerMinW = if (compactMobile) 110f else 130f
     table(cell = cell) {
-        defaults { height(42f); pad(3f) }
+        defaults { height(barH); pad(btnPad) }
         iconTextButton(
             text = "上一页",
             icon = "left",
@@ -440,10 +542,10 @@ fun UiContainerScope.pagerBar(
             iconGap = 7f,
             style = "flatBordert",
             padV = 4f,
-            padH = 14f,
+            padH = btnPadH,
             disabled = safePage <= 1,
             action = onPrev,
-            cell = { minWidth(116f) },
+            cell = { minWidth(btnMinW) },
         )
         val centerLabel = buildString {
             append("[white]第 [accent]").append(safePage).append("[] / ").append(safeTotal).append(" 页")
@@ -454,10 +556,10 @@ fun UiContainerScope.pagerBar(
                 text = centerLabel,
                 style = "cleart",
                 action = onJump,
-                cell = { growX(); minWidth(130f) },
+                cell = { growX(); minWidth(centerMinW) },
             )
         } else {
-            label(centerLabel, align = "center", cell = { growX(); minWidth(130f) })
+            label(centerLabel, align = "center", cell = { growX(); minWidth(centerMinW) })
         }
         iconTextButton(
             text = "下一页",
@@ -467,10 +569,10 @@ fun UiContainerScope.pagerBar(
             iconGap = 7f,
             style = "flatBordert",
             padV = 4f,
-            padH = 14f,
+            padH = btnPadH,
             disabled = safePage >= safeTotal,
             action = onNext,
-            cell = { minWidth(116f) },
+            cell = { minWidth(btnMinW) },
         )
     }
 }
@@ -518,6 +620,7 @@ fun UiContainerScope.breadcrumbBar(
                     }
                 }
             }
+            val compactMobile = menu.isMobileLayoutActiveNow
             iconTextButton(
                 text = MenuV4Theme.tint(MenuV4Theme.ACCENT_SOFT, backLabel),
                 icon = "leftSmall",
@@ -525,10 +628,10 @@ fun UiContainerScope.breadcrumbBar(
                 iconGap = 6f,
                 iconColor = MenuV4Theme.ACCENT_SOFT,
                 style = "flatBordert",
-                padV = 4f,
+                padV = if (compactMobile) 3f else 4f,
                 padH = 10f,
                 action = backAct,
-                cell = { height(36f); padRight(8f); minWidth(96f) },
+                cell = { height(if (compactMobile) 32f else 36f); padRight(8f); minWidth(96f) },
             )
             val pathText = buildString {
                 val cleanTrail = trail.map { MenuV4Theme.stripColorMarkup(it).removePrefix("返回").trim().ifEmpty { "上级" } }
@@ -708,13 +811,16 @@ fun UiContainerScope.actionRow(
     onClick: (suspend (MenuV4Result) -> Unit)? = null,
     cell: UiCellConfig.() -> Unit = { growX(); padBottom(MenuV4Theme.ROW_GAP) },
 ) {
+    val compactMobile = menu.isMobileLayoutActiveNow
+    val effMargin = if (compactMobile) 8f else 10f
+    val effMinHeight = if (compactMobile) minOf(minHeight, MenuV4Theme.ROW_HEIGHT_LANDSCAPE) else minHeight
     buttonTable(
         style = style,
-        margin = 10f,
+        margin = effMargin,
         disabled = disabled,
         action = action,
         onClick = onClick,
-        cell = { growX(); minHeight(minHeight); cell() },
+        cell = { growX(); minHeight(effMinHeight); cell() },
     ) {
         if (icon != null) {
             val smallIcon = MenuV4Theme.preferSmallIcon(icon)
@@ -768,8 +874,11 @@ fun UiContainerScope.emptyState(
     onAction: MenuV4Action? = null,
     cell: UiCellConfig.() -> Unit = { growX(); pad(12f) },
 ) {
-    table(background = MenuV4Theme.SURFACE_TOOLBAR, margin = 18f, cell = cell) {
-        image(icon, size = 34f, color = MenuV4Theme.TEXT_MUTED, cell = { padBottom(8f) })
+    val compactMobile = menu.isMobileLayoutActiveNow
+    val effMargin = if (compactMobile) 12f else 18f
+    val effIconSize = if (compactMobile) 28f else 34f
+    table(background = MenuV4Theme.SURFACE_TOOLBAR, margin = effMargin, cell = cell) {
+        image(icon, size = effIconSize, color = MenuV4Theme.TEXT_MUTED, cell = { padBottom(if (compactMobile) 6f else 8f) })
         row()
         label(message, align = "center", wrap = true, cell = { growX() })
         if (!actionText.isNullOrBlank() && onAction != null) {

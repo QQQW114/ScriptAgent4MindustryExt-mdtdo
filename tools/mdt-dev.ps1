@@ -196,6 +196,22 @@ function Get-CleanTextNoAnsi {
     return [regex]::Replace($noAnsi, '\[[a-zA-Z0-9_#]+\]', '')
 }
 
+function Get-FilteredListFailedOutput {
+    param([string]$RawText)
+    $clean = Get-CleanTextNoAnsi $RawText
+    if ([string]::IsNullOrWhiteSpace($clean)) { return "" }
+    $kept = New-Object System.Collections.Generic.List[string]
+    foreach ($rawLine in ($clean -split '\r?\n')) {
+        $line = $rawLine.Trim()
+        if ([string]::IsNullOrWhiteSpace($line)) { continue }
+        if ($line -match '(加载地图脚本完成:|卸载地图脚本完成:|已热注册/刷新 \d+ 个服务器小音效资产|自动存档|Opened a server on port)') { continue }
+        if ($line -match '^(强制换图为MapInfo\(|Autosaving\.\.\.$|Autosave completed\.$|可使用/mapcmd .+来打开地图特定指令!$)') { continue }
+        if ($line -match '^Modifying the tech tree is not allowed \(.+\.json\)$') { continue }
+        $kept.Add($line)
+    }
+    return ($kept -join "`n").Trim()
+}
+
 function Sync-RepoScriptsToServer {
     param([string]$TargetServerDir)
     $dstScripts = Join-Path $TargetServerDir "config\scripts"
@@ -787,7 +803,7 @@ function Start-DevServerInternal {
             $diagOut = Get-CleanTextNoAnsi (Invoke-ConsoleSocketCommand -CmdText "scriptdiag count" -MaxWaitMs 3000 -IdleTimeoutMs 600)
             if ($diagOut -match '脚本统计') { break }
         }
-        $failedOut = Get-CleanTextNoAnsi (Invoke-ConsoleSocketCommand -CmdText "sa listFailed" -MaxWaitMs 3000 -IdleTimeoutMs 600)
+        $failedOut = Get-FilteredListFailedOutput (Invoke-ConsoleSocketCommand -CmdText "sa listFailed" -MaxWaitMs 3000 -IdleTimeoutMs 600)
     }
 
     $elapsedSec = [Math]::Round($sw.Elapsed.TotalSeconds, 1)
@@ -1010,6 +1026,10 @@ function Invoke-SmokeWeb {
         if (-not $health.ok) { throw "/api/health 返回 ok=false" }
         $status = Invoke-RestMethod -Uri "$baseUrl/api/status" -TimeoutSec 5
         $events = Invoke-RestMethod -Uri "$baseUrl/api/events" -TimeoutSec 5
+        $leaderboard = Invoke-RestMethod -Uri "$baseUrl/api/public/leaderboards" -TimeoutSec 5
+        if ($leaderboard.available -ne $false -or $leaderboard.rows.Count -ne 0) {
+            throw "PG 未启用时，公开排行榜应返回 available=false 和空列表。"
+        }
         foreach ($page in @("/", "/upload.html", "/admin.html")) {
             $r = Invoke-WebRequest -Uri "$baseUrl$page" -UseBasicParsing -TimeoutSec 5
             if ($r.StatusCode -ne 200) { throw "页面 $page 返回 HTTP $($r.StatusCode)" }
@@ -1263,7 +1283,7 @@ function Invoke-MenuPreview {
 
             $vpSpec = $Viewports
             if ($itemMobile -eq "true" -and $Viewports -eq "desktop-1080p,desktop-720p,mobile-portrait") {
-                $vpSpec = "mobile-portrait,mobile-hi"
+                $vpSpec = "mobile-portrait,mobile-hi,mobile-landscape,mobile-landscape-720"
             }
             Invoke-NodeRender -InputPath $capJson -RenderOutDir $itemDir -VpSpec $vpSpec
 
@@ -1314,7 +1334,7 @@ function Show-DevStatus {
 
     if ($sockOpen) {
         $diagOut = Get-CleanTextNoAnsi (Invoke-ConsoleSocketCommand -CmdText "scriptdiag count" -MaxWaitMs 2500 -IdleTimeoutMs 500)
-        $failedOut = Get-CleanTextNoAnsi (Invoke-ConsoleSocketCommand -CmdText "sa listFailed" -MaxWaitMs 2500 -IdleTimeoutMs 500)
+        $failedOut = Get-FilteredListFailedOutput (Invoke-ConsoleSocketCommand -CmdText "sa listFailed" -MaxWaitMs 2500 -IdleTimeoutMs 500)
         Write-Host ("  scriptdiag : {0}" -f (($diagOut -replace '\r?\n', ' | ').Trim()))
         Write-Host ("  listFailed : {0}" -f $(if ([string]::IsNullOrWhiteSpace($failedOut)) { "(空)" } else { ($failedOut -replace '\r?\n', ' | ').Trim() }))
     }

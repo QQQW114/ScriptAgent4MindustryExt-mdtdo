@@ -12,6 +12,7 @@ import coreMindustry.lib.MenuNav
 import coreMindustry.lib.MenuV4
 import coreMindustry.lib.MenuV4Chip
 import coreMindustry.lib.MenuV4Layer
+import coreMindustry.lib.MenuV4MobileLayoutMode
 import coreMindustry.lib.MenuV4Theme
 import coreMindustry.lib.MenuV4Toast
 import coreMindustry.lib.RootCommands
@@ -159,6 +160,7 @@ private val playerHelpEntries = listOf(
     HelpEntryDef("posts", "帖子列表", "玩家交流帖子/评论"),
     HelpEntryDef("wiki", "Wiki列表", "查看服务器规则/wiki"),
     HelpEntryDef("tips", "Tips提示", "查看随机服务器小提示"),
+    HelpEntryDef("uimode", "横屏菜单适配", "切换手机横屏/原版菜单布局模式"),
     HelpEntryDef("music", "服务器点歌", "网易云/服务器音乐库点歌；玩家同意即单独同步播放"),
     HelpEntryDef("title", "称号面板", "选择/佩戴已有称号"),
     HelpEntryDef("titleshop", "称号商店", "购买称号/自定义称号"),
@@ -1361,4 +1363,28 @@ onEnable {
 
 listen<EventType.PlayerLeave> {
     lastHelpOpenAt.remove(it.player.uuid())
+}
+
+command("uimode", "切换手机横屏菜单适配模式") {
+    aliases = listOf("横屏模式", "手机横屏")
+    usage = "[auto|on|off]"
+    attr(ClientOnly)
+    body {
+        val p = player!!
+        val argMode = arg.firstOrNull()?.trim()?.lowercase()
+        val next = when (argMode) {
+            null, "", "toggle" -> MenuV4.toggleMobileLayoutMode(p)
+            "auto", "自动" -> MenuV4MobileLayoutMode.AUTO.also { MenuV4.setMobileLayoutMode(p, it) }
+            "on", "1", "true", "landscape", "开", "横屏" -> MenuV4MobileLayoutMode.LANDSCAPE.also { MenuV4.setMobileLayoutMode(p, it) }
+            "off", "0", "false", "standard", "关", "原版" -> MenuV4MobileLayoutMode.STANDARD.also { MenuV4.setMobileLayoutMode(p, it) }
+            else -> returnReply("[yellow]用法：/uimode [auto|on|off]（不填参数直接切换开/关）".with())
+        }
+        val active = MenuV4.isMobileLayoutActive(p)
+        val modeLabel = when (next) {
+            MenuV4MobileLayoutMode.AUTO -> if (active) "自动（手机端已启用横屏适配）" else "自动（桌面端使用标准布局）"
+            MenuV4MobileLayoutMode.LANDSCAPE -> "已开启手机横屏适配（弹窗可滚 + 整页一体滚动）"
+            MenuV4MobileLayoutMode.STANDARD -> "已切回原版标准布局"
+        }
+        returnReply((if (active) "[green]菜单布局：{msg}" else "[yellow]菜单布局：{msg}").with("msg" to modeLabel))
+    }
 }

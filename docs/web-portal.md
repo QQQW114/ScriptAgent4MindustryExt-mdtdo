@@ -1,7 +1,7 @@
 # 服务器门户 Web（`stats-web`）设计与规范
 
-> 后端：`stats-web/server/**` + `stats-web/start-web.ps1`（Windows PowerShell 5.1+ / HttpListener，零外部依赖）；
-> 前端：`stats-web/index.html`、`upload.html`、`admin.html`、`assets/**`（纯本地资源，无外网 CDN，静态资源版本 `20261101a`）；
+> 后端：`stats-web/server/**` + `stats-web/start-web.ps1`（Windows PowerShell 5.1+ / HttpListener，公开排行榜启用时加载随门户分发的 Npgsql）；
+> 前端：`stats-web/index.html`、`upload.html`、`admin.html`、`assets/**`（纯本地资源，无外网 CDN）；
 > 游戏侧数据源：`wayzer/ext/serverStats.kts`（[server-status-stats.md](server-status-stats.md)）与 `wayzer/ext/liveEventFeed.kts`（[live-events-feed.md](live-events-feed.md)）。
 
 ---
@@ -13,6 +13,7 @@
 | 能力 | 入口 | 数据来源 |
 |---|---|---|
 | 欢迎页 + 服务器状态卡 + 14 天/24h 折线图 + 实时事件流 + 上行带宽 | `/` | `/api/status`、`/api/events` |
+| 全服公开排行榜 | `/` → `GET /api/public/leaderboards` | PostgreSQL 脱敏只读视图 `public.v_public_leaderboards` |
 | 状态统计旧入口兼容 | `/server-status.json` | `config/stats/server-status.json` 原文 |
 | DP / 地图公开投稿（免登录） | `/upload.html` → `POST /api/upload` | 暂存 `stats-web/web-data/uploads/<id>/` |
 | 管理员登录与审核后台 | `/admin.html` → `/api/login`、`/api/review/*`、`DELETE /api/item` | 审核通过后原子落盘至 `external-cp/` 或 `config/maps/` |
@@ -24,6 +25,7 @@
 stats-web/
 ├─ index.html / upload.html / admin.html
 ├─ assets/                    # 纯本地前端 css/js/mock/quotes.json
+├─ libs/                      # Npgsql 和对应 PowerShell 运行时的依赖
 ├─ start-web.ps1 / .bat       # 启动入口（兼容 -Bind/-Port/-StatsJson/-InstallAcl/-GenPasswordHash）
 ├─ web-config.json            # 主配置（生产敏感，部署后必改默认密码）
 ├─ web-config.ps1             # 旧部署自动迁移兜底
@@ -33,6 +35,8 @@ stats-web/
 │  ├─ portal-store.ps1        # 提交记录、暂存隔离、目录清单、原子落盘/替换/删除
 │  ├─ portal-console.ps1      # 非阻塞可选游戏控制台 Socket 桥
 │  ├─ portal-api.ps1          # 全量 API 路由与校验
+│  ├─ portal-db.ps1           # 公开排行榜异步查询和缓存
+│  ├─ leaderboards.sql        # 脱敏视图及只读角色权限
 │  ├─ portal-logs.ps1         # 白名单日志、Range/异步分块下载泵、并发/IP 限频
 │  ├─ portal-history.ps1      # 跨轮转历史事件倒序分页与行缓存
 │  ├─ portal-metrics.ps1      # 宿主机网卡上行差分采样（B/s）
@@ -67,6 +71,8 @@ cd stats-web
 |---|---|---|
 | `bind` / `port` | `127.0.0.1` / `8090` | 监听地址与端口（CLI 参数优先级最高） |
 | `statsJson` / `eventsJsonl` | `../mdtserver/config/stats/server-status.json` / `live-events.jsonl` | 游戏侧状态与事件流路径 |
+| `pg.enabled` / `host` / `port` | `false` / `127.0.0.1` / `5432` | 公开排行榜开关和 PostgreSQL 本机连接地址 |
+| `pg.database` / `username` / `password` | `""` / `web_readonly` / `""` | 已初始化表结构的游戏库、专用只读角色和本地配置密码 |
 | `dirs.dp` / `dirs.maps` / `dataDir` | `../mdtserver/config/scripts/external-cp` / `../mdtserver/config/maps` / `web-data` | DP、地图与运行数据目录 |
 | `admin.username` / `password` / `passwordHash` / `sessionHours` | `admin` / `ChangeMe_123456` / `""` / `12` | `passwordHash` 非空时优先于明文；上线必须清空 `admin.password` |
 | `upload.maxDpFileBytes` / `maxFileBytes` / `maxRequestBytes` | `31457280`（30MB）/ `10485760`（10MB）/ `33554432`（32MB） | DP 与地图分别限额；请求体超限立即 413 |
@@ -84,11 +90,24 @@ cd stats-web
 | `bandwidth.enabled` / `interface` / `intervalSeconds` / `windowMinutes` / `seriesPoints` | `true` / `auto` / `10` / `5` / `30` | 宿主机网卡总上行采样（B/s）；不同机部署无意义 |
 | `events.historyMaxFiles` / `historyCacheMaxBytes` / `historyRateLimitPerMinute` | `13` / `8388608` / `60` | 历史查询最多扫描当前+12 份轮转；单 IP 每分钟限频 |
 
+### 2.3 启用本机 PostgreSQL 公开排行榜
+
+1. 先用游戏服务端初始化目标库。由 PostgreSQL 管理员从仓库根目录运行 `psql -h 127.0.0.1 -U 数据库管理员 -d 游戏库名 -v ON_ERROR_STOP=1 -f stats-web/server/leaderboards.sql`，创建 `web_readonly` 和脱敏视图。脚本收回当前库赋予 `PUBLIC` 的 `TEMPORARY` 权限，其他依赖默认权限的角色也会失去建临时表的能力。需要临时表的角色分别授权。 [PostgreSQL 权限说明](https://www.postgresql.org/docs/17/ddl-priv.html)
+2. 在同库的 `psql` 管理员会话执行 `SET password_encryption = 'scram-sha-256';`，再用 `\password web_readonly` 交互设置密码。将密码保存在部署机的 `web-config.json`，并限制该文件的读取权限。 [PostgreSQL 密码认证](https://www.postgresql.org/docs/17/auth-password.html) · [psql `\password`](https://www.postgresql.org/docs/17/app-psql.html#APP-PSQL-META-COMMAND-PASSWORD)
+3. 将下列规则放在 `pg_hba.conf` 的通用匹配规则之前，将 `游戏库名` 换成实际库名。PostgreSQL 按第一条匹配规则处理，Windows 上新连接会使用修改后的规则。 [PostgreSQL `pg_hba.conf`](https://www.postgresql.org/docs/17/auth-pg-hba-conf.html)
+
+   ```text
+   host 游戏库名 web_readonly 127.0.0.1/32 scram-sha-256
+   host all      web_readonly all          reject
+   ```
+
+4. 在本机 `web-config.json` 设置 `pg.enabled=true`、`pg.database` 和 `pg.password`，重启门户后请求 `/api/public/leaderboards`，确认返回 `available:true`。Npgsql 4.1.14 随 `stats-web/libs/` 分发。Windows PowerShell 5.1 使用 `net462/`，PowerShell 7 使用 `netcoreapp3.0/`。
+
 ---
 
 ## 3. HTTP API 契约
 
-- 统一响应信封：成功 `{"ok":true,"data":...}`；失败 `{"ok":false,"error":{"code":"...","message":"..."}}`。
+- API 通常以 `{"ok":true,"data":...}` 表示成功。公开排行榜的 HTTP 200 直接返回 `{available, category, rows}`。失败使用 `{"ok":false,"error":{"code":"...","message":"..."}}`。
 - 认证方式：`Authorization: Bearer <64-hex token>`（内存会话，**不使用 Cookie**，天然无浏览器 CSRF 面；允许同一管理员多 IP/多会话并存，改密重启即失效）。
 - 安全响应头：`X-Content-Type-Options: nosniff`、`X-Frame-Options: SAMEORIGIN`、`Referrer-Policy: no-referrer`、`Content-Security-Policy: default-src 'self'; connect-src 'self'; ...`；API 响应带 `Cache-Control: no-store`。
 
@@ -100,10 +119,13 @@ cd stats-web
 | `GET /server-status.json` | 直接透传 `server-status.json` 原文 |
 | `GET /api/events?afterTs=<ms>&limit=<1..300>` | 实时增量事件（`afterTs` 严格大于；已过滤含旧 `playerId` 与 `/login` 等指令聊天） |
 | `GET /api/events/history` | 跨轮转历史倒序分页：`fromTs`/`toTs`（闭区间）、`type`、`keyword`（仅查公开字段）、`limit`（最大 200）、`cursor`（`ts < cursor`） |
+| `GET /api/public/leaderboards?category=<类别>&limit=<条数>` | 公开榜单，默认当前 MDC、10 条，`limit` 限制在 1–50。未知分类返回 HTTP 400 `INVALID_CATEGORY` |
 | `GET /api/catalog` | 扫描 `external-cp/` 与 `config/maps/` 列表（含作者/标题/简介元数据） |
 | `GET /api/health` | **按登录态脱敏**：未登录仅返回 `ok/serverTime/version`；带有效 Bearer 才返回路径、队列数、会话数、控制台探测状态、日志与带宽状态 |
 | `POST /api/login` / `POST /api/logout` | 登录获取 Bearer token / 注销当前会话（`logout` 空 body 需带 `Content-Length: 0`） |
 | `POST /api/upload` | `multipart/form-data` 公开投稿（`kind=dp\|map`、`title`、`author`、`desc`、`replaceOf`、`file`）；超额 `409 QUEUE_FULL`、超体积 `413` |
+
+排行榜分类包括 `points_current`（当前 MDC）、`playtime`（游玩时长，整数分钟）、`achievements`（成就数）、`forum_posts`（发帖数）和 `received_likes`（获赞数）。`rows` 以名次升序返回，每行含 `rank`、`displayName` 和 `value`。空榜返回 `available:true` 和空数组。功能关闭、未配置库、驱动加载失败或 PostgreSQL 查询失败时，返回 HTTP 200、`available:false` 和空数组，状态、事件与投稿接口照常处理。
 
 ### 3.2 管理员接口（需 Bearer）
 
@@ -125,6 +147,7 @@ cd stats-web
 | **慢速连接与内存防护** | `Content-Length` 超 `maxRequestBytes` 在头部阶段立即 `413` 拒收；读取启用「总超时 30s + 单次读停滞 200ms + 最低速率 2KB/s + 全局停滞预算（每秒最多 400ms 等早期未满 64KB 慢连接）」四重保护；按 `Content-Length` 精确分配单缓冲 + 零拷贝 `(offset, count)` multipart 切片（上限 40 段）+ 分块流式落盘 |
 | **文件类型与文件名校验** | 除扩展名白名单外执行**结构级校验**：`.zip` 校验 `PK` 头及尾部 64KB EOCD；`.json` 必须可完整解析；`.hjson/.json5` 校验首非空为 `{`/`[`；`.msav` 必须可解压且明文为 `MSAV` + 合法版本号。拒绝路径分隔符、控制字符、`"\|<>?*: `（含 NTFS ADS `:`）及 Windows 保留名（`CON/PRN/AUX/NUL/COM1-9/LPT1-9`） |
 | **公开事件流脱敏** | 游戏侧 `liveEventFeed.kts` 不再写 `playerId`；Web API 自动过滤旧事件文件中残留 `playerId` 的记录，并隐藏 `/login`、`/register` 等指令聊天；`keyword` 检索仅匹配公开字段 |
+| **公开排行榜脱敏** | 只查询有效账号的排行、脱敏昵称和值。昵称去掉标记后，用首个字母或汉字加 `***`，其余统一显示 `玩家`。`web_readonly` 的业务权限限于读取脱敏视图，没有原始业务表读写权限 |
 | **路径穿越与敏感文件隔离** | 静态路由屏蔽 `server/`、`web-data/`、`web-config.*`、`start-web.*`，拒绝 `..`/隐藏段/非白名单扩展名及尾斜杠（`/index.html/` → 404）；配额只对真正受理的上传/下载计数，避免垃圾 4xx 耗尽正常用户额度 |
 | **噪声与可选控制台降级** | 客户端提前断开（`IOException/HttpListenerException/ObjectDisposedException`）静默计数到 `/api/health.clientDisconnects`；真异常按同签名 60s 限频写 `portal.log`；游戏控制台（6859）为**可选增强**，不可达时审核照常成功，返回中性 `reloadHint` 与 `optional:true`，不记 WARN/ERROR |
 | **CSP 与第三方请求** | `connect-src 'self'` 会拦截 `quote.js` 对远程一言 API 的请求并静默降级至本地 1484 条语料，默认不向第三方发起请求 |
@@ -136,6 +159,7 @@ cd stats-web
 - **地图审核（默认触发刷新）**：落盘至 `mdtserver/config/maps/` 后默认向控制台发送 `maps` 触发 `maps.reload()`，无需重启、不影响当前对局。
 - **DP 审核（默认不自动热重载）**：DP 热重载（`externalcp load "<文件名>"`）会重建 Data Assets 并触发全服世界重同步，故 `reload.dpOnApprove` 默认为 `false`；建议低人数时手动在后台勾选或游戏内执行 `/cp load`。
 - **实时事件流轮转**：`liveEventFeed.kts` 单文件约 2MB 轮转并保留 12 份历史（`live-events.1..12.jsonl`），建议保持 `events.historyMaxFiles = keepRotatedFiles + 1`。
+- **排行榜查询**使用 Npgsql 异步连接和查询，连接与 SQL 各设 3 秒超时。固定 SQL 将类别和查询条数作为强类型参数绑定，每个类别的缓存保留 30 秒。在线人数、地图、波次、TPS 和趋势继续读取 `server-status.json`，实时消息继续读取 `live-events.jsonl`。
 
 ---
 
@@ -159,6 +183,7 @@ cd stats-web
 | 启动报端口占用或 URL 注册冲突 | `netstat -ano \| findstr :8090` 查占用；绑定 `0.0.0.0` 前需管理员执行 `start-web.ps1 -InstallAcl` |
 | `/api/status` 返回 `available:false` | 检查游戏服 `serverStats.kts` 是否启用及 `web-config.json` 的 `statsJson` 路径 |
 | `/api/events` 为空或历史查不到 | 检查 `wayzer/ext/liveEventFeed` 状态与 `eventsJsonl` 路径；主文件轮转瞬间暂缺属正常 |
+| `/api/public/leaderboards` 返回 `available:false` | 检查 `pg.enabled`、库名、只读角色的密码和 `pg_hba.conf` 匹配规则，确认脱敏视图及 `stats-web/libs/` 已部署 |
 | `/api/health.console.reachable=false` | **正常现象**：生产不开 6859 控制台时自动降级，审核文件照常落盘 |
 | 管理员登录失败 | 检查 `admin.passwordHash`（非空优先于明文）并重启 Web；或按 429 `Retry-After` 等待 |
 | `/api/logs` 返回 401 / 429 / 413 | 401 需管理员登录；429 `BUSY`/`RATE_LIMITED` 对应并发上限（2）或频控（5 次/5 分钟）；413 超 50MB |

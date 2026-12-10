@@ -56,6 +56,9 @@
 7. **菜单改动必须可视化自检（AI Agent 专用）**：
    - 人类维护者可以直接进游戏核对菜单，但 AI Agent 无法靠读 `.kts` 源码确认最终渲染效果；
    - 凡新增或修改任何 `MenuBuilder` / `PagedMenuBuilder` / `MenuV2` / `MenuV3` 菜单的文案、颜色标记、按钮列数、宽/高、分页、滚动区或跨菜单跳转，交付前**必须**运行 `tools/mdt-dev.ps1 menu-preview` 渲染多视口 PNG 拼图并直接读图核对，同时复查 `lint.json`（视口越界、按钮文字裁切、无效颜色标签如 `[light_gray]`、叠窗残留等），详见 [tools/menu-preview/README.md](tools/menu-preview/README.md)。
+8. **数据库线程与表结构**：
+   - 游戏主线程 `HeadlessApplication` 禁止同步查库和写库。数据库操作切到 `Dispatchers.IO`，主线程只读取有界缓存，未命中时异步回填。
+   - `MdtSettings` 只存系统标量配置。玩家状态、业务记录和结构化集合必须用独立业务表与索引，详见 [docs/database-system.md](docs/database-system.md)。
 
 ---
 
