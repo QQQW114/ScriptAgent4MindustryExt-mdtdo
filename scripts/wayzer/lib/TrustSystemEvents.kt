@@ -1,6 +1,7 @@
 package wayzer.lib
 
 import cf.wayzer.scriptAgent.Event
+import mindustry.gen.Player
 
 data class ReputationChangedEvent(val uids: Set<String>) : Event {
     override val handler: Event.Handler get() = Companion
@@ -117,6 +118,12 @@ data class RandomFormChangedEvent(val uid: String, val formCode: String) : Event
 }
 
 data class LotteryDrawnEvent(val uid: String, val drawCount: Int, val bestQualityRank: Int) : Event {
+    override val handler: Event.Handler get() = Companion
+
+    companion object : Event.Handler()
+}
+
+data class AccountSessionAuthedEvent(val player: Player, val subjectUid: String, val source: String) : Event {
     override val handler: Event.Handler get() = Companion
 
     companion object : Event.Handler()

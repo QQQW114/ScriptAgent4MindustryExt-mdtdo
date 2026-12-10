@@ -10,6 +10,7 @@ package wayzer.user
 import arc.struct.ObjectMap
 import coreMindustry.lib.MenuNav
 import coreMindustry.lib.MenuV4
+import coreMindustry.lib.MenuV4Chip
 import coreMindustry.lib.MenuV4Layer
 import coreMindustry.lib.MenuV4Theme
 import coreMindustry.lib.MenuV4Toast
@@ -18,6 +19,7 @@ import coreMindustry.lib.actionRow
 import coreMindustry.lib.breadcrumbBar
 import coreMindustry.lib.divider
 import coreMindustry.lib.emptyState
+import coreMindustry.lib.filterChipBar
 import coreMindustry.lib.kpiTile
 import coreMindustry.lib.pagerBar
 import coreMindustry.lib.pillTag
@@ -27,9 +29,11 @@ import coreMindustry.lib.sectionHeader
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import mindustry.game.EventType
 import mindustry.gen.Groups
 import mindustry.gen.Player
 import mindustry.io.JsonIO
+import wayzer.lib.AccountSessionAuthedEvent
 import wayzer.lib.DatabaseFeature
 import wayzer.lib.MdtStorage
 import wayzer.lib.MdtTextFormat
@@ -52,6 +56,7 @@ private val MAIL_MAX_TITLE_LENGTH = 48
 private val MAIL_MAX_BODY_LENGTH = 2400
 private val MAIL_MAX_TICKET_AMOUNT = 99
 private val MAIL_ADMIN_PAGE_SIZE = 5
+private val MAIL_INBOX_PAGE_SIZE = 5
 private val MAIL_COL_DESKTOP = 780f
 private val MAIL_COL_COMPACT = 420f
 private val MAIL_COL_BP = 820
@@ -418,18 +423,347 @@ private fun validateDraftForSend(
     return null
 }
 
-private suspend fun openMailRootMenu(player: Player) {
+private suspend fun openMailRootMenu(player: Player, preferAdmin: Boolean = false) {
     if (!isMailFeatureEnabledOrNotify(player)) return
     val identity = resolveMailIdentity(player)
     if (identity == null) {
-        player.sendMessage("[yellow]请先注册并登录账号后再使用游戏内邮件功能。")
+        player.sendMessage("[yellow]请先注册并登录账号后再使用游戏内邮件功能（输入 /register 或 /login）。")
         return
     }
-    if (canManageMail(identity)) {
+    if (preferAdmin) {
+        if (!canManageMail(identity)) {
+            player.sendMessage("[red]权限不足：仅 3++ 协管、4 级或通过双因子核验的管理员可访问邮件管理。")
+            return
+        }
         openMailAdminHome(player)
         return
     }
-    player.sendMessage("[cyan]个人收件箱功能将在下一阶段（P2）开放，敬请期待。")
+    openPlayerInbox(player)
+}
+
+private fun playerInboxBadge(
+    item: MdtStorage.MailInboxItemRecord,
+    now: Instant = Instant.now(),
+): Triple<String, String, Boolean> {
+    val m = item.mail
+    val deadline = m.claimDeadline
+    val expired = deadline != null && !deadline.isAfter(now)
+    return when {
+        item.status == "CLAIMED" -> Triple("已领取", MenuV4Theme.TEXT_MUTED, false)
+        m.status == "RECALLED" -> Triple("已撤回", MenuV4Theme.WARNING, false)
+        expired || item.status == "EXPIRED" -> Triple("已过期", MenuV4Theme.TEXT_MUTED, false)
+        m.status == "ACTIVE" && item.status == "UNCLAIMED" -> {
+            if (item.readAt == null) Triple("未读可领", MenuV4Theme.SUCCESS, true)
+            else Triple("待领取", MenuV4Theme.ACCENT, true)
+        }
+        else -> Triple(item.status, MenuV4Theme.TEXT_SECONDARY, false)
+    }
+}
+
+private suspend fun openPlayerInbox(player: Player, initialFilter: String = "ALL", initialPage: Int = 1) {
+    if (!isMailFeatureEnabledOrNotify(player)) return
+    val identity = resolveMailIdentity(player)
+    if (identity == null) {
+        player.sendMessage("[yellow]请先注册并登录账号后再使用游戏内邮件功能（输入 /register 或 /login）。")
+        return
+    }
+    val actor = identity
+    val isManager = canManageMail(actor)
+
+    MenuV4(player, layer = MenuV4Layer.MAIN) {
+        val selfMenu = this
+        var filter by state(initialFilter)
+        var page by state(initialPage.coerceAtLeast(1))
+        val stats = db { MdtStorage.getPlayerInboxStats(actor.subjectUid) }
+        var listData = db { MdtStorage.listPlayerInboxPaged(actor.subjectUid, filter, (page - 1) * MAIL_INBOX_PAGE_SIZE, MAIL_INBOX_PAGE_SIZE) }
+        val total = listData.second
+        val totalPages = ((total + MAIL_INBOX_PAGE_SIZE - 1) / MAIL_INBOX_PAGE_SIZE).coerceAtLeast(1)
+        if (page > totalPages) {
+            page = totalPages
+            listData = db { MdtStorage.listPlayerInboxPaged(actor.subjectUid, filter, (page - 1) * MAIL_INBOX_PAGE_SIZE, MAIL_INBOX_PAGE_SIZE) }
+        }
+        val items = listData.first
+        val mdcBalance = with(trustPoint) { getCachedMailMdcPoints(actor.subjectUid) }
+
+        title = "我的游戏收件箱"
+
+        ui {
+            val openAdminAct = if (isManager) action("mail_open_admin") {
+                MenuNav.push(player, "我的收件箱") { openPlayerInbox(player, filter, page) }
+                selfMenu.close()
+                openMailAdminHome(player)
+            } else null
+            val refreshAct = action("inbox_refresh") { selfMenu.refresh() }
+            val prevAct = action("inbox_prev") {
+                page = (page - 1).coerceAtLeast(1)
+                selfMenu.refresh()
+            }
+            val nextAct = action("inbox_next") {
+                page = (page + 1).coerceAtMost(totalPages)
+                selfMenu.refresh()
+            }
+            val openMailActs = items.associate { item ->
+                item.mail.id to action("inbox_open_${item.mail.id}") {
+                    openPlayerMailDetailModal(player, actor, item.mail.id)
+                    selfMenu.refresh()
+                }
+            }
+
+            val chips = listOf(
+                MenuV4Chip("ALL", "全部 (${stats.totalCount})", "list"),
+                MenuV4Chip("CLAIMABLE", "可领取 (${stats.claimableCount})", "star"),
+                MenuV4Chip("CLAIMED", "已领取", "ok"),
+            )
+
+            pane(style = "smallPane", align = "top", cell = { grow() }) {
+                responsiveListColumn(
+                    desktopWidth = MAIL_COL_DESKTOP,
+                    mediumWidth = null,
+                    compactWidth = MAIL_COL_COMPACT,
+                    desktopBp = MAIL_COL_BP,
+                ) { _ ->
+                    breadcrumbBar(
+                        currentTitle = "我的收件箱",
+                        rightContent = {
+                            if (openAdminAct != null) {
+                                iconTextButton(
+                                    text = "管理中心",
+                                    icon = "admin",
+                                    iconSize = 18f,
+                                    iconColor = MenuV4Theme.ACCENT,
+                                    style = "flatBordert",
+                                    action = openAdminAct,
+                                    cell = { height(36f); padRight(4f) },
+                                )
+                            }
+                            iconTextButton(
+                                text = "刷新",
+                                icon = "refresh",
+                                iconSize = 18f,
+                                style = "flatBordert",
+                                action = refreshAct,
+                                cell = { height(36f) },
+                            )
+                        },
+                    )
+                    row()
+                    sectionHeader(
+                        title = "[gold]我的游戏内邮件[]",
+                        subtitle = if (actor.isStaffTemp) "双因子临时主体收件箱，注册绑定正式账号后将自动迁入"
+                        else "查收系统更新通知、维护补偿与活动奖励",
+                        rightContent = {
+                            pillTag(
+                                text = if (actor.isStaffTemp) "双因子(${actor.trustLevelCode})" else "正式账号",
+                                accentBarColor = MenuV4Theme.trustTierColor(actor.trustLevelCode),
+                            )
+                        },
+                    )
+                    row()
+                    table(cell = { growX(); padTop(4f); padBottom(6f) }) {
+                        defaults { growX(); uniformX(); pad(3f) }
+                        kpiTile(
+                            caption = "待领取/查收",
+                            valueMarkup = if (stats.claimableCount > 0) "[green]${stats.claimableCount}[] 封" else "[gray]0[] 封",
+                            accentColor = if (stats.claimableCount > 0) MenuV4Theme.SUCCESS else MenuV4Theme.TEXT_MUTED,
+                            icon = "star",
+                        )
+                        kpiTile(
+                            caption = "邮件总数",
+                            valueMarkup = "[cyan]${stats.totalCount}[] 封",
+                            accentColor = MenuV4Theme.INFO,
+                            icon = "box",
+                        )
+                        kpiTile(
+                            caption = "当前 MDC 余额",
+                            valueMarkup = "[gold]$mdcBalance[]",
+                            accentColor = MenuV4Theme.ACCENT,
+                            icon = "ok",
+                        )
+                    }
+                    row()
+                    filterChipBar(
+                        chips = chips,
+                        selectedKeys = setOf(filter),
+                        idPrefix = "inbox_filter_",
+                        onSelect = { key, _ ->
+                            filter = key
+                            page = 1
+                            selfMenu.refresh()
+                        },
+                    )
+                    row()
+                    if (items.isEmpty()) {
+                        emptyState(
+                            message = when (filter) {
+                                "CLAIMABLE" -> MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "当前没有待领取的邮件")
+                                "CLAIMED" -> MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "暂无已领取的历史邮件")
+                                else -> MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "收件箱空空如也")
+                            },
+                            icon = "box",
+                        )
+                    } else {
+                        items.forEachIndexed { idx, item ->
+                            if (idx > 0) row()
+                            val m = item.mail
+                            val (badgeText, badgeColor, _) = playerInboxBadge(item)
+                            val rewardDesc = formatRewardsInline(
+                                m.rewards.map { MdtStorage.MailRewardSpec(it.rewardType, it.amount, it.metaJson) }
+                            )
+                            buttonTable(
+                                style = MenuV4Theme.SURFACE_CARD,
+                                margin = 10f,
+                                action = openMailActs[m.id],
+                                cell = { growX(); padBottom(4f) },
+                            ) {
+                                table(align = "left", cell = { growX() }) {
+                                    table(align = "left", cell = { growX(); padBottom(2f) }) {
+                                        monoLabel("#${m.id}", color = MenuV4Theme.ACCENT, cell = { padRight(6f) })
+                                        label("[white]${compactText(m.title, 26)}[]", align = "left", wrap = true, cell = { growX() })
+                                        pillTag(badgeText, accentBarColor = badgeColor, cell = { padLeft(6f) })
+                                    }
+                                    row()
+                                    label(
+                                        text = MenuV4Theme.tint(
+                                            MenuV4Theme.TEXT_SECONDARY,
+                                            "${signatureText(m.senderName, m.senderMode)} · ${MAIL_SHORT_TIME_FORMATTER.format(m.sentAt)} · $rewardDesc"
+                                        ),
+                                        align = "left",
+                                        wrap = true,
+                                        cell = { growX() },
+                                    )
+                                }
+                            }
+                        }
+                        row()
+                        pagerBar(page = page, totalPages = totalPages, onPrev = prevAct, onNext = nextAct, extraText = "共 $total 封")
+                    }
+                }
+            }
+        }
+    }.send().awaitWithTimeout(MAIL_MENU_TIMEOUT_MILLIS.milliseconds)
+}
+
+private suspend fun openPlayerMailDetailModal(
+    player: Player,
+    actor: TrustLevel.MailActorIdentity,
+    mailId: Int,
+) {
+    db { MdtStorage.markMailRead(mailId, actor.subjectUid) }
+
+    MenuV4.openModal(player, title = "邮件详情 #$mailId") {
+        val selfModal = this
+        var page by state(1)
+        val item = db { MdtStorage.getPlayerInboxItem(mailId, actor.subjectUid) }
+
+        ui {
+            val prevAct = action("pmail_prev") {
+                page = (page - 1).coerceAtLeast(1)
+                selfModal.refresh()
+            }
+            val nextAct = action("pmail_next") {
+                page += 1
+                selfModal.refresh()
+            }
+            val claimAct = action("pmail_claim") {
+                if (!isMailFeatureEnabledOrNotify(player)) return@action
+                val res = db {
+                    MdtStorage.claimMail(
+                        mailId = mailId,
+                        recipientUid = actor.subjectUid,
+                        actorName = plainPlayerDisplayName(player),
+                    )
+                }
+                if (res.success) {
+                    if (res.grantedMdc > 0) {
+                        with(trustPoint) { onMailMdcClaimed(actor.subjectUid, res.grantedMdc, res.newMdcBalance, mailId) }
+                    }
+                    MenuV4Toast.info(player, res.message, 4f)
+                } else {
+                    MenuV4Toast.warn(player, '!', res.message)
+                }
+                selfModal.refresh()
+            }
+            val hideAct = action("pmail_hide") {
+                val ok = MenuV4.confirm(
+                    player = player,
+                    title = "移出收件箱",
+                    message = "确认从你的收件箱列表中移除此邮件？（仅隐藏你的收件视图）",
+                    confirmText = MenuV4Theme.tint(MenuV4Theme.WARNING, "确认移除"),
+                )
+                if (!ok) return@action
+                val removed = db { MdtStorage.hideExpiredOrClaimedRecipientMail(mailId, actor.subjectUid) }
+                if (removed) {
+                    MenuV4Toast.info(player, "已从收件箱移除", 2.5f)
+                    selfModal.close()
+                } else {
+                    MenuV4Toast.warn(player, '!', "当前状态不可移除（请先领取有效奖励）")
+                }
+            }
+            val closeAct = action("pmail_close") { selfModal.close() }
+
+            if (item == null) {
+                responsiveModal(desktopWidth = 480f, compactWidth = MenuV4Theme.WIDTH_MODAL_COMPACT, margin = 14f) {
+                    emptyState("邮件不存在或已被移除")
+                }
+                return@ui
+            }
+
+            val m = item.mail
+            val (badgeText, badgeColor, claimable) = playerInboxBadge(item)
+            val rewards = m.rewards.map { MdtStorage.MailRewardSpec(it.rewardType, it.amount, it.metaJson) }
+            val rendered = renderMailBody(
+                rawBody = m.body,
+                templateKey = m.templateKey,
+                slots = decodeSlotsJson(m.slotsJson),
+                rewards = rewards,
+                sentAt = m.sentAt,
+                senderName = m.senderName,
+                senderMode = m.senderMode,
+                claimDeadline = m.claimDeadline,
+            )
+            val pages = splitRenderedPages(rendered)
+            val safePage = page.coerceIn(1, pages.size)
+
+            responsiveModal(desktopWidth = 640f, compactWidth = MenuV4Theme.WIDTH_MODAL_COMPACT, margin = 14f) {
+                table(cell = { growX(); padBottom(4f) }) {
+                    label("[gold]${m.title}[]", align = "left", wrap = true, cell = { growX() })
+                    pillTag(badgeText, accentBarColor = badgeColor, cell = { padLeft(6f) })
+                }
+                if (m.status == "RECALLED" && item.status == "UNCLAIMED") {
+                    row()
+                    label("[yellow]该邮件已被管理员撤回，未领取奖励已阻断。[]", align = "left", wrap = true, cell = { growX(); padBottom(4f) })
+                } else if (badgeText == "已过期") {
+                    row()
+                    label("[gray]该邮件已超过领取截止时间，奖励已失效。[]", align = "left", wrap = true, cell = { growX(); padBottom(4f) })
+                } else if (item.status == "CLAIMED") {
+                    row()
+                    val claimedTime = item.claimedAt?.let { MAIL_TIME_FORMATTER.format(it) } ?: ""
+                    label("[green]已于 $claimedTime 领取到账[]", align = "left", wrap = true, cell = { growX(); padBottom(4f) })
+                }
+                row()
+                pane(style = "smallPane", align = "top", cell = { growX(); height(260f) }) {
+                    table(align = "top", cell = { growX(); pad(6f) }) {
+                        label(pages[safePage - 1], align = "left", wrap = true, cell = { growX() })
+                    }
+                }
+                if (pages.size > 1) {
+                    row()
+                    pagerBar(page = safePage, totalPages = pages.size, onPrev = prevAct, onNext = nextAct, cell = { growX(); padTop(4f) })
+                }
+                row()
+                table(cell = { growX(); padTop(6f) }) {
+                    defaults { height(MenuV4Theme.ROW_HEIGHT_ACTION); pad(3f); growX(); uniformX() }
+                    if (claimable) {
+                        val claimBtnLabel = if (rewards.isNotEmpty()) "[green]领取奖励[]" else "[cyan]确认已阅[]"
+                        iconTextButton(claimBtnLabel, icon = "ok", iconSize = 18f, iconColor = MenuV4Theme.SUCCESS, style = "flatBordert", action = claimAct)
+                    } else {
+                        iconTextButton("移出收件箱", icon = "trash", iconSize = 18f, iconColor = MenuV4Theme.WARNING, style = "flatBordert", action = hideAct)
+                    }
+                    iconTextButton("收起", icon = "left", iconSize = 18f, style = "flatBordert", action = closeAct)
+                }
+            }
+        }
+    }
 }
 
 private suspend fun openMailAdminHome(player: Player) {
@@ -461,8 +795,10 @@ private suspend fun openMailAdminHome(player: Player) {
                 selfMenu.close()
                 openAdminSentList(player)
             }
-            val inboxHintAct = action("mail_inbox_hint") {
-                MenuV4Toast.info(player, "玩家端收件箱将于 P2 阶段开放", 3f)
+            val inboxAct = action("mail_open_inbox") {
+                MenuNav.push(player, "邮件管理") { openMailAdminHome(player) }
+                selfMenu.close()
+                openPlayerInbox(player)
             }
 
             pane(style = "smallPane", align = "top", cell = { grow() }) {
@@ -534,12 +870,12 @@ private suspend fun openMailAdminHome(player: Player) {
                     )
                     row()
                     actionRow(
-                        title = "[gray]我的收件箱（P2 阶段上线）[]",
-                        subtitle = "将在下一阶段接入玩家个人收件箱与一键领取闭环",
-                        icon = "infoCircle",
-                        iconColor = MenuV4Theme.TEXT_MUTED,
-                        trailing = "[gray]敬请期待[]",
-                        action = inboxHintAct,
+                        title = "我的个人收件箱",
+                        subtitle = "查看个人收到的全服通知、补偿邮件并领取奖励",
+                        icon = "box",
+                        iconColor = MenuV4Theme.SUCCESS,
+                        trailing = "[green]进入[]",
+                        action = inboxAct,
                     )
                 }
             }
@@ -1291,10 +1627,21 @@ private suspend fun openComposePreviewModal(
                         claimDeadline = deadlineActual,
                     )
                 }
+                val targetSnapshot = draft.selectedTargets.keys.toSet()
+                val isTargetAll = draft.targetMode == "ALL"
                 val sentMail = res.mail
                 if (res.success && sentMail != null) {
                     MenuV4Toast.info(player, res.message, 4f)
                     createdMailId = sentMail.id
+                    launch(Dispatchers.game) {
+                        Groups.player.forEach { online ->
+                            if (online === player) return@forEach
+                            val recIdentity = resolveMailIdentity(online) ?: return@forEach
+                            if (isTargetAll || recIdentity.subjectUid in targetSnapshot) {
+                                online.sendMessage("[gold][邮件] [white]收到新邮件《[gold]${sentMail.title}[]》，输入 [cyan]/mail[] 或点击个人中心「游戏邮件」查收！")
+                            }
+                        }
+                    }
                     selfModal.close()
                 } else {
                     MenuV4Toast.warn(player, '!', res.message)
@@ -1571,10 +1918,50 @@ private suspend fun openAdminMailDetailModal(
     }
 }
 
+private fun checkMailOnLoginAsync(player: Player, subjectUid: String) {
+    if (!isDatabaseFeatureEnabled(DatabaseFeature.Mail)) return
+    val nameSnapshot = plainPlayerDisplayName(player)
+    launch(Dispatchers.IO) {
+        val result = runCatching { MdtStorage.backfillAndCountInboxOnLogin(subjectUid, nameSnapshot) }
+            .onFailure { logger.warning("[Mail] 登录异步补发检查失败 uid=$subjectUid: ${it.message}") }
+            .getOrNull() ?: return@launch
+        if (result.backfilledCount <= 0 && result.claimableCount <= 0) return@launch
+        launch(Dispatchers.game) {
+            if (!Groups.player.contains(player) || player.con == null) return@launch
+            val currentId = resolveMailIdentity(player)?.subjectUid ?: return@launch
+            if (currentId != subjectUid) return@launch
+            if (result.backfilledCount > 0) {
+                player.sendMessage(
+                    "[gold][邮件] [green]已为你补发 [white]${result.backfilledCount}[green] 封活动奖励邮件，" +
+                        "当前共 [yellow]${result.claimableCount}[green] 封待查收，输入 [cyan]/mail[] 或在个人中心「游戏邮件」领取！"
+                )
+            } else {
+                player.sendMessage(
+                    "[gold][邮件] [white]你有 [yellow]${result.claimableCount}[] 封待查收邮件，" +
+                        "输入 [cyan]/mail[] 或点击个人中心「游戏邮件」查看。"
+                )
+            }
+        }
+    }
+}
+
+listenTo<AccountSessionAuthedEvent> {
+    checkMailOnLoginAsync(player, subjectUid)
+}
+
+listen<EventType.PlayerJoin> {
+    val p = it.player
+    if (PlayerData[p].authed) return@listen
+    val identity = resolveMailIdentity(p) ?: return@listen
+    checkMailOnLoginAsync(p, identity.subjectUid)
+}
+
 command("mail", "打开游戏内邮件系统") {
     aliases = listOf("邮箱", "邮件", "mailadmin")
+    usage = "[admin]"
     body {
         val p = player ?: returnReply("[red]该指令仅支持游戏内玩家使用。".with())
-        openMailRootMenu(p)
+        val preferAdmin = arg.firstOrNull()?.equals("admin", ignoreCase = true) == true
+        openMailRootMenu(p, preferAdmin)
     }
 }

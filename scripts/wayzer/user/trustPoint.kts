@@ -293,6 +293,18 @@ fun spendMailMdcPoints(uid: String, amount: Int, desc: String = "Mail:spend"): B
     spendTrustPointsInternal(uid, amount, desc, allowMailStaff = true)
 
 /**
+ * 供邮件领奖单事务落库后同步刷新内存 MDC 缓存并触发晋升/变更事件。
+ */
+fun onMailMdcClaimed(uid: String, grantedAmount: Int, newCurrentPoints: Int, mailId: Int) {
+    if (!isMailMdcEligibleUid(uid) || grantedAmount <= 0) return
+    setCachedTrustPoints(uid, newCurrentPoints)
+    bumpCachedTotalTrustPoints(uid, grantedAmount)
+    notifyMdcChanged(uid, grantedAmount, "Mail:#$mailId", newCurrentPoints)
+    emitMdcGranted(uid, grantedAmount, "Mail:#$mailId")
+    emitTrustPointChanged(uid)
+}
+
+/**
  * 将经过 UUID+USID 核验的未注册管理员临时主体 (staff:<uuid>) 下的 MDC、邮件与抽奖券批次
  * 一次性迁回正式账号 (account:<id>)。
  */

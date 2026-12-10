@@ -170,6 +170,15 @@ fun invalidateMailStaffCache(uuid: String) {
 }
 
 /**
+ * 核验当前在线玩家是否同时满足 UUID + USID 双因子凭证，可作为未注册管理员主体 (staff:<uuid>) 迁回正式账号。
+ */
+fun canMigrateStaffSubject(player: Player): Boolean {
+    if (player.admin) return true
+    val cred = mailStaffCredCache[player.uuid()] ?: return false
+    return cred.enabled && cred.usid == player.usid() && cred.levelCode in setOf("3++", "4")
+}
+
+/**
  * 邮件/领奖/抽奖专用双因子身份解析：
  * - 已登录账号 (account:<id>) 直接使用账号主体与现行信任等级；
  * - 未登录普通游客一律返回 null（绝不降级普通游客拦截）；

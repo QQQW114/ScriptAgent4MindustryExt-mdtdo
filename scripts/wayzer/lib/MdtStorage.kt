@@ -5343,4 +5343,317 @@ object MdtStorage {
             .toMailMessageRecord(rewardsMap[mailId].orEmpty())
         MailRecallResult(true, "ok", "邮件 #$mailId 已撤回；未领取玩家将无法领取，已到账奖励不会追回。", updatedMail)
     }
+
+    // Mail system P2 player inbox, claim & login backfill
+    data class MailInboxItemRecord(
+        val recipientId: Int,
+        val mail: MailMessageRecord,
+        val status: String,
+        val isBackfilled: Boolean,
+        val readAt: Instant?,
+        val claimedAt: Instant?,
+    )
+
+    data class MailPlayerStatsRecord(
+        val totalCount: Int = 0,
+        val unclaimedCount: Int = 0,
+        val claimableCount: Int = 0,
+    )
+
+    data class MailClaimResult(
+        val success: Boolean,
+        val code: String,
+        val message: String,
+        val grantedMdc: Int = 0,
+        val newMdcBalance: Int = 0,
+        val grantedTickets: Int = 0,
+    )
+
+    data class MailBackfillResult(
+        val backfilledCount: Int = 0,
+        val claimableCount: Int = 0,
+    )
+
+    private fun countPlayerClaimableInTx(recipientUid: String, reference: Instant): Int =
+        MailRecipients
+            .join(MailMessages, JoinType.INNER, onColumn = MailRecipients.mailId, otherColumn = MailMessages.id)
+            .select(MailRecipients.id)
+            .where {
+                (MailRecipients.recipientUid eq recipientUid) and
+                    (MailRecipients.deleted eq false) and
+                    (MailRecipients.status eq "UNCLAIMED") and
+                    (MailMessages.deleted eq false) and
+                    (MailMessages.status eq "ACTIVE") and
+                    (MailMessages.claimDeadline.isNull() or (MailMessages.claimDeadline greater reference))
+            }
+            .count()
+            .toInt()
+
+    fun getPlayerInboxStats(recipientUid: String): MailPlayerStatsRecord = transaction {
+        if (!isMailEligibleUid(recipientUid)) return@transaction MailPlayerStatsRecord()
+        val ts = now()
+        val total = MailRecipients
+            .join(MailMessages, JoinType.INNER, onColumn = MailRecipients.mailId, otherColumn = MailMessages.id)
+            .select(MailRecipients.id)
+            .where {
+                (MailRecipients.recipientUid eq recipientUid) and
+                    (MailRecipients.deleted eq false) and
+                    (MailMessages.deleted eq false) and
+                    (MailMessages.status neq "DISPATCHING") and
+                    (MailMessages.status neq "FAILED")
+            }
+            .count()
+            .toInt()
+        val claimable = countPlayerClaimableInTx(recipientUid, ts)
+        MailPlayerStatsRecord(totalCount = total, unclaimedCount = claimable, claimableCount = claimable)
+    }
+
+    fun listPlayerInboxPaged(
+        recipientUid: String,
+        filter: String = "ALL",
+        offset: Int = 0,
+        limit: Int = 6,
+    ): Pair<List<MailInboxItemRecord>, Int> = transaction {
+        if (!isMailEligibleUid(recipientUid)) return@transaction emptyList<MailInboxItemRecord>() to 0
+        val ts = now()
+        val joined = MailRecipients.join(MailMessages, JoinType.INNER, onColumn = MailRecipients.mailId, otherColumn = MailMessages.id)
+        var cond = (MailRecipients.recipientUid eq recipientUid) and
+            (MailRecipients.deleted eq false) and
+            (MailMessages.deleted eq false) and
+            (MailMessages.status neq "DISPATCHING") and
+            (MailMessages.status neq "FAILED")
+        when (filter.uppercase()) {
+            "CLAIMABLE" -> {
+                cond = cond and
+                    (MailRecipients.status eq "UNCLAIMED") and
+                    (MailMessages.status eq "ACTIVE") and
+                    (MailMessages.claimDeadline.isNull() or (MailMessages.claimDeadline greater ts))
+            }
+            "CLAIMED" -> {
+                cond = cond and (MailRecipients.status eq "CLAIMED")
+            }
+        }
+        val total = joined.select(MailRecipients.id).where { cond }.count().toInt()
+        if (total == 0) return@transaction emptyList<MailInboxItemRecord>() to 0
+        val rows = joined.selectAll()
+            .where { cond }
+            .orderBy(MailMessages.id to SortOrder.DESC)
+            .limit(limit.coerceAtLeast(1))
+            .offset(offset.coerceAtLeast(0).toLong())
+            .toList()
+        val mailIds = rows.map { it[MailMessages.id].value }
+        val rewardsMap = loadMailRewardsMapInTx(mailIds)
+        val items = rows.map { row ->
+            val mid = row[MailMessages.id].value
+            MailInboxItemRecord(
+                recipientId = row[MailRecipients.id].value,
+                mail = row.toMailMessageRecord(rewardsMap[mid].orEmpty()),
+                status = row[MailRecipients.status],
+                isBackfilled = row[MailRecipients.isBackfilled],
+                readAt = row[MailRecipients.readAt],
+                claimedAt = row[MailRecipients.claimedAt],
+            )
+        }
+        items to total
+    }
+
+    fun getPlayerInboxItem(mailId: Int, recipientUid: String): MailInboxItemRecord? = transaction {
+        if (!isMailEligibleUid(recipientUid)) return@transaction null
+        val row = MailRecipients
+            .join(MailMessages, JoinType.INNER, onColumn = MailRecipients.mailId, otherColumn = MailMessages.id)
+            .selectAll()
+            .where {
+                (MailRecipients.mailId eq mailId) and
+                    (MailRecipients.recipientUid eq recipientUid) and
+                    (MailRecipients.deleted eq false) and
+                    (MailMessages.deleted eq false)
+            }
+            .firstOrNull() ?: return@transaction null
+        val rewardsMap = loadMailRewardsMapInTx(listOf(mailId))
+        MailInboxItemRecord(
+            recipientId = row[MailRecipients.id].value,
+            mail = row.toMailMessageRecord(rewardsMap[mailId].orEmpty()),
+            status = row[MailRecipients.status],
+            isBackfilled = row[MailRecipients.isBackfilled],
+            readAt = row[MailRecipients.readAt],
+            claimedAt = row[MailRecipients.claimedAt],
+        )
+    }
+
+    fun markMailRead(mailId: Int, recipientUid: String): Boolean = transaction {
+        if (!isMailEligibleUid(recipientUid)) return@transaction false
+        MailRecipients.update({
+            (MailRecipients.mailId eq mailId) and
+                (MailRecipients.recipientUid eq recipientUid) and
+                (MailRecipients.deleted eq false) and
+                MailRecipients.readAt.isNull()
+        }) {
+            it[readAt] = now()
+        } > 0
+    }
+
+    fun claimMail(
+        mailId: Int,
+        recipientUid: String,
+        actorName: String,
+        supportedRewardTypes: Set<String> = setOf("MDC"),
+    ): MailClaimResult = transaction {
+        if (!isMailEligibleUid(recipientUid)) {
+            return@transaction MailClaimResult(false, "guest", "请先注册并登录账号后再领取邮件。")
+        }
+        val ts = now()
+        val mailRow = MailMessages.selectAll()
+            .where { (MailMessages.id eq mailId) and (MailMessages.deleted eq false) }
+            .firstOrNull()
+            ?: return@transaction MailClaimResult(false, "not_found", "邮件不存在或已删除。")
+        val recRow = MailRecipients.selectAll()
+            .where {
+                (MailRecipients.mailId eq mailId) and
+                    (MailRecipients.recipientUid eq recipientUid) and
+                    (MailRecipients.deleted eq false)
+            }
+            .firstOrNull()
+            ?: return@transaction MailClaimResult(false, "not_found", "你的收件箱中没有该邮件。")
+
+        val mailStatus = mailRow[MailMessages.status]
+        if (mailStatus == "RECALLED") {
+            return@transaction MailClaimResult(false, "recalled", "该邮件已被管理员撤回，无法领取。")
+        }
+        if (mailStatus != "ACTIVE") {
+            return@transaction MailClaimResult(false, "invalid_status", "该邮件当前状态不可领取。")
+        }
+        val recId = recRow[MailRecipients.id].value
+        val recStatus = recRow[MailRecipients.status]
+        if (recStatus == "CLAIMED") {
+            return@transaction MailClaimResult(false, "already_claimed", "该邮件已领取过，请勿重复领取。")
+        }
+        val deadline = mailRow[MailMessages.claimDeadline]
+        if (deadline != null && !deadline.isAfter(ts)) {
+            if (recStatus == "UNCLAIMED") {
+                MailRecipients.update({
+                    (MailRecipients.id eq recId) and (MailRecipients.status eq "UNCLAIMED")
+                }) {
+                    it[status] = "EXPIRED"
+                }
+            }
+            return@transaction MailClaimResult(false, "expired", "该邮件已超过领取截止时间，奖励已失效。")
+        }
+        if (recStatus != "UNCLAIMED") {
+            return@transaction MailClaimResult(false, "invalid_status", "该邮件当前状态不可领取。")
+        }
+
+        val rewards = loadMailRewardsMapInTx(listOf(mailId))[mailId].orEmpty()
+        val unsupported = rewards.firstOrNull { it.rewardType.uppercase() !in supportedRewardTypes }
+        if (unsupported != null) {
+            return@transaction MailClaimResult(
+                false,
+                "unsupported_reward",
+                "该邮件包含暂未接入的奖励类型（${unsupported.rewardType}），暂不可领取。",
+            )
+        }
+
+        val updated = MailRecipients.update({
+            (MailRecipients.id eq recId) and
+                (MailRecipients.status eq "UNCLAIMED") and
+                (MailRecipients.deleted eq false)
+        }) {
+            it[status] = "CLAIMED"
+            it[readAt] = recRow[MailRecipients.readAt] ?: ts
+            it[claimedAt] = ts
+        }
+        if (updated <= 0) {
+            return@transaction MailClaimResult(false, "already_claimed", "该邮件已被领取，请勿重复操作。")
+        }
+
+        val mdcTotal = rewards.filter { it.rewardType.equals("MDC", ignoreCase = true) }.sumOf { it.amount.coerceAtLeast(0) }
+        val newBalance = if (mdcTotal > 0) {
+            addTrustPointsInTx(recipientUid, mdcTotal, allowStaffSubject = true)
+        } else {
+            getTrustPointCountsInternal(recipientUid, allowStaffSubject = true).current
+        }
+
+        appendMailAuditInTx(
+            action = "CLAIM",
+            actorUid = recipientUid,
+            actorName = actorName,
+            mailId = mailId,
+            detail = "mdc=$mdcTotal",
+        )
+        val msg = if (mdcTotal > 0) "领取成功！获得 $mdcTotal MDC（当前余额：$newBalance MDC）" else "已确认查收。"
+        MailClaimResult(true, "ok", msg, grantedMdc = mdcTotal, newMdcBalance = newBalance)
+    }
+
+    fun hideExpiredOrClaimedRecipientMail(mailId: Int, recipientUid: String): Boolean = transaction {
+        if (!isMailEligibleUid(recipientUid)) return@transaction false
+        val ts = now()
+        val row = MailRecipients
+            .join(MailMessages, JoinType.INNER, onColumn = MailRecipients.mailId, otherColumn = MailMessages.id)
+            .selectAll()
+            .where {
+                (MailRecipients.mailId eq mailId) and
+                    (MailRecipients.recipientUid eq recipientUid) and
+                    (MailRecipients.deleted eq false)
+            }
+            .firstOrNull() ?: return@transaction false
+        val recStatus = row[MailRecipients.status]
+        val mailStatus = row[MailMessages.status]
+        val deadline = row[MailMessages.claimDeadline]
+        val isExpired = deadline != null && !deadline.isAfter(ts)
+        val canHide = recStatus != "UNCLAIMED" || mailStatus == "RECALLED" || mailStatus != "ACTIVE" || isExpired
+        if (!canHide) return@transaction false
+        MailRecipients.update({ MailRecipients.id eq row[MailRecipients.id].value }) {
+            it[deleted] = true
+        } > 0
+    }
+
+    fun backfillAndCountInboxOnLogin(recipientUid: String, actorName: String): MailBackfillResult = transaction {
+        if (!isMailEligibleUid(recipientUid)) return@transaction MailBackfillResult()
+        val ts = now()
+        var backfilledCount = 0
+        if (isPersistentAccountUid(recipientUid)) {
+            val candidates = MailMessages.select(MailMessages.id)
+                .where {
+                    (MailMessages.deleted eq false) and
+                        (MailMessages.status eq "ACTIVE") and
+                        (MailMessages.backfillPolicy eq "ALLOWED") and
+                        (MailMessages.targetMode eq "ALL") and
+                        not(MailMessages.claimDeadline.isNull()) and
+                        (MailMessages.claimDeadline greater ts)
+                }
+                .map { it[MailMessages.id].value }
+            if (candidates.isNotEmpty()) {
+                // 不限制 deleted，确保曾经收到并主动归档/删除的邮件不会被重复补发。
+                val existingIds = MailRecipients.select(MailRecipients.mailId)
+                    .where {
+                        (MailRecipients.recipientUid eq recipientUid) and
+                            (MailRecipients.mailId inList candidates)
+                    }
+                    .mapTo(hashSetOf()) { it[MailRecipients.mailId] }
+                val missingIds = candidates.filterNot(existingIds::contains)
+                missingIds.forEach { mid ->
+                    val inserted = MailRecipients.insertIgnore {
+                        it[mailId] = mid
+                        it[MailRecipients.recipientUid] = recipientUid
+                        it[status] = "UNCLAIMED"
+                        it[isBackfilled] = true
+                        it[deleted] = false
+                        it[createdAt] = ts
+                    }.insertedCount
+                    if (inserted > 0) {
+                        backfilledCount++
+                        appendMailAuditInTx(
+                            action = "BACKFILL",
+                            actorUid = "system",
+                            actorName = "system",
+                            mailId = mid,
+                            targetUid = recipientUid,
+                            detail = "login_backfill:${actorName.take(32)}",
+                        )
+                    }
+                }
+            }
+        }
+        val claimableCount = countPlayerClaimableInTx(recipientUid, ts)
+        MailBackfillResult(backfilledCount = backfilledCount, claimableCount = claimableCount)
+    }
 }
