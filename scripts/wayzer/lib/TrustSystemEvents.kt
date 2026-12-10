@@ -97,3 +97,27 @@ data class ForumPostCreatedEvent(val uid: String, val postId: Int) : Event {
 
     companion object : Event.Handler()
 }
+
+data class RedPacketSentEvent(val uid: String, val packetId: Int, val totalAmount: Int) : Event {
+    override val handler: Event.Handler get() = Companion
+
+    companion object : Event.Handler()
+}
+
+data class RedPacketClaimedEvent(val uid: String, val packetId: Int, val amount: Int, val isSystem: Boolean) : Event {
+    override val handler: Event.Handler get() = Companion
+
+    companion object : Event.Handler()
+}
+
+data class RandomFormChangedEvent(val uid: String, val formCode: String) : Event {
+    override val handler: Event.Handler get() = Companion
+
+    companion object : Event.Handler()
+}
+
+data class LotteryDrawnEvent(val uid: String, val drawCount: Int, val bestQualityRank: Int) : Event {
+    override val handler: Event.Handler get() = Companion
+
+    companion object : Event.Handler()
+}

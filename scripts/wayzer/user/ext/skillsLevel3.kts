@@ -9,16 +9,24 @@ import arc.math.Interp
 import arc.math.Mathf
 import arc.math.geom.Vec2
 import arc.struct.Seq
+import arc.util.Scaling
 import arc.util.pooling.Pools
 import arc.util.serialization.Jval
 import cf.wayzer.placehold.PlaceHoldApi.with
 import coreLibrary.lib.*
-import coreMindustry.MenuBuilder
-import coreMindustry.PagedMenuBuilder
 import coreMindustry.lib.ClientOnly
+import coreMindustry.lib.MenuV4
+import coreMindustry.lib.MenuV4Action
+import coreMindustry.lib.MenuV4Layer
+import coreMindustry.lib.MenuV4Theme
 import coreMindustry.lib.RootCommands
+import coreMindustry.lib.UiContainerScope
+import coreMindustry.lib.actionRow
 import coreMindustry.lib.broadcast
 import coreMindustry.lib.hasPermission
+import coreMindustry.lib.pagerBar
+import coreMindustry.lib.responsiveListColumn
+import coreMindustry.lib.responsiveModal
 import mindustry.Vars
 import mindustry.content.Blocks
 import mindustry.content.Fx
@@ -66,6 +74,7 @@ import java.time.LocalDate
 import kotlinx.coroutines.*
 import kotlin.math.roundToInt
 import kotlin.random.Random
+import kotlin.time.Duration.Companion.seconds
 
 private val skillsCore = contextScript<Skills>()
 private val soundEffects = contextScript<wayzer.ext.SoundEffectMenu>()
@@ -132,19 +141,137 @@ private fun summonPayloadMega(player: Player, block: Block): mindustry.gen.Unit 
 }
 
 private suspend fun openSupplyItemMenu(caster: Player) {
+    if (caster.con == null) return
     val items = availableSupplyItems()
     if (items.isEmpty()) {
         caster.sendMessage("[yellow]当前内容列表中没有可用物资。")
         return
     }
-    PagedMenuBuilder(items) { item ->
-        option("${item.emoji()} ${item.localizedName}\n[gray]${item.name}；消耗15 MDC，为本队核心+100") {
-            RootCommands.handleInput("/skill supplyitem ${item.name}", caster, "/")
+    val perPage = 8
+    val isCompact = items.size <= 6
+    MenuV4.open(
+        player = caster,
+        title = "选择物资补给",
+        fillScreen = !isCompact,
+        timeout = 60.seconds,
+        layer = MenuV4Layer.MAIN,
+    ) {
+        if (isCompact) rootAlign = "center"
+        var curPage by state(1)
+
+        ui {
+            val selfMenu = this@open
+            fun UiContainerScope.renderItemRow(item: Item, rowAct: MenuV4Action) {
+                buttonTable(
+                    style = "flatBordert",
+                    margin = 10f,
+                    action = rowAct,
+                    cell = { growX(); minHeight(MenuV4Theme.ROW_HEIGHT); padBottom(MenuV4Theme.ROW_GAP) },
+                ) {
+                    image(
+                        region = MenuV4Theme.itemSprite(item.name),
+                        size = 24f,
+                        placeholder = "boxSmall",
+                        scaling = Scaling.fit,
+                        cell = { size(28f); padLeft(2f); padRight(10f); align("center") },
+                    )
+                    table(align = "left", cell = { growX(); align("left") }) {
+                        label("[#f2f4f8]${item.localizedName}[]", align = "left", wrap = true, cell = { growX() })
+                        row()
+                        label(
+                            MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "${item.name} · 消耗 15 MDC，为本队核心 +100"),
+                            align = "left",
+                            wrap = true,
+                            cell = { growX(); padTop(2f) },
+                        )
+                    }
+                    label(
+                        MenuV4Theme.tint(MenuV4Theme.ACCENT, "+100"),
+                        align = "right",
+                        cell = { padLeft(10f); align("right") },
+                    )
+                }
+            }
+
+            if (isCompact) {
+                val itemActs = items.mapIndexed { idx, item ->
+                    action("supply_item_$idx") {
+                        selfMenu.close()
+                        RootCommands.handleInput("/skill supplyitem ${item.name}", caster, "/")
+                    }
+                }
+                responsiveModal(desktopWidth = 540f, compactWidth = 420f) {
+                    label(
+                        "[#5ec8f2]选择一种当前内容列表中的物资；确认后消耗 [#ffd37f]15 MDC[#5ec8f2]，为你所在队伍核心添加 [#ffd37f]100[#5ec8f2] 该物资。[]",
+                        align = "left",
+                        wrap = true,
+                        cell = { growX(); padBottom(8f) },
+                    )
+                    items.forEachIndexed { idx, item ->
+                        row()
+                        renderItemRow(item, itemActs[idx])
+                    }
+                }
+            } else {
+                table(align = "top", cell = { grow(); maxWidth(640f); pad(6f) }) {
+                    table(background = MenuV4Theme.SURFACE_TOOLBAR, margin = 10f, cell = { growX(); padBottom(6f) }) {
+                        label(
+                            "[#5ec8f2]选择一种当前内容列表中的物资；确认后消耗 [#ffd37f]15 MDC[#5ec8f2]，为你所在队伍核心添加 [#ffd37f]100[#5ec8f2] 该物资。[]",
+                            align = "left",
+                            wrap = true,
+                            cell = { growX() },
+                        )
+                    }
+                    row()
+                    region("supplyBody", align = "top", cell = { grow() }) {
+                        val totalPages = ((items.size + perPage - 1) / perPage).coerceAtLeast(1)
+                        val safePage = curPage.coerceIn(1, totalPages)
+                        curPage = safePage
+                        val startIdx = (safePage - 1) * perPage
+                        val endIdx = minOf(startIdx + perPage, items.size)
+                        val slice = items.subList(startIdx, endIdx)
+
+                        val itemActs = slice.mapIndexed { idx, item ->
+                            action("supply_item_$idx") {
+                                selfMenu.close()
+                                RootCommands.handleInput("/skill supplyitem ${item.name}", caster, "/")
+                            }
+                        }
+                        val prevAct = action("supply_prev") {
+                            if (safePage > 1) {
+                                curPage = safePage - 1
+                                selfMenu.updateRegion("supplyBody")
+                            }
+                        }
+                        val nextAct = action("supply_next") {
+                            if (safePage < totalPages) {
+                                curPage = safePage + 1
+                                selfMenu.updateRegion("supplyBody")
+                            }
+                        }
+
+                        pane(style = "smallPane", align = "top", cell = { grow() }) {
+                            responsiveListColumn(desktopWidth = 600f, mediumWidth = null, compactWidth = 420f, desktopBp = 640) {
+                                slice.forEachIndexed { idx, item ->
+                                    if (idx > 0) row()
+                                    renderItemRow(item, itemActs[idx])
+                                }
+                            }
+                        }
+                        if (totalPages > 1) {
+                            row()
+                            pagerBar(
+                                page = safePage,
+                                totalPages = totalPages,
+                                onPrev = prevAct,
+                                onNext = nextAct,
+                                extraText = "共 ${items.size} 种",
+                            )
+                        }
+                    }
+                }
+            }
         }
-    }.apply {
-        title = "选择物资补给"
-        msg = "[cyan]选择一种当前内容列表中的物资；确认后消耗 [gold]15 MDC[cyan]，为你所在队伍核心添加 [gold]100[cyan] 该物资。"
-        sendTo(caster, 60_000)
     }
 }
 
@@ -190,30 +317,195 @@ private fun spawnRandomUnitsAt(player: Player, maxTier: Int, count: Int) {
 
 
 private suspend fun openTietieTargetMenu(caster: Player) {
+    if (caster.con == null) return
     val targets = Groups.player.toList().filter { it !== caster }.sortedBy { it.plainName() }
     if (targets.isEmpty()) {
         caster.sendMessage("[yellow]当前没有可贴贴的在线目标。")
         return
     }
-    PagedMenuBuilder(targets) { target ->
-        val data = PlayerData[target]
-        option("${target.name} [gray](${data.shortId})\n[gray]点击后发送贴贴请求") {
-            RootCommands.handleInput("/skill tietie ${data.shortId}", caster, "/")
+    val perPage = 6
+    val isCompact = targets.size <= perPage
+    MenuV4.open(
+        player = caster,
+        title = "选择贴贴对象",
+        fillScreen = !isCompact,
+        timeout = 60.seconds,
+        layer = MenuV4Layer.MAIN,
+    ) {
+        if (isCompact) rootAlign = "center"
+        var curPage by state(1)
+
+        ui {
+            val selfMenu = this@open
+            fun UiContainerScope.renderTargetRow(target: Player, rowAct: MenuV4Action) {
+                val data = PlayerData[target]
+                actionRow(
+                    title = "[#f2f4f8]${target.name}[]",
+                    subtitle = "点击后发送贴贴请求",
+                    icon = "players",
+                    iconColor = "#ff85c0",
+                    trailing = MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, "#${data.shortId}"),
+                    minHeight = MenuV4Theme.ROW_HEIGHT,
+                    action = rowAct,
+                    cell = { growX(); padBottom(MenuV4Theme.ROW_GAP) },
+                )
+            }
+
+            if (isCompact) {
+                val targetActs = targets.mapIndexed { idx, target ->
+                    val shortId = PlayerData[target].shortId
+                    action("tietie_target_$idx") {
+                        selfMenu.close()
+                        RootCommands.handleInput("/skill tietie $shortId", caster, "/")
+                    }
+                }
+                responsiveModal(desktopWidth = 540f, compactWidth = 420f) {
+                    label(
+                        "[#5ec8f2]选择一个在线玩家发送贴贴请求；目标拒绝或超时会触发失败效果。[]",
+                        align = "left",
+                        wrap = true,
+                        cell = { growX(); padBottom(8f) },
+                    )
+                    targets.forEachIndexed { idx, target ->
+                        row()
+                        renderTargetRow(target, targetActs[idx])
+                    }
+                }
+            } else {
+                table(align = "top", cell = { grow(); maxWidth(640f); pad(6f) }) {
+                    table(background = MenuV4Theme.SURFACE_TOOLBAR, margin = 10f, cell = { growX(); padBottom(6f) }) {
+                        label(
+                            "[#5ec8f2]选择一个在线玩家发送贴贴请求；目标拒绝或超时会触发失败效果。[]",
+                            align = "left",
+                            wrap = true,
+                            cell = { growX() },
+                        )
+                    }
+                    row()
+                    region("tietieBody", align = "top", cell = { grow() }) {
+                        val totalPages = ((targets.size + perPage - 1) / perPage).coerceAtLeast(1)
+                        val safePage = curPage.coerceIn(1, totalPages)
+                        curPage = safePage
+                        val startIdx = (safePage - 1) * perPage
+                        val endIdx = minOf(startIdx + perPage, targets.size)
+                        val slice = targets.subList(startIdx, endIdx)
+
+                        val targetActs = slice.mapIndexed { idx, target ->
+                            val shortId = PlayerData[target].shortId
+                            action("tietie_target_$idx") {
+                                selfMenu.close()
+                                RootCommands.handleInput("/skill tietie $shortId", caster, "/")
+                            }
+                        }
+                        val prevAct = action("tietie_prev") {
+                            if (safePage > 1) {
+                                curPage = safePage - 1
+                                selfMenu.updateRegion("tietieBody")
+                            }
+                        }
+                        val nextAct = action("tietie_next") {
+                            if (safePage < totalPages) {
+                                curPage = safePage + 1
+                                selfMenu.updateRegion("tietieBody")
+                            }
+                        }
+
+                        pane(style = "smallPane", align = "top", cell = { grow() }) {
+                            responsiveListColumn(desktopWidth = 600f, mediumWidth = null, compactWidth = 420f, desktopBp = 640) {
+                                slice.forEachIndexed { idx, target ->
+                                    if (idx > 0) row()
+                                    renderTargetRow(target, targetActs[idx])
+                                }
+                            }
+                        }
+                        if (totalPages > 1) {
+                            row()
+                            pagerBar(
+                                page = safePage,
+                                totalPages = totalPages,
+                                onPrev = prevAct,
+                                onNext = nextAct,
+                                extraText = "共 ${targets.size} 人",
+                            )
+                        }
+                    }
+                }
+            }
         }
-    }.apply {
-        title = "选择贴贴对象"
-        msg = "[cyan]选择一个在线玩家发送贴贴请求；目标拒绝或超时会触发失败效果。"
-        sendTo(caster, 60_000)
     }
 }
 
 private suspend fun askTietieAccept(caster: Player, target: Player): Boolean? {
+    if (target.con == null) return null
     var accepted: Boolean? = null
-    MenuBuilder<Unit>("贴贴请求") {
-        msg = "[pink]\"${caster.plainName()}\"[white]想要和你贴贴，是否接受？"
-        option("接受") { accepted = true }
-        option("拒绝") { accepted = false }
-    }.sendTo(target, 15_000)
+    MenuV4.openModal(
+        player = target,
+        title = "贴贴请求",
+        timeout = 15.seconds,
+        layer = MenuV4Layer.MODAL,
+    ) {
+        ui {
+            val selfModal = this@openModal
+            val acceptAct = action("tietie_accept") {
+                accepted = true
+                selfModal.close()
+            }
+            val rejectAct = action("tietie_reject") {
+                accepted = false
+                selfModal.close()
+            }
+            responsiveModal(
+                desktopWidth = 480f,
+                compactWidth = 408f,
+                breakpoint = 520,
+                margin = 14f,
+            ) {
+                image(
+                    region = "whiteui",
+                    height = 3f,
+                    scaling = Scaling.stretch,
+                    color = "#ff85c0",
+                    cell = { growX(); height(3f); padBottom(10f) },
+                )
+                row()
+                label(
+                    text = "[#ff85c0]\"${caster.plainName()}\"[white] 想要和你贴贴，是否接受？",
+                    align = "center",
+                    wrap = true,
+                    cell = { growX(); padTop(4f); padBottom(6f) },
+                )
+                row()
+                label(
+                    text = MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, "15 秒内未回应将自动视为拒绝"),
+                    align = "center",
+                    wrap = true,
+                    cell = { growX(); padBottom(12f) },
+                )
+                row()
+                table(cell = { growX() }) {
+                    defaults { height(MenuV4Theme.ROW_HEIGHT_ACTION); pad(4f); uniformX(); growX() }
+                    iconTextButton(
+                        text = MenuV4Theme.tint(MenuV4Theme.SUCCESS, "接受"),
+                        icon = "ok",
+                        iconSize = 18f,
+                        iconGap = 8f,
+                        iconColor = MenuV4Theme.SUCCESS,
+                        style = "flatBordert",
+                        action = acceptAct,
+                    )
+                    iconTextButton(
+                        text = MenuV4Theme.tint(MenuV4Theme.DANGER, "拒绝"),
+                        icon = "cancel",
+                        iconSize = 18f,
+                        iconGap = 8f,
+                        iconColor = MenuV4Theme.DANGER,
+                        style = "flatBordert",
+                        action = rejectAct,
+                    )
+                }
+            }
+        }
+    }
     return accepted
 }
 
@@ -438,7 +730,7 @@ command("redLightGreenLight", "3级技能：123木头人".with(), commands = Ski
 
 command("gaokao", "3级技能：参加高考".with(), commands = SkillCommands) {
     aliases = listOf("参加高考", "高考")
-    attr(SkillPrecheckLevel3); attr(SkillNoPvp)
+    attr(ClientOnly)
     skillBody {
         levelError(player, "3")?.let { returnReply("[red]$it".with()) }
         val uid = PlayerData[player].id
@@ -498,7 +790,7 @@ command("firetruck", "3级技能：消防车".with(), commands = SkillCommands) 
 }
 
 command("omg", "3级技能：omg".with(), commands = SkillCommands) {
-    attr(SkillPrecheckLevel3); attr(SkillNoPvp)
+    attr(ClientOnly)
     skillBody {
         levelError(player, "3")?.let { returnReply("[red]$it".with()) }
         if (!soundEffects.hasFixedSoundEffect("omg")) {

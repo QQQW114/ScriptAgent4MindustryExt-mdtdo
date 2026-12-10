@@ -4,12 +4,26 @@
 
 package wayzer.cmds
 
-import coreMindustry.MenuV3
-import coreMindustry.renderPaged
+import coreMindustry.lib.MenuNav
+import coreMindustry.lib.MenuV4
+import coreMindustry.lib.MenuV4Action
+import coreMindustry.lib.MenuV4Layer
+import coreMindustry.lib.MenuV4Theme
+import coreMindustry.lib.MenuV4Toast
 import coreMindustry.lib.MsgType
 import coreMindustry.lib.PlayerCommandReceiver
 import coreMindustry.lib.RootCommands
+import coreMindustry.lib.UiContainerScope
+import coreMindustry.lib.accentGroupHeading
+import coreMindustry.lib.actionRow
+import coreMindustry.lib.breadcrumbBar
+import coreMindustry.lib.compactNavTile
+import coreMindustry.lib.divider
+import coreMindustry.lib.emptyState
 import coreMindustry.lib.hasPermission
+import coreMindustry.lib.pagerBar
+import coreMindustry.lib.responsiveListColumn
+import coreMindustry.lib.responsiveModal
 import coreLibrary.lib.CommandContext
 import coreLibrary.lib.CommandInfo
 import coreLibrary.lib.Commands
@@ -107,82 +121,262 @@ suspend fun openQuickOpsMenu(player: Player) {
         .sortedBy { it.name.lowercase() }
     // 先把可见项算出来（挂起调用），再进菜单构建，避免在 builder 内做挂起操作。
     val visible = candidates.filter { isVisibleTo(player, it) }
+    val trustCode = with(trustLevel) { getTrustLevelDisplayCode(viewerUid, player) }
+    val directItems = visible.filter { !needsArgument(it) }
+    val argItems = visible.filter { needsArgument(it) }
+    val orderedItems = directItems + argItems
+    val useFullScreen = orderedItems.size > 6
+    val pageSize = 8
 
-    MenuV3(player) {
-        title = "协管快捷操作"
-        fillScreen = false
-        wrapInPane = false
-        rootWidth = 600f
-        optionHeight = 46f
-        cellPad = 3f
-
-        var selectedPage by stateKey(1, keyPrefix = "quickOpsPage")
-        val perPage = 6
-        val totalPages = ((visible.size + perPage - 1) / perPage).coerceAtLeast(1)
-        val curPage = selectedPage.coerceIn(1, totalPages)
-        selectedPage = curPage
-        val pageItems = visible.drop((curPage - 1) * perPage).take(perPage)
-
-        panel("quickOpsHeader", background = "pane-solid", margin = 8f) {
+    fun UiContainerScope.renderStatusCard() {
+        table(background = MenuV4Theme.SURFACE_TOOLBAR, margin = 12f, cell = { growX() }) {
+            accentGroupHeading(
+                text = "协管快捷运维",
+                accentColor = MenuV4Theme.DANGER,
+                textColor = MenuV4Theme.TEXT_PRIMARY,
+                rightHint = "共 ${visible.size} 项",
+                padTop = 0f,
+                padBottom = 4f,
+            )
+            row()
+            divider(color = MenuV4Theme.DIVIDER_SUBTLE, height = 1f, padV = 4f)
+            row()
             label(
-                """
-                    |[red]协管快捷执行[]  [gray]|  [cyan]身份：[white]${with(trustLevel) { getTrustLevelDisplayCode(viewerUid, player) }}  [gray]|  [lightgray]共 ${visible.size} 项
-                    |[lightgray]点击投票项免投票直接执行；标有 [orange][参数][lightgray] 的条目需在聊天补参数。
-                """.trimMargin(),
-                align = "center",
+                text = "${MenuV4Theme.tint(MenuV4Theme.INFO, "身份：")}[#f2f4f8]$trustCode[]  [lightgray]|  [lightgray]点击投票项免投票直接执行；${MenuV4Theme.tint(MenuV4Theme.WARNING, "[参数]")} [lightgray]项需在聊天补参数。",
+                align = "left",
                 wrap = true,
+                cell = { growX(); padTop(2f) },
             )
         }
-        accentBar("#ff6b6b", 3f)
+    }
 
-        if (visible.isEmpty()) {
-            panel("quickOpsEmpty", background = "pane-solid", margin = 10f) {
-                label("[yellow]当前没有可用的投票项。", align = "center", wrap = true)
+    fun UiContainerScope.renderCommandItem(
+        command: CommandInfo,
+        act: MenuV4Action,
+        isLast: Boolean,
+    ) {
+        val requireArg = needsArgument(command)
+        val desc = command.description.toString().trim()
+        val subtitle = when {
+            requireArg && desc.isNotBlank() -> "$desc  |  用法：/vote ${command.name} ${command.usage}"
+            requireArg -> "用法：/vote ${command.name} ${command.usage}"
+            desc.isNotBlank() -> desc
+            else -> null
+        }
+        actionRow(
+            title = "[#f2f4f8]${command.name}[]",
+            subtitle = subtitle,
+            icon = if (requireArg) "edit" else "play",
+            iconColor = if (requireArg) MenuV4Theme.WARNING else MenuV4Theme.SUCCESS,
+            trailing = if (requireArg) {
+                MenuV4Theme.tint(MenuV4Theme.WARNING, "参数")
+            } else {
+                MenuV4Theme.tint(MenuV4Theme.SUCCESS, "执行")
+            },
+            minHeight = MenuV4Theme.ROW_HEIGHT_ACTION,
+            action = act,
+            cell = { growX(); padBottom(if (isLast) 0f else MenuV4Theme.ROW_GAP) },
+        )
+    }
+
+    MenuV4.open(
+        player = player,
+        title = "协管快捷操作",
+        fillScreen = useFullScreen,
+        timeout = 90.seconds,
+        layer = MenuV4Layer.MAIN,
+    ) {
+        if (!useFullScreen) rootAlign = "center"
+        var selectedPage by state(1, keyPrefix = "quickOpsPage")
+        val selfMenu = this
+
+        ui {
+            val hasBreadcrumb = MenuNav.peek(player) != null
+            val voteListAct = action("qops_vote_list") {
+                selfMenu.close()
+                launch(Dispatchers.game) { RootCommands.handleInput("/vote", player, "/") }
             }
-        } else {
-            pageItems.forEach { command ->
-                option(buildString {
-                    append("[white]${command.name}[]")
-                    val desc = command.description.toString()
-                    if (desc.isNotBlank()) {
-                        val shortDesc = if (desc.length > 26) desc.take(26) + "…" else desc
-                        append(" [lightgray]· $shortDesc")
+
+            if (!useFullScreen) {
+                val directActions = directItems.mapIndexed { idx, cmd ->
+                    cmd to action("qops_direct_${cmd.name}_$idx") {
+                        selfMenu.close()
+                        executeQuickCommand(player, cmd)
                     }
-                    if (needsArgument(command)) append(" [orange][参数]")
-                }) {
-                    if (needsArgument(command)) {
+                }
+                val argActions = argItems.mapIndexed { idx, cmd ->
+                    cmd to action("qops_arg_${cmd.name}_$idx") {
                         player.sendMessage(
-                            "[yellow]该投票项需要参数，请使用指令：/vote ${command.name} ${command.usage}".with()
+                            "[yellow]该投票项需要参数，请使用指令：/vote ${cmd.name} ${cmd.usage}".with()
                         )
-                        return@option
+                        MenuV4Toast.info(player, "[yellow]请使用指令：/vote ${cmd.name} ${cmd.usage}", 4f)
                     }
-                    close()
-                    executeQuickCommand(player, command)
                 }
-            }
-            repeat((perPage - pageItems.size).coerceAtLeast(0)) { space() }
 
-            column(3) {
-                option(if (curPage > 1) "[cyan]◀ 上一页" else "[gray]上一页") {
-                    if (curPage > 1) {
-                        selectedPage = curPage - 1
-                        refresh()
+                responsiveModal(560f, 424f, background = null, margin = 0f) {
+                    if (hasBreadcrumb) {
+                        breadcrumbBar("快捷运维", cell = { growX(); padBottom(4f) })
+                        row()
+                    }
+                    renderStatusCard()
+                    row()
+                    if (visible.isEmpty()) {
+                        emptyState(
+                            message = "[yellow]当前没有可用的投票项。",
+                            icon = "infoCircle",
+                            cell = { growX(); padTop(6f) },
+                        )
+                    } else {
+                        table(background = MenuV4Theme.SURFACE_TOOLBAR, margin = 10f, cell = { growX(); padTop(6f) }) {
+                            if (directActions.isNotEmpty()) {
+                                accentGroupHeading(
+                                    text = "免投票直接执行",
+                                    accentColor = MenuV4Theme.SUCCESS,
+                                    rightHint = "${directActions.size} 项",
+                                    padTop = 0f,
+                                    padBottom = 4f,
+                                )
+                                row()
+                                directActions.forEachIndexed { idx, (cmd, act) ->
+                                    if (idx > 0) row()
+                                    renderCommandItem(cmd, act, idx == directActions.lastIndex)
+                                }
+                            }
+                            if (argActions.isNotEmpty()) {
+                                if (directActions.isNotEmpty()) row()
+                                accentGroupHeading(
+                                    text = "需补参数（点击看用法）",
+                                    accentColor = MenuV4Theme.WARNING,
+                                    rightHint = "${argActions.size} 项",
+                                    padTop = if (directActions.isNotEmpty()) 8f else 0f,
+                                    padBottom = 4f,
+                                )
+                                row()
+                                argActions.forEachIndexed { idx, (cmd, act) ->
+                                    if (idx > 0) row()
+                                    renderCommandItem(cmd, act, idx == argActions.lastIndex)
+                                }
+                            }
+                        }
+                    }
+                    row()
+                    table(cell = { growX(); padTop(6f) }) {
+                        compactNavTile(
+                            title = MenuV4Theme.tint(MenuV4Theme.INFO, "查看 /vote 完整列表"),
+                            icon = "list",
+                            iconColor = MenuV4Theme.INFO,
+                            trailing = "[lightgray]/vote",
+                            action = voteListAct,
+                            cell = { growX() },
+                        )
                     }
                 }
-                option("[white]第 $curPage / $totalPages 页") { refresh() }
-                option(if (curPage < totalPages) "[cyan]下一页 ▶" else "[gray]下一页") {
-                    if (curPage < totalPages) {
-                        selectedPage = curPage + 1
-                        refresh()
+            } else {
+                table(align = "top", cell = { grow(); maxWidth(720f); pad(6f) }) {
+                    if (hasBreadcrumb) {
+                        breadcrumbBar("快捷运维", cell = { growX(); padBottom(4f) })
+                        row()
+                    }
+                    renderStatusCard()
+                    row()
+                    region("quickops_list_body", align = "top", cell = { grow(); padTop(6f) }) {
+                        val totalPages = ((orderedItems.size + pageSize - 1) / pageSize).coerceAtLeast(1)
+                        val curPage = selectedPage.coerceIn(1, totalPages)
+                        selectedPage = curPage
+                        val pageItems = orderedItems.drop((curPage - 1) * pageSize).take(pageSize)
+                        val pageActions = pageItems.mapIndexed { idx, cmd ->
+                            val requireArg = needsArgument(cmd)
+                            cmd to action("qops_p${curPage}_${cmd.name}_$idx") {
+                                if (requireArg) {
+                                    player.sendMessage(
+                                        "[yellow]该投票项需要参数，请使用指令：/vote ${cmd.name} ${cmd.usage}".with()
+                                    )
+                                    MenuV4Toast.info(player, "[yellow]请使用指令：/vote ${cmd.name} ${cmd.usage}", 4f)
+                                    return@action
+                                }
+                                selfMenu.close()
+                                executeQuickCommand(player, cmd)
+                            }
+                        }
+                        val prevAct = action("qops_prev_page") {
+                            if (selectedPage > 1) {
+                                selectedPage -= 1
+                                if (!selfMenu.isClosed) selfMenu.updateRegion("quickops_list_body")
+                            }
+                        }
+                        val nextAct = action("qops_next_page") {
+                            if (selectedPage < totalPages) {
+                                selectedPage += 1
+                                if (!selfMenu.isClosed) selfMenu.updateRegion("quickops_list_body")
+                            }
+                        }
+                        val pageDirect = pageActions.filter { !needsArgument(it.first) }
+                        val pageArg = pageActions.filter { needsArgument(it.first) }
+
+                        pane(style = "smallPane", align = "top", cell = { grow() }) {
+                            responsiveListColumn(
+                                desktopWidth = 680f,
+                                mediumWidth = null,
+                                compactWidth = 420f,
+                                desktopBp = 740,
+                            ) {
+                                if (pageDirect.isNotEmpty()) {
+                                    accentGroupHeading(
+                                        text = "免投票直接执行",
+                                        accentColor = MenuV4Theme.SUCCESS,
+                                        rightHint = "${pageDirect.size} 项",
+                                        padTop = 2f,
+                                        padBottom = 4f,
+                                    )
+                                    row()
+                                    pageDirect.forEachIndexed { idx, (cmd, act) ->
+                                        if (idx > 0) row()
+                                        renderCommandItem(cmd, act, idx == pageDirect.lastIndex && pageArg.isEmpty())
+                                    }
+                                }
+                                if (pageArg.isNotEmpty()) {
+                                    if (pageDirect.isNotEmpty()) row()
+                                    accentGroupHeading(
+                                        text = "需补参数（点击看用法）",
+                                        accentColor = MenuV4Theme.WARNING,
+                                        rightHint = "${pageArg.size} 项",
+                                        padTop = if (pageDirect.isNotEmpty()) 8f else 2f,
+                                        padBottom = 4f,
+                                    )
+                                    row()
+                                    pageArg.forEachIndexed { idx, (cmd, act) ->
+                                        if (idx > 0) row()
+                                        renderCommandItem(cmd, act, idx == pageArg.lastIndex)
+                                    }
+                                }
+                            }
+                        }
+                        if (totalPages > 1) {
+                            row()
+                            pagerBar(
+                                page = curPage,
+                                totalPages = totalPages,
+                                onPrev = prevAct,
+                                onNext = nextAct,
+                                extraText = "共 ${orderedItems.size} 项",
+                            )
+                        }
+                    }
+                    row()
+                    table(cell = { growX(); padTop(6f) }) {
+                        compactNavTile(
+                            title = MenuV4Theme.tint(MenuV4Theme.INFO, "查看 /vote 完整列表"),
+                            icon = "list",
+                            iconColor = MenuV4Theme.INFO,
+                            trailing = "[lightgray]/vote",
+                            action = voteListAct,
+                            cell = { growX() },
+                        )
                     }
                 }
             }
         }
-        option("[cyan]查看 /vote 完整列表", icon = "list") {
-            close()
-            launch(Dispatchers.game) { RootCommands.handleInput("/vote", player, "/") }
-        }
-    }.send().awaitWithTimeout(90.seconds)
+    }
 }
 
 command("quickops", "协管快捷操作：列出所有投票项并可直接执行") {

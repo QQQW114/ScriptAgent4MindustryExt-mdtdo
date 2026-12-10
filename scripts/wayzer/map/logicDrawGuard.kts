@@ -3,6 +3,9 @@
 
 package wayzer.map
 
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import mindustry.Vars
 import mindustry.content.Blocks
 import mindustry.ctype.ContentType
@@ -30,15 +33,19 @@ private var currentMapBaseBannedBlocks: Set<Block> = emptySet()
 private var roundLogicDrawOverride: Boolean? = null
 private val roundManualBannedBlocks = linkedSetOf<Block>()
 private val roundManualAllowedBlocks = linkedSetOf<Block>()
+@Volatile private var configuredLogicDrawEnabledCache: Boolean? = null
 
 private fun configuredLogicDrawEnabled(): Boolean =
-    MdtStorage.getSetting(SETTING_KEY)?.toBooleanStrictOrNull() ?: defaultLogicDrawEnabled
+    configuredLogicDrawEnabledCache ?: defaultLogicDrawEnabled
 
 private fun logicDrawEnabled(): Boolean = roundLogicDrawOverride ?: configuredLogicDrawEnabled()
 
 private fun setLogicDrawEnabled(enabled: Boolean) {
     roundLogicDrawOverride = null
-    MdtStorage.setSetting(SETTING_KEY, enabled.toString())
+    configuredLogicDrawEnabledCache = enabled
+    launch(Dispatchers.IO) {
+        runCatching { MdtStorage.setSetting(SETTING_KEY, enabled.toString()) }
+    }
     applyLogicDrawRule(syncClients = true)
 }
 
@@ -160,6 +167,14 @@ listen<EventType.ResetEvent> {
 onEnable {
     currentMapBaseBannedBlocks = Vars.state.rules.bannedBlocks.toSet()
     applyLogicDrawRule(syncClients = true)
+    launch(Dispatchers.IO) {
+        val loaded = runCatching { MdtStorage.getSetting(SETTING_KEY)?.toBooleanStrictOrNull() }.getOrNull()
+        val resolved = loaded ?: defaultLogicDrawEnabled
+        configuredLogicDrawEnabledCache = resolved
+        withContext(Dispatchers.game) {
+            applyLogicDrawRule(syncClients = true)
+        }
+    }
 }
 
 command("logicdraw", "管理指令：开关逻辑绘图/显示器/画布") {

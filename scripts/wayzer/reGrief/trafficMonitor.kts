@@ -11,6 +11,7 @@ import wayzer.user.TrustLevel
 import java.time.Duration
 import mindustry.game.EventType
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 name = "上行流量统计"
@@ -84,14 +85,18 @@ fun updateResyncCoordinatorStatus(
     resyncCoordinator = ResyncCoordinatorSnapshot(activeReason, queuedTasks, recoveryUntilMillis, enabled)
 }
 
-fun trafficBudgetMbps(): Double =
-    MdtStorage.getSetting(TRAFFIC_BUDGET_MBPS_KEY)?.toDoubleOrNull()?.takeIf { it > 0.0 }
-        ?: defaultBudgetMbps
+@Volatile private var trafficBudgetMbpsCache: Double? = null
+
+fun trafficBudgetMbps(): Double = trafficBudgetMbpsCache ?: defaultBudgetMbps
 
 fun trafficRecoverMbps(): Double = trafficBudgetMbps() * 0.9
 
 fun setTrafficBudgetMbps(value: Double) {
-    MdtStorage.setSetting(TRAFFIC_BUDGET_MBPS_KEY, value.coerceAtLeast(0.1).toString())
+    val fixed = value.coerceAtLeast(0.1)
+    trafficBudgetMbpsCache = fixed
+    launch(Dispatchers.IO) {
+        runCatching { MdtStorage.setSetting(TRAFFIC_BUDGET_MBPS_KEY, fixed.toString()) }
+    }
 }
 
 fun currentTrafficMbps(): Double = synchronized(lock) { samples.lastOrNull()?.mbps ?: 0.0 }
@@ -223,6 +228,12 @@ registerVar("scoreboard.ext.traffic", "MDT总上行", DynamicVar {
 onEnable {
     lastSampleMillis = System.currentTimeMillis()
     lastNicSentBytes = -1L
+    launch(Dispatchers.IO) {
+        val loaded = runCatching {
+            MdtStorage.getSetting(TRAFFIC_BUDGET_MBPS_KEY)?.toDoubleOrNull()?.takeIf { it > 0.0 }
+        }.getOrNull()
+        trafficBudgetMbpsCache = loaded ?: defaultBudgetMbps
+    }
     logger.info("上行流量统计已启用：Windows 网卡累计字节（netstat -e），仅支持 Windows。")
     launch(Dispatchers.game) {
         while (true) {

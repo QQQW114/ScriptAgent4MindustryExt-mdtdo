@@ -2,6 +2,10 @@
 
 package wayzer.user
 
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import wayzer.lib.MdtStorage
 import java.time.Duration
 import java.util.Base64
@@ -19,6 +23,8 @@ private val TIPS_DATA_KEY = "tips.items"
 private val TIPS_SEEDED_KEY = "tips.seeded.v1"
 private val TIPS_LIST_PAGE_SIZE = 8
 private val RECENT_TIP_MEMORY_SIZE = 5
+private val tipsLock = Any()
+private var tipsCache: List<TipItem>? = null
 private val recentTipIds = mutableListOf<Int>()
 
 private data class TipItem(
@@ -129,26 +135,41 @@ private fun deserializeTip(line: String): TipItem? = runCatching {
     ).takeIf { it.text.isNotBlank() }
 }.getOrNull()
 
-private fun loadTips(): List<TipItem> =
-    MdtStorage.getSetting(TIPS_DATA_KEY)
+private fun loadTips(): List<TipItem> = synchronized(tipsLock) {
+    tipsCache?.let { return@synchronized it }
+    if (Thread.currentThread().name == "HeadlessApplication") return@synchronized emptyList()
+    val loaded = MdtStorage.getSetting(TIPS_DATA_KEY)
         .orEmpty()
         .lineSequence()
         .mapNotNull(::deserializeTip)
         .sortedBy { it.id }
         .toList()
+    tipsCache = loaded
+    loaded
+}
 
 private fun saveTips(tips: List<TipItem>) {
-    MdtStorage.setSetting(
-        TIPS_DATA_KEY,
-        tips.sortedBy { it.id }.joinToString("\n", transform = ::serializeTip)
-    )
+    val sorted = tips.sortedBy { it.id }
+    synchronized(tipsLock) { tipsCache = sorted }
+    val raw = sorted.joinToString("\n", transform = ::serializeTip)
+    if (Thread.currentThread().name == "HeadlessApplication") {
+        launch(Dispatchers.IO) { runCatching { MdtStorage.setSetting(TIPS_DATA_KEY, raw) } }
+    } else {
+        MdtStorage.setSetting(TIPS_DATA_KEY, raw)
+    }
 }
 
 private fun nextTipId(tips: List<TipItem>): Int = (tips.maxOfOrNull { it.id } ?: 0) + 1
 
 private fun seedDefaultTips(force: Boolean = false): Int {
     if (!force && MdtStorage.getSetting(TIPS_SEEDED_KEY) == "true") return 0
-    val existing = loadTips().toMutableList()
+    val existing = MdtStorage.getSetting(TIPS_DATA_KEY)
+        .orEmpty()
+        .lineSequence()
+        .mapNotNull(::deserializeTip)
+        .sortedBy { it.id }
+        .toMutableList()
+    synchronized(tipsLock) { tipsCache = existing.toList() }
     val existedKeys = existing.map { it.tag to it.text }.toMutableSet()
     var nextId = nextTipId(existing)
     var added = 0
@@ -248,13 +269,21 @@ private fun upsertTip(item: TipItem): TipItem {
 }
 
 onEnable {
-    val added = seedDefaultTips()
-    if (added > 0) logger.info("Tips系统已导入默认Tips $added 条")
+    launch(Dispatchers.IO) {
+        runCatching {
+            val added = seedDefaultTips()
+            if (tipsCache == null) loadTips()
+            if (added > 0) logger.info("Tips系统已导入默认Tips $added 条")
+        }.onFailure {
+            logger.warning("初始化Tips系统失败：${it.message}")
+        }
+    }
     launch(Dispatchers.game) {
         while (true) {
             delay(tipsInterval.toMillis())
             if (Groups.player.size() <= 0) continue
-            pickRandomTip()?.let(::broadcastTip)
+            val tip = withContext(Dispatchers.IO) { pickRandomTip() }
+            tip?.let(::broadcastTip)
         }
     }
 }
@@ -262,7 +291,7 @@ onEnable {
 command("tips", "查看一条随机Tips") {
     aliases = listOf("tip", "小提示")
     body {
-        val tip = pickRandomTip() ?: returnReply("[yellow]当前没有可用Tips".with())
+        val tip = withContext(Dispatchers.IO) { pickRandomTip() } ?: returnReply("[yellow]当前没有可用Tips".with())
         sendTipTo(player, tip)
     }
 }
@@ -272,54 +301,73 @@ command("tipadmin", "管理指令：管理Tips提示") {
     permission = "wayzer.admin.tips"
     aliases = listOf("tipsadmin")
     body {
-        if (arg.isEmpty()) returnReply(adminList(1).with())
+        if (arg.isEmpty()) returnReply(withContext(Dispatchers.IO) { adminList(1) }.with())
         when (arg[0].lowercase()) {
             "list", "列表" -> {
                 val page = arg.getOrNull(1)?.toIntOrNull() ?: 1
-                returnReply(adminList(page).with())
+                returnReply(withContext(Dispatchers.IO) { adminList(page) }.with())
             }
             "add", "添加" -> {
                 val parsed = parseTipForAdd(arg, 1) ?: returnReply("[red]用法：/tipadmin add <标签> [权重] <内容>".with())
-                val saved = upsertTip(parsed)
+                val saved = withContext(Dispatchers.IO) { upsertTip(parsed) }
                 returnReply("[green]已添加Tips #[white]${saved.id}[green]：[gold][${saved.tag}][white] ${saved.text}".with())
             }
             "set", "修改" -> {
                 val id = arg.getOrNull(1)?.toIntOrNull() ?: returnReply("[red]用法：/tipadmin set <id> <标签> [权重] <内容>".with())
                 val parsed = parseTipForAdd(arg, 2) ?: returnReply("[red]用法：/tipadmin set <id> <标签> [权重] <内容>".with())
-                val old = loadTips().firstOrNull { it.id == id }
-                val saved = upsertTip(parsed.copy(id = id, enabled = old?.enabled ?: true))
+                val saved = withContext(Dispatchers.IO) {
+                    val old = loadTips().firstOrNull { it.id == id }
+                    upsertTip(parsed.copy(id = id, enabled = old?.enabled ?: true))
+                }
                 returnReply("[green]已修改Tips #[white]${saved.id}[green]".with())
             }
             "remove", "del", "delete", "删除" -> {
                 val id = arg.getOrNull(1)?.toIntOrNull() ?: returnReply("[red]用法：/tipadmin remove <id>".with())
-                val tips = loadTips().toMutableList()
-                val removed = tips.removeIf { it.id == id }
-                if (removed) saveTips(tips)
+                val removed = withContext(Dispatchers.IO) {
+                    val tips = loadTips().toMutableList()
+                    val ok = tips.removeIf { it.id == id }
+                    if (ok) saveTips(tips)
+                    ok
+                }
                 returnReply((if (removed) "[green]已删除Tips #$id" else "[yellow]未找到Tips #$id").with())
             }
             "enable", "启用" -> {
                 val id = arg.getOrNull(1)?.toIntOrNull() ?: returnReply("[red]用法：/tipadmin enable <id>".with())
-                val oldTips = loadTips()
-                if (oldTips.none { it.id == id }) returnReply("[yellow]未找到Tips #$id".with())
-                saveTips(oldTips.map { if (it.id == id) it.copy(enabled = true) else it })
+                val found = withContext(Dispatchers.IO) {
+                    val oldTips = loadTips()
+                    if (oldTips.none { it.id == id }) false
+                    else {
+                        saveTips(oldTips.map { if (it.id == id) it.copy(enabled = true) else it })
+                        true
+                    }
+                }
+                if (!found) returnReply("[yellow]未找到Tips #$id".with())
                 returnReply("[green]已启用Tips #$id".with())
             }
             "disable", "停用" -> {
                 val id = arg.getOrNull(1)?.toIntOrNull() ?: returnReply("[red]用法：/tipadmin disable <id>".with())
-                val oldTips = loadTips()
-                if (oldTips.none { it.id == id }) returnReply("[yellow]未找到Tips #$id".with())
-                saveTips(oldTips.map { if (it.id == id) it.copy(enabled = false) else it })
+                val found = withContext(Dispatchers.IO) {
+                    val oldTips = loadTips()
+                    if (oldTips.none { it.id == id }) false
+                    else {
+                        saveTips(oldTips.map { if (it.id == id) it.copy(enabled = false) else it })
+                        true
+                    }
+                }
+                if (!found) returnReply("[yellow]未找到Tips #$id".with())
                 returnReply("[green]已停用Tips #$id".with())
             }
             "send", "show", "发送" -> {
                 val id = arg.getOrNull(1)?.toIntOrNull()
-                val tip = if (id == null) pickRandomTip() else loadTips().firstOrNull { it.id == id }
+                val tip = withContext(Dispatchers.IO) {
+                    if (id == null) pickRandomTip() else loadTips().firstOrNull { it.id == id }
+                }
                 if (tip == null) returnReply("[yellow]未找到可发送的Tips".with())
                 broadcastTip(tip)
                 returnReply("[green]已发送Tips #[white]${tip.id}".with())
             }
             "seed", "导入默认" -> {
-                val added = seedDefaultTips(force = true)
+                val added = withContext(Dispatchers.IO) { seedDefaultTips(force = true) }
                 returnReply("[green]已重新导入默认Tips，新增 [white]$added[green] 条".with())
             }
             else -> returnReply("[red]未知操作。用法：/tipadmin list|add|set|remove|enable|disable|send|seed".with())
@@ -328,4 +376,3 @@ command("tipadmin", "管理指令：管理Tips提示") {
 }
 
 PermissionApi.registerDefault("wayzer.admin.tips", group = "@admin")
-

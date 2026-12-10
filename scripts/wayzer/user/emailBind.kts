@@ -5,12 +5,14 @@
 @file:Depends("wayzer/user/accountMigrate", "老账号补绑自动迁移 QQ")
 @file:Depends("wayzer/user/accountPassword", "跨 QQ 迁移密码校验")
 @file:Depends("coreMindustry/utilTextInput", "邮箱/验证码输入")
+@file:Depends("coreMindustry/menu", "注册帮助页未绑定邮箱引导检查")
 
 package wayzer.user
 
 import arc.util.Log
 import cf.wayzer.placehold.PlaceHoldApi.with
 import coreMindustry.UtilTextInput
+import coreMindustry.lib.game
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -24,10 +26,13 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
 import java.security.SecureRandom
+import java.time.Instant
+import java.time.temporal.ChronoUnit
 import java.util.concurrent.ConcurrentHashMap
 
 private val trustLevel = contextScript<wayzer.user.TrustLevel>()
 private val seniorityLevel = contextScript<wayzer.user.SeniorityLevel>()
+private val helpMenu = contextScript<coreMindustry.Menu>()
 private val trustPoint = contextScript<wayzer.user.TrustPoint>()
 private val accountMigrate = contextScript<wayzer.user.AccountMigrate>()
 private val passwordTool = contextScript<wayzer.user.AccountPassword>()
@@ -140,18 +145,25 @@ fun isEmailBound(accountId: Int): Boolean =
 fun isStaffUid(uid: String): Boolean = isAdminTier(uid)
 
 fun onAccountLogin(accountId: Int, uid: String) {
-    runCatching {
-        if (!isEmailBound(accountId)) lockForUnbound(accountId, uid)
-        else unlockAfterBind(accountId, uid)
-    }.onFailure {
-        Log.err("[emailBind] 登录时同步邮箱绑定/信任状态失败 account=$accountId uid=$uid: ${it.message}")
+    val block = {
+        runCatching {
+            if (!isEmailBound(accountId)) lockForUnbound(accountId, uid)
+            else unlockAfterBind(accountId, uid)
+        }.onFailure {
+            Log.err("[emailBind] 登录时同步邮箱绑定/信任状态失败 account=$accountId uid=$uid: ${it.message}")
+        }
+    }
+    if (Thread.currentThread().name == "HeadlessApplication") {
+        launch(Dispatchers.IO) { block() }
+    } else {
+        block()
     }
 }
 
 private fun canRegisterFromIp(ip: String): Boolean {
     val key = "email.ip.${sha256(ip)}"
     val today = java.time.LocalDate.now().toString()
-    val raw = MdtStorage.getSetting(key) ?: return true
+    val raw = MdtStorage.getExpirableKv(key) ?: return true
     val parts = raw.split('|', limit = 2)
     if (parts.size != 2 || parts[0] != today) return true
     val count = parts[1].toIntOrNull() ?: 0
@@ -161,10 +173,10 @@ private fun canRegisterFromIp(ip: String): Boolean {
 private fun markRegisterFromIp(ip: String) {
     val key = "email.ip.${sha256(ip)}"
     val today = java.time.LocalDate.now().toString()
-    val raw = MdtStorage.getSetting(key)
+    val raw = MdtStorage.getExpirableKv(key)
     val parts = raw?.split('|', limit = 2).orEmpty()
     val count = if (parts.size == 2 && parts[0] == today) (parts[1].toIntOrNull() ?: 0) else 0
-    MdtStorage.setSetting(key, "$today|${count + 1}")
+    MdtStorage.setExpirableKv(key, "$today|${count + 1}", Instant.now().plus(2, ChronoUnit.DAYS))
 }
 
 private fun mapEmailServiceError(status: Int, text: String): String {
@@ -183,7 +195,7 @@ private fun mapEmailServiceError(status: Int, text: String): String {
 
 /** 滚动 1 小时窗口内“新注册验证码成功发送”次数（绑定/补绑邮件不计入）。 */
 private fun registerSendCountInWindow(now: Long): Int =
-    (MdtStorage.getSetting(REGISTER_SEND_WINDOW_KEY) ?: "")
+    (MdtStorage.getExpirableKv(REGISTER_SEND_WINDOW_KEY) ?: "")
         .split(',')
         .mapNotNull { it.toLongOrNull() }
         .count { now - it < HOUR_MILLIS }
@@ -198,13 +210,13 @@ private fun checkRegisterHourlyLimit(): Boolean =
 private fun recordRegisterSend() {
     synchronized(registerWindowLock) {
         val now = System.currentTimeMillis()
-        val recent = (MdtStorage.getSetting(REGISTER_SEND_WINDOW_KEY) ?: "")
+        val recent = (MdtStorage.getExpirableKv(REGISTER_SEND_WINDOW_KEY) ?: "")
             .split(',')
             .mapNotNull { it.toLongOrNull() }
             .filter { now - it < HOUR_MILLIS }
             .toMutableList()
         recent += now
-        MdtStorage.setSetting(REGISTER_SEND_WINDOW_KEY, recent.joinToString(","))
+        MdtStorage.setExpirableKv(REGISTER_SEND_WINDOW_KEY, recent.joinToString(","), Instant.now().plus(2, ChronoUnit.HOURS))
     }
 }
 
@@ -280,7 +292,7 @@ private fun checkSendRateLimit(keys: List<String>): String? {
     val now = System.currentTimeMillis()
     val today = java.time.LocalDate.now().toString()
     for (key in keys) {
-        val raw = MdtStorage.getSetting("email.send.$key") ?: continue
+        val raw = MdtStorage.getExpirableKv("email.send.$key") ?: continue
         val parts = raw.split('|', limit = 3)
         if (parts.getOrNull(0) != today) continue
         val count = parts.getOrNull(1)?.toIntOrNull() ?: 0
@@ -293,12 +305,13 @@ private fun checkSendRateLimit(keys: List<String>): String? {
 
 private fun markSendAttempt(keys: List<String>) {
     val now = System.currentTimeMillis()
+    val expiresAt = Instant.now().plus(2, ChronoUnit.DAYS)
     val today = java.time.LocalDate.now().toString()
     for (key in keys) {
-        val raw = MdtStorage.getSetting("email.send.$key")
+        val raw = MdtStorage.getExpirableKv("email.send.$key")
         val parts = raw?.split('|', limit = 3).orEmpty()
         val count = if (parts.getOrNull(0) == today) (parts.getOrNull(1)?.toIntOrNull() ?: 0) else 0
-        MdtStorage.setSetting("email.send.$key", "$today|${count + 1}|$now")
+        MdtStorage.setExpirableKv("email.send.$key", "$today|${count + 1}|$now", expiresAt)
     }
 }
 
@@ -310,7 +323,7 @@ private fun checkHourlySendLimit(keys: List<String>): String? {
     synchronized(sendHourWindowLock) {
         val now = System.currentTimeMillis()
         for (key in keys) {
-            val recent = (MdtStorage.getSetting("email.send.hour.$key") ?: "")
+            val recent = (MdtStorage.getExpirableKv("email.send.hour.$key") ?: "")
                 .split(',')
                 .mapNotNull { it.toLongOrNull() }
                 .filter { now - it < HOUR_MILLIS }
@@ -329,14 +342,15 @@ private fun checkHourlySendLimit(keys: List<String>): String? {
 private fun recordHourlySend(keys: List<String>) {
     synchronized(sendHourWindowLock) {
         val now = System.currentTimeMillis()
+        val expiresAt = Instant.now().plus(2, ChronoUnit.HOURS)
         for (key in keys) {
-            val recent = (MdtStorage.getSetting("email.send.hour.$key") ?: "")
+            val recent = (MdtStorage.getExpirableKv("email.send.hour.$key") ?: "")
                 .split(',')
                 .mapNotNull { it.toLongOrNull() }
                 .filter { now - it < HOUR_MILLIS }
                 .toMutableList()
             recent += now
-            MdtStorage.setSetting("email.send.hour.$key", recent.joinToString(","))
+            MdtStorage.setExpirableKv("email.send.hour.$key", recent.joinToString(","), expiresAt)
         }
     }
 }
@@ -453,22 +467,26 @@ fun bindEmail(accountId: Int, emailRaw: String, qqRaw: String, isNewAccount: Boo
 
 /** 注册流程：验证邮箱并返回 (QQ, 邮箱)。 */
 suspend fun verifyEmailForRegistration(player: Player): Pair<String, String>? {
-    if (!canRegisterFromIp(playerIp(player))) {
+    val ip = playerIp(player)
+    if (!withContext(Dispatchers.IO) { canRegisterFromIp(ip) }) {
         player.sendMessage("[red]该 IP 今日注册次数已达上限".with())
         return null
     }
     val email = askEmail(player, "注册账号") ?: return null
     val qq = email.substringBefore('@')
-    if (MdtStorage.findAccountByQq(qq) != null) {
-        player.sendMessage("[red]该 QQ 已注册，请使用 /login 登录".with())
-        return null
+    val conflict = withContext(Dispatchers.IO) {
+        when {
+            MdtStorage.findAccountByQq(qq) != null -> "[red]该 QQ 已注册，请使用 /login 登录"
+            MdtStorage.getSetting("email.index.${sha256(email)}") != null -> "[red]该邮箱已绑定其他账号"
+            else -> null
+        }
     }
-    if (MdtStorage.getSetting("email.index.${sha256(email)}") != null) {
-        player.sendMessage("[red]该邮箱已绑定其他账号".with())
+    if (conflict != null) {
+        player.sendMessage(conflict.with())
         return null
     }
     if (!verifyEmailCode(player, email, "register")) return null
-    markRegisterFromIp(playerIp(player))
+    withContext(Dispatchers.IO) { markRegisterFromIp(ip) }
     return qq to email
 }
 
@@ -477,11 +495,14 @@ private suspend fun bindExisting(player: Player) {
         player.sendMessage("[red]请先登录账号".with())
         return
     }
-    if (MdtStorage.getSetting("email.bind.$accountId") != null) {
+    val (alreadyBound, account) = withContext(Dispatchers.IO) {
+        (MdtStorage.getSetting("email.bind.$accountId") != null) to MdtStorage.findAccountById(accountId)
+    }
+    if (alreadyBound) {
         player.sendMessage("[yellow]该账号已经绑定邮箱".with())
         return
     }
-    val account = MdtStorage.findAccountById(accountId) ?: run {
+    if (account == null) {
         player.sendMessage("[red]账号不存在或已注销，请重新登录".with())
         return
     }
@@ -494,22 +515,24 @@ private suspend fun bindExisting(player: Player) {
     val qq = email.substringBefore('@')
 
     // 发验证码前先做冲突预检查，避免白消耗邮件额度。
-    val emailOwner = MdtStorage.getSetting("email.index.${sha256(email)}")?.toIntOrNull()
-    if (emailOwner != null && emailOwner != accountId) {
-        player.sendMessage("[red]该 QQ 邮箱已绑定其他账号".with())
-        return
+    val precheckError = withContext(Dispatchers.IO) {
+        val emailOwner = MdtStorage.getSetting("email.index.${sha256(email)}")?.toIntOrNull()
+        if (emailOwner != null && emailOwner != accountId) return@withContext "[red]该 QQ 邮箱已绑定其他账号"
+        val qqOwner = MdtStorage.getSetting("qq.index.$qq")?.toIntOrNull()
+        if (qqOwner != null && qqOwner != accountId) return@withContext "[red]该 QQ 号已绑定其他账号"
+        if (oldQq != qq) {
+            val existing = MdtStorage.findAccountByQq(qq)
+            if (existing != null && existing.id != accountId) {
+                return@withContext "[red]目标 QQ 号已被其他账号使用，请更换其他 QQ 邮箱或直接登录该账号"
+            }
+        }
+        null
     }
-    val qqOwner = MdtStorage.getSetting("qq.index.$qq")?.toIntOrNull()
-    if (qqOwner != null && qqOwner != accountId) {
-        player.sendMessage("[red]该 QQ 号已绑定其他账号".with())
+    if (precheckError != null) {
+        player.sendMessage(precheckError.with())
         return
     }
     if (oldQq != qq) {
-        val existing = MdtStorage.findAccountByQq(qq)
-        if (existing != null && existing.id != accountId) {
-            player.sendMessage("[red]目标 QQ 号已被其他账号使用，请更换其他 QQ 邮箱或直接登录该账号".with())
-            return
-        }
         player.sendMessage(
             "[yellow]检测到新邮箱 QQ（[white]$qq[yellow]）与当前账号原 QQ（[white]$oldQq[yellow]）不同：验证通过后将自动把本账号的登录 QQ 迁移为 [white]$qq[yellow]，密码与所有账号数据保持不变；迁移前需先校验当前账号密码。".with()
         )
@@ -540,34 +563,34 @@ private suspend fun bindExisting(player: Player) {
         player.sendMessage("[red]登录状态已变更，已取消邮箱绑定".with())
         return
     }
-    if (MdtStorage.getSetting("email.bind.$accountId") != null) {
-        player.sendMessage("[yellow]该账号已经绑定邮箱".with())
-        return
-    }
-
-    val latestAccount = MdtStorage.findAccountById(accountId) ?: run {
-        player.sendMessage("[red]账号不存在或已注销，已取消邮箱绑定".with())
-        return
-    }
-    val latestOldQq = latestAccount.qq
-    var migrated = false
-    if (latestOldQq != qq) {
-        val (ok, migrateMsg) = with(accountMigrate) { migrateAccountQq(accountId, qq, clearEmail = false) }
-        if (!ok) {
-            player.sendMessage("[red]自动迁移账号 QQ 失败：$migrateMsg".with())
-            return
+    val finalizeResult = withContext(Dispatchers.IO) {
+        if (MdtStorage.getSetting("email.bind.$accountId") != null) {
+            return@withContext Triple(false, false, "[yellow]该账号已经绑定邮箱")
         }
-        migrated = true
+        val latestAccount = MdtStorage.findAccountById(accountId)
+            ?: return@withContext Triple(false, false, "[red]账号不存在或已注销，已取消邮箱绑定")
+        val latestOldQq = latestAccount.qq
+        var migrated = false
+        if (latestOldQq != qq) {
+            val (ok, migrateMsg) = with(accountMigrate) { migrateAccountQq(accountId, qq, clearEmail = false) }
+            if (!ok) {
+                return@withContext Triple(false, false, "[red]自动迁移账号 QQ 失败：$migrateMsg")
+            }
+            migrated = true
+        }
+        val err = bindEmail(accountId, email, qq, isNewAccount = false)
+        if (err != null) {
+            return@withContext Triple(false, migrated, "[red]$err")
+        }
+        Triple(true, migrated, latestOldQq)
     }
-
-    val error = bindEmail(accountId, email, qq, isNewAccount = false)
-    if (error != null) {
-        player.sendMessage("[red]$error".with())
+    if (!finalizeResult.first) {
+        player.sendMessage(finalizeResult.third.with())
         return
     }
-    if (migrated) {
+    if (finalizeResult.second) {
         player.sendMessage(
-            "[green]QQ 邮箱绑定成功！账号登录 QQ 已自动更新为 [white]$qq[green]（原 $latestOldQq），密码与所有账号数据保持不变；下次手动登录请使用新 QQ。".with()
+            "[green]QQ 邮箱绑定成功！账号登录 QQ 已自动更新为 [white]$qq[green]（原 ${finalizeResult.third}），密码与所有账号数据保持不变；下次手动登录请使用新 QQ。".with()
         )
     } else {
         player.sendMessage("[green]QQ 邮箱绑定成功".with())
@@ -591,18 +614,23 @@ command("emailbind", "管理指令：查询/清除玩家邮箱绑定") {
     permission = "wayzer.admin.account"
     body {
         val id = arg.getOrNull(0)?.toIntOrNull() ?: returnReply("[red]用法：/emailbind <accountId> [reset]".with())
-        val email = MdtStorage.getSetting("email.bind.$id")
-        if (email == null) returnReply("[yellow]account:$id 未绑定邮箱".with())
-        if (arg.getOrNull(1) == "reset") {
-            val boundQq = email.substringBefore('@').trim()
-            val updates = linkedMapOf<String, String?>(
-                "email.bind.$id" to null,
-                "email.index.${sha256(email)}" to null,
-            )
-            if (boundQq.isNotEmpty()) {
-                updates["qq.index.$boundQq"] = null
+        val isReset = arg.getOrNull(1) == "reset"
+        val email = withContext(Dispatchers.IO) {
+            val bound = MdtStorage.getSetting("email.bind.$id") ?: return@withContext null
+            if (isReset) {
+                val boundQq = bound.substringBefore('@').trim()
+                val updates = linkedMapOf<String, String?>(
+                    "email.bind.$id" to null,
+                    "email.index.${sha256(bound)}" to null,
+                )
+                if (boundQq.isNotEmpty()) {
+                    updates["qq.index.$boundQq"] = null
+                }
+                MdtStorage.setSettings(updates)
             }
-            MdtStorage.setSettings(updates)
+            bound
+        } ?: returnReply("[yellow]account:$id 未绑定邮箱".with())
+        if (isReset) {
             returnReply("[green]已清除 account:{id} 的邮箱绑定".with("id" to id))
         }
         returnReply("[cyan]account:{id} 绑定邮箱：[white]{email}".with("id" to id, "email" to email))
@@ -615,7 +643,18 @@ listen<EventType.PlayerLeave> { event ->
     sendingLocks.remove(key)
 }
 
+onEnable {
+    helpMenu.unboundEmailChecker = { p ->
+        val accountId = withContext(Dispatchers.game) {
+            if (!Groups.player.contains(p)) null
+            else PlayerData[p].takeIf { it.authed }?.id?.substringAfter("account:", "")?.toIntOrNull()
+        }
+        accountId != null && withContext(Dispatchers.IO) { !isEmailBound(accountId) }
+    }
+}
+
 onDisable {
+    helpMenu.unboundEmailChecker = null
     pending.clear()
     sendingLocks.clear()
 }

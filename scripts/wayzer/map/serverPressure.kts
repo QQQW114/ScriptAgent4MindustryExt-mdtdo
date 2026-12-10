@@ -134,19 +134,14 @@ private fun parseTpsThresholds(raw: String?): TpsThresholds? {
     return normalizeTpsThresholds(parts[0], parts[1], parts[2], parts[3], parts[4])
 }
 
-private fun tpsThresholds(): TpsThresholds {
-    tpsThresholdCache?.let { return it }
-    val loaded = parseTpsThresholds(MdtStorage.getSetting(TPS_THRESHOLDS_KEY)) ?: defaultTpsThresholds()
-    tpsThresholdCache = loaded
-    return loaded
-}
+private fun tpsThresholds(): TpsThresholds = tpsThresholdCache ?: defaultTpsThresholds()
 
 private fun saveTpsThresholds(thresholds: TpsThresholds?) {
-    tpsThresholdCache = thresholds
-    MdtStorage.setSetting(
-        TPS_THRESHOLDS_KEY,
-        thresholds?.let { "${it.level1},${it.level2},${it.level3},${it.level4},${it.recover}" }
-    )
+    tpsThresholdCache = thresholds ?: defaultTpsThresholds()
+    val raw = thresholds?.let { "${it.level1},${it.level2},${it.level3},${it.level4},${it.recover}" }
+    launch(Dispatchers.IO) {
+        runCatching { MdtStorage.setSetting(TPS_THRESHOLDS_KEY, raw) }
+    }
     tpsSamples.clear()
     recoverSamples = 0
     resetDowngradeCandidate()
@@ -512,6 +507,11 @@ listen<EventType.ResetEvent> {
 }
 
 onEnable {
+    launch(Dispatchers.IO) {
+        tpsThresholdCache = runCatching {
+            parseTpsThresholds(MdtStorage.getSetting(TPS_THRESHOLDS_KEY))
+        }.getOrNull() ?: defaultTpsThresholds()
+    }
     launch(Dispatchers.game) {
         while (true) {
             delay(Duration.ofMillis(checkIntervalMillis.coerceAtLeast(1000L)).toMillis())

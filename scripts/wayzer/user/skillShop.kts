@@ -14,19 +14,37 @@ package wayzer.user.ext
 import arc.graphics.Color
 import arc.math.Mathf
 import arc.math.geom.Vec2
+import arc.util.Scaling
 import cf.wayzer.placehold.PlaceHoldApi.with
+import com.google.common.cache.Cache
+import com.google.common.cache.CacheBuilder
 import coreLibrary.lib.CommandContext
 import coreLibrary.lib.CommandHandler
-import coreMindustry.MenuBuilder
-import coreMindustry.MenuV3
-import coreMindustry.PagedMenuBuilder
 import coreMindustry.lib.ClientOnly
-import coreMindustry.lib.MenuNav
+import coreMindustry.lib.MenuV4
+import coreMindustry.lib.MenuV4Action
+import coreMindustry.lib.MenuV4Chip
+import coreMindustry.lib.MenuV4Layer
+import coreMindustry.lib.MenuV4Theme
+import coreMindustry.lib.MenuV4Toast
+import coreMindustry.lib.UiContainerScope
+import coreMindustry.lib.actionRow
+import coreMindustry.lib.divider
+import coreMindustry.lib.emptyState
+import coreMindustry.lib.filterChipBar
 import coreMindustry.lib.game
+import coreMindustry.lib.pagerBar
+import coreMindustry.lib.pillTag
+import coreMindustry.lib.responsiveListColumn
+import coreMindustry.lib.responsiveModal
+import wayzer.user.ShopList.ShopTabContext
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import mindustry.Vars
 import mindustry.ai.types.MissileAI
@@ -71,6 +89,10 @@ import kotlin.time.Duration.Companion.seconds
 private object SkillShopConfig {
     const val SHOP_CODE = "skill"
     const val FACE_DOCTOR_PENDING_KEY = "skillShop.facephd.pendingBets"
+    const val PER_PAGE = 6
+    const val SUB_TAB_KEY = "subTab"
+    const val PAGE_KEY = "page"
+    const val SNAPSHOT_KEY = "snapshot"
 }
 
 enum class ProtocolTier(val code: String, val label: String, val colorTag: String) {
@@ -104,6 +126,7 @@ private data class SkillShopDefinition(
     val oncePerGame: Boolean = false,
     val ignoreNoSkills: Boolean = false,
     val pvpDisabled: Boolean = true,
+    val allowDead: Boolean = false,
     val protocolTier: ProtocolTier = ProtocolTier.NONE,
 )
 
@@ -123,25 +146,25 @@ private val skillDefinitions = listOf(
     SkillShopDefinition("4", "wallkiller", "粉碎墙壁", "粉碎3x3墙壁/天然墙", buyPrice = 100, useCost = 4, cooldownMillis = 300_000),
     SkillShopDefinition("5", "corezone4", "核心区", "召唤4x4核心区", buyPrice = 120, useCost = 6, cooldownMillis = 1_200_000),
     SkillShopDefinition("6", "betray", "叛变", "随机策反5个非本队单位", buyPrice = 120, useCost = 10, cooldownMillis = 300_000),
-    SkillShopDefinition("7", "banme", "BAN自己5分钟", "踢出自己5分钟并获得5 MDC", buyPrice = 1, useCost = 0, ignoreNoSkills = true, pvpDisabled = false),
+    SkillShopDefinition("7", "banme", "BAN自己5分钟", "踢出自己5分钟并获得5 MDC", buyPrice = 1, useCost = 0, ignoreNoSkills = true, pvpDisabled = false, allowDead = true),
     SkillShopDefinition("8", "reptile", "爬爬盲盒", "随机召唤T1-T4爬爬", buyPrice = 60, useCost = 2, cooldownMillis = 200_000),
     SkillShopDefinition("9", "teleportation", "传送", "传送10个随机单位到自己位置", buyPrice = 60, useCost = 4, cooldownMillis = 300_000),
     // 10+ 为后续新增商品；保留原1-9避免覆盖已有购买数据。
     SkillShopDefinition("10", "rain", "唤雨", "让当前地图下雨60秒", buyPrice = 10, useCost = 0, cooldownMillis = 240_000, ignoreNoSkills = true, pvpDisabled = false),
     SkillShopDefinition("11", "kickmebutoct", "踢自己送oct", "踢出自己并为本队召唤oct", buyPrice = 60, useCost = 10, oncePerGame = true),
-    SkillShopDefinition("12", "imcute", "我很可爱", "为自己添加2 MDC", buyPrice = 1, useCost = 0, oncePerGame = true, ignoreNoSkills = true, pvpDisabled = false),
-    SkillShopDefinition("13", "lottery", "抽奖", "随机获得少量或大量MDC", buyPrice = 20, useCost = 5, oncePerGame = true, ignoreNoSkills = true, pvpDisabled = false),
+    SkillShopDefinition("12", "imcute", "我很可爱", "为自己添加2 MDC", buyPrice = 1, useCost = 0, oncePerGame = true, ignoreNoSkills = true, pvpDisabled = false, allowDead = true),
+    SkillShopDefinition("13", "lottery", "抽奖", "随机获得少量或大量MDC", buyPrice = 20, useCost = 5, oncePerGame = true, ignoreNoSkills = true, pvpDisabled = false, allowDead = true),
     SkillShopDefinition("14", "randomunit", "随机单位", "从所有可召唤单位中抽一个", buyPrice = 60, useCost = 10, oncePerGame = true),
     SkillShopDefinition("15", "ultirandom", "[purple]终极随机", "谁知道会出现什么呢？", buyPrice = 200, useCost = 66, cooldownMillis = 20_000),
     SkillShopDefinition("16", "missilestorm", "导弹风暴", "5秒内持续召唤随机创伤导弹", buyPrice = 100, useCost = 20, cooldownMillis = 300_000),
     SkillShopDefinition("17", "fishonlyyou", "此生只属鱼你", "召唤一只只属于你的飞行 risso 鱼鱼，会试图跟随你（释放消耗2 MDC）", buyPrice = 10, useCost = 2, requiredLevelCode = "2"),
     SkillShopDefinition("18", "missileburst", "导弹连射", "从当前单位朝向连续发射40个合金创伤分裂小导弹", buyPrice = 100, useCost = 10),
-    SkillShopDefinition("19", "facephd", "[gold]对面对面读博", "双方下注猜胜负；PVP赌胜队，非PVP赌本局正常完成或失败/换图；发起者额外支付10%手续费", buyPrice = 200, useCost = 0, oncePerGame = true, ignoreNoSkills = true, pvpDisabled = false),
+    SkillShopDefinition("19", "facephd", "[gold]对面对面读博", "双方下注猜胜负；PVP赌胜队，非PVP赌本局正常完成或失败/换图；发起者额外支付10%手续费", buyPrice = 200, useCost = 0, oncePerGame = true, ignoreNoSkills = true, pvpDisabled = false, allowDead = true),
     // 20-30 为抽奖互通协议技能（传说 5 项 + 超越 6 项，商店高价直购，抽奖可免费抽中）
     SkillShopDefinition("20", "proto_full_battery", "[gold]能源满充协议", "充满当前队伍所有电池储备", buyPrice = 5000, useCost = 45, requiredLevelCode = "2", oncePerGame = true, protocolTier = ProtocolTier.LEGENDARY),
     SkillShopDefinition("21", "proto_overdrive600", "[gold]过充超速协议", "脚下己方建筑获得600%效率120秒", buyPrice = 5000, useCost = 25, requiredLevelCode = "2", cooldownMillis = 500_000, protocolTier = ProtocolTier.LEGENDARY),
     SkillShopDefinition("22", "proto_last_breath", "[gold]最后一息协议", "为己方核心张开120秒绝对无敌保护罩", buyPrice = 8000, useCost = 60, requiredLevelCode = "2", oncePerGame = true, protocolTier = ProtocolTier.LEGENDARY),
-    SkillShopDefinition("23", "proto_fireworks", "[gold]烟花庆祝协议", "绽放绚丽零伤害烟花（PVP/noskill可用）", buyPrice = 1500, useCost = 50, requiredLevelCode = "2", cooldownMillis = 500_000, ignoreNoSkills = true, pvpDisabled = false, protocolTier = ProtocolTier.LEGENDARY),
+    SkillShopDefinition("23", "proto_fireworks", "[gold]烟花庆祝协议", "绽放绚丽零伤害烟花（全图/观战可用）", buyPrice = 1500, useCost = 50, requiredLevelCode = "2", cooldownMillis = 500_000, ignoreNoSkills = true, pvpDisabled = false, allowDead = true, protocolTier = ProtocolTier.LEGENDARY),
     SkillShopDefinition("24", "proto_res_supply", "[gold]资源补充协议", "为当前队伍核心添加1500铜与1500铍", buyPrice = 5000, useCost = 60, requiredLevelCode = "2", cooldownMillis = 500_000, protocolTier = ProtocolTier.LEGENDARY),
     SkillShopDefinition("25", "proto_turtle", "[red]王八协议", "当前队伍建筑血量提升50%持续120秒", buyPrice = 8888, useCost = 100, requiredLevelCode = "2", cooldownMillis = 1_000_000, protocolTier = ProtocolTier.TRANSCENDENT),
     SkillShopDefinition("26", "proto_hunter", "[red]猎击协议", "召唤巨型反装甲炮击区持续300秒", buyPrice = 10888, useCost = 100, requiredLevelCode = "2", cooldownMillis = 600_000, protocolTier = ProtocolTier.TRANSCENDENT),
@@ -196,20 +219,30 @@ private data class OwnedSkillCacheEntry(
     val loadedAt: Long,
 )
 
-private val ownedSkillCache = mutableMapOf<String, OwnedSkillCacheEntry>()
+private val ownedSkillCache: Cache<String, OwnedSkillCacheEntry> = CacheBuilder.newBuilder()
+    .maximumSize(2048)
+    .build()
 
 private fun invalidateOwnedSkillCache(playerUid: String) {
-    ownedSkillCache.remove(playerUid)
+    ownedSkillCache.invalidate(playerUid)
 }
 
 private fun loadOwnedSkillCodesCached(playerUid: String, forceRefresh: Boolean = false): Set<String> {
+    if (!MdtStorage.isPersistentAccountUid(playerUid)) return emptySet()
     val now = System.currentTimeMillis()
-    val cached = ownedSkillCache[playerUid]
+    val cached = ownedSkillCache.getIfPresent(playerUid)
     if (!forceRefresh && cached != null && now - cached.loadedAt <= SKILL_OWNED_CACHE_TTL_MILLIS) {
         return cached.codes
     }
+    if (Thread.currentThread().name == "HeadlessApplication") {
+        launch(Dispatchers.IO) {
+            val codes = runCatching { MdtStorage.playerOwnedSkillCodes(playerUid) }.getOrNull() ?: return@launch
+            ownedSkillCache.put(playerUid, OwnedSkillCacheEntry(codes, System.currentTimeMillis()))
+        }
+        return cached?.codes ?: emptySet()
+    }
     val codes = MdtStorage.playerOwnedSkillCodes(playerUid)
-    ownedSkillCache[playerUid] = OwnedSkillCacheEntry(codes, now)
+    ownedSkillCache.put(playerUid, OwnedSkillCacheEntry(codes, now))
     return codes
 }
 
@@ -226,6 +259,9 @@ private fun useLimitText(def: SkillShopDefinition): String {
     def.cooldownMillis?.let { parts += "冷却${it / 1000}秒" }
     if (!def.ignoreNoSkills) parts += "noskill禁用"
     if (def.pvpDisabled) parts += "PVP禁用"
+    if (def.ignoreNoSkills && !def.pvpDisabled) {
+        parts += if (def.allowDead) "全图/死亡可用" else "noskill/PVP可用"
+    }
     return parts.joinToString(" / ")
 }
 
@@ -279,40 +315,40 @@ private fun compactShopRule(def: SkillShopDefinition): String {
     return parts.joinToString(" ")
 }
 
-private fun hasSkill(player: Player, def: SkillShopDefinition): Boolean =
-    def.code in loadOwnedSkillCodesCached(uid(player))
-
-private fun useRequirementError(player: Player, def: SkillShopDefinition): String? {
+private suspend fun useRequirementError(player: Player, def: SkillShopDefinition): String? {
     val playerUid = uid(player)
-    if (def.code !in loadOwnedSkillCodesCached(playerUid)) return "你还没有购买该技能，可在 /skillshop 购买"
+    return db {
+        if (def.code !in loadOwnedSkillCodesCached(playerUid)) return@db "你还没有购买该技能，可在 /skillshop 购买"
 
-    if (!with(seniorityLevel) { hasSeniorityLevel(player, def.requiredLevelCode) }) {
-        return "资历等级不足：需要资历 ${def.requiredLevelCode}级"
-    }
-
-    if (def.requiredRecognitions > 0) {
-        val receivedRecognitions = with(recognition) { playerReceivedRecognitions(playerUid) }
-        if (receivedRecognitions < def.requiredRecognitions) {
-            return "被认可数不足：需要 ${def.requiredRecognitions}，当前 ${receivedRecognitions}"
+        if (!with(seniorityLevel) { hasSeniorityLevel(player, def.requiredLevelCode) }) {
+            return@db "资历等级不足：需要资历 ${def.requiredLevelCode}级"
         }
+
+        if (def.requiredRecognitions > 0) {
+            val receivedRecognitions = with(recognition) { playerReceivedRecognitions(playerUid) }
+            if (receivedRecognitions < def.requiredRecognitions) {
+                return@db "被认可数不足：需要 ${def.requiredRecognitions}，当前 ${receivedRecognitions}"
+            }
+        }
+        null
     }
-    return null
 }
 
 private suspend fun storeSkillVisible(player: Player, def: SkillShopDefinition): Boolean =
     useRequirementError(player, def) == null
 
-private fun spendUseCost(player: Player, def: SkillShopDefinition): Boolean {
+private suspend fun spendUseCost(player: Player, def: SkillShopDefinition): Boolean {
     val cost = def.useCost.coerceAtLeast(0)
     if (cost <= 0) return true
     SkillCostManager.freeCostSponsor()?.let { sponsor ->
         player.sendMessage("[yellow]本局技能消费由 [white]$sponsor[yellow] 买单，本次免除 [white]$cost MDC")
         return true
     }
-    return with(trustPoint) { spendTrustPoints(PlayerData[player].id, cost, "Skill:${def.code}") }
+    val playerUid = uid(player)
+    return db { with(trustPoint) { spendTrustPoints(playerUid, cost, "Skill:${def.code}") } }
 }
 
-private fun prepareUseError(player: Player, def: SkillShopDefinition): String? {
+private suspend fun prepareUseError(player: Player, def: SkillShopDefinition): String? {
     useRequirementError(player, def)?.let { return it }
     if (!spendUseCost(player, def)) return "MDC不足：使用该技能需要 ${def.useCost} MDC"
     return null
@@ -325,67 +361,125 @@ private class ShopSkillPrecheck(private val def: SkillShopDefinition) : CommandH
 
     override suspend fun CommandContext.handle() {
         val player = player ?: returnReply("[red]该技能只能由游戏内玩家使用".with())
-        val unit = player.unit()
-        if (player.dead() || unit == null || unit.dead) returnReply("[red]死亡状态无法使用技能".with())
+        if (!def.allowDead) {
+            val unit = player.unit()
+            if (player.dead() || unit == null || unit.dead) returnReply("[red]死亡状态无法使用技能".with())
+        }
         if (!def.ignoreNoSkills && mapDisabled) returnReply("[red]当前地图禁用技能".with())
         if (def.pvpDisabled && Vars.state.rules.pvp) returnReply("[red]当前技能PVP模式禁用".with())
     }
 }
 
-private suspend fun buySkill(player: Player, def: SkillShopDefinition) {
+private val skillPurchasesInProgress = ConcurrentHashMap.newKeySet<Pair<String, String>>()
+
+private suspend fun buySkill(player: Player, def: SkillShopDefinition): Boolean {
     if (!PlayerData[player].authed) {
         player.sendMessage("[yellow]未登录游客无法购买技能，请先使用 [gold]/login[] 登录或 [gold]/register[] 注册。")
-        return
+        return false
     }
-    if (hasSkill(player, def)) {
-        player.sendMessage("[yellow]你已经拥有该技能，无需重复购买")
-        return
-    }
-
     val playerUid = uid(player)
-    val currentPoints = with(trustPoint) { getTrustPoints(playerUid) }
-    if (currentPoints < def.buyPrice) {
-        player.sendMessage("[red]无法购买：MDC不足：需要 ${def.buyPrice}，当前 $currentPoints")
-        return
-    }
-    if (!with(seniorityLevel) { hasSeniorityLevel(player, def.requiredLevelCode) }) {
-        player.sendMessage("[red]无法购买：资历等级不足：需要资历 ${def.requiredLevelCode}级")
-        return
-    }
-    if (def.requiredRecognitions > 0) {
-        val receivedRecognitions = with(recognition) { playerReceivedRecognitions(playerUid) }
-        if (receivedRecognitions < def.requiredRecognitions) {
-            player.sendMessage("[red]无法购买：被认可数不足：需要 ${def.requiredRecognitions}，当前 $receivedRecognitions")
-            return
+    val purchase = playerUid to def.code
+    if (!skillPurchasesInProgress.add(purchase)) return false
+    try {
+        val requirementError = db {
+            if (def.code in loadOwnedSkillCodesCached(playerUid)) {
+                return@db "[yellow]你已经拥有该技能，无需重复购买"
+            }
+
+            val currentPoints = with(trustPoint) { getTrustPoints(playerUid) }
+            if (currentPoints < def.buyPrice) {
+                return@db "[red]无法购买：MDC不足：需要 ${def.buyPrice}，当前 $currentPoints"
+            }
+            if (!with(seniorityLevel) { hasSeniorityLevel(player, def.requiredLevelCode) }) {
+                return@db "[red]无法购买：资历等级不足：需要资历 ${def.requiredLevelCode}级"
+            }
+            if (def.requiredRecognitions > 0) {
+                val receivedRecognitions = with(recognition) { playerReceivedRecognitions(playerUid) }
+                if (receivedRecognitions < def.requiredRecognitions) {
+                    return@db "[red]无法购买：被认可数不足：需要 ${def.requiredRecognitions}，当前 $receivedRecognitions"
+                }
+            }
+            null
         }
-    }
+        if (requirementError != null) {
+            player.sendMessage(requirementError)
+            return false
+        }
 
-    if (!with(shopCore) { completeShopPurchase(player, SkillShopConfig.SHOP_CODE, def.id, def.displayName, def.buyPrice) }) return
-
-    val changed = MdtStorage.grantPlayerSkill(playerUid, def.code, "skillShop:${def.id}")
-    invalidateOwnedSkillCache(playerUid)
-    if (changed) {
-        player.sendMessage("[green]已解锁技能：[white]${def.displayName}[]，可在 [gold]/skill[] -> [gold]特殊/商店技能[] 中使用")
-    } else {
-        player.sendMessage("[yellow]购买已完成，但技能已存在；如有疑问请联系管理员")
+        if (uid(player) != playerUid) return false
+        val changed = db {
+            if (!with(shopCore) { completeShopPurchase(player, SkillShopConfig.SHOP_CODE, def.id, def.displayName, def.buyPrice) }) {
+                return@db null
+            }
+            MdtStorage.grantPlayerSkill(playerUid, def.code, "skillShop:${def.id}").also {
+                invalidateOwnedSkillCache(playerUid)
+            }
+        } ?: return false
+        if (changed) {
+            player.sendMessage("[green]已解锁技能：[white]${def.displayName}[]，可在 [gold]/skill[] -> [gold]特殊/商店技能[] 中使用")
+        } else {
+            player.sendMessage("[yellow]购买已完成，但技能已存在；如有疑问请联系管理员")
+        }
+        return true
+    } finally {
+        skillPurchasesInProgress.remove(purchase)
     }
 }
 
-private fun formatShopItemButton(item: SkillShopDefinition, owned: Boolean): String {
-    val namePrefix = if (item.protocolTier != ProtocolTier.NONE) item.displayName else "[cyan]${compactShopName(item)}[]"
-    val statusTag = if (owned) "[green]✓ 已拥有[]" else "[gold]${item.buyPrice} MDC[]"
-    val shortEffect = compactShopDescription(item)
-    val limitPart = buildString {
-        append("用${item.useCost}")
-        item.cooldownMillis?.let { append(" 冷${it / 1000}s") }
-        if (item.oncePerGame) append(" 1局1次")
-        if (!item.ignoreNoSkills) append(" 禁noskill/PVP") else if (!item.pvpDisabled) append(" 全图可用")
-    }
-    return "$namePrefix  $statusTag\n[gray]$shortEffect  [lightgray]($limitPart)"
+private data class SkillShopTabSnapshot(
+    val subTab: Int,
+    val page: Int,
+    val totalPages: Int,
+    val regularCount: Int,
+    val protocolCount: Int,
+    val authed: Boolean,
+    val balance: Int,
+    val ownedSkills: Set<String>,
+    val levelSatisfied: Map<String, Boolean>,
+    val receivedRecognitions: Int,
+    val pageItems: List<SkillShopDefinition>,
+)
+
+private fun skillLockReason(
+    def: SkillShopDefinition,
+    authed: Boolean,
+    balance: Int,
+    levelOk: Boolean,
+    receivedRecognitions: Int,
+): String? = when {
+    !authed -> "未登录游客请先 /login 或 /register"
+    !levelOk -> "需要资历 ${def.requiredLevelCode} 级"
+    def.requiredRecognitions > 0 && receivedRecognitions < def.requiredRecognitions ->
+        "需要被认可 ${def.requiredRecognitions} 次（当前 $receivedRecognitions）"
+    balance < def.buyPrice -> "MDC不足（需要 ${def.buyPrice}，当前 $balance）"
+    else -> null
 }
 
-private suspend fun openSkillShop(player: Player, initialTab: Int = 0) {
-    val playerUid = uid(player)
+private fun skillShortLockTag(
+    def: SkillShopDefinition,
+    authed: Boolean,
+    balance: Int,
+    levelOk: Boolean,
+    receivedRecognitions: Int,
+): String? = when {
+    !authed -> "需登录"
+    !levelOk -> "需资历${def.requiredLevelCode}级"
+    def.requiredRecognitions > 0 && receivedRecognitions < def.requiredRecognitions -> "需${def.requiredRecognitions}认可"
+    balance < def.buyPrice -> "MDC不足"
+    else -> null
+}
+
+private suspend fun prepareSkillShopTab(ctx: ShopTabContext) {
+    val playerUid = uid(ctx.player)
+    val rawSubTab = ctx.tabState[SkillShopConfig.SUB_TAB_KEY]
+    val subTab = when (rawSubTab) {
+        is Number -> rawSubTab.toInt()
+        is String -> if (rawSubTab.equals("protocol", ignoreCase = true) || rawSubTab == "1") 1 else 0
+        else -> 0
+    }.coerceIn(0, 1)
+    ctx.tabState[SkillShopConfig.SUB_TAB_KEY] = subTab
+
+    val rawPage = (ctx.tabState[SkillShopConfig.PAGE_KEY] as? Number)?.toInt() ?: 1
     val regularItems = sortedSkillItems().filter { it.protocolTier == ProtocolTier.NONE }
     val protocolItems = sortedSkillItems()
         .filter { it.protocolTier != ProtocolTier.NONE }
@@ -393,101 +487,471 @@ private suspend fun openSkillShop(player: Player, initialTab: Int = 0) {
             compareByDescending<SkillShopDefinition> { it.protocolTier.ordinal }
                 .thenBy { it.id.toIntOrNull() ?: Int.MAX_VALUE }
         )
+    val activeList = if (subTab == 1) protocolItems else regularItems
+    val totalPages = ((activeList.size + SkillShopConfig.PER_PAGE - 1) / SkillShopConfig.PER_PAGE).coerceAtLeast(1)
+    val curPage = rawPage.coerceIn(1, totalPages)
+    ctx.tabState[SkillShopConfig.PAGE_KEY] = curPage
+    val pageItems = activeList.drop((curPage - 1) * SkillShopConfig.PER_PAGE).take(SkillShopConfig.PER_PAGE)
 
-    MenuV3(player) {
-        fillScreen = false
-        wrapInPane = false
-        rootWidth = 580f
-        optionHeight = 56f
-        cellPad = 4f
+    val distinctLevels = skillDefinitions.map { it.requiredLevelCode }.distinct()
+    val hasRecRequirement = skillDefinitions.any { it.requiredRecognitions > 0 }
 
-        var tab by stateKey(initialTab.coerceIn(0, 1), keyPrefix = "skillShopTab")
-        var page by stateKey(1, keyPrefix = "skillShopPage")
-
-        val ownedSkills = db { loadOwnedSkillCodesCached(playerUid, forceRefresh = true) }
-        val balance = db { with(trustPoint) { getTrustPoints(playerUid) } }
-        val activeList = if (tab == 1) protocolItems else regularItems
-        val perPage = 5
-        val totalPages = ((activeList.size + perPage - 1) / perPage).coerceAtLeast(1)
-        val curPage = page.coerceIn(1, totalPages)
-        page = curPage
-        val pageItems = activeList.drop((curPage - 1) * perPage).take(perPage)
-
-        title = "技能商店"
-
-        column(2) {
-            option(if (tab == 0) "[cyan]▶ 常规商店技能 (${regularItems.size})[]" else "[lightgray]常规商店技能 (${regularItems.size})") {
-                if (tab != 0) {
-                    tab = 0
-                    page = 1
-                }
-                refresh()
-            }
-            option(if (tab == 1) "[gold]▶ 协议技能 (${protocolItems.size})[]" else "[lightgray]协议技能 (${protocolItems.size})") {
-                if (tab != 1) {
-                    tab = 1
-                    page = 1
-                }
-                refresh()
-            }
+    val snapshot = db {
+        val ownedSkills = loadOwnedSkillCodesCached(playerUid, forceRefresh = true)
+        val levelSatisfied = distinctLevels.associateWith { lvl ->
+            with(seniorityLevel) { hasSeniorityLevel(ctx.player, lvl) }
         }
+        val receivedRecognitions = if (ctx.walletAuthed && hasRecRequirement) {
+            with(recognition) { playerReceivedRecognitions(playerUid) }
+        } else {
+            0
+        }
+        SkillShopTabSnapshot(
+            subTab = subTab,
+            page = curPage,
+            totalPages = totalPages,
+            regularCount = regularItems.size,
+            protocolCount = protocolItems.size,
+            authed = ctx.walletAuthed,
+            balance = ctx.walletPoints,
+            ownedSkills = ownedSkills,
+            levelSatisfied = levelSatisfied,
+            receivedRecognitions = receivedRecognitions,
+            pageItems = pageItems,
+        )
+    }
+    ctx.tabState[SkillShopConfig.SNAPSHOT_KEY] = snapshot
+}
 
-        accentBar(if (tab == 1) "#ffd37f" else "#5ce1e6", 3f)
+private fun UiContainerScope.renderSkillShopCard(
+    item: SkillShopDefinition,
+    snapshot: SkillShopTabSnapshot,
+    compact: Boolean,
+    cardAction: MenuV4Action,
+) {
+    val owned = item.code in snapshot.ownedSkills
+    val levelOk = snapshot.levelSatisfied[item.requiredLevelCode] ?: false
+    val recOk = snapshot.receivedRecognitions >= item.requiredRecognitions
+    val purchasable = !owned && snapshot.authed && levelOk && recOk && snapshot.balance >= item.buyPrice
+    val isProtocolOrSpecial = item.protocolTier != ProtocolTier.NONE || item.code == "ultirandom" || item.code == "facephd"
+    val stripeColor = when {
+        owned -> MenuV4Theme.SUCCESS
+        !purchasable -> MenuV4Theme.DIVIDER_SUBTLE
+        isProtocolOrSpecial -> MenuV4Theme.EPIC
+        else -> MenuV4Theme.INFO
+    }
+    val lockTag = if (owned) {
+        null
+    } else {
+        skillShortLockTag(item, snapshot.authed, snapshot.balance, levelOk, snapshot.receivedRecognitions)
+    }
+    val plainOrColoredName = compactShopName(item)
+    val titleMarkup = when {
+        owned || purchasable -> if (plainOrColoredName.startsWith("[")) {
+            "$plainOrColoredName[]"
+        } else {
+            MenuV4Theme.tint(MenuV4Theme.TEXT_PRIMARY, plainOrColoredName)
+        }
+        else -> MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, MenuV4Theme.stripColorMarkup(plainOrColoredName))
+    }
 
-        panel("skillShopBanner", background = "pane-solid", margin = 6f) {
-            val tip = if (tab == 1) {
-                "[gold]余额：[white]$balance MDC  [gray]|  [red]超越/[gold]传说协议[]高价直购，也可在 [gold]/lottery[] 免费抽中（需资历2级）"
+    val limitPart = buildString {
+        append("用").append(item.useCost)
+        item.cooldownMillis?.let { append(" 冷").append(it / 1000).append("s") }
+        if (item.oncePerGame) append(" 1局1次")
+        if (item.requiredLevelCode != "1") append(" 资历").append(item.requiredLevelCode).append("级")
+        if (item.requiredRecognitions > 0) append(" ").append(item.requiredRecognitions).append("认可")
+        if (!item.ignoreNoSkills) append(" 禁noskill/PVP") else if (!item.pvpDisabled) append(" 全图可用")
+    }
+    val descColor = if (owned || purchasable) MenuV4Theme.TEXT_SECONDARY else MenuV4Theme.TEXT_MUTED
+    val compactLockPrefix = if (compact && !owned && lockTag != null) {
+        "${MenuV4Theme.tint(MenuV4Theme.WARNING, lockTag)}${MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, " · ")}"
+    } else {
+        ""
+    }
+    val descLine = "$compactLockPrefix${MenuV4Theme.tint(descColor, compactShopDescription(item))}  ${MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, "($limitPart)")}"
+
+    buttonTable(
+        style = if (purchasable) MenuV4Theme.SURFACE_CARD else "flatBordert",
+        margin = 0f,
+        action = cardAction,
+        cell = { growX(); padBottom(MenuV4Theme.ROW_GAP) },
+    ) {
+        image(
+            region = "whiteui",
+            width = 4f,
+            scaling = Scaling.stretch,
+            color = stripeColor,
+            cell = { width(4f); fillY() },
+        )
+        table(align = "left", cell = { growX(); pad(9f, 10f); align("left") }) {
+            table(align = "left", cell = { growX() }) {
+                label(titleMarkup, align = "left", wrap = true, cell = { growX() })
+                table(align = "right", cell = { padLeft(6f); align("right") }) {
+                    if (!compact && item.protocolTier != ProtocolTier.NONE) {
+                        val tierColor = if (item.protocolTier == ProtocolTier.TRANSCENDENT) MenuV4Theme.DANGER else MenuV4Theme.ACCENT
+                        val tierBg = if (item.protocolTier == ProtocolTier.TRANSCENDENT) MenuV4Theme.SURFACE_ALERT_BG else MenuV4Theme.PILL_ACCENT_BG
+                        pillTag(
+                            text = MenuV4Theme.tint(tierColor, item.protocolTier.label),
+                            bgColor = tierBg,
+                            accentBarColor = tierColor,
+                        )
+                    }
+                    if (owned) {
+                        pillTag(
+                            text = MenuV4Theme.tint(MenuV4Theme.SUCCESS, "已拥有"),
+                            bgColor = "#162e1fdd",
+                            accentBarColor = MenuV4Theme.SUCCESS,
+                            cell = { padRight(0f) },
+                        )
+                    } else {
+                        if (!compact && purchasable) {
+                            pillTag(
+                                text = MenuV4Theme.tint(MenuV4Theme.SUCCESS, "可购买"),
+                                bgColor = "#162e1fdd",
+                            )
+                        } else if (!compact && lockTag != null) {
+                            pillTag(
+                                text = MenuV4Theme.tint(MenuV4Theme.WARNING, lockTag),
+                                bgColor = MenuV4Theme.PILL_MUTED_BG,
+                            )
+                        }
+                        pillTag(
+                            text = MenuV4Theme.tint(
+                                if (purchasable) MenuV4Theme.ACCENT else MenuV4Theme.TEXT_MUTED,
+                                "${item.buyPrice} MDC",
+                            ),
+                            bgColor = if (purchasable) MenuV4Theme.PILL_ACCENT_BG else MenuV4Theme.PILL_MUTED_BG,
+                            accentBarColor = if (purchasable) MenuV4Theme.ACCENT else null,
+                            cell = { padRight(0f) },
+                        )
+                    }
+                }
+            }
+            row()
+            label(
+                text = descLine,
+                align = "left",
+                wrap = true,
+                cell = { growX(); padTop(3f) },
+            )
+        }
+    }
+}
+
+private data class SkillDetailSnapshot(
+    val owned: Boolean,
+    val authed: Boolean,
+    val balance: Int,
+    val levelOk: Boolean,
+    val receivedRecs: Int,
+)
+
+private suspend fun openSkillDetailModal(ctx: ShopTabContext, def: SkillShopDefinition) {
+    val player = ctx.player
+    val playerUid = uid(player)
+    MenuV4.openModal(
+        player = player,
+        title = MenuV4Theme.stripColorMarkup(def.displayName).ifBlank { "技能详情" },
+        timeout = 120.seconds,
+        layer = MenuV4Layer.MODAL,
+    ) {
+        val detailMenu = this
+        val snap = db {
+            val owned = def.code in loadOwnedSkillCodesCached(playerUid, forceRefresh = true)
+            val authed = PlayerData[player].authed && playerUid.startsWith("account:")
+            val balance = if (authed) with(trustPoint) { getTrustPoints(playerUid) } else 0
+            val levelOk = with(seniorityLevel) { hasSeniorityLevel(player, def.requiredLevelCode) }
+            val receivedRecs = if (authed && def.requiredRecognitions > 0) {
+                with(recognition) { playerReceivedRecognitions(playerUid) }
             } else {
-                "[gold]余额：[white]$balance MDC  [gray]|  [lightgray]点击即可购买，已拥有技能不重复扣费；购买与使用等级均为资历等级"
+                0
             }
-            label(tip, align = "center", wrap = true)
+            SkillDetailSnapshot(owned, authed, balance, levelOk, receivedRecs)
+        }
+        val owned = snap.owned
+        val authed = snap.authed
+        val balance = snap.balance
+        val levelOk = snap.levelOk
+        val receivedRecs = snap.receivedRecs
+        val lockReason = if (owned) null else skillLockReason(def, authed, balance, levelOk, receivedRecs)
+        val canBuy = !owned && lockReason == null
+        val isProtocolOrSpecial = def.protocolTier != ProtocolTier.NONE || def.code == "ultirandom" || def.code == "facephd"
+        val accentColor = when {
+            owned -> MenuV4Theme.SUCCESS
+            !canBuy -> MenuV4Theme.DIVIDER_SUBTLE
+            isProtocolOrSpecial -> MenuV4Theme.EPIC
+            else -> MenuV4Theme.INFO
         }
 
-        pageItems.forEach { item ->
-            val owned = item.code in ownedSkills
-            option(formatShopItemButton(item, owned)) {
+        ui {
+            val buyAct = action("sshop_det_buy_${def.code}") {
+                val purchased = buySkill(player, def)
+                detailMenu.close()
+                if (purchased) {
+                    MenuV4Toast.info(player, "[green]已解锁技能：${MenuV4Theme.stripColorMarkup(def.displayName)}[]")
+                }
+                if (!ctx.menu.isClosed) {
+                    ctx.refreshAll()
+                }
+            }
+            val closeAct = action("sshop_det_close_${def.code}") {
+                detailMenu.close()
+            }
+
+            responsiveModal(
+                desktopWidth = MenuV4Theme.WIDTH_MODAL,
+                compactWidth = MenuV4Theme.WIDTH_MODAL_COMPACT,
+                margin = 14f,
+            ) {
+                table(align = "left", cell = { growX() }) {
+                    val heading = if (def.displayName.startsWith("[")) {
+                        "${def.displayName}[]"
+                    } else {
+                        MenuV4Theme.tint(MenuV4Theme.TEXT_PRIMARY, def.displayName)
+                    }
+                    label(heading, align = "left", wrap = true, cell = { growX() })
+                    table(align = "right", cell = { padLeft(8f); align("right") }) {
+                        if (def.protocolTier != ProtocolTier.NONE) {
+                            val tierColor = if (def.protocolTier == ProtocolTier.TRANSCENDENT) MenuV4Theme.DANGER else MenuV4Theme.ACCENT
+                            val tierBg = if (def.protocolTier == ProtocolTier.TRANSCENDENT) MenuV4Theme.SURFACE_ALERT_BG else MenuV4Theme.PILL_ACCENT_BG
+                            pillTag(
+                                text = MenuV4Theme.tint(tierColor, def.protocolTier.label),
+                                bgColor = tierBg,
+                                accentBarColor = tierColor,
+                            )
+                        }
+                        if (owned) {
+                            pillTag(
+                                text = MenuV4Theme.tint(MenuV4Theme.SUCCESS, "已拥有"),
+                                bgColor = "#162e1fdd",
+                                accentBarColor = MenuV4Theme.SUCCESS,
+                                cell = { padRight(0f) },
+                            )
+                        } else {
+                            pillTag(
+                                text = MenuV4Theme.tint(MenuV4Theme.ACCENT, "${def.buyPrice} MDC"),
+                                bgColor = MenuV4Theme.PILL_ACCENT_BG,
+                                accentBarColor = MenuV4Theme.ACCENT,
+                                cell = { padRight(0f) },
+                            )
+                        }
+                    }
+                }
+                row()
+                monoLabel(
+                    text = "/skill ${def.code}",
+                    color = MenuV4Theme.INFO,
+                    align = "left",
+                    cell = { growX(); padTop(3f) },
+                )
+                row()
+                divider(color = accentColor, height = 2f, padV = 6f)
+                row()
+                table(background = MenuV4Theme.SURFACE_INSET, margin = 10f, align = "left", cell = { growX(); padBottom(8f) }) {
+                    label(MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, "技能效果"), align = "left", cell = { growX() })
+                    row()
+                    label(
+                        MenuV4Theme.tint(MenuV4Theme.TEXT_PRIMARY, def.description),
+                        align = "left",
+                        wrap = true,
+                        cell = { growX(); padTop(2f); padBottom(6f) },
+                    )
+                    row()
+                    label(MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, "使用规则"), align = "left", cell = { growX() })
+                    row()
+                    label(
+                        MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, useLimitText(def)),
+                        align = "left",
+                        wrap = true,
+                        cell = { growX(); padTop(2f); padBottom(6f) },
+                    )
+                    row()
+                    label(MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, "购买条件"), align = "left", cell = { growX() })
+                    row()
+                    val reqLines = buildList {
+                        val priceTag = if (balance >= def.buyPrice) MenuV4Theme.SUCCESS else MenuV4Theme.WARNING
+                        add("价格：${MenuV4Theme.tint(MenuV4Theme.ACCENT, "${def.buyPrice} MDC")} ${MenuV4Theme.tint(priceTag, "(当前余额 $balance)")}")
+                        val lvlTag = if (levelOk) MenuV4Theme.SUCCESS else MenuV4Theme.WARNING
+                        val lvlState = if (levelOk) "已满足" else "未满足"
+                        add("资历：需要 ${def.requiredLevelCode} 级 ${MenuV4Theme.tint(lvlTag, "($lvlState)")}")
+                        if (def.requiredRecognitions > 0) {
+                            val recTag = if (receivedRecs >= def.requiredRecognitions) MenuV4Theme.SUCCESS else MenuV4Theme.WARNING
+                            add("认可：需要 ${def.requiredRecognitions} 次 ${MenuV4Theme.tint(recTag, "(当前 $receivedRecs)")}")
+                        }
+                        if (def.protocolTier != ProtocolTier.NONE) {
+                            add(MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, "提示：协议技能亦可在 /lottery 免费抽中"))
+                        }
+                    }
+                    label(
+                        reqLines.joinToString("\n"),
+                        align = "left",
+                        wrap = true,
+                        cell = { growX(); padTop(2f) },
+                    )
+                }
                 if (owned) {
-                    player.sendMessage("[yellow]你已经拥有 [white]${item.displayName}[yellow]，可在 [gold]/skill shop[] 中直接使用。")
-                } else {
-                    buySkill(player, item)
+                    row()
+                    label(
+                        MenuV4Theme.tint(MenuV4Theme.SUCCESS, "你已拥有该技能，可通过 /skill 或 /skill ${def.code} 释放。"),
+                        align = "left",
+                        wrap = true,
+                        cell = { growX(); padBottom(6f) },
+                    )
+                } else if (lockReason != null) {
+                    row()
+                    label(
+                        MenuV4Theme.tint(MenuV4Theme.WARNING, "暂不可购买：$lockReason"),
+                        align = "left",
+                        wrap = true,
+                        cell = { growX(); padBottom(6f) },
+                    )
                 }
-                refresh()
-            }
-        }
-        repeat((perPage - pageItems.size).coerceAtLeast(0)) {
-            space()
-        }
-
-        column(3) {
-            option(if (curPage > 1) "[cyan]◀ 上一页" else "[gray]上一页") {
-                if (curPage > 1) {
-                    page = curPage - 1
-                    refresh()
-                }
-            }
-            option("[white]第 $curPage / $totalPages 页") {
-                refresh()
-            }
-            option(if (curPage < totalPages) "[cyan]下一页 ▶" else "[gray]下一页") {
-                if (curPage < totalPages) {
-                    page = curPage + 1
-                    refresh()
-                }
-            }
-        }
-
-        if (MenuNav.peek(player) != null) {
-            option("返回上一页", icon = "left") {
-                val navTarget = MenuNav.take(player)
-                close()
-                navTarget?.let { target ->
-                    runCatching { target.action() }.onFailure {
-                        logger.warning("[SkillShop] 返回上一页失败: ${it.message}")
+                row()
+                table(cell = { growX(); padTop(2f) }) {
+                    defaults { height(MenuV4Theme.ROW_HEIGHT_ACTION); pad(4f); uniformX(); growX() }
+                    if (!owned) {
+                        button(
+                            text = if (canBuy) {
+                                MenuV4Theme.tint(MenuV4Theme.SUCCESS, "购买 (${def.buyPrice} MDC)")
+                            } else {
+                                MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, "无法购买")
+                            },
+                            icon = "okSmall",
+                            placeholder = "ok",
+                            style = "flatBordert",
+                            disabled = !canBuy,
+                            action = buyAct,
+                        )
+                        button(
+                            text = MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "取消"),
+                            icon = "cancelSmall",
+                            placeholder = "cancel",
+                            style = "flatBordert",
+                            action = closeAct,
+                        )
+                    } else {
+                        button(
+                            text = MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "返回"),
+                            icon = "leftSmall",
+                            placeholder = "left",
+                            style = "flatBordert",
+                            action = closeAct,
+                        )
                     }
                 }
             }
         }
-    }.send().awaitWithTimeout(180.seconds)
+    }
+}
+
+private fun UiContainerScope.renderSkillShopTab(ctx: ShopTabContext) {
+    val snapshot = ctx.tabState[SkillShopConfig.SNAPSHOT_KEY] as? SkillShopTabSnapshot
+    if (snapshot == null) {
+        val reloadAct = action("sshop_reload") { ctx.refreshTab() }
+        pane(style = "smallPane", align = "top", cell = { grow() }) {
+            responsiveListColumn(desktopWidth = 780f, mediumWidth = null, compactWidth = 420f, desktopBp = 820) {
+                emptyState(
+                    message = MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "技能商店数据尚未加载"),
+                    icon = "refresh",
+                    actionText = "重新加载",
+                    onAction = reloadAct,
+                )
+            }
+        }
+        return
+    }
+
+    val prevAct = action("sshop_prev") {
+        if (snapshot.page > 1) {
+            ctx.tabState[SkillShopConfig.PAGE_KEY] = snapshot.page - 1
+            ctx.refreshTab()
+        }
+    }
+    val nextAct = action("sshop_next") {
+        if (snapshot.page < snapshot.totalPages) {
+            ctx.tabState[SkillShopConfig.PAGE_KEY] = snapshot.page + 1
+            ctx.refreshTab()
+        }
+    }
+    val itemActions = snapshot.pageItems.associate { item ->
+        item.code to action("sshop_item_${item.code}") {
+            openSkillDetailModal(ctx, item)
+        }
+    }
+
+    filterChipBar(
+        chips = listOf(
+            MenuV4Chip("0", "常规商店技能 (${snapshot.regularCount})", "play"),
+            MenuV4Chip("1", "协议技能 (${snapshot.protocolCount})", "star"),
+        ),
+        selectedKeys = setOf(snapshot.subTab.toString()),
+        group = "sshop_subtabs",
+        idPrefix = "sshop_subtab_",
+        chipHeight = 36f,
+        onSelect = { key, _ ->
+            val nextTab = key.toIntOrNull()?.coerceIn(0, 1) ?: 0
+            if (nextTab != snapshot.subTab) {
+                ctx.tabState[SkillShopConfig.SUB_TAB_KEY] = nextTab
+                ctx.tabState[SkillShopConfig.PAGE_KEY] = 1
+                ctx.refreshTab()
+            }
+        },
+        cell = { growX(); padBottom(2f) },
+    )
+    row()
+    val tipText = if (snapshot.subTab == 1) {
+        "[#b388ff]协议技能[]可在 [gold]/lottery[] 免费抽中（需资历2级），也可高价直购。"
+    } else {
+        "点击技能卡片查看详情并购买；已拥有技能不重复扣费，释放可在 [gold]/skill[] 使用。"
+    }
+    label(
+        text = MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, tipText),
+        align = "left",
+        wrap = true,
+        cell = { growX(); padBottom(4f); padLeft(2f) },
+    )
+    row()
+    pane(style = "smallPane", align = "top", cell = { grow() }) {
+        responsiveListColumn(desktopWidth = 780f, mediumWidth = null, compactWidth = 420f, desktopBp = 820) { colWidth ->
+            val compact = colWidth < 500f
+            if (snapshot.pageItems.isEmpty()) {
+                emptyState(
+                    message = MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, "当前分类暂无可售技能"),
+                    icon = "box",
+                )
+            } else {
+                snapshot.pageItems.forEach { item ->
+                    renderSkillShopCard(item, snapshot, compact, itemActions.getValue(item.code))
+                    row()
+                }
+            }
+        }
+    }
+    if (snapshot.totalPages > 1) {
+        row()
+        pagerBar(
+            page = snapshot.page,
+            totalPages = snapshot.totalPages,
+            onPrev = prevAct,
+            onNext = nextAct,
+            extraText = "每页 ${SkillShopConfig.PER_PAGE} 项",
+            cell = { growX(); padTop(4f) },
+        )
+    }
+}
+
+private suspend fun openSkillShop(player: Player, initialTab: Int = 0) {
+    with(shopList) {
+        openShopHub(
+            player,
+            initialTab = SkillShopConfig.SHOP_CODE,
+            initialState = mapOf(
+                SkillShopConfig.SUB_TAB_KEY to initialTab.coerceIn(0, 1),
+                SkillShopConfig.PAGE_KEY to 1,
+            ),
+        )
+    }
 }
 
 private fun spawnAround(type: UnitType, player: Player, count: Int, radius: Float = 56f, configure: (MindustryUnit) -> kotlin.Unit = {}) {
@@ -638,6 +1102,8 @@ private data class FaceDoctorBet(
 
 private val faceDoctorUsedThisGame = ConcurrentHashMap.newKeySet<String>()
 private val faceDoctorPendingBets = ConcurrentHashMap<String, FaceDoctorBet>()
+private val faceDoctorLock = Mutex()
+private var faceDoctorRoundId = 0
 
 private fun faceDoctorFee(wager: Int): Int = ((wager.coerceAtLeast(1) + 9) / 10).coerceAtLeast(1)
 private fun faceDoctorPot(wager: Int): Int = wager.coerceAtLeast(0) * 2
@@ -727,8 +1193,8 @@ private fun deserializeFaceDoctorBet(line: String): FaceDoctorBet? {
 }
 
 private fun persistFaceDoctorPendingBets() {
-    val text = faceDoctorPendingBets.values.joinToString("\n", transform = ::serializeFaceDoctorBet)
-    MdtStorage.setSetting(SkillShopConfig.FACE_DOCTOR_PENDING_KEY, text.ifBlank { null })
+    val text = faceDoctorPendingBets.values.joinToString("\n", transform = ::serializeFaceDoctorBet).ifBlank { null }
+    MdtStorage.setSetting(SkillShopConfig.FACE_DOCTOR_PENDING_KEY, text)
 }
 
 private fun refundStoredFaceDoctorBets(reason: String) {
@@ -742,23 +1208,31 @@ private fun refundStoredFaceDoctorBets(reason: String) {
     }
 }
 
-private fun refundPendingFaceDoctorBets(reason: String) {
-    val bets = faceDoctorPendingBets.values.toList()
-    faceDoctorPendingBets.clear()
-    persistFaceDoctorPendingBets()
-    bets.forEach { faceDoctorRefund(it, reason) }
-    if (bets.isNotEmpty()) {
+private suspend fun completeFaceDoctorBets(complete: (FaceDoctorBet) -> Unit): Int = faceDoctorLock.withLock {
+    withContext(NonCancellable + Dispatchers.IO) {
+        val bets = faceDoctorPendingBets.entries.toList()
+        if (bets.isNotEmpty()) {
+            bets.forEach { (casterUuid, bet) ->
+                complete(bet)
+                faceDoctorPendingBets.remove(casterUuid)
+            }
+            persistFaceDoctorPendingBets()
+        }
+        bets.size
+    }
+}
+
+private suspend fun refundPendingFaceDoctorBets(reason: String) {
+    val refunded = completeFaceDoctorBets { faceDoctorRefund(it, reason) }
+    if (refunded > 0) {
         broadcast("[yellow]未结算的面对面读博已因 [white]$reason[yellow] 取消并退回下注。".with(), quite = true)
     }
 }
 
-private fun settleOrRefundInterruptedFaceDoctorBets(reason: String) {
-    val bets = faceDoctorPendingBets.values.toList()
-    faceDoctorPendingBets.clear()
-    persistFaceDoctorPendingBets()
+private suspend fun settleOrRefundInterruptedFaceDoctorBets(reason: String) {
     var settled = 0
     var refunded = 0
-    bets.forEach { bet ->
+    completeFaceDoctorBets { bet ->
         when (bet.kind) {
             FaceDoctorBetKind.PvpTeam -> {
                 refunded++
@@ -796,27 +1270,23 @@ private fun settleFaceDoctorBet(bet: FaceDoctorBet, casterWon: Boolean, reason: 
     )
 }
 
-private fun settlePendingFaceDoctorBets(winner: Team) {
-    val bets = faceDoctorPendingBets.values.toList()
-    faceDoctorPendingBets.clear()
-    persistFaceDoctorPendingBets()
-    bets.forEach { bet ->
+private suspend fun settlePendingFaceDoctorBets(winner: Team, playerWon: Boolean, winnerDisplay: String) {
+    completeFaceDoctorBets { bet ->
         when (bet.kind) {
             FaceDoctorBetKind.PvpTeam -> {
                 val team = bet.team
                 if (team == null) {
                     faceDoctorRefund(bet, "PVP赌局缺少目标队伍")
                 } else {
-                    settleFaceDoctorBet(bet, casterWon = team == winner, reason = "胜利队伍：${teamDisplay(winner)}")
+                    settleFaceDoctorBet(bet, casterWon = team == winner, reason = "胜利队伍：$winnerDisplay")
                 }
             }
 
             FaceDoctorBetKind.GameSuccess,
             FaceDoctorBetKind.GameFailure -> {
-                val playerWon = faceDoctorPlayerSideWon(winner)
                 val casterWon = if (bet.kind == FaceDoctorBetKind.GameSuccess) playerWon else !playerWon
                 val result = if (playerWon) "本局正常完成/玩家方胜利" else "本局失败"
-                settleFaceDoctorBet(bet, casterWon, "$result；胜利队伍：${teamDisplay(winner)}")
+                settleFaceDoctorBet(bet, casterWon, "$result；胜利队伍：$winnerDisplay")
             }
         }
     }
@@ -825,23 +1295,28 @@ private fun settlePendingFaceDoctorBets(winner: Team) {
 private suspend fun askFaceDoctorAccept(caster: Player, target: Player, wager: Int, kind: FaceDoctorBetKind, team: Team?): Boolean? {
     val fee = faceDoctorFee(wager)
     val pot = faceDoctorPot(wager)
-    var accepted: Boolean? = null
-    MenuBuilder<Unit>("面对面读博请求") {
-        msg = """
-            |[gold]${caster.plainName()}[white] 想要和你发起面对面读博。
-            |[cyan]他赌：[white]${faceDoctorBetText(kind, team)}
-            |[cyan]双方赌注：[gold]各 $wager MDC
-            |[cyan]你接受后会先暂扣：[gold]$wager MDC
-            |[cyan]对方发起手续费：[gold]$fee MDC[gray]（仅发起者额外支付）
-            |[green]胜者将拿走双方赌注之和：[gold]$pot MDC[green]；手续费不进入奖池。
-        """.trimMargin()
-        option("接受下注") { accepted = true }
-        option("拒绝") { accepted = false }
-    }.sendTo(target, 30_000)
-    return accepted
+    val msg = buildString {
+        appendLine("[gold]${caster.plainName()}[white] 想要和你发起面对面读博。")
+        appendLine("[cyan]他赌：[white]${faceDoctorBetText(kind, team)}")
+        appendLine("[cyan]双方赌注：[gold]各 $wager MDC")
+        appendLine("[cyan]你接受后会先暂扣：[gold]$wager MDC")
+        appendLine("[cyan]对方发起手续费：[gold]$fee MDC[gray]（仅发起者额外支付）")
+        append("[green]胜者将拿走双方赌注之和：[gold]$pot MDC[green]；手续费不进入奖池。")
+    }
+    return MenuV4.confirm(
+        player = target,
+        title = "面对面读博请求",
+        message = msg,
+        confirmText = MenuV4Theme.tint(MenuV4Theme.SUCCESS, "接受下注"),
+        cancelText = MenuV4Theme.tint(MenuV4Theme.DANGER, "拒绝"),
+        confirmIcon = "ok",
+        timeout = 30.seconds,
+    )
 }
 
 private suspend fun tryStartFaceDoctorBet(caster: Player, target: Player, wager: Int, kind: FaceDoctorBetKind, team: Team?) {
+    val roundId = faceDoctorRoundId
+    val casterUuid = caster.uuid()
     val def = skillByCode.getValue("facephd")
     useRequirementError(caster, def)?.let {
         caster.sendMessage("[red]无法使用技能：$it")
@@ -859,7 +1334,7 @@ private suspend fun tryStartFaceDoctorBet(caster: Player, target: Player, wager:
         caster.sendMessage("[yellow]当前地图模式已变化，请重新打开面对面读博菜单选择赌局。")
         return
     }
-    if (faceDoctorUsedThisGame.contains(caster.uuid())) {
+    if (faceDoctorUsedThisGame.contains(casterUuid)) {
         caster.sendMessage("[red]面对面读博每局只能成功发起一次。")
         return
     }
@@ -879,8 +1354,9 @@ private suspend fun tryStartFaceDoctorBet(caster: Player, target: Player, wager:
     val casterCost = wager + fee
     val casterUid = PlayerData[caster].id
     val targetUid = PlayerData[target].id
-    val casterPoints = with(trustPoint) { getTrustPoints(casterUid) }
-    val targetPoints = with(trustPoint) { getTrustPoints(targetUid) }
+    val (casterPoints, targetPoints) = db {
+        with(trustPoint) { getTrustPoints(casterUid) to getTrustPoints(targetUid) }
+    }
     if (casterPoints < casterCost) {
         caster.sendMessage("[red]MDC不足：你需要下注 $wager MDC 并支付手续费 $fee MDC，共 $casterCost MDC；当前 $casterPoints。")
         return
@@ -903,7 +1379,7 @@ private suspend fun tryStartFaceDoctorBet(caster: Player, target: Player, wager:
         target.sendMessage("[yellow]面对面读博取消：$it")
         return
     }
-    if (Vars.state.rules.pvp != (kind == FaceDoctorBetKind.PvpTeam)) {
+    if (roundId != faceDoctorRoundId || Vars.state.rules.pvp != (kind == FaceDoctorBetKind.PvpTeam)) {
         caster.sendMessage("[yellow]面对面读博取消：地图模式已变化，请重新发起。")
         target.sendMessage("[yellow]面对面读博取消：地图模式已变化。")
         return
@@ -913,27 +1389,6 @@ private suspend fun tryStartFaceDoctorBet(caster: Player, target: Player, wager:
     ) {
         caster.sendMessage("[yellow]面对面读博取消：双方账号登录状态已变化。")
         target.sendMessage("[yellow]面对面读博取消：双方账号登录状态已变化。")
-        return
-    }
-
-    if (with(trustPoint) { getTrustPoints(casterUid) } < casterCost) {
-        caster.sendMessage("[red]MDC不足：下注前余额发生变化，已取消。")
-        target.sendMessage("[yellow]面对面读博取消：对方余额不足。")
-        return
-    }
-    if (with(trustPoint) { getTrustPoints(targetUid) } < wager) {
-        caster.sendMessage("[yellow]面对面读博取消：目标MDC不足，无法支付赌注。")
-        target.sendMessage("[red]MDC不足，无法支付赌注：你需要 $wager MDC 才能接受下注。")
-        return
-    }
-    if (!with(trustPoint) { spendTrustPoints(casterUid, casterCost, "Skill:facephd") }) {
-        caster.sendMessage("[red]扣除下注/手续费失败，已取消。")
-        return
-    }
-    if (!with(trustPoint) { spendTrustPoints(targetUid, wager, "Skill:facephd") }) {
-        with(trustPoint) { addCurrentTrustPoints(casterUid, casterCost, "面对面读博退款") }
-        caster.sendMessage("[yellow]目标扣除下注失败，已退回你的下注与手续费。")
-        target.sendMessage("[red]MDC不足或扣除下注失败，无法支付赌注，面对面读博已取消。")
         return
     }
 
@@ -947,9 +1402,48 @@ private suspend fun tryStartFaceDoctorBet(caster: Player, target: Player, wager:
         kind = kind,
         team = team,
     )
-    faceDoctorUsedThisGame.add(caster.uuid())
-    faceDoctorPendingBets[caster.uuid()] = bet
-    persistFaceDoctorPendingBets()
+    faceDoctorLock.withLock {
+        if (roundId != faceDoctorRoundId) {
+            caster.sendMessage("[yellow]面对面读博取消：地图模式已变化，请重新发起。")
+            return
+        }
+        if (casterUuid in faceDoctorUsedThisGame) {
+            caster.sendMessage("[red]面对面读博每局只能成功发起一次。")
+            return
+        }
+        withContext(NonCancellable) {
+            val failure = db {
+                with(trustPoint) {
+                    when {
+                        getTrustPoints(casterUid) < casterCost ->
+                            "[red]MDC不足：下注前余额发生变化，已取消。" to "[yellow]面对面读博取消：对方余额不足。"
+                        getTrustPoints(targetUid) < wager ->
+                            "[yellow]面对面读博取消：目标MDC不足，无法支付赌注。" to
+                                "[red]MDC不足，无法支付赌注：你需要 $wager MDC 才能接受下注。"
+                        !spendTrustPoints(casterUid, casterCost, "Skill:facephd") ->
+                            "[red]扣除下注/手续费失败，已取消。" to null
+                        !spendTrustPoints(targetUid, wager, "Skill:facephd") -> {
+                            addCurrentTrustPoints(casterUid, casterCost, "面对面读博退款")
+                            "[yellow]目标扣除下注失败，已退回你的下注与手续费。" to
+                                "[red]MDC不足或扣除下注失败，无法支付赌注，面对面读博已取消。"
+                        }
+                        else -> {
+                            faceDoctorPendingBets[casterUuid] = bet
+                            persistFaceDoctorPendingBets()
+                            null
+                        }
+                    }
+                }
+            }
+            if (failure == null) {
+                if (roundId == faceDoctorRoundId) faceDoctorUsedThisGame.add(casterUuid)
+            } else {
+                caster.sendMessage(failure.first)
+                failure.second?.let { target.sendMessage(it) }
+            }
+            failure
+        }?.let { return }
+    }
     broadcast(
         "[gold]${bet.casterName}[white]和[gold]${bet.targetName}[white]发起了面对面赌博！双方各下注[gold]${wager} MDC[white]。如果 [cyan]${faceDoctorBetText(kind, team)}[white]，则[gold]${bet.casterName}[white]将获得赌池[gold]${faceDoctorPot(wager)} MDC[white]！".with(),
         quite = true
@@ -964,15 +1458,89 @@ private suspend fun openFaceDoctorTargetMenu(caster: Player, wager: Int, kind: F
         caster.sendMessage("[yellow]当前没有可进行面对面读博的在线目标。")
         return
     }
-    PagedMenuBuilder(targets) { target ->
-        val data = PlayerData[target]
-        option("${target.name} [gray](${data.shortId})\n[gray]赌注 $wager MDC；点击后发送请求") {
-            tryStartFaceDoctorBet(caster, target, wager, kind, team)
+    MenuV4.openModal(
+        player = caster,
+        title = "选择面对面读博对象",
+        timeout = 60.seconds,
+        layer = MenuV4Layer.MODAL,
+    ) {
+        val selfModal = this
+        var curPage by state(1)
+        val perPage = 6
+        val totalPages = ((targets.size + perPage - 1) / perPage).coerceAtLeast(1)
+        val safePage = curPage.coerceIn(1, totalPages)
+        curPage = safePage
+        val pageTargets = targets.drop((safePage - 1) * perPage).take(perPage)
+
+        ui {
+            val backAct = action("sshop_fd_target_back") {
+                selfModal.close()
+                openFaceDoctorTeamMenu(caster, wager)
+            }
+            val prevAct = action("sshop_fd_target_prev") {
+                if (safePage > 1) {
+                    curPage = safePage - 1
+                    selfModal.refresh()
+                }
+            }
+            val nextAct = action("sshop_fd_target_next") {
+                if (safePage < totalPages) {
+                    curPage = safePage + 1
+                    selfModal.refresh()
+                }
+            }
+            val targetActs = pageTargets.associate { target ->
+                target.id() to action("sshop_fd_target_${target.id()}") {
+                    selfModal.close()
+                    tryStartFaceDoctorBet(caster, target, wager, kind, team)
+                }
+            }
+
+            responsiveModal(
+                desktopWidth = MenuV4Theme.WIDTH_MODAL,
+                compactWidth = MenuV4Theme.WIDTH_MODAL_COMPACT,
+                margin = 14f,
+            ) {
+                table(align = "left", cell = { growX(); padBottom(6f) }) {
+                    button(
+                        text = MenuV4Theme.tint(MenuV4Theme.ACCENT_SOFT, "返回"),
+                        icon = "leftSmall",
+                        placeholder = "left",
+                        style = "flatBordert",
+                        action = backAct,
+                        cell = { height(36f); minWidth(90f); padRight(8f) },
+                    )
+                    label(
+                        text = "[cyan]赌注：[gold]$wager MDC  [lightgray]|  [white]${faceDoctorBetText(kind, team)}",
+                        align = "left",
+                        wrap = true,
+                        cell = { growX() },
+                    )
+                }
+                row()
+                divider(color = MenuV4Theme.ACCENT, height = 2f, padV = 4f)
+                row()
+                pageTargets.forEach { target ->
+                    val data = PlayerData[target]
+                    actionRow(
+                        title = "${target.name} [gray](${data.shortId})[]",
+                        subtitle = "赌注 $wager MDC · 点击后发送请求",
+                        icon = "players",
+                        iconColor = MenuV4Theme.INFO,
+                        action = targetActs.getValue(target.id()),
+                    )
+                    row()
+                }
+                if (totalPages > 1) {
+                    pagerBar(
+                        page = safePage,
+                        totalPages = totalPages,
+                        onPrev = prevAct,
+                        onNext = nextAct,
+                    )
+                }
+            }
         }
-    }.apply {
-        title = "选择面对面读博对象"
-        msg = "[cyan]赌注：[gold]$wager MDC\n[cyan]赌局：[white]${faceDoctorBetText(kind, team)}"
-        sendTo(caster, 60_000)
     }
 }
 
@@ -982,16 +1550,71 @@ private suspend fun openFaceDoctorTeamMenu(caster: Player, wager: Int) {
         return
     }
     if (!Vars.state.rules.pvp) {
-        MenuBuilder<Unit>("选择读博结果") {
-            msg = "[cyan]非PVP地图赌本局最终结果：正常完成/玩家方胜利，或失败/换图。"
-            option("[green]赌本局正常完成\n[gray]玩家方胜利时发起者赢得赌池") {
-                openFaceDoctorTargetMenu(caster, wager, FaceDoctorBetKind.GameSuccess, null)
+        MenuV4.openModal(
+            player = caster,
+            title = "选择读博结果",
+            timeout = 60.seconds,
+            layer = MenuV4Layer.MODAL,
+        ) {
+            val selfModal = this
+            ui {
+                val winAct = action("sshop_fd_nonpvp_win") {
+                    selfModal.close()
+                    openFaceDoctorTargetMenu(caster, wager, FaceDoctorBetKind.GameSuccess, null)
+                }
+                val loseAct = action("sshop_fd_nonpvp_lose") {
+                    selfModal.close()
+                    openFaceDoctorTargetMenu(caster, wager, FaceDoctorBetKind.GameFailure, null)
+                }
+                val backAct = action("sshop_fd_nonpvp_back") {
+                    selfModal.close()
+                    openFaceDoctorWagerMenu(caster)
+                }
+
+                responsiveModal(
+                    desktopWidth = MenuV4Theme.WIDTH_MODAL,
+                    compactWidth = MenuV4Theme.WIDTH_MODAL_COMPACT,
+                    margin = 14f,
+                ) {
+                    table(align = "left", cell = { growX(); padBottom(6f) }) {
+                        button(
+                            text = MenuV4Theme.tint(MenuV4Theme.ACCENT_SOFT, "返回"),
+                            icon = "leftSmall",
+                            placeholder = "left",
+                            style = "flatBordert",
+                            action = backAct,
+                            cell = { height(36f); minWidth(90f); padRight(8f) },
+                        )
+                        label(
+                            text = "[cyan]非PVP地图赌本局最终结果（赌注 [gold]$wager MDC[cyan]）",
+                            align = "left",
+                            wrap = true,
+                            cell = { growX() },
+                        )
+                    }
+                    row()
+                    divider(color = MenuV4Theme.ACCENT, height = 2f, padV = 4f)
+                    row()
+                    actionRow(
+                        title = MenuV4Theme.tint(MenuV4Theme.SUCCESS, "赌本局正常完成"),
+                        subtitle = "玩家方胜利时发起者赢得赌池",
+                        icon = "ok",
+                        iconColor = MenuV4Theme.SUCCESS,
+                        trailing = MenuV4Theme.tint(MenuV4Theme.ACCENT, "${faceDoctorPot(wager)} MDC"),
+                        action = winAct,
+                    )
+                    row()
+                    actionRow(
+                        title = MenuV4Theme.tint(MenuV4Theme.DANGER, "赌本局失败/换图"),
+                        subtitle = "失败、投降或中途换图时发起者赢得赌池",
+                        icon = "warning",
+                        iconColor = MenuV4Theme.DANGER,
+                        trailing = MenuV4Theme.tint(MenuV4Theme.ACCENT, "${faceDoctorPot(wager)} MDC"),
+                        action = loseAct,
+                    )
+                }
             }
-            option("[red]赌本局失败/换图\n[gray]失败、投降或中途换图时发起者赢得赌池") {
-                openFaceDoctorTargetMenu(caster, wager, FaceDoctorBetKind.GameFailure, null)
-            }
-            option("返回上一菜单") { openFaceDoctorWagerMenu(caster) }
-        }.sendTo(caster, 60_000)
+        }
         return
     }
     val teams = activePvpBetTeams()
@@ -999,19 +1622,89 @@ private suspend fun openFaceDoctorTeamMenu(caster: Player, wager: Int) {
         caster.sendMessage("[yellow]当前PVP没有可选择的已有队伍。")
         return
     }
-    object : PagedMenuBuilder<Team>(teams, prePage = 6) {
-        override suspend fun renderItem(item: Team) {
-            option("[white]${teamDisplay(item)}\n[gray]赌此队赢得本局PVP") {
-                openFaceDoctorTargetMenu(caster, wager, FaceDoctorBetKind.PvpTeam, item)
+    MenuV4.openModal(
+        player = caster,
+        title = "选择读博胜利队伍",
+        timeout = 60.seconds,
+        layer = MenuV4Layer.MODAL,
+    ) {
+        val selfModal = this
+        var curPage by state(1)
+        val perPage = 6
+        val totalPages = ((teams.size + perPage - 1) / perPage).coerceAtLeast(1)
+        val safePage = curPage.coerceIn(1, totalPages)
+        curPage = safePage
+        val pageTeams = teams.drop((safePage - 1) * perPage).take(perPage)
+
+        ui {
+            val backAct = action("sshop_fd_team_back") {
+                selfModal.close()
+                openFaceDoctorWagerMenu(caster)
+            }
+            val prevAct = action("sshop_fd_team_prev") {
+                if (safePage > 1) {
+                    curPage = safePage - 1
+                    selfModal.refresh()
+                }
+            }
+            val nextAct = action("sshop_fd_team_next") {
+                if (safePage < totalPages) {
+                    curPage = safePage + 1
+                    selfModal.refresh()
+                }
+            }
+            val teamActs = pageTeams.associate { t ->
+                t.id to action("sshop_fd_team_${t.id}") {
+                    selfModal.close()
+                    openFaceDoctorTargetMenu(caster, wager, FaceDoctorBetKind.PvpTeam, t)
+                }
+            }
+
+            responsiveModal(
+                desktopWidth = MenuV4Theme.WIDTH_MODAL,
+                compactWidth = MenuV4Theme.WIDTH_MODAL_COMPACT,
+                margin = 14f,
+            ) {
+                table(align = "left", cell = { growX(); padBottom(6f) }) {
+                    button(
+                        text = MenuV4Theme.tint(MenuV4Theme.ACCENT_SOFT, "返回"),
+                        icon = "leftSmall",
+                        placeholder = "left",
+                        style = "flatBordert",
+                        action = backAct,
+                        cell = { height(36f); minWidth(90f); padRight(8f) },
+                    )
+                    label(
+                        text = "[cyan]选择你认为会赢得本局PVP的队伍（赌注 [gold]$wager MDC[cyan]）",
+                        align = "left",
+                        wrap = true,
+                        cell = { growX() },
+                    )
+                }
+                row()
+                divider(color = MenuV4Theme.ACCENT, height = 2f, padV = 4f)
+                row()
+                pageTeams.forEach { t ->
+                    actionRow(
+                        title = "[white]${teamDisplay(t)}",
+                        subtitle = "赌此队赢得本局PVP",
+                        icon = "players",
+                        iconColor = MenuV4Theme.INFO,
+                        action = teamActs.getValue(t.id),
+                    )
+                    row()
+                }
+                if (totalPages > 1) {
+                    pagerBar(
+                        page = safePage,
+                        totalPages = totalPages,
+                        onPrev = prevAct,
+                        onNext = nextAct,
+                    )
+                }
             }
         }
-
-        override suspend fun build() {
-            title = "选择读博胜利队伍"
-            msg = "[cyan]选择你认为会赢得本局PVP的队伍。"
-            super.build()
-        }
-    }.sendTo(caster, 60_000)
+    }
 }
 
 private suspend fun openFaceDoctorWagerMenu(caster: Player) {
@@ -1028,21 +1721,54 @@ private suspend fun openFaceDoctorWagerMenu(caster: Player) {
         caster.sendMessage("[red]$it")
         return
     }
-    MenuBuilder<Unit>("[gold]对面对面读博") {
-        msg = """
-            |[cyan]选择赌注档位。
-            |[gray]发起者额外支付赌注10%的手续费（至少1 MDC）；双方下注会暂扣，胜者获得双方下注之和。
-            |[gray]PVP地图需选择你赌赢的队伍；非PVP地图需选择本局正常完成或失败/换图。
-        """.trimMargin()
-        faceDoctorWagers.forEach { wager ->
-            val fee = faceDoctorFee(wager)
-            option("[gold]$wager MDC\n[gray]手续费 $fee MDC；胜者获得 ${faceDoctorPot(wager)} MDC") {
-                openFaceDoctorTeamMenu(caster, wager)
+    MenuV4.openModal(
+        player = caster,
+        title = "对面对面读博",
+        timeout = 60.seconds,
+        layer = MenuV4Layer.MODAL,
+    ) {
+        val selfModal = this
+        ui {
+            val wagerActs = faceDoctorWagers.associateWith { wager ->
+                action("sshop_fd_wager_$wager") {
+                    selfModal.close()
+                    openFaceDoctorTeamMenu(caster, wager)
+                }
             }
-            newRow()
+
+            responsiveModal(
+                desktopWidth = MenuV4Theme.WIDTH_MODAL,
+                compactWidth = MenuV4Theme.WIDTH_MODAL_COMPACT,
+                margin = 14f,
+            ) {
+                table(background = MenuV4Theme.SURFACE_INSET, margin = 10f, align = "left", cell = { growX(); padBottom(8f) }) {
+                    label(
+                        text = buildString {
+                            appendLine("[cyan]选择赌注档位。")
+                            appendLine(MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "发起者额外支付赌注10%的手续费（至少1 MDC）；双方下注会暂扣，胜者获得双方下注之和。"))
+                            append(MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, "PVP地图需选择你赌赢的队伍；非PVP地图需选择本局正常完成或失败/换图。"))
+                        },
+                        align = "left",
+                        wrap = true,
+                        cell = { growX() },
+                    )
+                }
+                row()
+                faceDoctorWagers.forEach { wager ->
+                    val fee = faceDoctorFee(wager)
+                    actionRow(
+                        title = MenuV4Theme.tint(MenuV4Theme.ACCENT, "$wager MDC"),
+                        subtitle = "手续费 $fee MDC · 胜者获得 ${faceDoctorPot(wager)} MDC",
+                        icon = "star",
+                        iconColor = MenuV4Theme.ACCENT,
+                        trailing = MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "选择"),
+                        action = wagerActs.getValue(wager),
+                    )
+                    row()
+                }
+            }
         }
-        option("关闭") {}
-    }.sendTo(caster, 60_000)
+    }
 }
 
 private fun spawnMissileBurstOnce(player: Player, missileType: UnitType, index: Int): Boolean {
@@ -1744,11 +2470,25 @@ private fun spawnProtoReinforceUnit(team: Team, type: UnitType, ax: Float, ay: F
 onEnable {
     launch(Dispatchers.IO) {
         delay(5_000)
-        runCatching { refundStoredFaceDoctorBets("（服务端/脚本重启遗留）") }
-            .onFailure { logger.warning("检查遗留面对面读博下注失败：${it.message}") }
+        faceDoctorLock.withLock {
+            if (faceDoctorPendingBets.isEmpty()) {
+                runCatching { refundStoredFaceDoctorBets("（服务端/脚本重启遗留）") }
+                    .onFailure { logger.warning("检查遗留面对面读博下注失败：${it.message}") }
+            }
+        }
     }
     with(shopList) {
-        registerShop(SkillShopConfig.SHOP_CODE, "技能商店", "使用MDC购买特殊/商店技能与协议技能", "/skillshop")
+        registerShopTab(
+            code = SkillShopConfig.SHOP_CODE,
+            name = "技能商店",
+            description = "使用MDC购买特殊/商店技能与协议技能",
+            command = "/skillshop",
+            icon = "play",
+            accentColor = MenuV4Theme.INFO,
+            order = 10,
+            prepare = { ctx -> prepareSkillShopTab(ctx) },
+            render = { ctx -> renderSkillShopTab(ctx) },
+        )
     }
     skillDefinitions.forEach { def ->
         SkillMenuRegistry.register(
@@ -1803,23 +2543,29 @@ listen<EventType.UnitDestroyEvent> {
 }
 
 listen<EventType.WorldLoadEvent> {
-    settleOrRefundInterruptedFaceDoctorBets("换图")
+    faceDoctorRoundId++
     faceDoctorUsedThisGame.clear()
+    launch(Dispatchers.game) { settleOrRefundInterruptedFaceDoctorBets("换图") }
     exclusiveFishOwners.clear()
     ownerExclusiveFish.clear()
     clearAllProtocolRuntimeState(restoreTurtleRules = false)
 }
 
 listen<EventType.ResetEvent> {
-    settleOrRefundInterruptedFaceDoctorBets("重置")
+    faceDoctorRoundId++
     faceDoctorUsedThisGame.clear()
+    launch(Dispatchers.game) { settleOrRefundInterruptedFaceDoctorBets("重置") }
     exclusiveFishOwners.clear()
     ownerExclusiveFish.clear()
     clearAllProtocolRuntimeState(restoreTurtleRules = false)
 }
 
 listen<EventType.GameOverEvent> {
-    settlePendingFaceDoctorBets(it.winner)
+    faceDoctorRoundId++
+    val winner = it.winner
+    val playerWon = faceDoctorPlayerSideWon(winner)
+    val winnerDisplay = teamDisplay(winner)
+    launch(Dispatchers.game) { settlePendingFaceDoctorBets(winner, playerWon, winnerDisplay) }
 }
 
 listenPacket2Server<UnitControlCallPacket> { con, packet ->
@@ -1835,6 +2581,7 @@ listenPacket2Server<UnitControlCallPacket> { con, packet ->
 }
 
 onDisable {
+    faceDoctorRoundId++
     refundPendingFaceDoctorBets("脚本卸载")
     faceDoctorUsedThisGame.clear()
     clearAllProtocolRuntimeState(restoreTurtleRules = true)
@@ -1984,7 +2731,8 @@ command("banme", "商店技能：BAN自己5分钟".with(), commands = SkillComma
     attr(ClientOnly)
     skillBody {
         prepareUseError(player, def)?.let { returnReply("[red]无法使用技能：$it".with()) }
-        with(trustPoint) { addTrustPoints(PlayerData[player].id, 5, "Skill:banme") }
+        val playerUid = uid(player)
+        db { with(trustPoint) { addTrustPoints(playerUid, 5, "Skill:banme") } }
         player.sendMessage("[green]+5 MDC[gray]（BAN自己5分钟）")
         broadcastSkill("BAN自己5分钟")
         player.con.kick("[yellow]你使用了 BAN自己5分钟，获得了 5 MDC。", 5 * 60 * 1000L)
@@ -2058,7 +2806,8 @@ command("imcute", "商店技能：我很可爱，请给我钱".with(), commands 
     attr(ShopSkillPrecheck(def)); attr(SkillCooldown())
     skillBody {
         prepareUseError(player, def)?.let { returnReply("[red]无法使用技能：$it".with()) }
-        with(trustPoint) { addTrustPoints(PlayerData[player].id, 2, "Skill:imcute") }
+        val playerUid = uid(player)
+        db { with(trustPoint) { addTrustPoints(playerUid, 2, "Skill:imcute") } }
         player.sendMessage("[green]+2 MDC[gray]（我很可爱，请给我钱）")
         broadcastSkill("我很可爱，请给我钱")
     }
@@ -2071,7 +2820,8 @@ command("lottery", "商店技能：抽奖".with(), commands = SkillCommands) {
     skillBody {
         prepareUseError(player, def)?.let { returnReply("[red]无法使用技能：$it".with()) }
         val reward = lotteryReward()
-        with(trustPoint) { addTrustPoints(PlayerData[player].id, reward, "Skill:lottery") }
+        val playerUid = uid(player)
+        db { with(trustPoint) { addTrustPoints(playerUid, reward, "Skill:lottery") } }
         broadcast("[gold]{player.name}[white]抽到了[gold]{reward} MDC[white]！".with("player" to player, "reward" to reward), quite = true)
     }
 }
@@ -2183,7 +2933,8 @@ command("ultirandom", "商店技能：[purple]终极随机".with(), commands = S
 
         when (Random.nextInt(14)) {
             0 -> {
-                with(trustPoint) { addTrustPoints(PlayerData[player].id, 100, "Skill:ultirandom") }
+                val playerUid = uid(player)
+                db { with(trustPoint) { addTrustPoints(playerUid, 100, "Skill:ultirandom") } }
                 broadcast("[purple]{player.name}[white]激活了[purple]终极随机[white]：获得[gold]100 MDC[white]！".with("player" to player), quite = true)
             }
             1 -> {
@@ -2246,13 +2997,13 @@ command("ultirandom", "商店技能：[purple]终极随机".with(), commands = S
                 broadcast("[purple]{player.name}[white]激活了[purple]终极随机[white]：禁用当前地图技能！[gray]$result".with("player" to player), quite = true)
             }
             11 -> {
-                val uid = PlayerData[player].id
-                val current = with(trustPoint) { getTrustPoints(uid) }
-                val deducted = current.coerceAtMost(100)
-                if (current >= 100) {
-                    with(trustPoint) { spendTrustPoints(uid, 100, "Skill:ultirandom.penalty") }
-                } else {
-                    with(trustPoint) { setTrustPoints(uid, 0) }
+                val playerUid = uid(player)
+                val deducted = db {
+                    with(trustPoint) {
+                        val current = getTrustPoints(playerUid)
+                        val remaining = addCurrentTrustPoints(playerUid, -100, "Skill:ultirandom.penalty")
+                        (current - remaining).coerceIn(0, 100)
+                    }
                 }
                 broadcast("[purple]{player.name}[white]激活了[purple]终极随机[white]：被扣除[red]{deducted} MDC[white]！".with("player" to player, "deducted" to deducted), quite = true)
             }
@@ -2462,11 +3213,11 @@ command("proto_fireworks", "传说协议：烟花庆祝协议".with(), commands 
     val def = skillByCode.getValue("proto_fireworks")
     attr(ShopSkillPrecheck(def)); attr(SkillCooldown(def.cooldownMillis ?: 500_000))
     skillBody {
-        val u = player.unit() ?: returnReply("[red]当前没有存活单位。".with())
+        val u = player.unit()
         prepareUseError(player, def)?.let { returnReply("[red]无法使用技能：$it".with()) }
 
-        val cx = u.x
-        val cy = u.y
+        val cx = u?.x ?: player.x
+        val cy = u?.y ?: player.y
         val epoch = protoSessionEpoch.get()
         broadcast("[gold]{player.name}[gold]正在绽放绚丽烟花！".with("player" to player), quite = true)
 
@@ -2726,7 +3477,8 @@ command("proto_portal", "超越协议：传送协议".with(), commands = SkillCo
     skillBody {
         useRequirementError(player, def)?.let { returnReply("[red]无法使用技能：$it".with()) }
         if (def.useCost > 0 && SkillCostManager.freeCostSponsor() == null) {
-            val bal = db { with(trustPoint) { getTrustPoints(uid(player)) } }
+            val playerUid = uid(player)
+            val bal = db { with(trustPoint) { getTrustPoints(playerUid) } }
             if (bal < def.useCost) {
                 returnReply("[red]无法使用技能：MDC不足：使用该技能需要 ${def.useCost} MDC".with())
             }

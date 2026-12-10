@@ -5,7 +5,6 @@ package wayzer.cmds
 import coreLibrary.lib.PermissionApi
 import coreLibrary.lib.event.RequestPermissionEvent
 import coreLibrary.lib.with
-import coreMindustry.MenuV3
 import coreMindustry.lib.MenuNav
 import coreMindustry.lib.RootCommands
 import coreMindustry.lib.command
@@ -31,10 +30,15 @@ import mindustry.gen.SetHudTextReliableCallPacket
 import mindustry.gen.TextInputCallPacket
 import mindustry.gen.TextInputCallPacket2
 import mindustry.net.NetConnection
+import mindustry.net.Packets
+import mindustry.net.Streamable
 import mindustry.ui.Menus
 import mindustry.ui.builder.MenuResult
 import mindustry.ui.builder.UiDslWriter
 import wayzer.lib.PlayerData
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.DataInputStream
 import java.io.File
 import java.nio.charset.StandardCharsets
 import java.time.Instant
@@ -42,6 +46,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.random.Random
 
 /**
@@ -259,6 +264,7 @@ private class CaptureFrame(
 private class CaptureNetConnection(
     mobileFlag: Boolean,
     uuidStr: String,
+    private val onTextureStream: (name: String, pngBytes: ByteArray) -> Unit,
     private val onPacket: (Any, Boolean) -> Unit,
 ) : NetConnection("127.0.0.1") {
     init {
@@ -268,6 +274,28 @@ private class CaptureNetConnection(
         hasConnected = true
         hasBegunConnecting = true
         hasDisconnected = false
+    }
+
+    private fun handleStream(stream: Streamable, data: ByteArrayOutputStream) {
+        if (stream !is Packets.TextureStream) return
+        runCatching {
+            DataInputStream(ByteArrayInputStream(data.toByteArray())).use { input ->
+                val name = input.readUTF()
+                val len = input.readInt()
+                if (len < 0 || len > 2 * 1024 * 1024) return
+                val bytes = ByteArray(len)
+                if (len > 0) input.readFully(bytes)
+                onTextureStream(name, bytes)
+            }
+        }
+    }
+
+    override fun sendStream(stream: Streamable, data: ByteArrayOutputStream) {
+        handleStream(stream, data)
+    }
+
+    override fun sendStreamAsync(stream: Streamable, data: ByteArrayOutputStream) {
+        handleStream(stream, data)
     }
 
     override fun send(obj: Any, reliable: Boolean) {
@@ -429,12 +457,40 @@ command("menupreview", "控制台调试：虚拟玩家抓取真实菜单数据�
         var lastTopId: Int? = null
         var lastMenuSeq = 0
         var lastV3OpenMs = -1L
+        var lastV3OpenId = Int.MIN_VALUE
         val capturing = AtomicBoolean(true)
+        val capturedTextures = ConcurrentHashMap<String, ByteArray>()
+        val expectedNetTextures = ConcurrentHashMap.newKeySet<String>()
+        val netTexRegex = Regex("\\bnet-[a-zA-Z0-9_-]+")
+        val lastTextureAtMs = AtomicLong(0L)
+        val pendingNetTextureWait = AtomicBoolean(false)
+
+        fun recordExpectedNetTextures(msui: String) {
+            var found = false
+            netTexRegex.findAll(msui).forEach { m ->
+                expectedNetTextures.add(m.value)
+                found = true
+            }
+            if (found) pendingNetTextureWait.set(true)
+        }
 
         val uuidStr = "preview-$role-${Random.nextInt(100_000, 999_999)}"
         lateinit var fakePlayer: Player
 
-        val captureCon = CaptureNetConnection(isMobile, uuidStr) { packet, _ ->
+        val captureCon = CaptureNetConnection(
+            mobileFlag = isMobile,
+            uuidStr = uuidStr,
+            onTextureStream = { rawName, pngBytes ->
+                if (!capturing.get()) return@CaptureNetConnection
+                val regionKey = if (rawName.startsWith("net-")) rawName else "net-$rawName"
+                if (pngBytes.isEmpty()) {
+                    capturedTextures.remove(regionKey)
+                } else {
+                    capturedTextures[regionKey] = pngBytes
+                }
+                lastTextureAtMs.set(System.currentTimeMillis())
+            },
+        ) { packet, _ ->
             if (!capturing.get()) return@CaptureNetConnection
             val now = System.currentTimeMillis()
             val tMs = now - startedAt
@@ -504,6 +560,8 @@ command("menupreview", "控制台调试：虚拟玩家抓取真实菜单数据�
                     lastTopId = packet.id
                     lastMenuSeq = seq
                     lastV3OpenMs = now
+                    lastV3OpenId = packet.id
+                    recordExpectedNetTextures(msui)
                     frames.add(
                         CaptureFrame(
                             seq, tMs, "menuBuilder",
@@ -535,6 +593,7 @@ command("menupreview", "控制台调试：虚拟玩家抓取真实菜单数据�
                         openV3[packet.id] = cur.copy(buttons = merged.values.toList())
                     }
                     lastMenuSeq = seq
+                    recordExpectedNetTextures(msui)
                     frames.add(
                         CaptureFrame(
                             seq, tMs, "menuBuilderUpdate",
@@ -546,7 +605,7 @@ command("menupreview", "控制台调试：虚拟玩家抓取真实菜单数据�
                 is HideMenuBuilderCallPacket -> {
                     val seq = seqGen.incrementAndGet()
                     openV3.remove(packet.menuId)
-                    if (lastV3OpenMs > 0L && (now - lastV3OpenMs) < 500L) {
+                    if (packet.menuId == lastV3OpenId && lastV3OpenMs > 0L && (now - lastV3OpenMs) < 500L) {
                         warnings.add("unexpected_hide_after_open: MenuV3(${packet.menuId}) 打开后 ${now - lastV3OpenMs}ms 即被服务端关闭（疑似翻页旧 token 误路由）")
                     }
                     frames.add(CaptureFrame(seq, tMs, "hideMenuBuilder", """"menuId":${packet.menuId}"""))
@@ -637,16 +696,36 @@ command("menupreview", "控制台调试：虚拟玩家抓取真实菜单数据�
 
         try {
 
+            suspend fun settleTexturesIfNeeded() {
+                if (!pendingNetTextureWait.getAndSet(false)) return
+                val start = System.currentTimeMillis()
+                val maxSettleMs = 6000L
+                val idleAfterProgressMs = 1500L
+                while (System.currentTimeMillis() - start < maxSettleMs) {
+                    if (expectedNetTextures.isNotEmpty() && capturedTextures.keys.containsAll(expectedNetTextures)) {
+                        return
+                    }
+                    val lastTex = lastTextureAtMs.get()
+                    val now = System.currentTimeMillis()
+                    if (lastTex > 0L && capturedTextures.size >= expectedNetTextures.size && now - lastTex >= idleAfterProgressMs) {
+                        return
+                    }
+                    delay(100L)
+                }
+            }
+
             suspend fun waitForNextMenu(prevSeq: Int, maxWait: Long) {
                 val deadline = System.currentTimeMillis() + maxWait
                 while (System.currentTimeMillis() < deadline) {
                     if (lastMenuSeq > prevSeq) {
                         delay(260L)
+                        settleTexturesIfNeeded()
                         return
                     }
                     delay(40L)
                 }
                 delay(120L)
+                settleTexturesIfNeeded()
             }
 
             waitForNextMenu(0, waitMs)
@@ -714,7 +793,6 @@ command("menupreview", "控制台调试：虚拟玩家抓取真实菜单数据�
         } finally {
             // 停止录包后再清理残留菜单与挂起协程，避免清理期发出的 Hide 包被误判为运行期异常关闭
             capturing.set(false)
-            runCatching { MenuV3.closeAll(fakePlayer) }
             runCatching { MenuV4.closeAll(fakePlayer) }
             runCatching { MenuV4Textures.onPlayerLeave(fakePlayer) }
             openLegacy.keys.toList().forEach { mid ->
@@ -728,6 +806,22 @@ command("menupreview", "控制台调试：虚拟玩家抓取真实菜单数据�
             runCatching { fakePlayer.remove() }
         }
 
+        val outFile = File(outPath).absoluteFile
+        val savedTextures = LinkedHashMap<String, Pair<String, Int>>()
+        if (capturedTextures.isNotEmpty()) {
+            val texDir = File(outFile.parentFile, "textures")
+            withContext(Dispatchers.IO) {
+                texDir.mkdirs()
+                var idx = 0
+                capturedTextures.entries.sortedBy { it.key }.forEach { (regionKey, bytes) ->
+                    val safe = regionKey.replace(Regex("[^a-zA-Z0-9._-]"), "_").take(64).ifBlank { "tex_${idx++}" }
+                    val fileName = "$safe.png"
+                    File(texDir, fileName).writeBytes(bytes)
+                    savedTextures[regionKey] = "textures/$fileName" to bytes.size
+                }
+            }
+        }
+
         val snapshotJson = buildString {
             append("{\n")
             append("  \"schema\": \"mdtdo.menu-snapshot.v1\",\n")
@@ -737,6 +831,15 @@ command("menupreview", "控制台调试：虚拟玩家抓取真实菜单数据�
             append("  \"mobile\": ").append(isMobile).append(",\n")
             append("  \"clicks\": [").append(clickSteps.joinToString(",") { jsonEscape(it) }).append("],\n")
             append("  \"warnings\": [").append(warnings.joinToString(",") { jsonEscape(it) }).append("],\n")
+            append("  \"textures\": {")
+            savedTextures.entries.forEachIndexed { idx, (regionKey, meta) ->
+                if (idx > 0) append(',')
+                append("\n    ").append(jsonEscape(regionKey))
+                    .append(": {\"file\":").append(jsonEscape(meta.first))
+                    .append(",\"bytes\":").append(meta.second).append('}')
+            }
+            if (savedTextures.isNotEmpty()) append("\n  ")
+            append("},\n")
             append("  \"frames\": [\n")
             frames.forEachIndexed { idx, f ->
                 append("    {\"seq\":").append(f.seq)
@@ -753,14 +856,13 @@ command("menupreview", "控制台调试：虚拟玩家抓取真实菜单数据�
             append("}\n")
         }
 
-        val outFile = File(outPath).absoluteFile
         withContext(Dispatchers.IO) {
             outFile.parentFile?.mkdirs()
             outFile.writeText(snapshotJson, StandardCharsets.UTF_8)
         }
 
         val menuFrameCount = frames.count { it.kind in setOf("menu", "followUpMenu", "menuBuilder", "menuBuilderUpdate", "textInput", "infoMessage") }
-        reply("MENUPREVIEW_OK frames=${frames.size} menus=$menuFrameCount warnings=${warnings.size} out=${outFile.path}".with())
+        reply("MENUPREVIEW_OK frames=${frames.size} menus=$menuFrameCount textures=${savedTextures.size} warnings=${warnings.size} out=${outFile.path}".with())
     }
 }
 

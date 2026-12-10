@@ -4,9 +4,18 @@
 
 package wayzer.cmds
 
+import arc.util.Scaling
 import cf.wayzer.placehold.PlaceHoldApi.with
-import coreMindustry.MenuV3
+import coreMindustry.lib.MenuNav
+import coreMindustry.lib.MenuV4
+import coreMindustry.lib.MenuV4Layer
+import coreMindustry.lib.MenuV4Theme
+import coreMindustry.lib.breadcrumbBar
 import coreMindustry.lib.command
+import coreMindustry.lib.pagerBar
+import coreMindustry.lib.pillTag
+import coreMindustry.lib.progressBar
+import coreMindustry.lib.responsiveListColumn
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
@@ -54,10 +63,6 @@ private val persistSignal = Channel<Unit>(Channel.CONFLATED)
 
 private val joinDelayMillis by config.key(1500L, "游客进服后弹出投票教程的延迟(毫秒)")
 
-private val PAGE_INTRO = 0
-private val PAGE_EXIT = -1
-private val PAGE_COMPLETE = -2
-
 private data class TutorialPage(val title: String, val text: String)
 
 private val tutorialIntroText = """
@@ -67,15 +72,15 @@ private val tutorialIntroText = """
     |
     |[yellow]如果不完成也可以玩，但你将没有投出票的权力。
     |
-    |[gray]完成本教程大约需要 1 分钟，完成后即可参与投票。
-    |[gray]之后随时可以输入 [gold]/votetutorial[] 重新查看本教程。
+    |[lightgray]完成本教程大约需要 1 分钟，完成后即可参与投票。
+    |[lightgray]之后随时可以输入 [gold]/votetutorial[] 重新查看本教程。
 """.trimMargin()
 
 private val tutorialCongratsText = """
     |[green]恭喜，你已经完成了基本投票教程，现在你可以参与投票了。
     |
-    |[gray]如果以后再忘记规则，随时输入 [gold]/votetutorial[] 可以重新打开本教程。
-    |[gray]另外，遇到投票时输入 [gold].[] 表示中立，中立票不计入赞成/反对，也是安全的表态方式。
+    |[lightgray]如果以后再忘记规则，随时输入 [gold]/votetutorial[] 可以重新打开本教程。
+    |[lightgray]另外，遇到投票时输入 [gold].[] 表示中立，中立票不计入赞成/反对，也是安全的表态方式。
 """.trimMargin()
 
 private val tutorialPages = listOf(
@@ -85,9 +90,9 @@ private val tutorialPages = listOf(
             |[white]当有人恶意破坏、捣乱时，可以用投票强制他进入观察者模式：
             |[green]/vote ob <玩家名或ID> <理由>
             |
-            |[gray]· 这是一个投票，需要一定比例的玩家同意才会通过；
-            |[gray]· 通过后目标玩家会被强制观战；
-            |[gray]· 请只在理由充分时发起，不要滥用。
+            |[lightgray]· 这是一个投票，需要一定比例的玩家同意才会通过；
+            |[lightgray]· 通过后目标玩家会被强制观战；
+            |[lightgray]· 请只在理由充分时发起，不要滥用。
         """.trimMargin()
     ),
     TutorialPage(
@@ -96,9 +101,9 @@ private val tutorialPages = listOf(
             |[white]如果你被强制观战（被 /vote ob 或被管理员处理），可以发起投票解除对自己的限制：
             |[green]/vote quitob
             |
-            |[gray]· 这个投票只作用于你自己，是自救入口；
-            |[gray]· 即使你被禁言，也可以使用 /vote quitob。
-            |[gray]· 如果被禁言，可用 [green]/vote quitMute[] 发起解除禁言投票（仅临时禁言；永久禁言需联系管理员）。
+            |[lightgray]· 这个投票只作用于你自己，是自救入口；
+            |[lightgray]· 即使你被禁言，也可以使用 /vote quitob。
+            |[lightgray]· 如果被禁言，可用 [green]/vote quitMute[] 发起解除禁言投票（仅临时禁言；永久禁言需联系管理员）。
         """.trimMargin()
     ),
     TutorialPage(
@@ -112,14 +117,14 @@ private val tutorialPages = listOf(
             |[yellow]检举说明：[white]投票发起者认为对方滥用权力，如果检举成功会禁止其一天使用权力；
             |[white]投票时会显示「此人已被成功检举了 xxx 次」（xxx = 对方累计被成功检举的次数）。
             |
-            |[gray]· 由投票限制（/vote ob、/vote mute）引发的检举，需要先选择理由：
-            |[gray]  对方恶意投票 / 对方投错了 / 对方判断错了（也可自定义输入）；
-            |[gray]· 检举成功：解除对自己的该次惩罚，并禁止对方 1 天内直接限制他人；
-            |[gray]· 若该次惩罚来自投票限制：还会额外禁止对方 1 天内发起限制类投票；
-            |[gray]· 对方累计被成功检举 ≥3 次：永久禁止其直接限制他人；
-            |[gray]· 对方累计被成功检举 ≥6 次：永久禁止其发起限制类投票；
-            |[gray]· 没有充分理由请不要滥用检举；检举收拢后，只有已绑定（已登录账号）玩家可发起与参与投票，
-            |[gray]  且需要已绑定玩家中较高比例（默认 75%）赞成才能通过。
+            |[lightgray]· 由投票限制（/vote ob、/vote mute）引发的检举，需要先选择理由：
+            |[lightgray]  对方恶意投票 / 对方投错了 / 对方判断错了（也可自定义输入）；
+            |[lightgray]· 检举成功：解除对自己的该次惩罚，并禁止对方 1 天内直接限制他人；
+            |[lightgray]· 若该次惩罚来自投票限制：还会额外禁止对方 1 天内发起限制类投票；
+            |[lightgray]· 对方累计被成功检举 ≥3 次：永久禁止其直接限制他人；
+            |[lightgray]· 对方累计被成功检举 ≥6 次：永久禁止其发起限制类投票；
+            |[lightgray]· 没有充分理由请不要滥用检举；检举收拢后，只有已绑定（已登录账号）玩家可发起与参与投票，
+            |[lightgray]  且需要已绑定玩家中较高比例（默认 75%）赞成才能通过。
         """.trimMargin()
     ),
     TutorialPage(
@@ -128,7 +133,7 @@ private val tutorialPages = listOf(
             |[white]有人发起投票时，在聊天栏输入以下内容即可表态：
             |[green]1[] / [green]y[] / [green]赞成[]  →  同意
             |[red]0[] / [red]n[] / [red]反对[]  →  拒绝
-            |[gray].[] / [gray]中立[]  →  中立
+            |[lightgray].[] / [lightgray]中立[]  →  中立
             |
             |[yellow]中立票不计入赞成/反对票数，不会影响投票结果。
         """.trimMargin()
@@ -139,7 +144,7 @@ private val tutorialPages = listOf(
             |[white]如果你暂时不想参与任何投票，可以开启投票免打扰：
             |[green]/votednd
             |
-            |[gray]开启后，遇到投票会自动投出中立票，不再弹出投票窗口打扰你。
+            |[lightgray]开启后，遇到投票会自动投出中立票，不再弹出投票窗口打扰你。
         """.trimMargin()
     ),
     TutorialPage(
@@ -148,10 +153,15 @@ private val tutorialPages = listOf(
             |[yellow]请不要跟风投票，尤其是观战他人的投票；
             |[yellow]如果理由不充分或者有疑问，请选择不同意。
             |
-            |[gray]投票会影响其他玩家的游戏体验，请对自己的每一票负责。
+            |[lightgray]投票会影响其他玩家的游戏体验，请对自己的每一票负责。
         """.trimMargin()
     ),
 )
+
+private val tutorialSteps: List<TutorialPage> =
+    listOf(TutorialPage("[accent]新手投票教程 · 导览", tutorialIntroText)) +
+        tutorialPages +
+        listOf(TutorialPage("[green]新手投票教程 · 完成", tutorialCongratsText))
 
 /** 游客判定口径与投票服务一致：当前会话未登录账号（`PlayerData.authed` 为 false）。 */
 private fun isGuestPlayer(player: Player): Boolean = !PlayerData[player].authed
@@ -219,92 +229,159 @@ private fun markTutorialCompleted(player: Player) {
     logger.info("玩家 ${player.plainName()} 完成了投票教程（游客=${!data.authed}）")
 }
 
-/** 多步教程：单会话 V3 弹窗，翻页无闪烁，直到完成/关闭/超时。 */
+// 多步教程：单会话 V4 向导弹窗，翻页通过 updateRegion 零闪烁切换，直到完成/关闭/超时。
 private suspend fun openTutorial(player: Player) {
-    val lastContentPage = tutorialPages.size
-    val congratsPage = lastContentPage + 1
-    MenuV3(player) {
-        fillScreen = false
-        wrapInPane = false
-        rootWidth = 600f
-        optionHeight = 50f
-        cellPad = 4f
+    MenuV4.open(
+        player = player,
+        title = "投票新手引导",
+        fillScreen = true,
+        timeout = 300.seconds,
+        layer = MenuV4Layer.MAIN,
+    ) {
+        val selfMenu = this
+        var currentPage by state(1, keyPrefix = "voteTutorial")
+        val totalPages = tutorialSteps.size
 
-        var page by stateKey(PAGE_INTRO, keyPrefix = "voteTutorialPage")
-
-        when (page) {
-            PAGE_INTRO -> {
-                title = "新手投票教程 · 导览"
-                panel("voteTutHeader", background = "pane-solid", margin = 6f) {
-                    label("[gold]共 $lastContentPage 步  [gray]|  [lightgray]完成后立即解锁投票权", align = "center", wrap = true)
-                }
-                accentBar("#ffd37f", 3f)
-                panel("voteTutBody", background = "pane-solid", margin = 10f) {
-                    label(tutorialIntroText, align = "left", wrap = true)
-                }
-                column(2) {
-                    option("[green]开始学习 ▶", icon = "play") {
-                        page = 1
-                        refresh()
-                    }
-                    option("[lightgray]稍后再说", icon = "cancel") {
-                        close()
-                    }
+        ui {
+            val prevAct = action("vote_tut_prev") {
+                if (currentPage > 1) {
+                    currentPage -= 1
+                    if (!selfMenu.isClosed) selfMenu.updateRegion("tutorialBody")
                 }
             }
-
-            congratsPage -> {
-                title = "新手投票教程 · 完成"
-                panel("voteTutHeader", background = "pane-solid", margin = 6f) {
-                    label("[green]全部 $lastContentPage 步已阅读完毕", align = "center", wrap = true)
-                }
-                accentBar("#84f491", 3f)
-                panel("voteTutBody", background = "pane-solid", margin = 10f) {
-                    label(tutorialCongratsText, align = "left", wrap = true)
-                }
-                column(2) {
-                    option("[lightgray]◀ 上一步", icon = "left") {
-                        page = lastContentPage
-                        refresh()
-                    }
-                    option("[green]完成并解锁投票权", icon = "ok") {
-                        markTutorialCompleted(player)
-                        close()
-                    }
+            val nextAct = action("vote_tut_next") {
+                if (currentPage < totalPages) {
+                    currentPage += 1
+                    if (!selfMenu.isClosed) selfMenu.updateRegion("tutorialBody")
                 }
             }
+            val completeAct = action("vote_tut_complete") {
+                markTutorialCompleted(player)
+                if (!selfMenu.isClosed) selfMenu.close()
+            }
 
-            else -> {
-                val index = (page - 1).coerceIn(0, tutorialPages.lastIndex)
-                val content = tutorialPages[index]
-                title = "新手投票教程（${index + 1}/${lastContentPage}）"
-                panel("voteTutHeader", background = "pane-solid", margin = 6f) {
-                    label("[cyan]第 ${index + 1}/${lastContentPage} 步：${content.title}", align = "center", wrap = true)
+            if (MenuNav.peek(player) != null) {
+                table(cell = { growX(); maxWidth(760f); padTop(4f); padLeft(8f); padRight(8f) }) {
+                    breadcrumbBar(currentTitle = "投票新手引导")
                 }
-                accentBar("#5ce1e6", 3f)
-                panel("voteTutBody", background = "pane-solid", margin = 10f) {
-                    label(content.text, align = "left", wrap = true)
-                }
-                column(2) {
-                    option("[lightgray]◀ 上一步", icon = "left") {
-                        page = page - 1
-                        refresh()
-                    }
-                    if (index < tutorialPages.lastIndex) {
-                        option("[green]下一步 ▶", icon = "right") {
-                            page = page + 1
-                            refresh()
+                row()
+            }
+
+            region(
+                id = "tutorialBody",
+                align = "top",
+                cell = { grow(); maxWidth(760f); padTop(4f); padLeft(8f); padRight(8f); padBottom(6f) },
+            ) {
+                val safePage = currentPage.coerceIn(1, totalPages)
+                val step = tutorialSteps[safePage - 1]
+                val isLastPage = safePage >= totalPages
+                val ratio = safePage.toFloat() / totalPages.toFloat()
+                val barColor = if (isLastPage) MenuV4Theme.SUCCESS else MenuV4Theme.ACCENT
+                val progressText = "第 $safePage / $totalPages 页"
+
+                table(cell = { growX(); padBottom(8f) }) {
+                    image(
+                        region = "whiteui",
+                        height = 3f,
+                        scaling = Scaling.stretch,
+                        color = MenuV4Theme.ACCENT,
+                        cell = { growX(); height(3f) },
+                    )
+                    row()
+                    table(background = MenuV4Theme.SURFACE_TOOLBAR, margin = 12f, cell = { growX() }) {
+                        table(cell = { growX() }) {
+                            label(
+                                text = step.title,
+                                align = "left",
+                                wrap = true,
+                                cell = { growX(); padRight(8f) },
+                            )
+                            pillTag(
+                                text = MenuV4Theme.tint(MenuV4Theme.ACCENT, progressText),
+                                bgColor = MenuV4Theme.PILL_ACCENT_BG,
+                                accentBarColor = MenuV4Theme.ACCENT,
+                                padH = 8f,
+                                padV = 3f,
+                                cell = { align("right") },
+                            )
                         }
-                    } else {
-                        option("[green]下一步 ▶", icon = "right") {
-                            page = congratsPage
-                            refresh()
+                        row()
+                        condition("width >= 600", align = "center", cell = { growX(); padTop(8f) }) {
+                            progressBar(
+                                ratio = ratio,
+                                text = progressText,
+                                barWidth = 340f,
+                                height = 24f,
+                                barColor = barColor,
+                                bgColor = MenuV4Theme.BAR_BG,
+                            )
+                        }
+                        condition("width < 600", align = "center", cell = { growX(); padTop(8f) }) {
+                            progressBar(
+                                ratio = ratio,
+                                text = progressText,
+                                barWidth = 260f,
+                                height = 24f,
+                                barColor = barColor,
+                                bgColor = MenuV4Theme.BAR_BG,
+                            )
                         }
                     }
                 }
+
+                row()
+
+                pane(style = "smallPane", align = "top", cell = { grow() }) {
+                    responsiveListColumn(
+                        desktopWidth = 720f,
+                        mediumWidth = null,
+                        compactWidth = 420f,
+                        desktopBp = 760,
+                    ) { colWidth ->
+                        val cardMargin = if (colWidth >= 700f) 16f else 12f
+                        table(
+                            background = MenuV4Theme.SURFACE_TOOLBAR,
+                            margin = cardMargin,
+                            align = "top",
+                            cell = { growX(); align("top") },
+                        ) {
+                            label(
+                                text = step.text,
+                                align = "left",
+                                wrap = true,
+                                cell = { growX(); align("topLeft") },
+                            )
+                        }
+                    }
+                }
+
+                if (isLastPage) {
+                    row()
+                    table(cell = { growX(); padTop(8f) }) {
+                        iconTextButton(
+                            text = "[green]完成并解锁投票权",
+                            icon = "ok",
+                            iconSize = 18f,
+                            iconGap = 8f,
+                            iconColor = MenuV4Theme.SUCCESS,
+                            style = "defaultt",
+                            action = completeAct,
+                            cell = { growX(); height(MenuV4Theme.ROW_HEIGHT_ACTION) },
+                        )
+                    }
+                }
+
+                row()
+                pagerBar(
+                    page = safePage,
+                    totalPages = totalPages,
+                    onPrev = prevAct,
+                    onNext = nextAct,
+                    cell = { growX(); padTop(6f) },
+                )
             }
         }
-    }.send().awaitWithTimeout(300.seconds)
+    }
 }
 
 listen<EventType.PlayerJoin> { event ->

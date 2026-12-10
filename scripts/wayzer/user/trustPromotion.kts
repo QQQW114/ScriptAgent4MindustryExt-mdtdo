@@ -7,9 +7,13 @@
 
 package wayzer.user
 
-import wayzer.lib.MdtStorage
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import wayzer.lib.DatabaseFeature
 import wayzer.lib.DatabaseFeatureChangedEvent
+import wayzer.lib.MdtStorage
 import wayzer.lib.PlayerData
 import wayzer.lib.RecognitionChangedEvent
 import wayzer.lib.ReputationChangedEvent
@@ -153,35 +157,62 @@ private fun targetLevelCode(player: Player?, stats: MdtStorage.TrustPromotionSta
     ) "2" else target
 }
 
-fun checkTrustLevel(uid: String) {
-    val player = onlinePlayerByUid(uid)
+private data class TrustCheckOutcome(
+    val uid: String,
+    val oldLevel: String,
+    val newLevel: String,
+    val name: String,
+    val promoted: Boolean,
+)
+
+private fun checkTrustLevelInDb(uid: String, player: Player?): TrustCheckOutcome? {
     val stats = MdtStorage.getTrustPromotionStats(uid)
     val oldLevel = trustLevelCodeFromStats(uid, stats, player)
-    if (oldLevel == "4") return
-    if (stats.levelLocked) return
+    if (oldLevel == "4") return null
+    if (stats.levelLocked) return null
 
     val newLevel = targetLevelCode(player, stats, oldLevel)
-    if (oldLevel == newLevel) return
+    if (oldLevel == newLevel) return null
 
-    with(trustLevel) { setTrustLevel(uid, newLevel) }
+    MdtStorage.setManualLevelCode(uid, newLevel)
+    with(trustLevel) { invalidateTrustLevelCache(uid) }
     val name = displayName(uid, player)
     val oldOrder = with(trustLevel) { trustLevelOrder(oldLevel) }
     val newOrder = with(trustLevel) { trustLevelOrder(newLevel) }
+    return TrustCheckOutcome(uid, oldLevel, newLevel, name, newOrder > oldOrder)
+}
 
-    with(trustLevel) { emitTrustLevelChanged(uid, oldLevel, newLevel) }
-
-    if (newOrder > oldOrder) {
-        broadcast("[gold]恭喜[white]$name[gold]升级到了[yellow]${newLevel}级[gold]！".with())
+fun checkTrustLevel(uid: String) {
+    val player = onlinePlayerByUid(uid)
+    val outcome = checkTrustLevelInDb(uid, player) ?: return
+    with(trustLevel) { emitTrustLevelChanged(outcome.uid, outcome.oldLevel, outcome.newLevel) }
+    if (outcome.promoted) {
+        broadcast("[gold]恭喜[white]${outcome.name}[gold]升级到了[yellow]${outcome.newLevel}级[gold]！".with())
     } else {
-        broadcast("[yellow]$name 的等级降为了[orange]${newLevel}级[yellow]！".with())
+        broadcast("[yellow]${outcome.name} 的等级降为了[orange]${outcome.newLevel}级[yellow]！".with())
     }
 }
 
-private fun safeCheckTrustLevel(uid: String, reason: String = "auto") {
+suspend fun checkTrustLevelAsync(uid: String) {
+    if (!MdtStorage.isPersistentAccountUid(uid)) return
+    val player = onlinePlayerByUid(uid)
+    if (player != null && !PlayerData[player].authed) return
+    val outcome = withContext(Dispatchers.IO) {
+        checkTrustLevelInDb(uid, player)
+    } ?: return
+    with(trustLevel) { emitTrustLevelChanged(outcome.uid, outcome.oldLevel, outcome.newLevel) }
+    if (outcome.promoted) {
+        broadcast("[gold]恭喜[white]${outcome.name}[gold]升级到了[yellow]${outcome.newLevel}级[gold]！".with())
+    } else {
+        broadcast("[yellow]${outcome.name} 的等级降为了[orange]${outcome.newLevel}级[yellow]！".with())
+    }
+}
+
+private suspend fun safeCheckTrustLevel(uid: String, reason: String = "auto") {
     if (isOnlineGuestUid(uid)) return
     runCatching {
         val startedAt = System.currentTimeMillis()
-        checkTrustLevel(uid)
+        checkTrustLevelAsync(uid)
         val cost = System.currentTimeMillis() - startedAt
         if (cost >= 200L) logger.warning("信任等级自动检测耗时 ${cost}ms(reason=$reason, uid=$uid)")
     }.onFailure { logger.warning("信任等级自动检测失败(reason=$reason, uid=$uid): ${it.message}") }
@@ -261,9 +292,9 @@ command("trustcheck", "检查玩家信任等级条件") {
         } ?: replyUsage()
 
         val uid = target.first
-        checkTrustLevel(uid)
+        checkTrustLevelAsync(uid)
         val targetPlayer = Groups.player.find { PlayerData[it].id == uid }
-        reply(
+        val summary = withContext(Dispatchers.IO) {
             """
                 |[cyan]玩家：[white]${target.second}
                 |[cyan]等级：[white]${with(trustLevel) { getTrustLevelCode(uid, targetPlayer) }}
@@ -276,8 +307,9 @@ command("trustcheck", "检查玩家信任等级条件") {
                 |[cyan]认可他人：[white]${with(recognitionScript) { playerGivenRecognitions(uid) }}
                 |[cyan]当前MDC：[white]${with(trustPoint) { getTrustPoints(uid) }}
                 |[cyan]累计MDC：[white]${with(trustPoint) { getTotalTrustPoints(uid) }}
-            """.trimMargin().with()
-        )
+            """.trimMargin()
+        }
+        reply(summary.with())
     }
 }
 

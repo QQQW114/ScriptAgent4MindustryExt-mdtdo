@@ -178,32 +178,20 @@ private fun clearBullets(): Int {
 }
 
 private fun disabledLogicPositions(): MutableSet<Int> {
-    disabledLogicPositionsCache?.let { return it }
-    val loaded = runCatching {
-        MdtStorage.getSetting(DISABLED_LOGIC_POSITIONS_KEY)
-            .orEmpty()
-            .split(',')
-            .mapNotNull { it.trim().toIntOrNull() }
-            .toMutableSet()
-    }.onFailure {
-        logger.warning("读取压力系统已关闭处理器记录失败：${it.message}")
-    }.getOrDefault(mutableSetOf())
-    disabledLogicPositionsCache = loaded
-    mayHaveDisabledLogicPositions = loaded.isNotEmpty()
-    return loaded
+    return disabledLogicPositionsCache ?: mutableSetOf()
 }
 
 private fun saveDisabledLogicPositions(positions: Set<Int>) {
     val next = positions.toMutableSet()
     disabledLogicPositionsCache = next
     mayHaveDisabledLogicPositions = next.isNotEmpty()
-    runCatching {
-        MdtStorage.setSetting(
-            DISABLED_LOGIC_POSITIONS_KEY,
-            next.sorted().joinToString(",").takeIf { it.isNotBlank() }
-        )
-    }.onFailure {
-        logger.warning("保存压力系统已关闭处理器记录失败：${it.message}")
+    val serialized = next.sorted().joinToString(",").takeIf { it.isNotBlank() }
+    launch(Dispatchers.IO) {
+        runCatching {
+            MdtStorage.setSetting(DISABLED_LOGIC_POSITIONS_KEY, serialized)
+        }.onFailure {
+            logger.warning("保存压力系统已关闭处理器记录失败：${it.message}")
+        }
     }
 }
 
@@ -668,11 +656,15 @@ private suspend fun forceChangeMapFallback(): Boolean {
         safePressureBroadcast("开始兜底换图") {
             broadcast("[red]服务器持续严重卡顿，疑似炸服图，将切换地图：[white]{map.name}[]（[yellow]{map.id}[]）".with("map" to next))
         }
-        MdtStorage.setSetting(FORCE_MAP_BYPASS_KEY, "true")
+        withContext(Dispatchers.IO) {
+            runCatching { MdtStorage.setSetting(FORCE_MAP_BYPASS_KEY, "true") }
+        }
         val ok = try {
             MapManager.loadMapSync(next)
         } finally {
-            MdtStorage.setSetting(FORCE_MAP_BYPASS_KEY, null)
+            withContext(Dispatchers.IO) {
+                runCatching { MdtStorage.setSetting(FORCE_MAP_BYPASS_KEY, null) }
+            }
         }
         if (ok) {
             restorePressureRules("兜底换图完成", silent = true)
@@ -870,7 +862,23 @@ onDisable {
 
 onEnable {
     disabledLogicPositionsCache = null
-    disabledLogicPositions()
+    launch(Dispatchers.IO) {
+        val loaded = runCatching {
+            MdtStorage.getSetting(DISABLED_LOGIC_POSITIONS_KEY)
+                .orEmpty()
+                .split(',')
+                .mapNotNull { it.trim().toIntOrNull() }
+                .toMutableSet()
+        }.onFailure {
+            logger.warning("读取压力系统已关闭处理器记录失败：${it.message}")
+        }.getOrDefault(mutableSetOf())
+        withContext(Dispatchers.game) {
+            if (disabledLogicPositionsCache == null) {
+                disabledLogicPositionsCache = loaded
+                mayHaveDisabledLogicPositions = loaded.isNotEmpty()
+            }
+        }
+    }
 
     launch(Dispatchers.game) {
         while (true) {

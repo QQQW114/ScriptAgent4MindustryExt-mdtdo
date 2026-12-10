@@ -2,13 +2,20 @@
 
 package wayzer.user
 
+import com.google.common.cache.Cache
+import com.google.common.cache.CacheBuilder
 import coreLibrary.lib.PermissionApi
 import coreLibrary.lib.event.RequestPermissionEvent
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import wayzer.lib.MdtStorage
 import wayzer.lib.PlayerData
 import wayzer.lib.ServerFeatureSettings
 import wayzer.lib.TrustLevelChangedEvent
 import wayzer.lib.TrustLevelLockChangedEvent
+import java.time.Duration
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * MDT 信任等级系统。
@@ -34,14 +41,50 @@ private fun normalizeLevelCode(level: String): String? = when (level.trim().lowe
     else -> null
 }
 
-private val manualLevelCache = mutableMapOf<String, String?>()
-private val levelLockCache = mutableMapOf<String, Boolean>()
+private val NO_MANUAL_LEVEL = ""
+private val manualLevelCache: Cache<String, String> = CacheBuilder.newBuilder()
+    .maximumSize(4096)
+    .expireAfterAccess(Duration.ofHours(12))
+    .build()
+private val levelLockCache: Cache<String, Boolean> = CacheBuilder.newBuilder()
+    .maximumSize(4096)
+    .expireAfterAccess(Duration.ofHours(12))
+    .build()
+private val loadingTrustUids = ConcurrentHashMap.newKeySet<String>()
+
+private fun preloadTrustLevelState(uid: String) {
+    if (!MdtStorage.isPersistentAccountUid(uid)) return
+    val level = MdtStorage.getManualLevelCode(uid)?.let { normalizeLevelCode(it) }
+    manualLevelCache.put(uid, level ?: NO_MANUAL_LEVEL)
+    val locked = MdtStorage.isTrustLevelLocked(uid)
+    levelLockCache.put(uid, locked)
+}
+
+private fun scheduleTrustPreload(uid: String) {
+    if (!MdtStorage.isPersistentAccountUid(uid)) return
+    if (manualLevelCache.getIfPresent(uid) != null && levelLockCache.getIfPresent(uid) != null) return
+    if (!loadingTrustUids.add(uid)) return
+    launch(Dispatchers.IO) {
+        try {
+            preloadTrustLevelState(uid)
+        } finally {
+            loadingTrustUids.remove(uid)
+        }
+    }
+}
 
 private fun cachedManualLevelCode(uid: String): String? {
-    if (!manualLevelCache.containsKey(uid)) {
-        manualLevelCache[uid] = MdtStorage.getManualLevelCode(uid)?.let { normalizeLevelCode(it) }
+    if (!MdtStorage.isPersistentAccountUid(uid)) return null
+    manualLevelCache.getIfPresent(uid)?.let { cached ->
+        return cached.takeIf { it.isNotEmpty() }
     }
-    return manualLevelCache[uid]
+    if (Thread.currentThread().name == "HeadlessApplication") {
+        scheduleTrustPreload(uid)
+        return null
+    }
+    val loaded = MdtStorage.getManualLevelCode(uid)?.let { normalizeLevelCode(it) }
+    manualLevelCache.put(uid, loaded ?: NO_MANUAL_LEVEL)
+    return loaded
 }
 
 private fun defaultBoundTrustLevelCode(): String =
@@ -50,8 +93,8 @@ private fun defaultBoundTrustLevelCode(): String =
         ?: "1"
 
 fun invalidateTrustLevelCache(uid: String) {
-    manualLevelCache.remove(uid)
-    levelLockCache.remove(uid)
+    manualLevelCache.invalidate(uid)
+    levelLockCache.invalidate(uid)
 }
 
 fun invalidateTrustLevelCache(uids: Iterable<String>) {
@@ -60,8 +103,8 @@ fun invalidateTrustLevelCache(uids: Iterable<String>) {
 
 /** 服务器级默认等级批量调整后使用；避免生产库很大时携带全部变更UID回到游戏线程。 */
 fun clearTrustLevelCache() {
-    manualLevelCache.clear()
-    levelLockCache.clear()
+    manualLevelCache.invalidateAll()
+    levelLockCache.invalidateAll()
 }
 
 fun trustLevelOrder(levelCode: String): Int = when (normalizeLevelCode(levelCode) ?: "0") {
@@ -158,8 +201,14 @@ fun pluginAdminMaxBanMinutes(): Int = pluginAdminMaxBanMinutesConfig.coerceAtLea
 
 fun setTrustLevel(uid: String, levelCode: String): String {
     val normalized = normalizeLevelCode(levelCode) ?: error("Invalid trust level: $levelCode")
-    MdtStorage.setManualLevelCode(uid, normalized)
-    manualLevelCache[uid] = normalized
+    if (MdtStorage.isPersistentAccountUid(uid)) {
+        manualLevelCache.put(uid, normalized)
+        if (Thread.currentThread().name == "HeadlessApplication") {
+            launch(Dispatchers.IO) { runCatching { MdtStorage.setManualLevelCode(uid, normalized) } }
+        } else {
+            MdtStorage.setManualLevelCode(uid, normalized)
+        }
+    }
     return normalized
 }
 
@@ -175,12 +224,27 @@ private fun emitTrustLevelDisplayChanged(uid: String, oldLevel: String, newLevel
     launch { TrustLevelChangedEvent(uid, oldLevel, newLevel).emitAsync() }
 }
 
-fun isTrustLevelLocked(uid: String): Boolean =
-    levelLockCache.getOrPut(uid) { MdtStorage.isTrustLevelLocked(uid) }
+fun isTrustLevelLocked(uid: String): Boolean {
+    if (!MdtStorage.isPersistentAccountUid(uid)) return false
+    levelLockCache.getIfPresent(uid)?.let { return it }
+    if (Thread.currentThread().name == "HeadlessApplication") {
+        scheduleTrustPreload(uid)
+        return false
+    }
+    val locked = MdtStorage.isTrustLevelLocked(uid)
+    levelLockCache.put(uid, locked)
+    return locked
+}
 
 fun setTrustLevelLocked(uid: String, locked: Boolean): Boolean {
-    MdtStorage.setTrustLevelLocked(uid, locked)
-    levelLockCache[uid] = locked
+    if (MdtStorage.isPersistentAccountUid(uid)) {
+        levelLockCache.put(uid, locked)
+        if (Thread.currentThread().name == "HeadlessApplication") {
+            launch(Dispatchers.IO) { runCatching { MdtStorage.setTrustLevelLocked(uid, locked) } }
+        } else {
+            MdtStorage.setTrustLevelLocked(uid, locked)
+        }
+    }
     launch { TrustLevelLockChangedEvent(setOf(uid)).emitAsync() }
     return locked
 }
@@ -306,6 +370,13 @@ listenTo<RequestPermissionEvent>(Event.Priority.After) {
     }
 }
 
+listen<EventType.PlayerJoin> {
+    val uid = PlayerData[it.player].id
+    if (MdtStorage.isPersistentAccountUid(uid)) {
+        scheduleTrustPreload(uid)
+    }
+}
+
 command("setlevel", "管理指令：设置玩家信任等级") {
     usage = "<uuid/3位id> <0|1|2|3|3+|3++|4>"
     permission = "wayzer.admin.trustLevel"
@@ -317,9 +388,12 @@ command("setlevel", "管理指令：设置玩家信任等级") {
 
         val target = resolveLevelTarget(arg[0])
         val level = normalizeLevelCode(arg[1]) ?: replyUsage()
-        val oldLevel = getTrustLevelCode(target.uid, target.player)
-        setTrustLevel(target.uid, level)
-        val newLevel = getTrustLevelCode(target.uid, target.player)
+        val (oldLevel, newLevel) = withContext(Dispatchers.IO) {
+            val old = getTrustLevelCode(target.uid, target.player)
+            setTrustLevel(target.uid, level)
+            val updated = getTrustLevelCode(target.uid, target.player)
+            old to updated
+        }
         if (oldLevel != newLevel) {
             emitTrustLevelChanged(target.uid, oldLevel, newLevel)
             if (trustLevelOrder(newLevel) > trustLevelOrder(oldLevel)) {
@@ -352,19 +426,23 @@ command("locklevel", "管理指令：锁定/解除玩家信任等级自动调整
         if (arg.isEmpty()) replyUsage()
 
         val target = resolveLevelTarget(arg[0])
-        val locked = when (arg.getOrNull(1)?.lowercase()) {
-            null, "toggle", "切换" -> toggleTrustLevelLocked(target.uid)
-            "on", "true", "1", "lock", "locked", "开", "开启", "锁定" -> setTrustLevelLocked(target.uid, true)
-            "off", "false", "0", "unlock", "unlocked", "关", "关闭", "解锁" -> setTrustLevelLocked(target.uid, false)
-            else -> replyUsage()
+        val (locked, currentLevel) = withContext(Dispatchers.IO) {
+            val res = when (arg.getOrNull(1)?.lowercase()) {
+                null, "toggle", "切换" -> toggleTrustLevelLocked(target.uid)
+                "on", "true", "1", "lock", "locked", "开", "开启", "锁定" -> setTrustLevelLocked(target.uid, true)
+                "off", "false", "0", "unlock", "unlocked", "关", "关闭", "解锁" -> setTrustLevelLocked(target.uid, false)
+                else -> null
+            }
+            res to getTrustLevelCode(target.uid, target.player)
         }
+        if (locked == null) replyUsage()
 
         reply(
             if (locked) {
                 "[green]已锁定 [white]{name}[green] 的信任等级：[yellow]{level}[green]，晋升系统将不再调整此玩家等级"
             } else {
                 "[green]已解除 [white]{name}[green] 的信任等级锁定，晋升系统将在下一次检测时恢复控制"
-            }.with("name" to target.name, "level" to getTrustLevelCode(target.uid, target.player))
+            }.with("name" to target.name, "level" to currentLevel)
         )
     }
 }

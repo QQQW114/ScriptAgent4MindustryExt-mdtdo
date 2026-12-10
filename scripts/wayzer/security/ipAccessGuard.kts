@@ -554,8 +554,10 @@ command("ipaccess", "管理指令：IP 准入风控（拒绝机房/数据中心/
             }
 
             "reload", "重载", "加载" -> {
-                loadDb()
-                loadWhitelist()
+                withContext(Dispatchers.IO) {
+                    loadDb()
+                    loadWhitelist()
+                }
                 reply("[green]已重新加载：$loadState；白名单 ${synchronized(LOCK) { whitelist.size }} 条。".with())
             }
 

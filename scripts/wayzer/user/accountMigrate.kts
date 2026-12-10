@@ -158,7 +158,7 @@ command("migrateaccount", "迁移账号用户名（仅改 username/QQ binding）
         val id = arg.getOrNull(0)?.toIntOrNull() ?: returnReply("[red]用法：/migrateaccount <accountId> <newQq> [--clear-email]".with())
         val newQq = arg.getOrNull(1) ?: returnReply("[red]缺少新 QQ".with())
         val clear = arg.getOrNull(2) == "--clear-email"
-        val r = migrate(id, newQq, clear)
+        val r = withContext(Dispatchers.IO) { migrate(id, newQq, clear) }
         returnReply(((if (r.ok) "[green]" else "[red]") + r.message).with())
     }
 }

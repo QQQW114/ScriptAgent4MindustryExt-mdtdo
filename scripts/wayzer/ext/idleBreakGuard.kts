@@ -12,6 +12,8 @@ package wayzer.ext
 import arc.math.geom.Point2
 import arc.util.Log
 import cf.wayzer.placehold.PlaceHoldApi.with
+import com.google.common.cache.Cache
+import com.google.common.cache.CacheBuilder
 import coreMindustry.lib.listenPacket2Server
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -27,11 +29,14 @@ import mindustry.gen.Player
 import mindustry.world.blocks.ConstructBlock
 import wayzer.lib.MdtStorage
 import wayzer.lib.PlayerData
-import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.ConcurrentLinkedQueue
+import java.time.Duration
+import java.time.Instant
 import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.LocalTime
+import java.time.temporal.ChronoUnit
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
 
 private val pluginVersion = "V0.1.7"
 private val pluginMaintainers = "八色 和他的 dsh"
@@ -218,6 +223,10 @@ private fun isReceiverBlock(block: mindustry.world.Block?): Boolean =
 
 /** 每日首次判定用全局锁：单次 DB 操作很短；不用「每 uid 一个锁」避免锁对象永久堆积。 */
 private val dailyFirstLock = Any()
+private val dailyFirstCycleCache: Cache<String, String> = CacheBuilder.newBuilder()
+    .maximumSize(4096)
+    .expireAfterWrite(Duration.ofDays(2))
+    .build()
 
 /** 每日周期日期：凌晨 4 点前算前一天，4 点整切换到新周期。 */
 private fun dailyCycleDate(now: LocalDateTime = LocalDateTime.now()): LocalDate {
@@ -229,24 +238,30 @@ private fun dailyCycleDate(now: LocalDateTime = LocalDateTime.now()): LocalDate 
     }
 }
 
-/** 每个账号主体只保留一个 key，值是当前周期日期；避免每天新增一行、长期膨胀。 */
+/** 每个账号主体只保留一个 key，值是当前周期日期；使用 MdtKvExpirable 带 2 天 TTL。 */
 private fun dailyFirstKey(uid: String): String =
     "idleBreakGuard.firstJoin." + uid
 
 /**
  * 非游客每天首次进服才监控：
  * 返回 true 表示今天第一次见到这个主体；false 表示今天已经进过，不再监控。
- * 数据库异常时按“首次”处理，避免漏掉监控。
+ * 只能在 Dispatchers.IO 上调用；数据库异常时按“首次”处理。
  */
-private fun tryMarkDailyFirstJoin(uid: String): Boolean {
+private fun tryMarkDailyFirstJoinDb(uid: String): Boolean {
     val key = dailyFirstKey(uid)
     val cycle = dailyCycleDate().toString()
+    dailyFirstCycleCache.getIfPresent(uid)?.let { cached ->
+        if (cached == cycle) return false
+    }
     return runCatching {
         synchronized(dailyFirstLock) {
-            if (MdtStorage.getSetting(key) == cycle) {
+            if (MdtStorage.getExpirableKv(key) == cycle) {
+                dailyFirstCycleCache.put(uid, cycle)
                 false
             } else {
-                MdtStorage.setSetting(key, cycle)
+                val expiresAt = Instant.now().plus(2, ChronoUnit.DAYS)
+                MdtStorage.setExpirableKv(key, cycle, expiresAt)
+                dailyFirstCycleCache.put(uid, cycle)
                 true
             }
         }
@@ -254,6 +269,19 @@ private fun tryMarkDailyFirstJoin(uid: String): Boolean {
         Log.warn("[IDLEGUARD] daily-first check failed uid=$uid: ${it.message}")
     }.getOrDefault(true)
 }
+
+private fun installMonitorForPlayer(player: Player, dailyUid: String?, level: Int, seconds: Int) {
+    val uuid = player.uuid()
+    val now = System.currentTimeMillis()
+    monitors[uuid] = Monitor(
+        uuid = uuid,
+        joinedAt = now,
+        level = level,
+        deadline = now + seconds * 1000L,
+        dailyUid = dailyUid,
+    )
+}
+
 private fun initMonitor(player: Player) {
     val uuid = player.uuid()
     // 沙盒/编辑器：不建立监控窗口，也不写每日首次 key（切回生存后仍按首次进服监控）。
@@ -271,25 +299,37 @@ private fun initMonitor(player: Player) {
         return
     }
 
-    // 游客始终监控；非游客每天首次进服才监控。
-    var dailyUid: String? = null
-    if (data.authed) {
-        if (!tryMarkDailyFirstJoin(data.id)) {
-            monitors.remove(uuid)
-            Log.info("[IDLEGUARD] skip monitor: daily first join already used uid=${data.id}")
-            return
-        }
-        dailyUid = data.id
+    // 游客始终监控；非游客每天首次进服才监控（DB 判断走 Dispatchers.IO）。
+    if (!data.authed) {
+        installMonitorForPlayer(player, dailyUid = null, level = level, seconds = seconds)
+        return
     }
-
-    val now = System.currentTimeMillis()
-    monitors[uuid] = Monitor(
-        uuid = uuid,
-        joinedAt = now,
-        level = level,
-        deadline = now + seconds * 1000L,
-        dailyUid = dailyUid,
-    )
+    val uid = data.id
+    val cycle = dailyCycleDate().toString()
+    if (dailyFirstCycleCache.getIfPresent(uid) == cycle) {
+        monitors.remove(uuid)
+        Log.info("[IDLEGUARD] skip monitor: daily first join already used uid=$uid")
+        return
+    }
+    launch(Dispatchers.IO) {
+        val isFirstToday = tryMarkDailyFirstJoinDb(uid)
+        withContext(Dispatchers.game) {
+            if (!Groups.player.contains(player)) return@withContext
+            if (!isFirstToday) {
+                monitors.remove(uuid)
+                Log.info("[IDLEGUARD] skip monitor: daily first join already used uid=$uid")
+                return@withContext
+            }
+            if (isSandboxLike()) return@withContext
+            val latestLevel = levelOf(player)
+            val latestSec = windowSecondsFor(latestLevel)
+            if (latestSec <= 0) {
+                monitors.remove(uuid)
+                return@withContext
+            }
+            installMonitorForPlayer(player, dailyUid = uid, level = latestLevel, seconds = latestSec)
+        }
+    }
 }
 
 private fun refreshMonitor(player: Player) {
@@ -304,14 +344,26 @@ private fun refreshMonitor(player: Player) {
         return
     }
 
-    // 游客在本次会话中登录账号：按新账号补做“每日首次”判定。
+    // 游客在本次会话中登录账号：按新账号在 Dispatchers.IO 补做“每日首次”判定。
     if (data.authed && monitor.dailyUid != data.id) {
-        if (!tryMarkDailyFirstJoin(data.id)) {
+        val uid = data.id
+        val cycle = dailyCycleDate().toString()
+        if (dailyFirstCycleCache.getIfPresent(uid) == cycle) {
             monitors.remove(uuid)
-            Log.info("[IDLEGUARD] skip monitor after login: daily first join already used uid=${data.id}")
+            Log.info("[IDLEGUARD] skip monitor after login: daily first join already used uid=$uid")
             return
         }
-        monitor.dailyUid = data.id
+        monitor.dailyUid = uid
+        launch(Dispatchers.IO) {
+            val isFirstToday = tryMarkDailyFirstJoinDb(uid)
+            withContext(Dispatchers.game) {
+                if (!Groups.player.contains(player)) return@withContext
+                if (!isFirstToday) {
+                    monitors.remove(uuid)
+                    Log.info("[IDLEGUARD] skip monitor after login: daily first join already used uid=$uid")
+                }
+            }
+        }
     }
 
     monitor.level = level

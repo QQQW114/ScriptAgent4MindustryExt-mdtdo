@@ -5,6 +5,8 @@ package wayzer
 
 import cf.wayzer.placehold.DynamicVar
 import cf.wayzer.scriptAgent.events.ScriptDisableEvent
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import mindustry.gen.Groups
 import mindustry.gen.Player
 import wayzer.lib.MdtStorage
@@ -93,14 +95,14 @@ private fun canManageVoteStartBan(operator: Player?): Boolean =
  * 最后一条是为"玩家已离线较久、只剩主体 uid"的场景兜底，否则管理员无法对离线玩家施加限制
  * （2026-09-12 自测时发现：只按在线/历史缓存解析会直接报"找不到目标玩家"）。
  */
-private fun resolveVoteBanTarget(input: String): Pair<String, String>? {
+private suspend fun resolveVoteBanTarget(input: String): Pair<String, String>? {
     Groups.player.firstOrNull { it.name.equals(input, ignoreCase = true) || it.uuid() == input }
         ?.let { return PlayerData[it].id to it.plainName() }
     PlayerData.findByShortId(input)?.let { return it.id to it.name }
 
     val uid = input.trim()
     if (uid.isEmpty()) return null
-    val name = runCatching { MdtStorage.getSubjectName(uid) }.getOrNull()
+    val name = withContext(Dispatchers.IO) { MdtStorage.getSubjectName(uid) }
     if (!name.isNullOrBlank()) return uid to name
     // 库里没有名字时，只要看起来是主体 uid / 游戏 UUID，也允许按 uid 施加。
     return if (uid.startsWith("account:") || uid.length >= 16) uid to uid else null

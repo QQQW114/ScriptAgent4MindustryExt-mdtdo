@@ -182,7 +182,7 @@ private suspend fun startQuitMuteVote(player: Player): Boolean {
     if (!event.awaitResult()) return false
 
     val removed = runCatching { with(playerMute) { unmutePlayer(player) } }.getOrDefault(false) ||
-        runCatching { with(playerMute) { liftMuteByUids(targetUids, targetUuid) } }.getOrDefault(false)
+        withContext(Dispatchers.IO) { runCatching { with(playerMute) { liftMuteByUids(targetUids, targetUuid) } }.getOrDefault(false) }
     if (removed) {
         broadcast("[yellow]投票已通过：[white]$playerName[yellow] 的禁言已被解除。".with())
     } else {

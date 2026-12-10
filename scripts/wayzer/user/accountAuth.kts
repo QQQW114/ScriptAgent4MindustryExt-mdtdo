@@ -1,6 +1,5 @@
 @file:Depends("wayzer/mdtDatabase", "MDT数据库持久化")
 @file:Depends("coreMindustry/menu", "账号菜单")
-@file:Depends("coreMindustry/utilTextInput", "账号输入框")
 @file:Depends("wayzer/user/accountPassword", "账号密码哈希")
 @file:Depends("wayzer/user/accountIpGuard", "账号IP防熊")
 @file:Depends("wayzer/user/trustLevel", "信任等级")
@@ -12,9 +11,17 @@
 
 package wayzer.user
 
-import coreMindustry.MenuV3
-import coreMindustry.lib.MenuNav
 import coreLibrary.lib.event.RequestPermissionEvent
+import coreMindustry.lib.MenuNav
+import coreMindustry.lib.MenuV4
+import coreMindustry.lib.MenuV4Layer
+import coreMindustry.lib.MenuV4Theme
+import coreMindustry.lib.accentGroupHeading
+import coreMindustry.lib.actionRow
+import coreMindustry.lib.breadcrumbBar
+import coreMindustry.lib.divider
+import coreMindustry.lib.pillTag
+import coreMindustry.lib.responsiveModal
 import kotlin.time.Duration.Companion.seconds
 import wayzer.lib.MdtStorage
 import wayzer.lib.PlayerData
@@ -23,7 +30,6 @@ import java.util.concurrent.ConcurrentHashMap
 
 private val passwordTool = contextScript<AccountPassword>()
 private val emailBind = contextScript<wayzer.user.EmailBind>()
-private val textInput = contextScript<coreMindustry.UtilTextInput>()
 private val ipGuard = contextScript<AccountIpGuard>()
 private val trustLevel = contextScript<TrustLevel>()
 private val seniorityLevel = contextScript<SeniorityLevel>()
@@ -65,18 +71,13 @@ private val sessionJoinAtMillis = mutableMapOf<String, Long>()
 private val sessionLastSeenAtMillis = mutableMapOf<String, Long>()
 private val ipv4Regex = Regex("""\d{1,3}(?:\.\d{1,3}){3}""")
 
-/** 注册前要求的“本次启动累计在线小时数”，0=关闭；旧版布尔开关自动兼容成 0/1 小时。 */
-private fun registrationOnlineRequirementHours(): Int {
-    MdtStorage.getSetting(REGISTER_ONLINE_HOURS_KEY)?.toIntOrNull()?.let { return it.coerceIn(0, 72) }
-    val legacyEnabled = ServerFeatureSettings.getOrNull()?.registrationOnlineRequirementEnabled() ?: true
-    return if (legacyEnabled) 1 else 0
+private suspend fun registrationOnlineRequirementHours(): Int = withContext(Dispatchers.IO) {
+    MdtStorage.getSetting(REGISTER_ONLINE_HOURS_KEY)?.toIntOrNull()?.coerceIn(0, 72)
+        ?: if (ServerFeatureSettings.getOrNull()?.registrationOnlineRequirementEnabled() == false) 0 else 1
 }
 
-private fun registrationOnlineRequirementMillis(): Long =
-    registrationOnlineRequirementHours().toLong() * 60L * 60L * 1000L
-
-private fun registrationOnlineRequirementEnabled(): Boolean =
-    registrationOnlineRequirementHours() > 0
+private fun registrationOnlineRequirementMillis(hours: Int): Long =
+    hours.toLong() * 60L * 60L * 1000L
 
 private fun defaultBoundTrustLevelCode(): String =
     ServerFeatureSettings.getOrNull()?.defaultBoundTrustLevelCode()?.takeIf { it in setOf("1", "2", "3") } ?: "1"
@@ -174,13 +175,12 @@ private fun formatSessionOnlineDuration(millis: Long, roundUp: Boolean = false):
     return parts.joinToString("")
 }
 
-private fun registrationOnlineStatusText(player: Player, prefix: String = "[yellow]注册在线时长要求："): String {
-    val hours = registrationOnlineRequirementHours()
+private fun registrationOnlineStatusText(player: Player, hours: Int, prefix: String = "[yellow]注册在线时长要求："): String {
     if (hours <= 0) {
         return "$prefix [green]管理员已关闭注册在线时长要求，可直接输入 [gold]/register[green] 注册。"
     }
     val online = currentSessionOnlineMillis(player).coerceAtLeast(0L)
-    val required = registrationOnlineRequirementMillis()
+    val required = registrationOnlineRequirementMillis(hours)
     val left = (required - online).coerceAtLeast(0L)
     val onlineText = formatSessionOnlineDuration(online)
     val progress = if (left > 0) {
@@ -194,13 +194,13 @@ private fun registrationOnlineStatusText(player: Player, prefix: String = "[yell
             "[gray]该时长只在本次服务端启动内统计；已有账号可直接使用 [gold]/login[] 登录（登录不受此限制）。"
 }
 
-private fun registrationOnlineRequirementError(player: Player): String? {
+private suspend fun registrationOnlineRequirementError(player: Player): String? {
     val hours = registrationOnlineRequirementHours()
     if (hours <= 0) return null
     val online = currentSessionOnlineMillis(player)
-    if (online >= registrationOnlineRequirementMillis()) return null
+    if (online >= registrationOnlineRequirementMillis(hours)) return null
     return "[yellow]注册需要本次启动累计在线满 ${hours} 小时。\n" +
-            registrationOnlineStatusText(player)
+            registrationOnlineStatusText(player, hours)
 }
 
 private fun checkLoginCooldown(player: Player, targetQq: String? = null): Boolean {
@@ -277,17 +277,7 @@ private fun clearLoginFailure(player: Player, targetQq: String? = null) {
     targetQq?.trim()?.takeIf { it.isNotEmpty() }?.let { loginFails.remove("qq:$it") }
 }
 
-private fun currentAccount(player: Player): MdtStorage.AccountRecord? {
-    val uid = PlayerData[player].id
-    if (uid.startsWith("account:")) {
-        uid.substringAfter("account:").toIntOrNull()?.let { id ->
-            MdtStorage.findAccountById(id)?.let { return it }
-        }
-    }
-    return MdtStorage.getAccountForGameUuid(player.uuid())
-}
-
-private fun resetGhostAuthedSession(player: Player) {
+private suspend fun resetGhostAuthedSession(player: Player) {
     val data = PlayerData[player]
     if (!data.authed) return
     val oldUid = data.id
@@ -302,14 +292,12 @@ private fun resetGhostAuthedSession(player: Player) {
     if (oldSeniorityLevel != newSeniorityLevel) {
         with(seniorityLevel) { emitSeniorityLevelChanged(data.id, oldSeniorityLevel, newSeniorityLevel) }
     }
-    with(trustPromotion) { checkTrustLevel(data.id) }
+    with(trustPromotion) { checkTrustLevelAsync(data.id) }
     logger.warning("检测到异常已登录会话(账号不存在或状态异常)，已自动重置为未登录态: player=${player.plainName()} uuid=${player.uuid()} staleId=$oldUid")
 }
 
-/**
- * 校验当前会话的已登录态是否对应有效账号（仅校验当前会话绑定的 account:<id>）。
- * 若出现 PlayerData.authed 为 true 但账号不存在或状态异常的幽灵登录态，自动重置为未登录游客，避免死锁。
- */
+// 校验当前会话的已登录态是否对应有效账号（仅校验当前会话绑定的 account:<id>）。
+// 若出现 PlayerData.authed 为 true 但账号不存在或状态异常的幽灵登录态，自动重置为未登录游客，避免死锁。
 private suspend fun reconcileAuthedAccount(player: Player, notifyIfReset: Boolean = true): MdtStorage.AccountRecord? {
     if (!Groups.player.contains(player) || player.con == null) return null
     val data = PlayerData[player]
@@ -406,12 +394,12 @@ private fun accountLookupText(result: AccountLookupResult): String = """
 private fun onlinePlayerBySubject(subjectUid: String, except: Player? = null): Player? =
     Groups.player.find { it !== except && PlayerData[it].id == subjectUid }
 
-private fun ensureAccountCanLoginHere(player: Player, account: MdtStorage.AccountRecord): Boolean {
+private suspend fun ensureAccountCanLoginHere(player: Player, account: MdtStorage.AccountRecord): Boolean {
     if (account.status != "normal") {
         player.sendMessage("[red]此账号状态异常，无法登录，请联系管理")
         return false
     }
-    val linked = MdtStorage.getAccountForGameUuid(player.uuid())
+    val linked = withContext(Dispatchers.IO) { MdtStorage.getAccountForGameUuid(player.uuid()) }
     if (linked != null && linked.id != account.id) {
         player.sendMessage("[red]此客户端已绑定到另一个账号，不能直接切换账号；如需处理请联系管理员")
         return false
@@ -483,7 +471,7 @@ private suspend fun finishLogin(
     if (oldSeniorityLevel != newSeniorityLevel) {
         with(seniorityLevel) { emitSeniorityLevelChanged(effectiveUid, oldSeniorityLevel, newSeniorityLevel) }
     }
-    with(trustPromotion) { checkTrustLevel(subjectUid) }
+    with(trustPromotion) { checkTrustLevelAsync(subjectUid) }
     player.sendMessage("[green]${action}成功，请退出重进改变登录态，已登录 QQ 账号：[white]${account.qq}[]")
     if (migratedMdc?.changed == true) {
         player.sendMessage(
@@ -491,32 +479,9 @@ private suspend fun finishLogin(
                     " 当前账号余额：[gold]${migratedMdc.targetCurrent} MDC"
         )
     }
-    with(emailBind) { onAccountLogin(account.id, subjectUid) }
+    withContext(Dispatchers.IO) { with(emailBind) { onAccountLogin(account.id, subjectUid) } }
     clearLoginFailure(player, account.qq)
     return true
-}
-
-private suspend fun askQq(
-    player: Player,
-    title: String,
-    message: String = "请输入 QQ 号",
-    allowDuringGuestLock: Boolean = false,
-): String? {
-    val qqMaxLength = QQ_MAX_LENGTH
-    val input = with(textInput) {
-        textInput(
-            player,
-            title,
-            message,
-            lengthLimit = qqMaxLength,
-            isNumeric = true,
-            timeoutMillis = 60_000,
-            allowDuringGuestLock = allowDuringGuestLock,
-        )
-    } ?: return null
-    return normalizeQq(input).also {
-        if (it == null) player.sendMessage("[red]QQ号格式不正确，需要 ${QQ_MIN_LENGTH}-${QQ_MAX_LENGTH} 位数字")
-    }
 }
 
 private suspend fun askPassword(
@@ -525,140 +490,511 @@ private suspend fun askPassword(
     message: String,
     allowDuringGuestLock: Boolean = false,
 ): String? {
-    val passwordMaxLength = PASSWORD_MAX_LENGTH
-    // 注册/登录输入放宽到 180 秒，避免玩家在密码框里思考时被 60 秒超时打断。
-    return with(textInput) {
-        textInput(
-            player,
-            title,
-            message,
-            lengthLimit = passwordMaxLength,
-            timeoutMillis = 180_000,
-            allowDuringGuestLock = allowDuringGuestLock,
-        )
-    }?.trim()?.takeIf { it.isNotEmpty() }
+    var entered: String? = null
+    MenuV4.openModal(
+        player = player,
+        title = title,
+        timeout = 180.seconds,
+        layer = MenuV4Layer.MODAL,
+    ) {
+        this.allowDuringGuestLock = allowDuringGuestLock
+        var formError by state<String?>(null)
+        val selfModal = this
+        ui {
+            val cancelAct = action("pwd_single_cancel") { selfModal.close() }
+            val submitAct = action("pwd_single_submit") { res ->
+                val raw = res.string("pwd_single")?.trim().orEmpty()
+                if (raw.isEmpty()) {
+                    formError = "请输入账号密码"
+                    selfModal.refresh()
+                    return@action
+                }
+                entered = raw
+                selfModal.close()
+            }
+            responsiveModal(540f, 420f, background = null, margin = 0f) {
+                table(background = MenuV4Theme.SURFACE_TOOLBAR, margin = 12f, cell = { growX() }) {
+                    accentGroupHeading(
+                        text = title,
+                        accentColor = MenuV4Theme.ACCENT,
+                        textColor = MenuV4Theme.TEXT_PRIMARY,
+                        padTop = 0f,
+                        padBottom = 4f,
+                    )
+                    row()
+                    divider(color = MenuV4Theme.ACCENT, height = 2f, padV = 4f)
+                    row()
+                    label(
+                        text = MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, message),
+                        align = "left",
+                        wrap = true,
+                        cell = { growX(); padBottom(8f) },
+                    )
+                    row()
+                    accentGroupHeading(
+                        text = "账号密码",
+                        accentColor = MenuV4Theme.INFO,
+                        textColor = MenuV4Theme.TEXT_SECONDARY,
+                        padTop = 2f,
+                        padBottom = 3f,
+                    )
+                    row()
+                    field(
+                        id = "pwd_single",
+                        text = "",
+                        hint = "请输入账号密码（回车提交）",
+                        maxLength = PASSWORD_MAX_LENGTH,
+                        style = "defaultField",
+                        onEnter = submitAct,
+                        cell = { growX(); height(MenuV4Theme.FIELD_HEIGHT); padBottom(4f) },
+                    )
+                    if (formError != null) {
+                        row()
+                        table(background = MenuV4Theme.SURFACE_ALERT_BG, margin = 8f, cell = { growX(); padTop(4f) }) {
+                            label(
+                                text = MenuV4Theme.tint(MenuV4Theme.DANGER, formError!!),
+                                align = "left",
+                                wrap = true,
+                                cell = { growX() },
+                            )
+                        }
+                    }
+                    row()
+                    table(cell = { growX(); padTop(8f) }) {
+                        defaults { height(MenuV4Theme.ROW_HEIGHT_ACTION); pad(3f); uniformX(); growX() }
+                        iconTextButton(
+                            text = MenuV4Theme.tint(MenuV4Theme.SUCCESS, "确认提交"),
+                            icon = "ok",
+                            iconSize = 18f,
+                            iconGap = 8f,
+                            iconColor = MenuV4Theme.SUCCESS,
+                            style = "flatBordert",
+                            action = submitAct,
+                        )
+                        iconTextButton(
+                            text = MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "取消"),
+                            icon = "cancel",
+                            iconSize = 18f,
+                            iconGap = 8f,
+                            iconColor = MenuV4Theme.TEXT_SECONDARY,
+                            style = "flatBordert",
+                            action = cancelAct,
+                        )
+                    }
+                }
+            }
+        }
+    }
+    return entered
 }
 
 private suspend fun askNewPasswordTwice(player: Player, title: String): String? {
-    val password = askPassword(
-        player,
-        title,
-        "请输入新密码。\n要求：至少 ${minPasswordLength} 位，最多 ${PASSWORD_MAX_LENGTH} 位，不含空格。\n不要把密码发到聊天栏。",
-    ) ?: return null
-    passwordError(password)?.let {
-        player.sendMessage("[red]$it")
-        return null
+    var resultPassword: String? = null
+    MenuV4.openModal(
+        player = player,
+        title = title,
+        timeout = 180.seconds,
+        layer = MenuV4Layer.MODAL,
+    ) {
+        var formError by state<String?>(null)
+        val selfModal = this
+        ui {
+            val cancelAct = action("pwd2_cancel") { selfModal.close() }
+            val submitAct = action("pwd2_submit") { res ->
+                val password = res.string("pwd_new")?.trim().orEmpty()
+                val confirm = res.string("pwd_confirm")?.trim().orEmpty()
+                if (password.isEmpty()) {
+                    formError = "请输入新密码"
+                    selfModal.refresh()
+                    return@action
+                }
+                val err = passwordError(password)
+                if (err != null) {
+                    formError = err
+                    selfModal.refresh()
+                    return@action
+                }
+                if (password != confirm) {
+                    formError = "两次输入的密码不一致，请重新输入"
+                    selfModal.refresh()
+                    return@action
+                }
+                resultPassword = password
+                selfModal.close()
+            }
+            responsiveModal(540f, 420f, background = null, margin = 0f) {
+                table(background = MenuV4Theme.SURFACE_TOOLBAR, margin = 12f, cell = { growX() }) {
+                    accentGroupHeading(
+                        text = title,
+                        accentColor = MenuV4Theme.ACCENT,
+                        textColor = MenuV4Theme.TEXT_PRIMARY,
+                        padTop = 0f,
+                        padBottom = 4f,
+                    )
+                    row()
+                    divider(color = MenuV4Theme.ACCENT, height = 2f, padV = 4f)
+                    row()
+                    label(
+                        text = MenuV4Theme.tint(
+                            MenuV4Theme.TEXT_SECONDARY,
+                            "要求：至少 ${minPasswordLength} 位，最多 ${PASSWORD_MAX_LENGTH} 位，不含空格。\n请勿将密码发送到聊天栏。",
+                        ),
+                        align = "left",
+                        wrap = true,
+                        cell = { growX(); padBottom(8f) },
+                    )
+                    row()
+                    accentGroupHeading(
+                        text = "新密码",
+                        accentColor = MenuV4Theme.INFO,
+                        textColor = MenuV4Theme.TEXT_SECONDARY,
+                        padTop = 2f,
+                        padBottom = 3f,
+                    )
+                    row()
+                    field(
+                        id = "pwd_new",
+                        text = "",
+                        hint = "请输入新密码（${minPasswordLength}-${PASSWORD_MAX_LENGTH}位，不含空格）",
+                        maxLength = PASSWORD_MAX_LENGTH,
+                        style = "defaultField",
+                        cell = { growX(); height(MenuV4Theme.FIELD_HEIGHT); padBottom(6f) },
+                    )
+                    row()
+                    accentGroupHeading(
+                        text = "确认新密码",
+                        accentColor = MenuV4Theme.INFO,
+                        textColor = MenuV4Theme.TEXT_SECONDARY,
+                        padTop = 2f,
+                        padBottom = 3f,
+                    )
+                    row()
+                    field(
+                        id = "pwd_confirm",
+                        text = "",
+                        hint = "请再次输入新密码（回车提交）",
+                        maxLength = PASSWORD_MAX_LENGTH,
+                        style = "defaultField",
+                        onEnter = submitAct,
+                        cell = { growX(); height(MenuV4Theme.FIELD_HEIGHT); padBottom(4f) },
+                    )
+                    if (formError != null) {
+                        row()
+                        table(background = MenuV4Theme.SURFACE_ALERT_BG, margin = 8f, cell = { growX(); padTop(4f) }) {
+                            label(
+                                text = MenuV4Theme.tint(MenuV4Theme.DANGER, formError!!),
+                                align = "left",
+                                wrap = true,
+                                cell = { growX() },
+                            )
+                        }
+                    }
+                    row()
+                    table(cell = { growX(); padTop(8f) }) {
+                        defaults { height(MenuV4Theme.ROW_HEIGHT_ACTION); pad(3f); uniformX(); growX() }
+                        iconTextButton(
+                            text = MenuV4Theme.tint(MenuV4Theme.SUCCESS, "确认提交"),
+                            icon = "ok",
+                            iconSize = 18f,
+                            iconGap = 8f,
+                            iconColor = MenuV4Theme.SUCCESS,
+                            style = "flatBordert",
+                            action = submitAct,
+                        )
+                        iconTextButton(
+                            text = MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "取消"),
+                            icon = "cancel",
+                            iconSize = 18f,
+                            iconGap = 8f,
+                            iconColor = MenuV4Theme.TEXT_SECONDARY,
+                            style = "flatBordert",
+                            action = cancelAct,
+                        )
+                    }
+                }
+            }
+        }
     }
-    val confirm = askPassword(player, "$title - 确认", "请再次输入新密码。") ?: return null
-    if (password != confirm) {
-        player.sendMessage("[red]两次输入的密码不一致，已取消")
-        return null
-    }
-    return password
+    return resultPassword
 }
 
 suspend fun openAccountMenu(player: Player) {
     val account = reconcileAuthedAccount(player, notifyIfReset = true)
     val authed = account != null && PlayerData[player].authed
     val guestLocked = !authed && MdtStorage.guestLockdownEnabled
+    val emailBound = if (account != null) {
+        withContext(Dispatchers.IO) { with(emailBind) { isEmailBound(account.id) } }
+    } else false
     val registerRequirementText = if (guestLocked)
         "[yellow]当前已开启游客锁定，仅开放已有账号登录，暂不开放新账号注册。"
-    else if (registrationOnlineRequirementEnabled())
-        "注册前需本次启动累计在线满 ${registrationOnlineRequirementHours()} 小时（管理员可调，0=关闭）。"
-    else
-        "管理员已关闭注册在线时长要求，可直接注册。"
-    MenuV3(player) {
+    else {
+        val hours = registrationOnlineRequirementHours()
+        if (hours > 0)
+            "注册前需本次启动累计在线满 $hours 小时（管理员可调，0=关闭）。"
+        else
+            "管理员已关闭注册在线时长要求，可直接注册。"
+    }
+    val statusColor = if (authed) MenuV4Theme.SUCCESS else MenuV4Theme.INFO
+    val hasBreadcrumb = MenuNav.peek(player) != null
+
+    MenuV4.open(
+        player = player,
+        title = "MDT 账号中心",
+        fillScreen = false,
+        timeout = 180.seconds,
+        layer = MenuV4Layer.MAIN,
+    ) {
         allowDuringGuestLock = true
-        fillScreen = false
-        wrapInPane = false
-        rootWidth = 580f
-        optionHeight = 50f
-        cellPad = 4f
-
-        title = "MDT 账号中心"
-        panel("accountStatusCard", background = "pane-solid", margin = 8f) {
-            val statusText = if (authed) "[green]已登录[]" else "[yellow]未登录（游客）[]"
-            label(
-                """
-                    |[cyan]当前状态：$statusText  [gray]|  [cyan]当前账号：[white]${account?.qq ?: "无"}
-                    |[lightgray]同一客户端通常会自动登录；登录账号不需要验证码。
-                    |[lightgray]$registerRequirementText
-                """.trimMargin(),
-                align = "center",
-                wrap = true,
-            )
-        }
-        accentBar(if (authed) "#84f491" else "#5ce1e6", 3f)
-        if (!guestLocked) {
-            panel("accountRegisterTip", background = "pane-solid", margin = 6f) {
-                label("[yellow]注册提示：\n$registerWarning", align = "center", wrap = true)
+        rootAlign = "center"
+        val selfMenu = this
+        ui {
+            val loginAct = action("acct_login") {
+                selfMenu.close()
+                launch(Dispatchers.game) { loginFlow(player) }
             }
-        }
-
-        if (!authed) {
-            if (guestLocked) {
-                option("[green]登录账号", icon = "ok") {
-                    close()
-                    launch(Dispatchers.game) { loginFlow(player) }
-                }
-            } else {
-                column(2) {
-                    option("[green]登录账号", icon = "ok") {
-                        close()
-                        launch(Dispatchers.game) { loginFlow(player) }
-                    }
-                    option("[cyan]注册账号", icon = "add") {
-                        close()
-                        launch(Dispatchers.game) { registerFlow(player) }
-                    }
-                }
+            val registerAct = action("acct_register") {
+                selfMenu.close()
+                launch(Dispatchers.game) { registerFlow(player) }
             }
-        } else {
-            column(2) {
-                option("[cyan]修改密码", icon = "lock") {
-                    close()
-                    launch(Dispatchers.game) { changePasswordFlow(player) }
-                }
-                option("[yellow]退出登录", icon = "exit") {
-                    close()
-                    launch(Dispatchers.game) { logoutAccountFlow(player) }
-                }
+            val changePwdAct = action("acct_chg_pwd") {
+                selfMenu.close()
+                launch(Dispatchers.game) { changePasswordFlow(player) }
             }
-            option("[scarlet]注销账号（永久清空数据）", icon = "trash") {
-                close()
+            val logoutAct = action("acct_logout") {
+                selfMenu.close()
+                launch(Dispatchers.game) { logoutAccountFlow(player) }
+            }
+            val bindEmailAct = if (authed && !emailBound) {
+                action("acct_bind_email") {
+                    selfMenu.close()
+                    launch(Dispatchers.game) { with(emailBind) { bindEmailFlow(player) } }
+                }
+            } else null
+            val deleteAct = action("acct_delete") {
+                selfMenu.close()
                 launch(Dispatchers.game) { deleteOwnAccountFlow(player) }
             }
-        }
 
-        if (MenuNav.peek(player) != null) {
-            option("返回上一页", icon = "left") {
-                val navTarget = MenuNav.take(player)
-                close()
-                if (navTarget != null) {
-                    launch(Dispatchers.game) { runCatching { navTarget.action() } }
+            responsiveModal(540f, 420f, background = null, margin = 0f) {
+                if (hasBreadcrumb) {
+                    breadcrumbBar(currentTitle = "MDT 账号中心", cell = { growX(); padBottom(6f) })
+                    row()
+                }
+                table(background = MenuV4Theme.SURFACE_TOOLBAR, margin = 12f, cell = { growX() }) {
+                    table(cell = { growX() }) {
+                        accentGroupHeading(
+                            text = "账号认证与安全管理",
+                            accentColor = statusColor,
+                            textColor = MenuV4Theme.TEXT_PRIMARY,
+                            padTop = 0f,
+                            padBottom = 0f,
+                            cell = { growX() },
+                        )
+                        pillTag(
+                            text = if (authed) {
+                                MenuV4Theme.tint(MenuV4Theme.SUCCESS, "已登录")
+                            } else {
+                                MenuV4Theme.tint(MenuV4Theme.WARNING, "未登录 · 游客")
+                            },
+                            bgColor = MenuV4Theme.BADGE_BG,
+                            accentBarColor = if (authed) MenuV4Theme.SUCCESS else MenuV4Theme.WARNING,
+                            cell = { padLeft(6f) },
+                        )
+                    }
+                    row()
+                    divider(color = statusColor, height = 2f, padV = 4f)
+                    row()
+                    table(background = MenuV4Theme.SURFACE_INSET, margin = 10f, cell = { growX() }) {
+                        table(align = "left", cell = { growX() }) {
+                            label(
+                                text = MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "当前绑定 QQ："),
+                                align = "left",
+                                cell = { padRight(6f) },
+                            )
+                            monoLabel(
+                                text = account?.qq ?: "未登录",
+                                color = if (authed) MenuV4Theme.TEXT_PRIMARY else MenuV4Theme.TEXT_MUTED,
+                                align = "left",
+                                cell = { growX() },
+                            )
+                        }
+                        if (authed) {
+                            row()
+                            table(align = "left", cell = { growX(); padTop(3f) }) {
+                                label(
+                                    text = MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "QQ 邮箱绑定："),
+                                    align = "left",
+                                    cell = { padRight(6f) },
+                                )
+                                label(
+                                    text = if (emailBound) {
+                                        MenuV4Theme.tint(MenuV4Theme.SUCCESS, "已绑定")
+                                    } else {
+                                        MenuV4Theme.tint(MenuV4Theme.WARNING, "未绑定（信任等级上限 2 级）")
+                                    },
+                                    align = "left",
+                                    wrap = true,
+                                    cell = { growX() },
+                                )
+                            }
+                        }
+                        row()
+                        label(
+                            text = MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "同一客户端通常会自动登录；登录账号不需要验证码。"),
+                            align = "left",
+                            wrap = true,
+                            cell = { growX(); padTop(5f) },
+                        )
+                        row()
+                        label(
+                            text = MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, registerRequirementText),
+                            align = "left",
+                            wrap = true,
+                            cell = { growX(); padTop(2f) },
+                        )
+                    }
+                    if (!guestLocked && !authed) {
+                        row()
+                        table(background = MenuV4Theme.SURFACE_INSET, margin = 9f, cell = { growX(); padTop(6f) }) {
+                            label(
+                                text = "${MenuV4Theme.tint(MenuV4Theme.WARNING, "注册须知")}\n" +
+                                    MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, registerWarning),
+                                align = "left",
+                                wrap = true,
+                                cell = { growX() },
+                            )
+                        }
+                    }
+                    row()
+                    if (!authed) {
+                        if (guestLocked) {
+                            actionRow(
+                                title = MenuV4Theme.tint(MenuV4Theme.SUCCESS, "登录账号"),
+                                subtitle = "游客锁定期间仅开放已有账号登录",
+                                icon = "ok",
+                                iconColor = MenuV4Theme.SUCCESS,
+                                style = "flatBordert",
+                                action = loginAct,
+                                cell = { growX(); padTop(8f) },
+                            )
+                        } else {
+                            table(cell = { growX(); padTop(8f) }) {
+                                defaults { height(MenuV4Theme.ROW_HEIGHT_ACTION); pad(3f); uniformX(); growX() }
+                                iconTextButton(
+                                    text = MenuV4Theme.tint(MenuV4Theme.SUCCESS, "登录账号"),
+                                    icon = "ok",
+                                    iconSize = 18f,
+                                    iconGap = 8f,
+                                    iconColor = MenuV4Theme.SUCCESS,
+                                    style = "flatBordert",
+                                    action = loginAct,
+                                )
+                                iconTextButton(
+                                    text = MenuV4Theme.tint(MenuV4Theme.INFO, "注册账号"),
+                                    icon = "add",
+                                    iconSize = 18f,
+                                    iconGap = 8f,
+                                    iconColor = MenuV4Theme.INFO,
+                                    style = "flatBordert",
+                                    action = registerAct,
+                                )
+                            }
+                        }
+                    } else {
+                        table(cell = { growX(); padTop(8f) }) {
+                            defaults { height(MenuV4Theme.ROW_HEIGHT_ACTION); pad(3f); uniformX(); growX() }
+                            iconTextButton(
+                                text = MenuV4Theme.tint(MenuV4Theme.INFO, "修改密码"),
+                                icon = "lock",
+                                iconSize = 18f,
+                                iconGap = 8f,
+                                iconColor = MenuV4Theme.INFO,
+                                style = "flatBordert",
+                                action = changePwdAct,
+                            )
+                            iconTextButton(
+                                text = MenuV4Theme.tint(MenuV4Theme.WARNING, "退出登录"),
+                                icon = "exit",
+                                iconSize = 18f,
+                                iconGap = 8f,
+                                iconColor = MenuV4Theme.WARNING,
+                                style = "flatBordert",
+                                action = logoutAct,
+                            )
+                        }
+                        if (bindEmailAct != null) {
+                            row()
+                            actionRow(
+                                title = MenuV4Theme.tint(MenuV4Theme.ACCENT, "绑定 QQ 邮箱"),
+                                subtitle = "验证后恢复原信任等级并领取补绑奖励",
+                                icon = "chat",
+                                iconColor = MenuV4Theme.ACCENT,
+                                style = "flatBordert",
+                                action = bindEmailAct,
+                                cell = { growX(); padTop(4f) },
+                            )
+                        }
+                        row()
+                        actionRow(
+                            title = MenuV4Theme.tint(MenuV4Theme.DANGER, "注销账号（永久清空数据）"),
+                            subtitle = "删除登录记录、解除设备绑定并清空关联数据",
+                            icon = "trash",
+                            iconColor = MenuV4Theme.DANGER,
+                            style = "flatBordert",
+                            action = deleteAct,
+                            cell = { growX(); padTop(4f) },
+                        )
+                    }
                 }
             }
         }
-    }.send().awaitWithTimeout(180.seconds)
+    }
 }
 
-/** 注册成功后的欢迎页（仅注册流程显示；可随时关闭，不影响后续；登录/注册失败不显示）。 */
+// 注册成功后的欢迎页（仅注册流程显示；可随时关闭，不影响后续；登录/注册失败不显示）。
 private suspend fun showRegisterWelcome(player: Player) {
     runCatching {
-        MenuV3(player) {
-            title = "欢迎来到 MDTDO"
-            onCancel = { close() }
-            msg = """
-                |[green]恭喜你已经完成账号注册！
-                |
-                |[gray]请尽快加入服务器交流群，群号可输入 [white]/wiki[] 查看。
-                |[gray]请常关注 [white]/wiki[] 和 [white]/post[]。
-                |[gray]双击你或他人的核心机，可以快速打开玩家面板。
-                |
-                |[gold]欢迎来到 MDTDO！
-            """.trimMargin()
-            option("[green]关闭") { close() }
-        }.send()
+        MenuV4.open(
+            player = player,
+            title = "欢迎来到 MDTDO",
+            fillScreen = false,
+            timeout = 120.seconds,
+            layer = MenuV4Layer.MAIN,
+        ) {
+            rootAlign = "center"
+            ui {
+                responsiveModal(540f, 420f, background = null, margin = 0f) {
+                    table(background = MenuV4Theme.SURFACE_TOOLBAR, margin = 12f, cell = { growX() }) {
+                        accentGroupHeading(
+                            text = "注册完成 · 欢迎加入 MDTDO",
+                            accentColor = MenuV4Theme.SUCCESS,
+                            textColor = MenuV4Theme.TEXT_PRIMARY,
+                            padTop = 0f,
+                            padBottom = 4f,
+                        )
+                        row()
+                        divider(color = MenuV4Theme.SUCCESS, height = 2f, padV = 4f)
+                        row()
+                        table(background = MenuV4Theme.SURFACE_INSET, margin = 12f, cell = { growX() }) {
+                            label(
+                                text = """
+                                    |[#38d667]恭喜你已经完成账号注册！[]
+                                    |
+                                    |[lightgray]请尽快加入服务器交流群，群号可输入 [white]/wiki[] 查看。
+                                    |[lightgray]请常关注 [white]/wiki[] 和 [white]/post[]。
+                                    |[lightgray]双击你或他人的核心机，可以快速打开玩家面板。
+                                    |
+                                    |[#ffd37f]欢迎来到 MDTDO！[]
+                                """.trimMargin(),
+                                align = "left",
+                                wrap = true,
+                                cell = { growX() },
+                            )
+                        }
+                    }
+                }
+            }
+        }
     }.onFailure {
         logger.warning("显示注册欢迎页失败 uuid=${player.uuid()}: ${it.message}")
     }
@@ -741,32 +1077,158 @@ suspend fun loginFlow(player: Player) {
         }
         if (!checkLoginCooldown(player)) return
 
-        val qq = askQq(player, "登录账号", allowDuringGuestLock = true) ?: return
-        if (!checkLoginCooldown(player, qq)) return
-        val password = askPassword(
-            player,
-            "登录账号",
-            "请输入账号密码。\n不要把密码或账号发到聊天栏(废话)。",
-            allowDuringGuestLock = true,
-        ) ?: return
-        if (!Groups.player.contains(player) || player.con == null) return
-        if (reconcileAuthedAccount(player) != null) {
-            player.sendMessage("[yellow]你已经登录账号")
-            return
-        }
-        if (!checkLoginCooldown(player, qq)) return
-        val account = withContext(Dispatchers.IO) { MdtStorage.findAccountByQq(qq) }
-        val passwordOk = if (account != null) {
-            withContext(Dispatchers.Default) {
-                with(passwordTool) { verifyPassword(password, account.passwordHash) }
+        MenuV4.open(
+            player = player,
+            title = "登录账号",
+            fillScreen = false,
+            timeout = 180.seconds,
+            layer = MenuV4Layer.MAIN,
+        ) {
+            allowDuringGuestLock = true
+            rootAlign = "center"
+            var qqDraft by state("")
+            var formError by state<String?>(null)
+            val selfMenu = this
+            ui {
+                val cancelAct = action("login_cancel") { selfMenu.close() }
+                val submitAct = action("login_submit") { res ->
+                    val rawQq = res.string("login_qq")?.trim().orEmpty()
+                    val password = res.string("login_password")?.trim().orEmpty()
+                    qqDraft = rawQq
+                    val qq = normalizeQq(rawQq)
+                    if (qq == null) {
+                        formError = "QQ号格式不正确，需要 ${QQ_MIN_LENGTH}-${QQ_MAX_LENGTH} 位数字"
+                        selfMenu.refresh()
+                        return@action
+                    }
+                    if (password.isEmpty()) {
+                        formError = "请输入账号密码"
+                        selfMenu.refresh()
+                        return@action
+                    }
+                    if (!Groups.player.contains(player) || player.con == null) {
+                        selfMenu.close()
+                        return@action
+                    }
+                    if (reconcileAuthedAccount(player) != null) {
+                        player.sendMessage("[yellow]你已经登录账号")
+                        selfMenu.close()
+                        return@action
+                    }
+                    if (!checkLoginCooldown(player, qq)) {
+                        selfMenu.close()
+                        return@action
+                    }
+                    val account = withContext(Dispatchers.IO) { MdtStorage.findAccountByQq(qq) }
+                    val passwordOk = if (account != null) {
+                        withContext(Dispatchers.Default) {
+                            with(passwordTool) { verifyPassword(password, account.passwordHash) }
+                        }
+                    } else false
+                    if (account == null || !passwordOk) {
+                        recordLoginFailure(player, qq)
+                        player.sendMessage("[red]账号或密码错误")
+                        formError = "账号或密码错误，请核对后重试"
+                        selfMenu.refresh()
+                        return@action
+                    }
+                    finishLogin(player, account, "登录")
+                    selfMenu.close()
+                }
+
+                responsiveModal(540f, 420f, background = null, margin = 0f) {
+                    table(background = MenuV4Theme.SURFACE_TOOLBAR, margin = 12f, cell = { growX() }) {
+                        accentGroupHeading(
+                            text = "账号登录",
+                            accentColor = MenuV4Theme.SUCCESS,
+                            textColor = MenuV4Theme.TEXT_PRIMARY,
+                            padTop = 0f,
+                            padBottom = 4f,
+                        )
+                        row()
+                        divider(color = MenuV4Theme.SUCCESS, height = 2f, padV = 4f)
+                        row()
+                        label(
+                            text = MenuV4Theme.tint(
+                                MenuV4Theme.TEXT_SECONDARY,
+                                "请输入注册时的 QQ 号与密码。请勿将账号或密码发送到聊天栏。",
+                            ),
+                            align = "left",
+                            wrap = true,
+                            cell = { growX(); padBottom(8f) },
+                        )
+                        row()
+                        accentGroupHeading(
+                            text = "QQ 号",
+                            accentColor = MenuV4Theme.INFO,
+                            textColor = MenuV4Theme.TEXT_SECONDARY,
+                            padTop = 2f,
+                            padBottom = 3f,
+                        )
+                        row()
+                        field(
+                            id = "login_qq",
+                            text = qqDraft,
+                            hint = "请输入 ${QQ_MIN_LENGTH}-${QQ_MAX_LENGTH} 位 QQ 号",
+                            maxLength = QQ_MAX_LENGTH,
+                            style = "defaultField",
+                            cell = { growX(); height(MenuV4Theme.FIELD_HEIGHT); padBottom(6f) },
+                        )
+                        row()
+                        accentGroupHeading(
+                            text = "账号密码",
+                            accentColor = MenuV4Theme.INFO,
+                            textColor = MenuV4Theme.TEXT_SECONDARY,
+                            padTop = 2f,
+                            padBottom = 3f,
+                        )
+                        row()
+                        field(
+                            id = "login_password",
+                            text = "",
+                            hint = "请输入账号密码（回车提交）",
+                            maxLength = PASSWORD_MAX_LENGTH,
+                            style = "defaultField",
+                            onEnter = submitAct,
+                            cell = { growX(); height(MenuV4Theme.FIELD_HEIGHT); padBottom(4f) },
+                        )
+                        if (formError != null) {
+                            row()
+                            table(background = MenuV4Theme.SURFACE_ALERT_BG, margin = 8f, cell = { growX(); padTop(4f) }) {
+                                label(
+                                    text = MenuV4Theme.tint(MenuV4Theme.DANGER, formError!!),
+                                    align = "left",
+                                    wrap = true,
+                                    cell = { growX() },
+                                )
+                            }
+                        }
+                        row()
+                        table(cell = { growX(); padTop(8f) }) {
+                            defaults { height(MenuV4Theme.ROW_HEIGHT_ACTION); pad(3f); uniformX(); growX() }
+                            iconTextButton(
+                                text = MenuV4Theme.tint(MenuV4Theme.SUCCESS, "立即登录"),
+                                icon = "ok",
+                                iconSize = 18f,
+                                iconGap = 8f,
+                                iconColor = MenuV4Theme.SUCCESS,
+                                style = "flatBordert",
+                                action = submitAct,
+                            )
+                            iconTextButton(
+                                text = MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "取消"),
+                                icon = "cancel",
+                                iconSize = 18f,
+                                iconGap = 8f,
+                                iconColor = MenuV4Theme.TEXT_SECONDARY,
+                                style = "flatBordert",
+                                action = cancelAct,
+                            )
+                        }
+                    }
+                }
             }
-        } else false
-        if (account == null || !passwordOk) {
-            recordLoginFailure(player, qq)
-            player.sendMessage("[red]账号或密码错误")
-            return
         }
-        finishLogin(player, account, "登录")
     } finally {
         activeAuthFlows.remove(flowKey)
     }
@@ -779,50 +1241,202 @@ suspend fun changePasswordFlow(player: Player) {
         if (!wasAuthed) player.sendMessage("[red]请先登录账号")
         return
     }
-    val oldPassword = askPassword(player, "修改密码", "请输入当前密码。") ?: return
-    val oldOk = withContext(Dispatchers.Default) {
-        with(passwordTool) { verifyPassword(oldPassword, account.passwordHash) }
+    MenuV4.open(
+        player = player,
+        title = "修改密码",
+        fillScreen = false,
+        timeout = 180.seconds,
+        layer = MenuV4Layer.MAIN,
+    ) {
+        rootAlign = "center"
+        var formError by state<String?>(null)
+        val selfMenu = this
+        ui {
+            val cancelAct = action("chg_cancel") { selfMenu.close() }
+            val submitAct = action("chg_submit") { res ->
+                val oldPassword = res.string("chg_old")?.trim().orEmpty()
+                val newPassword = res.string("chg_new")?.trim().orEmpty()
+                val confirm = res.string("chg_confirm")?.trim().orEmpty()
+                if (oldPassword.isEmpty()) {
+                    formError = "请输入当前密码"
+                    selfMenu.refresh()
+                    return@action
+                }
+                if (newPassword.isEmpty()) {
+                    formError = "请输入新密码"
+                    selfMenu.refresh()
+                    return@action
+                }
+                val err = passwordError(newPassword)
+                if (err != null) {
+                    formError = err
+                    selfMenu.refresh()
+                    return@action
+                }
+                if (newPassword != confirm) {
+                    formError = "两次输入的新密码不一致"
+                    selfMenu.refresh()
+                    return@action
+                }
+                val oldOk = withContext(Dispatchers.Default) {
+                    with(passwordTool) { verifyPassword(oldPassword, account.passwordHash) }
+                }
+                if (!oldOk) {
+                    formError = "当前密码错误"
+                    selfMenu.refresh()
+                    return@action
+                }
+                // 弹窗等待期间若会话已被强制退出或密码已被管理员重置，必须拒绝继续改密。
+                val latestAccount = reconcileAuthedAccount(player, notifyIfReset = false)
+                if (latestAccount == null || latestAccount.id != account.id) {
+                    player.sendMessage("[red]登录状态已失效，请重新登录后再修改密码")
+                    selfMenu.close()
+                    return@action
+                }
+                val latestOldOk = withContext(Dispatchers.Default) {
+                    with(passwordTool) { verifyPassword(oldPassword, latestAccount.passwordHash) }
+                }
+                if (!latestOldOk) {
+                    player.sendMessage("[red]当前密码校验已失效，请确认账号密码后重试")
+                    selfMenu.close()
+                    return@action
+                }
+                val newHash = withContext(Dispatchers.Default) {
+                    with(passwordTool) { hashPassword(newPassword) }
+                }
+                val revokedOthers = withContext(Dispatchers.IO) {
+                    MdtStorage.resetAccountPasswordAndRevokeDeviceBindings(
+                        latestAccount.id,
+                        newHash,
+                        keepGameUuid = player.uuid(),
+                    )
+                } ?: run {
+                    player.sendMessage("[red]修改密码失败：账号不存在或已注销")
+                    selfMenu.close()
+                    return@action
+                }
+                logoutAccountSessions(
+                    latestAccount.id,
+                    "[yellow]QQ账号 [white]${latestAccount.qq}[yellow] 已修改密码，当前会话已退出登录；请使用新密码重新 [gold]/login[]",
+                    except = player,
+                )
+                val revokedNote = if (revokedOthers > 0)
+                    "；已吊销其他 [white]$revokedOthers[green] 台设备的自动登录（本机保留）"
+                else ""
+                player.sendMessage("[green]密码修改成功，请牢记新密码$revokedNote")
+                selfMenu.close()
+            }
+
+            responsiveModal(540f, 420f, background = null, margin = 0f) {
+                table(background = MenuV4Theme.SURFACE_TOOLBAR, margin = 12f, cell = { growX() }) {
+                    accentGroupHeading(
+                        text = "修改账号密码",
+                        accentColor = MenuV4Theme.INFO,
+                        textColor = MenuV4Theme.TEXT_PRIMARY,
+                        padTop = 0f,
+                        padBottom = 4f,
+                    )
+                    row()
+                    divider(color = MenuV4Theme.INFO, height = 2f, padV = 4f)
+                    row()
+                    label(
+                        text = MenuV4Theme.tint(
+                            MenuV4Theme.TEXT_SECONDARY,
+                            "新密码要求：至少 ${minPasswordLength} 位，最多 ${PASSWORD_MAX_LENGTH} 位，不含空格。修改后其他设备的自动登录将被吊销。",
+                        ),
+                        align = "left",
+                        wrap = true,
+                        cell = { growX(); padBottom(8f) },
+                    )
+                    row()
+                    accentGroupHeading(
+                        text = "当前密码",
+                        accentColor = MenuV4Theme.INFO,
+                        textColor = MenuV4Theme.TEXT_SECONDARY,
+                        padTop = 2f,
+                        padBottom = 3f,
+                    )
+                    row()
+                    field(
+                        id = "chg_old",
+                        text = "",
+                        hint = "请输入当前密码",
+                        maxLength = PASSWORD_MAX_LENGTH,
+                        style = "defaultField",
+                        cell = { growX(); height(MenuV4Theme.FIELD_HEIGHT); padBottom(6f) },
+                    )
+                    row()
+                    accentGroupHeading(
+                        text = "新密码",
+                        accentColor = MenuV4Theme.INFO,
+                        textColor = MenuV4Theme.TEXT_SECONDARY,
+                        padTop = 2f,
+                        padBottom = 3f,
+                    )
+                    row()
+                    field(
+                        id = "chg_new",
+                        text = "",
+                        hint = "请输入新密码（${minPasswordLength}-${PASSWORD_MAX_LENGTH}位，不含空格）",
+                        maxLength = PASSWORD_MAX_LENGTH,
+                        style = "defaultField",
+                        cell = { growX(); height(MenuV4Theme.FIELD_HEIGHT); padBottom(6f) },
+                    )
+                    row()
+                    accentGroupHeading(
+                        text = "确认新密码",
+                        accentColor = MenuV4Theme.INFO,
+                        textColor = MenuV4Theme.TEXT_SECONDARY,
+                        padTop = 2f,
+                        padBottom = 3f,
+                    )
+                    row()
+                    field(
+                        id = "chg_confirm",
+                        text = "",
+                        hint = "请再次输入新密码（回车提交）",
+                        maxLength = PASSWORD_MAX_LENGTH,
+                        style = "defaultField",
+                        onEnter = submitAct,
+                        cell = { growX(); height(MenuV4Theme.FIELD_HEIGHT); padBottom(4f) },
+                    )
+                    if (formError != null) {
+                        row()
+                        table(background = MenuV4Theme.SURFACE_ALERT_BG, margin = 8f, cell = { growX(); padTop(4f) }) {
+                            label(
+                                text = MenuV4Theme.tint(MenuV4Theme.DANGER, formError!!),
+                                align = "left",
+                                wrap = true,
+                                cell = { growX() },
+                            )
+                        }
+                    }
+                    row()
+                    table(cell = { growX(); padTop(8f) }) {
+                        defaults { height(MenuV4Theme.ROW_HEIGHT_ACTION); pad(3f); uniformX(); growX() }
+                        iconTextButton(
+                            text = MenuV4Theme.tint(MenuV4Theme.SUCCESS, "确认修改"),
+                            icon = "ok",
+                            iconSize = 18f,
+                            iconGap = 8f,
+                            iconColor = MenuV4Theme.SUCCESS,
+                            style = "flatBordert",
+                            action = submitAct,
+                        )
+                        iconTextButton(
+                            text = MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "取消"),
+                            icon = "cancel",
+                            iconSize = 18f,
+                            iconGap = 8f,
+                            iconColor = MenuV4Theme.TEXT_SECONDARY,
+                            style = "flatBordert",
+                            action = cancelAct,
+                        )
+                    }
+                }
+            }
+        }
     }
-    if (!oldOk) {
-        player.sendMessage("[red]当前密码错误")
-        return
-    }
-    val newPassword = askNewPasswordTwice(player, "修改密码") ?: return
-    // 弹窗等待期间若会话已被强制退出或密码已被管理员重置，必须拒绝继续改密。
-    val latestAccount = reconcileAuthedAccount(player, notifyIfReset = false)
-    if (latestAccount == null || latestAccount.id != account.id) {
-        player.sendMessage("[red]登录状态已失效，请重新登录后再修改密码")
-        return
-    }
-    val latestOldOk = withContext(Dispatchers.Default) {
-        with(passwordTool) { verifyPassword(oldPassword, latestAccount.passwordHash) }
-    }
-    if (!latestOldOk) {
-        player.sendMessage("[red]当前密码校验已失效，请确认账号密码后重试")
-        return
-    }
-    val newHash = withContext(Dispatchers.Default) {
-        with(passwordTool) { hashPassword(newPassword) }
-    }
-    val revokedOthers = withContext(Dispatchers.IO) {
-        MdtStorage.resetAccountPasswordAndRevokeDeviceBindings(
-            latestAccount.id,
-            newHash,
-            keepGameUuid = player.uuid(),
-        )
-    } ?: run {
-        player.sendMessage("[red]修改密码失败：账号不存在或已注销")
-        return
-    }
-    logoutAccountSessions(
-        latestAccount.id,
-        "[yellow]QQ账号 [white]${latestAccount.qq}[yellow] 已修改密码，当前会话已退出登录；请使用新密码重新 [gold]/login[]",
-        except = player,
-    )
-    val revokedNote = if (revokedOthers > 0)
-        "；已吊销其他 [white]$revokedOthers[green] 台设备的自动登录（本机保留）"
-    else ""
-    player.sendMessage("[green]密码修改成功，请牢记新密码$revokedNote")
 }
 
 private suspend fun confirmAdminPasswordReset(
@@ -835,35 +1449,70 @@ private suspend fun confirmAdminPasswordReset(
     val onlineNote = onlineHolderName?.let {
         "\n[yellow]当前在线会话：[white]$it[yellow]（重置后将立即退出登录，不踢出服务器）"
     }.orEmpty()
-    MenuV3(admin) {
-        fillScreen = false
-        wrapInPane = false
-        rootWidth = 560f
-        optionHeight = 48f
-        cellPad = 4f
-
-        title = "确认重置密码"
-        panel("confirmResetCard", background = "pane-solid", margin = 8f) {
-            label(
-                """
-                    |[red]确认要重置此账号密码吗？
-                    |[cyan]QQ账号：[white]$qq  [gray]|  [cyan]新密码长度：[white]$passwordLength
-                    |[yellow]密码将由脚本内部加密保存。
-                    |[yellow]重置后该账号名下所有设备的自动登录都会失效，且当前在线会话会立即退出登录，需要重新用新密码 /login 一次。$onlineNote
-                """.trimMargin(),
-                align = "center",
-                wrap = true,
-            )
-        }
-        accentBar("#ff6b6b", 3f)
-        column(2) {
-            option("[scarlet]确认重置", icon = "ok") {
+    MenuV4.openModal(
+        player = admin,
+        title = "确认重置密码",
+        timeout = 60.seconds,
+        layer = MenuV4Layer.CONFIRM,
+    ) {
+        val selfConfirm = this
+        ui {
+            val confirmAct = action("confirm_reset_ok") {
                 confirmed = true
-                close()
+                selfConfirm.close()
             }
-            option("[lightgray]取消", icon = "cancel") { close() }
+            val cancelAct = action("confirm_reset_cancel") { selfConfirm.close() }
+            responsiveModal(540f, 420f, background = null, margin = 0f) {
+                table(background = MenuV4Theme.SURFACE_TOOLBAR, margin = 12f, cell = { growX() }) {
+                    accentGroupHeading(
+                        text = "安全操作确认 · 重置密码",
+                        accentColor = MenuV4Theme.DANGER,
+                        textColor = MenuV4Theme.TEXT_PRIMARY,
+                        padTop = 0f,
+                        padBottom = 4f,
+                    )
+                    row()
+                    divider(color = MenuV4Theme.DANGER, height = 2f, padV = 4f)
+                    row()
+                    table(background = MenuV4Theme.SURFACE_INSET, margin = 10f, cell = { growX() }) {
+                        label(
+                            text = """
+                                |[scarlet]确认要重置此账号密码吗？
+                                |[cyan]QQ账号：[white]$qq  [lightgray]|  [cyan]新密码长度：[white]$passwordLength
+                                |[yellow]密码将由脚本内部加密保存。
+                                |[yellow]重置后该账号名下所有设备的自动登录都会失效，且当前在线会话会立即退出登录，需要重新用新密码 /login 一次。$onlineNote
+                            """.trimMargin(),
+                            align = "left",
+                            wrap = true,
+                            cell = { growX() },
+                        )
+                    }
+                    row()
+                    table(cell = { growX(); padTop(8f) }) {
+                        defaults { height(MenuV4Theme.ROW_HEIGHT_ACTION); pad(3f); uniformX(); growX() }
+                        iconTextButton(
+                            text = MenuV4Theme.tint(MenuV4Theme.DANGER, "确认重置"),
+                            icon = "ok",
+                            iconSize = 18f,
+                            iconGap = 8f,
+                            iconColor = MenuV4Theme.DANGER,
+                            style = "flatBordert",
+                            action = confirmAct,
+                        )
+                        iconTextButton(
+                            text = MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "取消"),
+                            icon = "cancel",
+                            iconSize = 18f,
+                            iconGap = 8f,
+                            iconColor = MenuV4Theme.TEXT_SECONDARY,
+                            style = "flatBordert",
+                            action = cancelAct,
+                        )
+                    }
+                }
+            }
         }
-    }.send().awaitWithTimeout(60.seconds)
+    }
     return confirmed
 }
 
@@ -873,7 +1522,7 @@ private suspend fun adminResetPassword(admin: Player?, qq: String, newPassword: 
         admin?.sendMessage("[red]$it") ?: logger.warning(it)
         return false
     }
-    val account = MdtStorage.findAccountByQq(qq)
+    val account = withContext(Dispatchers.IO) { MdtStorage.findAccountByQq(qq) }
     if (account == null) {
         admin?.sendMessage("[red]账号不存在：$qq") ?: logger.warning("账号不存在：$qq")
         return false
@@ -883,10 +1532,10 @@ private suspend fun adminResetPassword(admin: Player?, qq: String, newPassword: 
         admin.sendMessage("[yellow]已取消重置密码")
         return false
     }
-    val revokedDevices = MdtStorage.resetAccountPasswordAndRevokeDeviceBindings(
-        account.id,
-        with(passwordTool) { hashPassword(newPassword) },
-    ) ?: run {
+    val newHash = withContext(Dispatchers.Default) { with(passwordTool) { hashPassword(newPassword) } }
+    val revokedDevices = withContext(Dispatchers.IO) {
+        MdtStorage.resetAccountPasswordAndRevokeDeviceBindings(account.id, newHash)
+    } ?: run {
         admin?.sendMessage("[red]重置密码失败：账号不存在或写入失败：$qq")
             ?: logger.warning("重置密码失败：账号不存在或写入失败：$qq")
         return false
@@ -909,38 +1558,73 @@ private suspend fun adminResetPassword(admin: Player?, qq: String, newPassword: 
 
 private suspend fun confirmAccountDeletion(operator: Player, qq: String, title: String = "确认删除账号"): Boolean {
     var confirmed = false
-    MenuV3(operator) {
-        fillScreen = false
-        wrapInPane = false
-        rootWidth = 560f
-        optionHeight = 48f
-        cellPad = 4f
-
-        this.title = title
-        panel("confirmDeleteCard", background = "pane-solid", margin = 8f) {
-            label(
-                """
-                    |[red]此操作会删除账号登录记录、解除设备绑定，并清空该账号相关业务数据。
-                    |[cyan]QQ账号：[white]$qq
-                    |[yellow]将一并删除该账号主体及已绑定游戏UUID主体下的MDC、称号、赞踩、认可、成就、技能、随机形态、禁言、帖子/评论、红包记录等数据。
-                """.trimMargin(),
-                align = "center",
-                wrap = true,
-            )
-        }
-        accentBar("#ff6b6b", 3f)
-        column(2) {
-            option("[scarlet]确认删除", icon = "trash") {
+    MenuV4.openModal(
+        player = operator,
+        title = title,
+        timeout = 60.seconds,
+        layer = MenuV4Layer.CONFIRM,
+    ) {
+        val selfConfirm = this
+        ui {
+            val confirmAct = action("confirm_delete_ok") {
                 confirmed = true
-                close()
+                selfConfirm.close()
             }
-            option("[lightgray]取消", icon = "cancel") { close() }
+            val cancelAct = action("confirm_delete_cancel") { selfConfirm.close() }
+            responsiveModal(540f, 420f, background = null, margin = 0f) {
+                table(background = MenuV4Theme.SURFACE_TOOLBAR, margin = 12f, cell = { growX() }) {
+                    accentGroupHeading(
+                        text = title,
+                        accentColor = MenuV4Theme.DANGER,
+                        textColor = MenuV4Theme.TEXT_PRIMARY,
+                        padTop = 0f,
+                        padBottom = 4f,
+                    )
+                    row()
+                    divider(color = MenuV4Theme.DANGER, height = 2f, padV = 4f)
+                    row()
+                    table(background = MenuV4Theme.SURFACE_INSET, margin = 10f, cell = { growX() }) {
+                        label(
+                            text = """
+                                |[scarlet]此操作会删除账号登录记录、解除设备绑定，并清空该账号相关业务数据。
+                                |[cyan]QQ账号：[white]$qq
+                                |[yellow]将一并删除该账号主体及已绑定游戏UUID主体下的MDC、称号、赞踩、认可、成就、技能、随机形态、禁言、帖子/评论、红包记录等数据。
+                            """.trimMargin(),
+                            align = "left",
+                            wrap = true,
+                            cell = { growX() },
+                        )
+                    }
+                    row()
+                    table(cell = { growX(); padTop(8f) }) {
+                        defaults { height(MenuV4Theme.ROW_HEIGHT_ACTION); pad(3f); uniformX(); growX() }
+                        iconTextButton(
+                            text = MenuV4Theme.tint(MenuV4Theme.DANGER, "确认删除"),
+                            icon = "trash",
+                            iconSize = 18f,
+                            iconGap = 8f,
+                            iconColor = MenuV4Theme.DANGER,
+                            style = "flatBordert",
+                            action = confirmAct,
+                        )
+                        iconTextButton(
+                            text = MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "取消"),
+                            icon = "cancel",
+                            iconSize = 18f,
+                            iconGap = 8f,
+                            iconColor = MenuV4Theme.TEXT_SECONDARY,
+                            style = "flatBordert",
+                            action = cancelAct,
+                        )
+                    }
+                }
+            }
         }
-    }.send().awaitWithTimeout(60.seconds)
+    }
     return confirmed
 }
 
-private fun downgradeOnlineSessionToGuest(online: Player, subjectUid: String) {
+private suspend fun downgradeOnlineSessionToGuest(online: Player, subjectUid: String) {
     val data = PlayerData[online]
     val oldLevel = with(trustLevel) { getTrustLevelCode(data.id, online) }
     val oldSeniorityLevel = with(seniorityLevel) { getSeniorityLevelCode(data.id, online) }
@@ -953,18 +1637,18 @@ private fun downgradeOnlineSessionToGuest(online: Player, subjectUid: String) {
     if (oldSeniorityLevel != newSeniorityLevel) {
         with(seniorityLevel) { emitSeniorityLevelChanged(data.id, oldSeniorityLevel, newSeniorityLevel) }
     }
-    with(trustPromotion) { checkTrustLevel(data.id) }
+    with(trustPromotion) { checkTrustLevelAsync(data.id) }
 }
 
-private fun logoutAccountSessions(
+private suspend fun logoutAccountSessions(
     accountId: Int,
     message: String,
     except: Player? = null,
 ): Int {
     val subjectUid = MdtStorage.accountSubjectUid(accountId)
     var loggedOut = 0
-    Groups.player.forEach { online ->
-        if (online === except) return@forEach
+    for (online in Groups.player.toList()) {
+        if (online === except) continue
         val data = PlayerData[online]
         if (data.id == subjectUid || subjectUid in data.ids) {
             downgradeOnlineSessionToGuest(online, subjectUid)
@@ -975,13 +1659,13 @@ private fun logoutAccountSessions(
     return loggedOut
 }
 
-private fun logoutDeletedAccount(accountId: Int, qq: String, reason: String) {
+private suspend fun logoutDeletedAccount(accountId: Int, qq: String, reason: String) {
     logoutAccountSessions(accountId, "[yellow]QQ账号 [white]$qq[yellow] 已被${reason}，当前会话已退出登录")
 }
 
 private suspend fun adminDeleteAccount(operator: Player?, target: String, confirmedByConsole: Boolean = false): Boolean {
     if (!canManageAccount(operator)) return denyAccountAdmin(operator)
-    val lookup = resolveAccountRef(target)
+    val lookup = withContext(Dispatchers.IO) { resolveAccountRef(target) }
     if (lookup == null) {
         operator?.sendMessage("[red]未找到账号：$target，可使用 QQ号、玩家3位ID、完整UUID 或 account:<id>") ?: logger.warning("未找到账号：$target")
         return false
@@ -995,7 +1679,7 @@ private suspend fun adminDeleteAccount(operator: Player?, target: String, confir
         logger.warning("控制台用法：deleteaccount <QQ账号/玩家UUID/account:id> confirm")
         return false
     }
-    val deleted = MdtStorage.deleteAccount(account.id)
+    val deleted = withContext(Dispatchers.IO) { MdtStorage.deleteAccount(account.id) }
     if (!deleted) {
         operator?.sendMessage("[red]删除账号失败：${account.qq}") ?: logger.warning("删除账号失败：${account.qq}")
         return false
@@ -1059,18 +1743,20 @@ suspend fun logoutAccountFlow(player: Player) {
 listenTo<ConnectAsyncEvent> {
     val data = PlayerData.forAuth(packet)
     if (data.authed) return@listenTo
-    val record = MdtStorage.autoLoginByDevice(packet.uuid, packet.usid, normalizeIp(con.address)) ?: return@listenTo
+    val defaultLevel = defaultBoundTrustLevelCode()
+    val record = withContext(Dispatchers.IO) {
+        MdtStorage.autoLoginByDevice(packet.uuid, packet.usid, normalizeIp(con.address))
+    } ?: return@listenTo
     if (record.account.status == "normal") {
         val onlineHolder = PlayerData.findOnlineById(record.subjectUid)
         if (onlineHolder != null && onlineHolder.uuid() != packet.uuid) return@listenTo
         // 正常批量修改已覆盖既有账号；这里再做一次按账号兜底，兼容数据库恢复、
         // 并发注册/登录或旧版本留下的低等级资料，不扫描全库。
-        MdtStorage.ensureMinimumBoundPlayerLevels(record.subjectUid, defaultBoundTrustLevelCode())
-        // ConnectAsyncEvent 不在游戏线程；等级缓存仍由游戏线程维护，避免并发修改 mutableMap。
-        Core.app.post {
-            with(trustLevel) { invalidateTrustLevelCache(record.subjectUid) }
-            with(seniorityLevel) { invalidateSeniorityLevelCache(record.subjectUid) }
+        withContext(Dispatchers.IO) {
+            MdtStorage.ensureMinimumBoundPlayerLevels(record.subjectUid, defaultLevel)
         }
+        with(trustLevel) { invalidateTrustLevelCache(record.subjectUid) }
+        with(seniorityLevel) { invalidateSeniorityLevelCache(record.subjectUid) }
         data.addId(record.subjectUid, asPrimary = true)
     }
 }
@@ -1102,17 +1788,14 @@ listen<EventType.PlayerJoin> {
             }
         }
     } else {
-        launch(Dispatchers.IO) {
-            val enabled = registrationOnlineRequirementEnabled()
-            val hours = if (enabled) registrationOnlineRequirementHours() else 0
-            launch(Dispatchers.game) {
-                if (!Groups.player.contains(player) || PlayerData[player].authed) return@launch
-                val registerText = if (enabled)
-                    "注册需本次启动累计在线满 $hours 小时后输入 /register。"
-                else
-                    "管理员已关闭注册在线时长要求，可直接输入 /register 注册。"
-                player.sendMessage("[yellow]你尚未登录账号。已有账号可直接输入 [gold]/login[] 登录；$registerText")
-            }
+        launch(Dispatchers.game) {
+            val hours = registrationOnlineRequirementHours()
+            if (!Groups.player.contains(player) || PlayerData[player].authed) return@launch
+            val registerText = if (hours > 0)
+                "注册需本次启动累计在线满 $hours 小时后输入 /register。"
+            else
+                "管理员已关闭注册在线时长要求，可直接输入 /register 注册。"
+            player.sendMessage("[yellow]你尚未登录账号。已有账号可直接输入 [gold]/login[] 登录；$registerText")
         }
     }
 }
@@ -1237,7 +1920,7 @@ command("accountqq", "管理指令：查询玩家对应QQ账号") {
     body {
         if (!canManageAccount(player)) returnReply("[red]权限不足：需要账号管理权限".with())
         if (arg.isEmpty()) replyUsage()
-        val lookup = resolveAccountRef(arg[0])
+        val lookup = withContext(Dispatchers.IO) { resolveAccountRef(arg[0]) }
             ?: returnReply("[red]未找到账号：{input}，可使用玩家3位ID、完整UUID、account:<id> 或 QQ账号".with("input" to arg[0]))
         reply("{text}".with("text" to accountLookupText(lookup)))
     }

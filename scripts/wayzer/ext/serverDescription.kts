@@ -2,6 +2,10 @@
 
 package wayzer.ext
 
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import mindustry.net.Administration.Config
 import wayzer.lib.MdtStorage
 import java.time.Duration
@@ -88,23 +92,30 @@ private fun loadDescriptions(): List<DescItem> = synchronized(descCacheLock) {
 private fun saveDescriptions(items: List<DescItem>) {
     val sorted = items.sortedBy { it.id }
     synchronized(descCacheLock) { descItemsCache = sorted }
-    MdtStorage.setSetting(
-        DESC_ITEMS_KEY,
-        sorted.joinToString("\n", transform = ::serializeDesc)
-    )
+    val raw = sorted.joinToString("\n", transform = ::serializeDesc)
+    if (Thread.currentThread().name == "HeadlessApplication") {
+        launch(Dispatchers.IO) { runCatching { MdtStorage.setSetting(DESC_ITEMS_KEY, raw) } }
+    } else {
+        MdtStorage.setSetting(DESC_ITEMS_KEY, raw)
+    }
 }
 
 private fun nextDescId(items: List<DescItem>): Int = (items.maxOfOrNull { it.id } ?: 0) + 1
 
 private fun rotationEnabled(): Boolean = synchronized(descCacheLock) {
-    rotationEnabledCache ?: (MdtStorage.getSetting(DESC_ENABLED_KEY) != "false").also {
+    rotationEnabledCache ?: if (Thread.currentThread().name == "HeadlessApplication") true
+    else (MdtStorage.getSetting(DESC_ENABLED_KEY) != "false").also {
         rotationEnabledCache = it
     }
 }
 
 private fun setRotationEnabled(enabled: Boolean) {
     synchronized(descCacheLock) { rotationEnabledCache = enabled }
-    MdtStorage.setSetting(DESC_ENABLED_KEY, enabled.toString())
+    if (Thread.currentThread().name == "HeadlessApplication") {
+        launch(Dispatchers.IO) { runCatching { MdtStorage.setSetting(DESC_ENABLED_KEY, enabled.toString()) } }
+    } else {
+        MdtStorage.setSetting(DESC_ENABLED_KEY, enabled.toString())
+    }
 }
 
 private fun configDescription(): String = Config.desc.string()
@@ -116,6 +127,9 @@ private fun visibleConfigDescription(): String {
 
 private fun baseDescription(): String = synchronized(descCacheLock) {
     baseDescriptionCache?.let { return@synchronized it }
+    if (Thread.currentThread().name == "HeadlessApplication") {
+        return@synchronized sanitizeDesc(visibleConfigDescription())
+    }
     val base = MdtStorage.getSetting(DESC_BASE_KEY)
         ?.let(::sanitizeDesc)
         ?.takeIf { it.isNotBlank() }
@@ -174,7 +188,12 @@ private fun setLockedDescriptionId(id: Int?) {
         lockedDescriptionIdCache = id
         lockedDescriptionIdLoaded = true
     }
-    MdtStorage.setSetting(DESC_LOCKED_ID_KEY, id?.toString())
+    val raw = id?.toString()
+    if (Thread.currentThread().name == "HeadlessApplication") {
+        launch(Dispatchers.IO) { runCatching { MdtStorage.setSetting(DESC_LOCKED_ID_KEY, raw) } }
+    } else {
+        MdtStorage.setSetting(DESC_LOCKED_ID_KEY, raw)
+    }
 }
 
 private fun lockedDescription(): DescItem? {
@@ -190,7 +209,12 @@ private fun applyDescriptionText(text: String, itemId: Int? = null): String {
             currentAppliedIdCache = itemId
             currentAppliedIdLoaded = true
         }
-        MdtStorage.setSetting(DESC_CURRENT_ID_KEY, itemId.toString())
+        val raw = itemId.toString()
+        if (Thread.currentThread().name == "HeadlessApplication") {
+            launch(Dispatchers.IO) { runCatching { MdtStorage.setSetting(DESC_CURRENT_ID_KEY, raw) } }
+        } else {
+            MdtStorage.setSetting(DESC_CURRENT_ID_KEY, raw)
+        }
     }
     logger.info("服务器介绍已切换为: ${if (safe.isBlank()) "off" else safe}")
     return safe
@@ -255,16 +279,32 @@ private fun adminList(pageInput: Int): String {
 private fun findDescription(id: Int): DescItem? = loadDescriptions().firstOrNull { it.id == id }
 
 onEnable {
-    val added = seedDefaultDescriptions()
-    if (added > 0) logger.info("服务器介绍轮播已导入默认介绍 $added 条")
-    if (rotationEnabled()) {
-        applyLockedOrNextDescription()
+    launch(Dispatchers.IO) {
+        val added = runCatching {
+            val count = seedDefaultDescriptions()
+            loadDescriptions()
+            rotationEnabled()
+            currentAppliedId()
+            lockedDescriptionId()
+            count
+        }.onFailure {
+            logger.warning("初始化服务器介绍轮播失败：${it.message}")
+        }.getOrDefault(0)
+        if (added > 0) logger.info("服务器介绍轮播已导入默认介绍 $added 条")
+        withContext(Dispatchers.game) {
+            if (rotationEnabled()) {
+                applyLockedOrNextDescription()
+            }
+        }
     }
     launch(Dispatchers.game) {
         while (true) {
             delay(rotateInterval.toMillis())
-            if (!rotationEnabled()) continue
-            applyLockedOrNextDescription()
+            val picked = withContext(Dispatchers.IO) {
+                if (!rotationEnabled()) null
+                else lockedDescription() ?: pickNextDescription()
+            } ?: continue
+            applyDescriptionText(picked.text, picked.id)
         }
     }
 }
@@ -274,109 +314,149 @@ command("descadmin", "管理指令：管理服务器列表介绍轮播") {
     permission = "wayzer.admin.serverDescription"
     aliases = listOf("serverdesc", "descriptionadmin", "介绍管理")
     body {
-        if (arg.isEmpty()) returnReply(adminList(1).with())
+        if (arg.isEmpty()) returnReply(withContext(Dispatchers.IO) { adminList(1) }.with())
         when (arg[0].lowercase()) {
             "list", "列表" -> {
                 val page = arg.getOrNull(1)?.toIntOrNull() ?: 1
-                returnReply(adminList(page).with())
+                returnReply(withContext(Dispatchers.IO) { adminList(page) }.with())
             }
             "add", "添加" -> {
                 val text = sanitizeDesc(arg.drop(1).joinToString(" "))
                 if (text.isBlank()) returnReply("[red]用法：/descadmin add <介绍内容>".with())
-                val saved = upsertDescription(DescItem(0, text, enabled = true))
+                val saved = withContext(Dispatchers.IO) { upsertDescription(DescItem(0, text, enabled = true)) }
                 returnReply("[green]已添加服务器介绍 #[white]${saved.id}[green]：[white]${saved.text}".with())
             }
             "set", "修改" -> {
                 val id = arg.getOrNull(1)?.toIntOrNull() ?: returnReply("[red]用法：/descadmin set <id> <介绍内容>".with())
                 val text = sanitizeDesc(arg.drop(2).joinToString(" "))
                 if (text.isBlank()) returnReply("[red]用法：/descadmin set <id> <介绍内容>".with())
-                val old = findDescription(id)
-                val saved = upsertDescription(DescItem(id, text, enabled = old?.enabled ?: true))
-                if (currentAppliedId() == id || lockedDescriptionId() == id) applyDescriptionText(saved.text, saved.id)
+                val (saved, shouldApply) = withContext(Dispatchers.IO) {
+                    val old = findDescription(id)
+                    val s = upsertDescription(DescItem(id, text, enabled = old?.enabled ?: true))
+                    s to (currentAppliedId() == id || lockedDescriptionId() == id)
+                }
+                if (shouldApply) applyDescriptionText(saved.text, saved.id)
                 returnReply("[green]已修改服务器介绍 #[white]${saved.id}".with())
             }
             "remove", "del", "delete", "删除" -> {
                 val id = arg.getOrNull(1)?.toIntOrNull() ?: returnReply("[red]用法：/descadmin remove <id>".with())
-                val items = loadDescriptions().toMutableList()
-                val removed = items.removeIf { it.id == id }
-                if (removed) {
+                val (removed, nextText, nextId) = withContext(Dispatchers.IO) {
+                    val items = loadDescriptions().toMutableList()
+                    val ok = items.removeIf { it.id == id }
+                    if (!ok) return@withContext Triple(false, null, null)
                     saveDescriptions(items)
                     if (lockedDescriptionId() == id) setLockedDescriptionId(null)
-                    if (currentAppliedId() == id) applyNextDescription() ?: restoreBaseDescription()
+                    if (currentAppliedId() == id) {
+                        val next = pickNextDescription()
+                        Triple(true, next?.text ?: baseDescription(), next?.id)
+                    } else {
+                        Triple(true, null, null)
+                    }
                 }
+                if (nextText != null) applyDescriptionText(nextText, nextId)
                 returnReply((if (removed) "[green]已删除服务器介绍 #$id" else "[yellow]未找到服务器介绍 #$id").with())
             }
             "enable", "启用" -> {
                 val id = arg.getOrNull(1)?.toIntOrNull() ?: returnReply("[red]用法：/descadmin enable <id>".with())
-                val oldItems = loadDescriptions()
-                if (oldItems.none { it.id == id }) returnReply("[yellow]未找到服务器介绍 #$id".with())
-                saveDescriptions(oldItems.map { if (it.id == id) it.copy(enabled = true) else it })
+                val ok = withContext(Dispatchers.IO) {
+                    val oldItems = loadDescriptions()
+                    if (oldItems.none { it.id == id }) false
+                    else {
+                        saveDescriptions(oldItems.map { if (it.id == id) it.copy(enabled = true) else it })
+                        true
+                    }
+                }
+                if (!ok) returnReply("[yellow]未找到服务器介绍 #$id".with())
                 returnReply("[green]已启用服务器介绍 #$id".with())
             }
             "disable", "停用" -> {
                 val id = arg.getOrNull(1)?.toIntOrNull() ?: returnReply("[red]用法：/descadmin disable <id>".with())
-                val oldItems = loadDescriptions()
-                if (oldItems.none { it.id == id }) returnReply("[yellow]未找到服务器介绍 #$id".with())
-                saveDescriptions(oldItems.map { if (it.id == id) it.copy(enabled = false) else it })
-                if (currentAppliedId() == id && lockedDescriptionId() != id) applyNextDescription() ?: restoreBaseDescription()
+                val (ok, fallbackText, fallbackId) = withContext(Dispatchers.IO) {
+                    val oldItems = loadDescriptions()
+                    if (oldItems.none { it.id == id }) return@withContext Triple(false, null, null)
+                    saveDescriptions(oldItems.map { if (it.id == id) it.copy(enabled = false) else it })
+                    if (currentAppliedId() == id && lockedDescriptionId() != id) {
+                        val next = pickNextDescription()
+                        Triple(true, next?.text ?: baseDescription(), next?.id)
+                    } else {
+                        Triple(true, null, null)
+                    }
+                }
+                if (!ok) returnReply("[yellow]未找到服务器介绍 #$id".with())
+                if (fallbackText != null) applyDescriptionText(fallbackText, fallbackId)
                 returnReply("[green]已停用服务器介绍 #$id".with())
             }
             "apply", "应用" -> {
                 val id = arg.getOrNull(1)?.toIntOrNull() ?: returnReply("[red]用法：/descadmin apply <id>".with())
-                val item = findDescription(id) ?: returnReply("[yellow]未找到服务器介绍 #$id".with())
+                val item = withContext(Dispatchers.IO) { findDescription(id) } ?: returnReply("[yellow]未找到服务器介绍 #$id".with())
                 applyDescriptionText(item.text, item.id)
                 returnReply("[green]已应用服务器介绍 #[white]${item.id}[green]：[white]${item.text}".with())
             }
             "lock", "锁定" -> {
                 val id = arg.getOrNull(1)?.toIntOrNull() ?: returnReply("[red]用法：/descadmin lock <id>".with())
-                val item = findDescription(id) ?: returnReply("[yellow]未找到服务器介绍 #$id".with())
-                setLockedDescriptionId(item.id)
+                val item = withContext(Dispatchers.IO) {
+                    findDescription(id)?.also { setLockedDescriptionId(it.id) }
+                } ?: returnReply("[yellow]未找到服务器介绍 #$id".with())
                 applyDescriptionText(item.text, item.id)
                 returnReply("[green]已锁定服务器介绍 #[white]${item.id}[green]：[white]${item.text}".with())
             }
             "unlock", "解锁", "解除锁定" -> {
-                val old = lockedDescriptionId()
-                setLockedDescriptionId(null)
+                val old = withContext(Dispatchers.IO) {
+                    lockedDescriptionId().also { setLockedDescriptionId(null) }
+                }
                 returnReply((if (old == null) "[yellow]当前没有锁定服务器介绍" else "[green]已解除服务器介绍锁定 #$old").with())
             }
             "next", "下一条" -> {
-                lockedDescription()?.let { item ->
+                val (locked, next) = withContext(Dispatchers.IO) {
+                    lockedDescription() to pickNextDescription()
+                }
+                locked?.let { item ->
                     returnReply("[yellow]服务器介绍已锁定 #${item.id}，如需切换请先使用 /descadmin unlock".with())
                 }
-                val item = applyNextDescription() ?: returnReply("[yellow]没有可用的服务器介绍".with())
+                val item = next ?: returnReply("[yellow]没有可用的服务器介绍".with())
+                applyDescriptionText(item.text, item.id)
                 returnReply("[green]已切换到服务器介绍 #[white]${item.id}[green]：[white]${item.text}".with())
             }
             "on", "开启" -> {
-                setRotationEnabled(true)
-                val item = applyLockedOrNextDescription()
+                val item = withContext(Dispatchers.IO) {
+                    setRotationEnabled(true)
+                    lockedDescription() ?: pickNextDescription()
+                }
+                item?.let { applyDescriptionText(it.text, it.id) }
                 returnReply(
                     (if (item == null) "[green]已开启服务器介绍轮播，但当前没有可用介绍"
                     else "[green]已开启服务器介绍轮播，并切换到 #[white]${item.id}").with()
                 )
             }
             "off", "关闭" -> {
-                setRotationEnabled(false)
-                val restored = restoreBaseDescription()
+                val base = withContext(Dispatchers.IO) {
+                    setRotationEnabled(false)
+                    baseDescription()
+                }
+                val restored = applyDescriptionText(base)
                 returnReply("[green]已关闭服务器介绍轮播，已恢复基础介绍：[white]${restored.ifBlank { "off" }}".with())
             }
             "status", "状态" -> {
-                val locked = lockedDescriptionId()
-                val lockedText = locked?.let { id ->
-                    findDescription(id)?.let { "#${it.id} ${compactText(it.text)}" } ?: "#$id（已丢失）"
-                } ?: "无"
+                val (rot, lockedText, baseText) = withContext(Dispatchers.IO) {
+                    val locked = lockedDescriptionId()
+                    val text = locked?.let { id ->
+                        findDescription(id)?.let { "#${it.id} ${compactText(it.text)}" } ?: "#$id（已丢失）"
+                    } ?: "无"
+                    Triple(rotationEnabled(), text, baseDescription())
+                }
                 returnReply(
                     """
                     |[gold]服务器介绍轮播状态
-                    |[white]轮播: [yellow]${rotationEnabled()}
+                    |[white]轮播: [yellow]$rot
                     |[white]锁定: [yellow]$lockedText
                     |[white]间隔: [yellow]${rotateInterval.toMinutes()} 分钟
                     |[white]当前: [yellow]${visibleConfigDescription().ifBlank { "off" }}
-                    |[white]基础介绍: [yellow]${baseDescription().ifBlank { "off" }}
+                    |[white]基础介绍: [yellow]${baseText.ifBlank { "off" }}
                     """.trimMargin().with()
                 )
             }
             "seed", "导入默认" -> {
-                val added = seedDefaultDescriptions(force = true)
+                val added = withContext(Dispatchers.IO) { seedDefaultDescriptions(force = true) }
                 returnReply("[green]已重新导入默认服务器介绍，新增 [white]$added[green] 条".with())
             }
             else -> returnReply("[red]未知操作。用法：/descadmin list|add|set|remove|enable|disable|apply|lock|unlock|next|on|off|status|seed".with())

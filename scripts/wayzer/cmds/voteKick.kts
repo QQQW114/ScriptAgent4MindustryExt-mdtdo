@@ -5,21 +5,144 @@
 
 package wayzer.cmds
 
-import coreMindustry.PagedMenuBuilder
+import coreMindustry.lib.MenuV4
+import coreMindustry.lib.MenuV4Theme
+import coreMindustry.lib.actionRow
+import coreMindustry.lib.divider
+import coreMindustry.lib.pagerBar
+import coreMindustry.lib.responsiveListColumn
+import coreMindustry.lib.responsiveModal
 import wayzer.VoteEvent
+import kotlin.time.Duration.Companion.seconds
 
 fun CommandContext.readArg(): String? = arg.firstOrNull().also { arg = arg.drop(1) }
 
+private suspend fun pickKickTarget(viewer: Player): Player? {
+    val allPlayers = Groups.player.toList()
+    if (allPlayers.isEmpty()) return null
+    val useFullScreen = allPlayers.size > 8
+    val pageSize = 8
+    var chosen: Player? = null
+    MenuV4.open(
+        player = viewer,
+        title = "选择目标玩家",
+        fillScreen = useFullScreen,
+        timeout = 60.seconds,
+    ) {
+        if (!useFullScreen) rootAlign = "center"
+        var page by state(1)
+        ui {
+            val selfMenu = this@open
+            if (!useFullScreen) {
+                val rowActions = allPlayers.mapIndexed { idx, target ->
+                    target to action("votekick_pick_${target.id}_$idx") {
+                        chosen = target
+                        selfMenu.close()
+                    }
+                }
+                responsiveModal(
+                    desktopWidth = 540f,
+                    compactWidth = 420f,
+                    breakpoint = 580,
+                    background = MenuV4Theme.SURFACE_TOOLBAR,
+                    margin = 14f,
+                ) {
+                    label(
+                        MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "当前在线 ${allPlayers.size} 人 · 点击选择目标玩家"),
+                        align = "left",
+                        wrap = true,
+                        cell = { growX(); padBottom(8f) },
+                    )
+                    row()
+                    divider(color = MenuV4Theme.DIVIDER_SUBTLE, height = 1f, padV = 4f)
+                    row()
+                    table(cell = { growX() }) {
+                        rowActions.forEachIndexed { idx, (target, act) ->
+                            if (idx > 0) row()
+                            val shortId = PlayerData[target].shortId
+                            actionRow(
+                                title = "[#f2f4f8]${target.name}[]",
+                                icon = "players",
+                                iconColor = MenuV4Theme.TEXT_SECONDARY,
+                                trailing = MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, "#$shortId"),
+                                minHeight = MenuV4Theme.ROW_HEIGHT_ACTION,
+                                action = act,
+                                cell = { growX(); padBottom(if (idx == rowActions.lastIndex) 0f else 4f) },
+                            )
+                        }
+                    }
+                }
+            } else {
+                val totalPages = ((allPlayers.size + pageSize - 1) / pageSize).coerceAtLeast(1)
+                table(align = "top", cell = { grow(); maxWidth(640f); pad(6f) }) {
+                    region("votekick_list_body", align = "top", cell = { grow() }) {
+                        val curPage = page.coerceIn(1, totalPages)
+                        page = curPage
+                        val slice = allPlayers.drop((curPage - 1) * pageSize).take(pageSize)
+                        val rowActions = slice.mapIndexed { idx, target ->
+                            action("votekick_pick_p${curPage}_${target.id}_$idx") {
+                                chosen = target
+                                selfMenu.close()
+                            }
+                        }
+                        val prevAct = action("votekick_prev_page") {
+                            if (page > 1) {
+                                page -= 1
+                                selfMenu.updateRegion("votekick_list_body")
+                            }
+                        }
+                        val nextAct = action("votekick_next_page") {
+                            if (page < totalPages) {
+                                page += 1
+                                selfMenu.updateRegion("votekick_list_body")
+                            }
+                        }
+                        label(
+                            MenuV4Theme.tint(
+                                MenuV4Theme.TEXT_SECONDARY,
+                                "共 ${allPlayers.size} 名在线玩家 · 第 $curPage / $totalPages 页 · 点击选择目标玩家",
+                            ),
+                            align = "left",
+                            wrap = true,
+                            cell = { growX(); padTop(2f); padBottom(6f); padLeft(2f) },
+                        )
+                        row()
+                        pane(style = "smallPane", align = "top", cell = { grow() }) {
+                            responsiveListColumn(desktopWidth = 600f, mediumWidth = 540f, compactWidth = 420f) {
+                                slice.forEachIndexed { idx, target ->
+                                    if (idx > 0) row()
+                                    val shortId = PlayerData[target].shortId
+                                    actionRow(
+                                        title = "[#f2f4f8]${target.name}[]",
+                                        icon = "players",
+                                        iconColor = MenuV4Theme.TEXT_SECONDARY,
+                                        trailing = MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, "#$shortId"),
+                                        minHeight = MenuV4Theme.ROW_HEIGHT_ACTION,
+                                        action = rowActions[idx],
+                                        cell = { growX(); padBottom(4f) },
+                                    )
+                                }
+                            }
+                        }
+                        row()
+                        pagerBar(
+                            page = curPage,
+                            totalPages = totalPages,
+                            onPrev = prevAct,
+                            onNext = nextAct,
+                            extraText = "共 ${allPlayers.size} 人",
+                        )
+                    }
+                }
+            }
+        }
+    }
+    return chosen
+}
+
 suspend fun CommandContext.getTarget(): Player {
     val id = readArg() ?: player?.let { player ->
-        var result: Player? = null
-        PagedMenuBuilder(Groups.player.toList()) {
-            option(it.name) { result = it }
-        }.apply {
-            title = "选择目标玩家"
-            sendTo(player, 60_000)
-        }
-        if (result != null) return result!!
+        pickKickTarget(player)?.let { return it }
         null
     } ?: returnReply("[red]请输入玩家名/三位id".with())
     if (id.startsWith("#"))

@@ -6,12 +6,25 @@
 
 package wayzer.user
 
-import coreMindustry.MenuBuilder
-import coreMindustry.MenuV3
-import coreMindustry.lib.MenuNav
-import coreMindustry.lib.hasPermission
-import kotlin.time.Duration.Companion.milliseconds
+import arc.util.Scaling
 import cf.wayzer.placehold.PlaceHoldApi.with
+import coreMindustry.lib.MenuNav
+import coreMindustry.lib.MenuV4
+import coreMindustry.lib.MenuV4Action
+import coreMindustry.lib.MenuV4Chip
+import coreMindustry.lib.MenuV4Layer
+import coreMindustry.lib.MenuV4Theme
+import coreMindustry.lib.MenuV4Toast
+import coreMindustry.lib.UiContainerScope
+import coreMindustry.lib.accentGroupHeading
+import coreMindustry.lib.breadcrumbBar
+import coreMindustry.lib.divider
+import coreMindustry.lib.emptyState
+import coreMindustry.lib.filterChipBar
+import coreMindustry.lib.pagerBar
+import coreMindustry.lib.pillTag
+import coreMindustry.lib.responsiveListColumn
+import coreMindustry.lib.searchBar
 import mindustry.gen.Groups
 import wayzer.lib.DatabaseFeature
 import wayzer.lib.DatabaseFeatureChangedEvent
@@ -19,76 +32,58 @@ import wayzer.lib.MdtStorage
 import wayzer.lib.MdtTextFormat
 import wayzer.lib.PlayerData
 import wayzer.lib.isDatabaseFeatureEnabled
+import com.google.common.cache.Cache
+import com.google.common.cache.CacheBuilder
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
-import java.util.concurrent.ConcurrentHashMap
+import java.time.temporal.ChronoUnit
+import java.util.concurrent.TimeUnit
+import kotlin.time.Duration.Companion.milliseconds
 
 name = "MDT Wiki系统"
 
 private val trustLevel = contextScript<TrustLevel>()
 private val textInput = contextScript<coreMindustry.UtilTextInput>()
 
-private val WIKI_INDEX_KEY = "wiki.index"
-private val WIKI_TRASH_INDEX_KEY = "wiki.trash.index"
-private val WIKI_PROTECTED_IDS_KEY = "wiki.protectedIds"
 private val WIKI_SEEDED_KEY = "wiki.seeded.v1"
-private val WIKI_PAGE_PREFIX = "wiki.page."
-private val WIKI_LIST_PAGE_SIZE = 5
-private val WIKI_TEXT_PAGE_CHARS = 850
+private val WIKI_LIST_PAGE_SIZE = 8
+private val WIKI_MANAGE_PAGE_SIZE = 6
+// 双断点 responsiveListColumn 会序列化正文 2 份；单页同时限制字符与 UTF-8 字节数（5500B * 2 = 11000B），远离 32768B 解压上限。
+private val WIKI_TEXT_PAGE_CHARS = 2000
+private val WIKI_TEXT_PAGE_MAX_UTF8_BYTES = 5500
+private val WIKI_PREVIEW_STORE_LENGTH = 60
 private val WIKI_MAX_ID_LENGTH = 32
 private val WIKI_MAX_TITLE_LENGTH = 60
 private val WIKI_MAX_BODY_LENGTH = 6000
 private val WIKI_MENU_TIMEOUT_MILLIS = 30 * 60_000
-// 菜单版式（统一 V3 阅读档）：内容限宽 720f、正文滚动区 300f，阅读区滚动条只影响正文不影响按钮
-private val WIKI_MENU_WIDTH = 680f
-private val WIKI_READ_PANE_HEIGHT = 300f
-private val WIKI_SCALE_MIN_PCT = 60
-private val WIKI_SCALE_MAX_PCT = 130
-private val WIKI_SCALE_STEP_PCT = 5
-private val WIKI_SCALE_DEFAULT_PCT = 100
-private val wikiScaleCache = ConcurrentHashMap<String, Int>()
-
-private suspend fun wikiScalePct(player: Player): Int {
-    val uid = PlayerData[player].id
-    wikiScaleCache[uid]?.let { return it }
-    val loaded = runCatching { withContext(Dispatchers.IO) { MdtStorage.getForumScalePct(uid) } }.getOrNull()
-        ?.coerceIn(WIKI_SCALE_MIN_PCT, WIKI_SCALE_MAX_PCT)
-        ?: WIKI_SCALE_DEFAULT_PCT
-    wikiScaleCache[uid] = loaded
-    return loaded
-}
-
-private suspend fun wikiUiScale(player: Player): Float =
-    MenuV3.defaultScale(player) * (wikiScalePct(player) / 100f)
-
-private suspend fun changeWikiScale(player: Player, deltaPct: Int) {
-    val uid = PlayerData[player].id
-    val next = (wikiScalePct(player) + deltaPct).coerceIn(WIKI_SCALE_MIN_PCT, WIKI_SCALE_MAX_PCT)
-    wikiScaleCache[uid] = next
-    launch(Dispatchers.IO) { runCatching { MdtStorage.setForumScalePct(uid, next) } }
-}
-
-private fun resetWikiScale(player: Player) {
-    val uid = PlayerData[player].id
-    wikiScaleCache[uid] = WIKI_SCALE_DEFAULT_PCT
-    launch(Dispatchers.IO) { runCatching { MdtStorage.setForumScalePct(uid, WIKI_SCALE_DEFAULT_PCT) } }
-}
 private val WIKI_EDIT_INPUT_TIMEOUT_MILLIS = 30 * 60_000
 private val WIKI_HISTORY_LIMIT = 10
 private val WIKI_DELETE_DAILY_LIMIT = 2
 private val WIKI_DELETE_SHORT_LIMIT = 1
 private val WIKI_DELETE_SHORT_WINDOW_MILLIS = 30 * 60_000L
 private val WIKI_CACHE_TTL_MILLIS = 60_000L
-private val WIKI_SUMMARY_FIELDS = listOf("title", "updatedBy", "preview", "bodyLength", "body")
+private val WIKI_FILTER_ALL = "all"
+private val WIKI_FILTER_PROTECTED = "protected"
+private val WIKI_FILTER_OPEN = "open"
 private val WIKI_HISTORY_TIME_FORMATTER: DateTimeFormatter =
     DateTimeFormatter.ofPattern("MM-dd HH:mm").withZone(ZoneId.systemDefault())
+private val WIKI_ID_REGEX = Regex("[a-z0-9_-]+")
 
 private data class WikiPage(
     val id: String,
     val title: String,
     val body: String,
     val updatedBy: String = "",
+    val protected: Boolean = false,
+    val deleted: Boolean = false,
+    val deletedMeta: String? = null,
+)
+
+private data class WikiPageDetail(
+    val page: WikiPage,
+    val protected: Boolean,
+    val lastEditMillis: Long?,
 )
 
 private data class WikiPageSummary(
@@ -97,6 +92,7 @@ private data class WikiPageSummary(
     val preview: String,
     val bodyLength: Int,
     val updatedBy: String = "",
+    val protected: Boolean = false,
 )
 
 private data class WikiSummaryPage(
@@ -104,16 +100,71 @@ private data class WikiSummaryPage(
     val page: Int,
     val totalPage: Int,
     val total: Int,
+    val allTotal: Int = total,
+    val protectedTotal: Int = 0,
 )
 
-private data class WikiTimedCache<T>(
-    val value: T,
-    val loadedAt: Long,
+private data class WikiTrashEntry(
+    val summary: WikiPageSummary,
+    val deletedMeta: String,
 )
 
-private val wikiSummaryPageCache = ConcurrentHashMap<String, WikiTimedCache<WikiSummaryPage>>()
-private val wikiPageCache = ConcurrentHashMap<String, WikiTimedCache<WikiPage?>>()
-private val wikiHistoryTextCache = ConcurrentHashMap<String, WikiTimedCache<String>>()
+private data class WikiTrashPage(
+    val items: List<WikiTrashEntry>,
+    val page: Int,
+    val totalPage: Int,
+    val total: Int,
+)
+
+private data class WikiEditRecord(
+    val timeMillis: Long,
+    val editorName: String,
+    val action: String,
+)
+
+private data class WikiActionButton(
+    val text: String,
+    val icon: String,
+    val iconColor: String,
+    val action: MenuV4Action,
+    val style: String = "flatBordert",
+)
+
+private enum class WikiModalKind {
+    MANAGE,
+    EDIT,
+    HISTORY,
+    FORMAT_HELP,
+    TRASH,
+    TRASH_DETAIL,
+}
+
+private data class WikiModalRoute(
+    val kind: WikiModalKind,
+    val id: String = "",
+    val page: Int = 1,
+    val fromManage: Boolean = false,
+    val backRoute: WikiModalRoute? = null,
+)
+
+private data class WikiModalOutcome(
+    var dataChanged: Boolean = false,
+    var openMainPageId: String? = null,
+    var openMainIndex: Boolean = false,
+)
+
+private val wikiSummaryPageCache: Cache<String, WikiSummaryPage> = CacheBuilder.newBuilder()
+    .maximumSize(128)
+    .expireAfterWrite(WIKI_CACHE_TTL_MILLIS, TimeUnit.MILLISECONDS)
+    .build()
+private val wikiPageCache: Cache<String, WikiPage> = CacheBuilder.newBuilder()
+    .maximumSize(256)
+    .expireAfterWrite(WIKI_CACHE_TTL_MILLIS, TimeUnit.MILLISECONDS)
+    .build()
+private val wikiHistoryCache: Cache<String, List<WikiEditRecord>> = CacheBuilder.newBuilder()
+    .maximumSize(256)
+    .expireAfterWrite(WIKI_CACHE_TTL_MILLIS, TimeUnit.MILLISECONDS)
+    .build()
 
 private fun wikiEnabled(): Boolean = isDatabaseFeatureEnabled(DatabaseFeature.Wiki)
 
@@ -125,29 +176,18 @@ private fun ensureWikiEnabled(player: Player): Boolean {
 
 private suspend fun <T> db(block: () -> T): T = withContext(Dispatchers.IO) { block() }
 
-private fun <T> cacheValue(entry: WikiTimedCache<T>?): T? {
-    if (entry == null) return null
-    return if (System.currentTimeMillis() - entry.loadedAt <= WIKI_CACHE_TTL_MILLIS) entry.value else null
-}
-
 private fun clearWikiCache(id: String? = null) {
     if (id == null) {
-        wikiSummaryPageCache.clear()
-        wikiPageCache.clear()
-        wikiHistoryTextCache.clear()
+        wikiSummaryPageCache.invalidateAll()
+        wikiPageCache.invalidateAll()
+        wikiHistoryCache.invalidateAll()
         return
     }
     val normalized = normalizeWikiId(id) ?: return
-    wikiSummaryPageCache.clear()
-    wikiPageCache.remove(normalized)
-    wikiHistoryTextCache.remove(normalized)
+    wikiSummaryPageCache.invalidateAll()
+    wikiPageCache.invalidate(normalized)
+    wikiHistoryCache.invalidate(normalized)
 }
-
-private data class WikiEditRecord(
-    val timeMillis: Long,
-    val editorName: String,
-    val action: String,
-)
 
 private val initialWikiId = "linuxdo-guidelines"
 private val initialWikiTitle = "linux do社区准则节选"
@@ -181,23 +221,15 @@ private val initialWikiBody = """
 https://linux.do/guidelines
 """.trimIndent()
 
-private fun wikiKey(id: String, field: String): String = "$WIKI_PAGE_PREFIX$id.$field"
-
-private fun wikiSettings(id: String, fields: Iterable<String>): Map<String, String?> {
-    val normalized = normalizeWikiId(id) ?: return emptyMap()
-    return MdtStorage.getSettings(fields.map { wikiKey(normalized, it) })
-}
-
 private fun normalizeWikiId(input: String): String? {
     val id = input.trim().lowercase()
     if (id.isEmpty() || id.length > WIKI_MAX_ID_LENGTH) return null
-    if (!Regex("[a-z0-9_-]+").matches(id)) return null
+    if (!WIKI_ID_REGEX.matches(id)) return null
     return id
 }
 
-private fun compactLine(text: String, limit: Int = 16): String {
-    return MdtTextFormat.plainPreview(text, limit)
-}
+private fun compactLine(text: String, limit: Int = 16): String =
+    MdtTextFormat.plainPreview(text, limit)
 
 private fun sanitizeHistoryField(text: String, limit: Int = 80): String =
     text.replace('\n', ' ')
@@ -207,11 +239,11 @@ private fun sanitizeHistoryField(text: String, limit: Int = 80): String =
         .take(limit)
         .ifBlank { "未知" }
 
-private fun readWikiHistory(id: String): List<WikiEditRecord> {
-    val normalized = normalizeWikiId(id) ?: return emptyList()
-    return wikiSettings(normalized, listOf("history"))[wikiKey(normalized, "history")]
-        .orEmpty()
-        .lineSequence()
+private fun makeHistoryLine(editorName: String?, action: String, atMillis: Long = System.currentTimeMillis()): String =
+    "${atMillis}|${sanitizeHistoryField(editorName ?: "控制台")}|${sanitizeHistoryField(action, 24)}"
+
+private fun parseWikiHistoryText(historyText: String): List<WikiEditRecord> =
+    historyText.lineSequence()
         .mapNotNull { line ->
             val parts = line.split('|', limit = 3)
             if (parts.size != 3) return@mapNotNull null
@@ -220,105 +252,67 @@ private fun readWikiHistory(id: String): List<WikiEditRecord> {
         }
         .take(WIKI_HISTORY_LIMIT)
         .toList()
-}
 
-private fun saveWikiHistory(id: String, records: List<WikiEditRecord>) {
-    val normalized = normalizeWikiId(id) ?: return
-    val text = records.take(WIKI_HISTORY_LIMIT).joinToString("\n") {
-        "${it.timeMillis}|${sanitizeHistoryField(it.editorName)}|${sanitizeHistoryField(it.action, 24)}"
-    }
-    MdtStorage.setSetting(wikiKey(normalized, "history"), text)
-}
+private fun MdtStorage.WikiPageRecord.toWikiPage() = WikiPage(
+    id = id,
+    title = title,
+    body = body,
+    updatedBy = updatedBy,
+    protected = protected,
+    deleted = deleted,
+    deletedMeta = deletedMeta,
+)
 
-private fun appendWikiHistory(id: String, editorName: String?, action: String) {
-    val normalized = normalizeWikiId(id) ?: return
-    val record = WikiEditRecord(
-        System.currentTimeMillis(),
-        sanitizeHistoryField(editorName ?: "控制台"),
-        sanitizeHistoryField(action, 24),
+private fun MdtStorage.WikiPageRecord.toWikiSummary(): WikiPageSummary =
+    WikiPageSummary(
+        id = id,
+        title = title,
+        preview = preview.ifBlank { compactLine(body, WIKI_PREVIEW_STORE_LENGTH) },
+        bodyLength = if (bodyLength > 0) bodyLength else body.length,
+        updatedBy = updatedBy,
+        protected = protected,
     )
-    saveWikiHistory(normalized, listOf(record) + readWikiHistory(normalized))
+
+private fun readWikiHistoryCached(id: String): List<WikiEditRecord> {
+    val normalized = normalizeWikiId(id) ?: return emptyList()
+    wikiHistoryCache.getIfPresent(normalized)?.let { return it }
+    val records = MdtStorage.getWikiPageRecord(normalized)?.let { parseWikiHistoryText(it.history) }.orEmpty()
+    wikiHistoryCache.put(normalized, records)
+    return records
 }
 
-private fun wikiHistoryText(id: String): String {
-    val records = readWikiHistory(id)
-    if (records.isEmpty()) return "[gray]暂无修改记录"
+private fun formatWikiHistory(records: List<WikiEditRecord>): String {
+    if (records.isEmpty()) return MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, "暂无修改记录")
     return records.mapIndexed { index, record ->
         val time = WIKI_HISTORY_TIME_FORMATTER.format(Instant.ofEpochMilli(record.timeMillis))
-        "[gray]${index + 1}.[$time] [white]${record.editorName}[]：[cyan]${record.action}"
+        val prefix = MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, "${index + 1}. $time")
+        val editor = MenuV4Theme.tint(MenuV4Theme.TEXT_PRIMARY, record.editorName)
+        val act = MenuV4Theme.tint(MenuV4Theme.INFO, record.action)
+        "$prefix  $editor  ·  $act"
     }.joinToString("\n")
 }
 
-private fun wikiHistoryTextCached(id: String): String {
-    val normalized = normalizeWikiId(id) ?: return "[gray]暂无修改记录"
-    cacheValue(wikiHistoryTextCache[normalized])?.let { return it }
-    val text = wikiHistoryText(normalized)
-    wikiHistoryTextCache[normalized] = WikiTimedCache(text, System.currentTimeMillis())
-    return text
-}
-
-private fun wikiIds(): List<String> = MdtStorage.getSetting(WIKI_INDEX_KEY)
-    .orEmpty()
-    .split('|')
-    .mapNotNull { normalizeWikiId(it) }
-    .distinct()
-
-private fun saveWikiIds(ids: List<String>) {
-    MdtStorage.setSetting(WIKI_INDEX_KEY, ids.mapNotNull { normalizeWikiId(it) }.distinct().joinToString("|"))
-}
-
-private fun wikiTrashIds(): List<String> = MdtStorage.getSetting(WIKI_TRASH_INDEX_KEY)
-    .orEmpty()
-    .split('|')
-    .mapNotNull { normalizeWikiId(it) }
-    .distinct()
-
-private fun saveWikiTrashIds(ids: List<String>) {
-    MdtStorage.setSetting(WIKI_TRASH_INDEX_KEY, ids.mapNotNull { normalizeWikiId(it) }.distinct().joinToString("|"))
-}
-
-private fun protectedWikiIds(): Set<String> = MdtStorage.getSetting(WIKI_PROTECTED_IDS_KEY)
-    .orEmpty()
-    .split('|')
-    .mapNotNull { normalizeWikiId(it) }
-    .toSet()
+private fun countWikiTrash(): Int =
+    MdtStorage.listWikiPages(deleted = true, offset = 0, limit = 1).second
 
 private fun setWikiProtected(id: String, protected: Boolean): Boolean {
     val normalized = normalizeWikiId(id) ?: return false
-    if (normalized !in wikiIds()) return false
-    val ids = protectedWikiIds().toMutableSet()
-    if (protected) ids += normalized else ids -= normalized
-    MdtStorage.setSetting(WIKI_PROTECTED_IDS_KEY, ids.sorted().joinToString("|"))
-    clearWikiCache(normalized)
-    return true
+    val ok = MdtStorage.setWikiPageProtected(normalized, protected)
+    if (ok) clearWikiCache(normalized)
+    return ok
 }
 
 private fun isWikiProtected(id: String): Boolean =
-    normalizeWikiId(id)?.let { it in protectedWikiIds() } == true
+    normalizeWikiId(id)?.let { getWikiPageCached(it)?.protected } == true
 
-private fun saveWikiDeletedMeta(id: String, actorName: String, reason: String) {
-    val normalized = normalizeWikiId(id) ?: return
-    MdtStorage.setSetting(wikiKey(normalized, "deletedBy"), sanitizeHistoryField(actorName, 48))
-    MdtStorage.setSetting(wikiKey(normalized, "deleteReason"), sanitizeHistoryField(reason, 160))
-    MdtStorage.setSetting(wikiKey(normalized, "deletedAt"), System.currentTimeMillis().toString())
-}
-
-private fun clearWikiDeletedMeta(id: String) {
-    val normalized = normalizeWikiId(id) ?: return
-    MdtStorage.setSetting(wikiKey(normalized, "deletedBy"), null)
-    MdtStorage.setSetting(wikiKey(normalized, "deleteReason"), null)
-    MdtStorage.setSetting(wikiKey(normalized, "deletedAt"), null)
-}
-
-private fun wikiDeletedMetaText(id: String): String {
-    val normalized = normalizeWikiId(id) ?: return "[gray]删除信息未知"
-    val settings = wikiSettings(normalized, listOf("deletedBy", "deleteReason", "deletedAt"))
-    val by = settings[wikiKey(normalized, "deletedBy")] ?: "未知"
-    val reason = settings[wikiKey(normalized, "deleteReason")] ?: "未填写"
-    val at = settings[wikiKey(normalized, "deletedAt")]?.toLongOrNull()
+private fun formatWikiDeletedMeta(deletedMeta: String?): String {
+    val parts = deletedMeta.orEmpty().split('|', limit = 3)
+    val by = parts.getOrNull(0)?.takeIf { it.isNotBlank() } ?: "未知"
+    val reason = parts.getOrNull(1)?.takeIf { it.isNotBlank() } ?: "未填写"
+    val at = parts.getOrNull(2)?.toLongOrNull()
         ?.let { WIKI_HISTORY_TIME_FORMATTER.format(Instant.ofEpochMilli(it)) }
         ?: "未知时间"
-    return "[gray]删除者:[white]$by[] / 时间:$at / 原因:$reason"
+    return MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, "删除者：$by  ·  $at  ·  原因：$reason")
 }
 
 private fun safeSettingSuffix(text: String): String =
@@ -332,8 +326,8 @@ private fun canDeleteWikiNow(player: Player): String? {
     val dailyKey = wikiDeleteLimitKey(player, "daily.${java.time.LocalDate.now()}")
     val bucket = System.currentTimeMillis() / WIKI_DELETE_SHORT_WINDOW_MILLIS
     val shortKey = wikiDeleteLimitKey(player, "short.$bucket")
-    val daily = MdtStorage.getSetting(dailyKey)?.toIntOrNull() ?: 0
-    val short = MdtStorage.getSetting(shortKey)?.toIntOrNull() ?: 0
+    val daily = MdtStorage.getExpirableKv(dailyKey)?.toIntOrNull() ?: 0
+    val short = MdtStorage.getExpirableKv(shortKey)?.toIntOrNull() ?: 0
     return when {
         daily >= WIKI_DELETE_DAILY_LIMIT -> "[red]今日删除Wiki次数已达上限：$WIKI_DELETE_DAILY_LIMIT。请联系4级/admin处理。"
         short >= WIKI_DELETE_SHORT_LIMIT -> "[red]短时间删除Wiki过多，请稍后再试或联系4级/admin处理。"
@@ -346,78 +340,111 @@ private fun recordWikiDelete(player: Player) {
     val dailyKey = wikiDeleteLimitKey(player, "daily.${java.time.LocalDate.now()}")
     val bucket = System.currentTimeMillis() / WIKI_DELETE_SHORT_WINDOW_MILLIS
     val shortKey = wikiDeleteLimitKey(player, "short.$bucket")
-    MdtStorage.setSetting(dailyKey, ((MdtStorage.getSetting(dailyKey)?.toIntOrNull() ?: 0) + 1).toString())
-    MdtStorage.setSetting(shortKey, ((MdtStorage.getSetting(shortKey)?.toIntOrNull() ?: 0) + 1).toString())
+    val now = Instant.now()
+    MdtStorage.incrementExpirableIntCounter(dailyKey, now.plus(2, ChronoUnit.DAYS))
+    MdtStorage.incrementExpirableIntCounter(shortKey, now.plus(2, ChronoUnit.HOURS))
 }
 
-private fun getWikiPage(id: String): WikiPage? {
+private fun getWikiPage(id: String, allowDeleted: Boolean = false): WikiPage? {
     val normalized = normalizeWikiId(id) ?: return null
-    val settings = wikiSettings(normalized, listOf("title", "body", "updatedBy"))
-    val title = settings[wikiKey(normalized, "title")]?.takeIf { it.isNotBlank() } ?: return null
-    val body = settings[wikiKey(normalized, "body")]?.takeIf { it.isNotBlank() } ?: return null
-    val updatedBy = settings[wikiKey(normalized, "updatedBy")].orEmpty()
-    return WikiPage(normalized, title, body, updatedBy)
+    val record = MdtStorage.getWikiPageRecord(normalized) ?: return null
+    if (!allowDeleted && record.deleted) return null
+    wikiHistoryCache.put(normalized, parseWikiHistoryText(record.history))
+    return record.toWikiPage()
 }
 
 private fun getWikiPageCached(id: String, forceRefresh: Boolean = false): WikiPage? {
     val normalized = normalizeWikiId(id) ?: return null
-    if (!forceRefresh) cacheValue(wikiPageCache[normalized])?.let { return it }
-    val page = getWikiPage(normalized)
-    wikiPageCache[normalized] = WikiTimedCache(page, System.currentTimeMillis())
+    if (!forceRefresh) wikiPageCache.getIfPresent(normalized)?.let { return it }
+    val page = getWikiPage(normalized, allowDeleted = false) ?: return null
+    wikiPageCache.put(normalized, page)
     return page
 }
 
-private fun getWikiSummary(id: String, cachedSettings: Map<String, String?>? = null): WikiPageSummary? {
-    val normalized = normalizeWikiId(id) ?: return null
-    val settings = cachedSettings ?: wikiSettings(normalized, WIKI_SUMMARY_FIELDS)
-    val title = settings[wikiKey(normalized, "title")]?.takeIf { it.isNotBlank() } ?: return null
-    val updatedBy = settings[wikiKey(normalized, "updatedBy")].orEmpty()
-    val cachedPreview = settings[wikiKey(normalized, "preview")]?.takeIf { it.isNotBlank() }
-    val cachedLength = settings[wikiKey(normalized, "bodyLength")]?.toIntOrNull()
-    if (cachedPreview != null && cachedLength != null) {
-        return WikiPageSummary(normalized, title, cachedPreview, cachedLength, updatedBy)
+private fun loadWikiPageDetail(id: String): WikiPageDetail? {
+    val page = getWikiPageCached(id) ?: return null
+    val lastEditMillis = readWikiHistoryCached(page.id).firstOrNull()?.timeMillis
+    return WikiPageDetail(page, page.protected, lastEditMillis)
+}
+
+private fun filterProtectedArg(filterMode: String): Boolean? = when (filterMode) {
+    WIKI_FILTER_PROTECTED -> true
+    WIKI_FILTER_OPEN -> false
+    else -> null
+}
+
+private fun listWikiSummariesPaged(
+    requestPage: Int,
+    pageSize: Int = WIKI_LIST_PAGE_SIZE,
+    filterMode: String = WIKI_FILTER_ALL,
+): WikiSummaryPage {
+    val (allTotal, protectedTotal) = MdtStorage.countActiveWikiStats()
+    val filterProtected = filterProtectedArg(filterMode)
+    val initialTotal = when (filterProtected) {
+        true -> protectedTotal
+        false -> (allTotal - protectedTotal).coerceAtLeast(0)
+        null -> allTotal
     }
-
-    // 兼容旧数据：第一次列表读取时才回退读正文，并补齐轻量摘要字段，后续列表不再读正文。
-    val body = settings[wikiKey(normalized, "body")]?.takeIf { it.isNotBlank() } ?: return null
-    val preview = compactLine(body, 16)
-    MdtStorage.setSetting(wikiKey(normalized, "preview"), preview)
-    MdtStorage.setSetting(wikiKey(normalized, "bodyLength"), body.length.toString())
-    return WikiPageSummary(normalized, title, preview, body.length, updatedBy)
-}
-
-private fun listWikiSummariesPaged(requestPage: Int, pageSize: Int = WIKI_LIST_PAGE_SIZE): WikiSummaryPage {
-    val ids = wikiIds()
-    val total = ids.size
-    val totalPage = maxOf(1, (total + pageSize - 1) / pageSize)
+    val totalPage = maxOf(1, (initialTotal + pageSize - 1) / pageSize)
     val page = requestPage.coerceIn(1, totalPage)
     val start = (page - 1) * pageSize
-    val pageIds = ids.drop(start).take(pageSize)
-    val settings = MdtStorage.getSettings(pageIds.flatMap { id -> WIKI_SUMMARY_FIELDS.map { wikiKey(id, it) } })
-    val items = pageIds.mapNotNull { getWikiSummary(it, settings) }
-    return WikiSummaryPage(items, page, totalPage, total)
+    val (records, total) = MdtStorage.listWikiPages(
+        deleted = false,
+        filterProtected = filterProtected,
+        offset = start,
+        limit = pageSize,
+    )
+    return WikiSummaryPage(records.map { it.toWikiSummary() }, page, maxOf(1, (total + pageSize - 1) / pageSize), total, allTotal, protectedTotal)
 }
 
-private fun listWikiTrashSummariesPaged(requestPage: Int, pageSize: Int = WIKI_LIST_PAGE_SIZE): WikiSummaryPage {
-    val ids = wikiTrashIds()
-    val total = ids.size
-    val totalPage = maxOf(1, (total + pageSize - 1) / pageSize)
-    val page = requestPage.coerceIn(1, totalPage)
-    val start = (page - 1) * pageSize
-    val pageIds = ids.drop(start).take(pageSize)
-    val settings = MdtStorage.getSettings(pageIds.flatMap { id -> WIKI_SUMMARY_FIELDS.map { wikiKey(id, it) } })
-    val items = pageIds.mapNotNull { getWikiSummary(it, settings) }
-    return WikiSummaryPage(items, page, totalPage, total)
-}
-
-private fun listWikiSummariesPagedCached(requestPage: Int, pageSize: Int = WIKI_LIST_PAGE_SIZE): WikiSummaryPage {
-    val key = "$requestPage:$pageSize"
-    cacheValue(wikiSummaryPageCache[key])?.let { return it }
-    val page = listWikiSummariesPaged(requestPage, pageSize)
-    val entry = WikiTimedCache(page, System.currentTimeMillis())
-    wikiSummaryPageCache[key] = entry
-    wikiSummaryPageCache["${page.page}:$pageSize"] = entry
+private fun listWikiSummariesPagedCached(
+    requestPage: Int,
+    pageSize: Int = WIKI_LIST_PAGE_SIZE,
+    filterMode: String = WIKI_FILTER_ALL,
+): WikiSummaryPage {
+    val key = "$filterMode:$requestPage:$pageSize"
+    wikiSummaryPageCache.getIfPresent(key)?.let { return it }
+    val page = listWikiSummariesPaged(requestPage, pageSize, filterMode)
+    wikiSummaryPageCache.put(key, page)
+    wikiSummaryPageCache.put("$filterMode:${page.page}:$pageSize", page)
     return page
+}
+
+private fun queryWikiSummaries(
+    requestPage: Int,
+    pageSize: Int = WIKI_LIST_PAGE_SIZE,
+    query: String = "",
+    filterMode: String = WIKI_FILTER_ALL,
+): WikiSummaryPage {
+    val needle = query.trim().lowercase()
+    if (needle.isEmpty()) return listWikiSummariesPagedCached(requestPage, pageSize, filterMode)
+    val (allTotal, protectedTotal) = MdtStorage.countActiveWikiStats()
+    val matched = MdtStorage.listActiveWikiPageMetas(filterProtectedArg(filterMode)).mapNotNull { record ->
+        val summary = record.toWikiSummary()
+        val plainTitle = MenuV4Theme.stripColorMarkup(summary.title).lowercase()
+        val hit = summary.id.contains(needle) ||
+            plainTitle.contains(needle) ||
+            summary.preview.lowercase().contains(needle) ||
+            summary.updatedBy.lowercase().contains(needle)
+        if (hit) summary else null
+    }
+    val total = matched.size
+    val totalPage = maxOf(1, (total + pageSize - 1) / pageSize)
+    val page = requestPage.coerceIn(1, totalPage)
+    val start = (page - 1) * pageSize
+    return WikiSummaryPage(matched.drop(start).take(pageSize), page, totalPage, total, allTotal, protectedTotal)
+}
+
+private fun listWikiTrashPaged(requestPage: Int, pageSize: Int = WIKI_MANAGE_PAGE_SIZE): WikiTrashPage {
+    val (_, initialTotal) = MdtStorage.listWikiPages(deleted = true, offset = 0, limit = 1)
+    val totalPage = maxOf(1, (initialTotal + pageSize - 1) / pageSize)
+    val page = requestPage.coerceIn(1, totalPage)
+    val start = (page - 1) * pageSize
+    val (records, total) = MdtStorage.listWikiPages(deleted = true, offset = start, limit = pageSize)
+    val items = records.map { record ->
+        WikiTrashEntry(record.toWikiSummary(), formatWikiDeletedMeta(record.deletedMeta))
+    }
+    return WikiTrashPage(items, page, maxOf(1, (total + pageSize - 1) / pageSize), total)
 }
 
 private fun saveWikiPage(id: String, title: String, body: String, editorName: String?, action: String = "修改"): WikiPage? {
@@ -427,88 +454,116 @@ private fun saveWikiPage(id: String, title: String, body: String, editorName: St
     val normalizedEditor = editorName?.takeIf { it.isNotBlank() } ?: "控制台"
     if (normalizedTitle.isBlank() || normalizedBody.isBlank()) return null
 
-    val ids = wikiIds().toMutableList()
-    val isNew = normalized !in ids
-    if (isNew) {
-        ids += normalized
-        saveWikiIds(ids)
-    }
-    MdtStorage.setSetting(wikiKey(normalized, "title"), normalizedTitle)
-    MdtStorage.setSetting(wikiKey(normalized, "body"), normalizedBody)
-    MdtStorage.setSetting(wikiKey(normalized, "preview"), MdtTextFormat.plainPreview(normalizedBody, 16))
-    MdtStorage.setSetting(wikiKey(normalized, "bodyLength"), normalizedBody.length.toString())
-    MdtStorage.setSetting(wikiKey(normalized, "updatedBy"), normalizedEditor)
-    appendWikiHistory(normalized, normalizedEditor, if (isNew) "新增" else action)
+    val isNew = MdtStorage.getWikiPageRecord(normalized) == null
+    val saved = MdtStorage.saveWikiPageRecord(
+        id = normalized,
+        title = normalizedTitle,
+        body = normalizedBody,
+        preview = MdtTextFormat.plainPreview(normalizedBody, WIKI_PREVIEW_STORE_LENGTH),
+        updatedBy = normalizedEditor,
+        historyEntryLine = makeHistoryLine(normalizedEditor, if (isNew) "新增" else action),
+        historyLimit = WIKI_HISTORY_LIMIT,
+    ) ?: return null
     clearWikiCache(normalized)
-    return WikiPage(normalized, normalizedTitle, normalizedBody, normalizedEditor)
+    return saved.toWikiPage()
 }
 
-private fun deleteWikiPage(id: String): Boolean {
+private fun deleteWikiPage(id: String, actorName: String = "控制台", reason: String = "未填写"): Boolean {
     val normalized = normalizeWikiId(id) ?: return false
-    if (normalized !in wikiIds()) return false
-    saveWikiIds(wikiIds().filterNot { it == normalized })
-    saveWikiTrashIds((wikiTrashIds() + normalized).distinct())
-    clearWikiCache(normalized)
-    return true
+    val deletedMeta = "${sanitizeHistoryField(actorName, 48)}|${sanitizeHistoryField(reason, 160)}|${System.currentTimeMillis()}"
+    val ok = MdtStorage.softDeleteWikiPage(
+        id = normalized,
+        deletedMeta = deletedMeta,
+        historyEntryLine = makeHistoryLine(actorName, "删除"),
+        historyLimit = WIKI_HISTORY_LIMIT,
+    )
+    if (ok) clearWikiCache(normalized)
+    return ok
 }
 
 private fun restoreWikiPage(id: String): Boolean {
     val normalized = normalizeWikiId(id) ?: return false
-    if (normalized !in wikiTrashIds()) return false
-    val page = getWikiPage(normalized) ?: return false
-    saveWikiTrashIds(wikiTrashIds().filterNot { it == normalized })
-    saveWikiIds((wikiIds() + page.id).distinct())
-    clearWikiDeletedMeta(normalized)
-    appendWikiHistory(normalized, "系统", "恢复")
-    clearWikiCache(normalized)
-    return true
+    val ok = MdtStorage.restoreWikiPage(normalized, makeHistoryLine("系统", "恢复"), WIKI_HISTORY_LIMIT)
+    if (ok) clearWikiCache(normalized)
+    return ok
 }
 
 private fun purgeWikiPage(id: String): Boolean {
     val normalized = normalizeWikiId(id) ?: return false
-    if (normalized !in wikiTrashIds() && normalized !in wikiIds()) return false
-    saveWikiIds(wikiIds().filterNot { it == normalized })
-    saveWikiTrashIds(wikiTrashIds().filterNot { it == normalized })
-    val protected = protectedWikiIds().filterNot { it == normalized }
-    MdtStorage.setSetting(WIKI_PROTECTED_IDS_KEY, protected.sorted().joinToString("|"))
-    listOf(
-        "title", "body", "preview", "bodyLength", "updatedBy", "history",
-        "deletedBy", "deleteReason", "deletedAt"
-    ).forEach { field ->
-        MdtStorage.setSetting(wikiKey(normalized, field), null)
+    val ok = MdtStorage.purgeWikiPage(normalized)
+    if (ok) clearWikiCache(normalized)
+    return ok
+}
+
+private fun utf8ByteLength(text: String): Int = text.toByteArray(Charsets.UTF_8).size
+
+private fun splitOverlongWikiLine(line: String): List<String> {
+    val chunks = mutableListOf<String>()
+    val buf = StringBuilder()
+    var bytes = 0
+    var i = 0
+    while (i < line.length) {
+        val tokenEnd = if (line[i] == '[') {
+            val close = line.indexOf(']', i + 1)
+            if (close in (i + 1)..(i + 20)) close + 1 else i + Character.charCount(line.codePointAt(i))
+        } else {
+            i + Character.charCount(line.codePointAt(i))
+        }
+        val token = line.substring(i, tokenEnd)
+        val tokenBytes = utf8ByteLength(token)
+        if (buf.isNotEmpty() && (buf.length + token.length > WIKI_TEXT_PAGE_CHARS || bytes + tokenBytes > WIKI_TEXT_PAGE_MAX_UTF8_BYTES)) {
+            chunks += buf.toString()
+            buf.clear()
+            bytes = 0
+        }
+        buf.append(token)
+        bytes += tokenBytes
+        i = tokenEnd
     }
-    clearWikiCache(normalized)
-    return true
+    if (buf.isNotEmpty()) chunks += buf.toString()
+    return chunks
 }
 
 private fun splitWikiBody(body: String): List<String> {
     val pages = mutableListOf<String>()
     val current = StringBuilder()
+    var currentBytes = 0
     fun flush() {
         val text = current.toString().trimEnd()
         if (text.isNotBlank()) pages += text
         current.clear()
+        currentBytes = 0
     }
     body.lines().forEach { line ->
-        if (line.length > WIKI_TEXT_PAGE_CHARS) {
+        val lineBytes = utf8ByteLength(line)
+        if (line.length > WIKI_TEXT_PAGE_CHARS || lineBytes > WIKI_TEXT_PAGE_MAX_UTF8_BYTES) {
             if (current.isNotEmpty()) flush()
-            line.chunked(WIKI_TEXT_PAGE_CHARS).forEach { pages += it }
+            pages += splitOverlongWikiLine(line)
             return@forEach
         }
-        if (current.length + line.length + 1 > WIKI_TEXT_PAGE_CHARS && current.isNotEmpty()) flush()
-        current.append(line).append('\n')
+        if (line.isBlank() && current.isEmpty()) return@forEach
+        val extraChars = if (current.isEmpty()) line.length else line.length + 1
+        val extraBytes = if (current.isEmpty()) lineBytes else lineBytes + 1
+        if (current.isNotEmpty() && (current.length + extraChars > WIKI_TEXT_PAGE_CHARS || currentBytes + extraBytes > WIKI_TEXT_PAGE_MAX_UTF8_BYTES)) {
+            flush()
+            if (line.isBlank()) return@forEach
+        }
+        if (current.isNotEmpty()) {
+            current.append('\n')
+            currentBytes += 1
+        }
+        current.append(line)
+        currentBytes += lineBytes
     }
     flush()
-    return pages.ifEmpty { listOf("[gray]暂无内容") }
+    return pages.ifEmpty { listOf(MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, "暂无内容")) }
 }
 
-private fun canManageWiki(player: Player): Boolean {
-    return with(trustLevel) { hasTrustLevel(player, "3+") }
-}
+private fun canManageWiki(player: Player): Boolean =
+    with(trustLevel) { hasTrustLevel(player, "3+") }
 
-private fun canAdminWiki(player: Player): Boolean {
-    return with(trustLevel) { isTrustAdmin(player) }
-}
+private fun canAdminWiki(player: Player): Boolean =
+    with(trustLevel) { isTrustAdmin(player) }
 
 private suspend fun askWikiText(
     player: Player,
@@ -517,193 +572,682 @@ private suspend fun askWikiText(
     default: String = "",
     limit: Int = WIKI_MAX_BODY_LENGTH,
 ): String? {
-    // 避免在 with(textInput) 的隐式接收者里直接读取脚本级变量，ScriptAgent/Kotlin 脚本会报 implicit receiver 错误。
+    // 避免在 with(textInput) 的隐式接收者里直接读取脚本级变量。
     val timeoutMillis = WIKI_EDIT_INPUT_TIMEOUT_MILLIS
     return with(textInput) {
         textInput(player, title, message, default = default, lengthLimit = limit, timeoutMillis = timeoutMillis)
     }?.trim()?.takeIf { it.isNotEmpty() }
 }
 
-private suspend fun openWikiIndex(player: Player, initialPage: Int = 1) {
+private fun UiContainerScope.wikiModalShell(
+    desktopWidth: Float = 600f,
+    compactWidth: Float = MenuV4Theme.WIDTH_MODAL_COMPACT,
+    breakpoint: Int = 640,
+    accentColor: String = MenuV4Theme.ACCENT,
+    content: UiContainerScope.(innerWidth: Float) -> Unit,
+) {
+    val safeCompact = compactWidth.coerceAtMost(desktopWidth)
+    fun UiContainerScope.emitBox(boxWidth: Float, padMargin: Float) {
+        table(align = "top", cell = { width(boxWidth); pad(4f); align("center") }) {
+            image("whiteui", height = 2f, scaling = Scaling.stretch, color = accentColor, cell = { growX(); height(2f) })
+            row()
+            table(background = MenuV4Theme.SURFACE_TOOLBAR, margin = padMargin, align = "top", cell = { growX() }) {
+                content((boxWidth - padMargin * 2f).coerceAtLeast(240f))
+            }
+        }
+    }
+    condition("width >= $breakpoint", align = "center", cell = { align("center") }) {
+        emitBox(desktopWidth, 12f)
+    }
+    condition("width < $breakpoint", align = "center", cell = { align("center") }) {
+        emitBox(safeCompact, 10f)
+    }
+}
+
+private fun UiContainerScope.wikiTopBackRow(
+    labelText: String,
+    backAction: MenuV4Action,
+    rightMonoText: String? = null,
+) {
+    table(cell = { growX(); padBottom(6f) }) {
+        iconTextButton(
+            text = MenuV4Theme.tint(MenuV4Theme.ACCENT_SOFT, labelText),
+            icon = "left",
+            iconSize = 18f,
+            iconGap = 6f,
+            iconColor = MenuV4Theme.ACCENT_SOFT,
+            style = "flatBordert",
+            padV = 4f,
+            padH = 11f,
+            action = backAction,
+            cell = { height(36f); minWidth(104f) },
+        )
+        space(growX = true)
+        if (!rightMonoText.isNullOrBlank()) {
+            monoLabel(
+                text = rightMonoText,
+                color = MenuV4Theme.TEXT_MUTED,
+                align = "right",
+                cell = { padLeft(8f); align("right") },
+            )
+        }
+    }
+}
+
+private fun UiContainerScope.wikiUniformButtonGrid(
+    buttons: List<WikiActionButton>,
+    padTop: Float = 6f,
+) {
+    if (buttons.isEmpty()) return
+    table(cell = { growX(); padTop(padTop) }) {
+        defaults { height(MenuV4Theme.ROW_HEIGHT_COMPACT); pad(3f); uniformX(); growX() }
+        if (buttons.size == 1) {
+            val item = buttons[0]
+            iconTextButton(
+                text = item.text,
+                icon = item.icon,
+                iconSize = 18f,
+                iconGap = 7f,
+                iconColor = item.iconColor,
+                style = item.style,
+                action = item.action,
+            )
+        } else {
+            buttons.forEachIndexed { idx, item ->
+                if (idx > 0 && idx % 2 == 0) row()
+                iconTextButton(
+                    text = item.text,
+                    icon = item.icon,
+                    iconSize = 18f,
+                    iconGap = 7f,
+                    iconColor = item.iconColor,
+                    style = item.style,
+                    action = item.action,
+                )
+            }
+            if (buttons.size % 2 == 1) {
+                space(growX = true)
+            }
+        }
+    }
+}
+
+private fun UiContainerScope.wikiIndexCard(
+    item: WikiPageSummary,
+    previewLimit: Int,
+    openAction: MenuV4Action,
+) {
+    val stripeColor = if (item.protected) MenuV4Theme.ACCENT else MenuV4Theme.DIVIDER_SUBTLE
+    val titleColor = if (item.protected) MenuV4Theme.ACCENT_SOFT else MenuV4Theme.TEXT_PRIMARY
+    buttonTable(
+        style = "flatBordert",
+        margin = 0f,
+        action = openAction,
+        cell = { growX(); minHeight(62f); padBottom(MenuV4Theme.ROW_GAP) },
+    ) {
+        image(
+            region = "whiteui",
+            width = 3f,
+            scaling = Scaling.stretch,
+            color = stripeColor,
+            cell = { fillY() },
+        )
+        table(align = "left", cell = { growX(); pad(9f, 12f); align("left") }) {
+            table(align = "left", cell = { growX() }) {
+                if (item.protected) {
+                    pillTag(
+                        text = MenuV4Theme.tint(MenuV4Theme.ACCENT_SOFT, "锁定"),
+                        bgColor = MenuV4Theme.PILL_ACCENT_BG,
+                        accentBarColor = MenuV4Theme.ACCENT,
+                        padH = 6f,
+                        padV = 1f,
+                        cell = { padRight(7f) },
+                    )
+                }
+                label(
+                    text = MenuV4Theme.tint(titleColor, item.title),
+                    align = "left",
+                    wrap = true,
+                    cell = { growX() },
+                )
+                label(
+                    text = MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, "${item.bodyLength} 字"),
+                    align = "right",
+                    cell = { padLeft(10f); align("right") },
+                )
+            }
+            row()
+            label(
+                text = MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, compactLine(item.preview, previewLimit)),
+                align = "left",
+                wrap = true,
+                cell = { growX(); padTop(3f) },
+            )
+            row()
+            val metaText = buildString {
+                append(item.id)
+                if (item.updatedBy.isNotBlank()) append("  ·  更新：").append(item.updatedBy)
+            }
+            label(
+                text = MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, metaText),
+                align = "left",
+                wrap = true,
+                cell = { growX(); padTop(2f) },
+            )
+        }
+    }
+}
+
+private fun UiContainerScope.wikiClosedBanner() {
+    table(cell = { growX(); maxWidth(MenuV4Theme.WIDTH_READ); pad(18f) }) {
+        emptyState(
+            message = "[yellow]Wiki 系统已被关闭，请联系管理员。",
+            icon = "lock",
+        )
+    }
+}
+
+private fun applyWikiModalOutcome(
+    player: Player,
+    mainMenu: MenuV4?,
+    outcome: WikiModalOutcome,
+    returnIndexPage: Int = 1,
+    returnQuery: String = "",
+    returnFilter: String = WIKI_FILTER_ALL,
+) {
+    if (player.con == null) return
+    val targetPage = outcome.openMainPageId
+    when {
+        targetPage != null -> launch(Dispatchers.game) {
+            openWikiPage(player, targetPage, initialPage = 1, returnIndexPage = returnIndexPage, returnQuery = returnQuery, returnFilter = returnFilter)
+        }
+        outcome.openMainIndex -> launch(Dispatchers.game) {
+            openWikiIndex(player, initialPage = returnIndexPage, initialQuery = returnQuery, initialFilter = returnFilter)
+        }
+        outcome.dataChanged && mainMenu != null && !mainMenu.isClosed -> launch(Dispatchers.game) {
+            if (!mainMenu.isClosed && player.con != null) {
+                mainMenu.send()
+            }
+        }
+    }
+}
+
+private suspend fun openWikiIndex(
+    player: Player,
+    initialPage: Int = 1,
+    initialQuery: String = "",
+    initialFilter: String = WIKI_FILTER_ALL,
+) {
     if (!ensureWikiEnabled(player)) return
     val manager = canManageWiki(player)
-    var selectedPage = initialPage
+    var curPage = initialPage.coerceAtLeast(1)
+    var curQuery = initialQuery.trim()
+    var curFilter = initialFilter
+    var modalBusy = false
 
-    MenuV3(player) {
-        // 统一 V3 阅读档：限宽 720f 居中，支持玩家个性化缩放（与帖子系统共享）
-        fillScreen = false
-        wrapInPane = false
-        rootWidth = WIKI_MENU_WIDTH
-        optionHeight = 46f
-        cellPad = 3f
-        val scalePct = wikiScalePct(player)
-        uiScale = wikiUiScale(player)
-
-        val pageData = db { listWikiSummariesPagedCached(selectedPage, WIKI_LIST_PAGE_SIZE) }
+    MenuV4.open(
+        player = player,
+        title = "Wiki 百科",
+        fillScreen = true,
+        timeout = WIKI_MENU_TIMEOUT_MILLIS.milliseconds,
+        layer = MenuV4Layer.MAIN,
+    ) {
+        val selfMenu = this
         if (!wikiEnabled()) {
             title = "Wiki 已关闭"
-            panel("wikiClosedCard", background = "pane-solid", margin = 10f) {
-                label("[yellow]Wiki 系统已被关闭，请联系管理员。", align = "center", wrap = true)
-            }
-        } else {
-            selectedPage = pageData.page
-            val totalPage = pageData.totalPage
-            val pageItems = pageData.items
+            ui { wikiClosedBanner() }
+            return@open
+        }
+        var currentPageData = db { queryWikiSummaries(curPage, WIKI_LIST_PAGE_SIZE, curQuery, curFilter) }
+        if (!wikiEnabled()) {
+            title = "Wiki 已关闭"
+            ui { wikiClosedBanner() }
+            return@open
+        }
+        if (curFilter != WIKI_FILTER_ALL && currentPageData.protectedTotal == 0) {
+            curFilter = WIKI_FILTER_ALL
+            curPage = 1
+            currentPageData = db { queryWikiSummaries(1, WIKI_LIST_PAGE_SIZE, curQuery, WIKI_FILTER_ALL) }
+        }
+        curPage = currentPageData.page
+        title = "Wiki 百科"
 
-            title = "Wiki 百科"
-            panel("wikiIndexHeader", background = "pane-solid", margin = 8f) {
-                val tip = if (pageData.total == 0) {
-                    "[yellow]当前暂无 Wiki 页面。"
+        ui {
+            val submitSearch = action("wiki_idx_search") { res ->
+                curQuery = res.string("wikiSearch", curQuery).trim()
+                curPage = 1
+                selfMenu.refresh()
+            }
+            val clearSearch = action("wiki_idx_clear") {
+                curQuery = ""
+                curPage = 1
+                selfMenu.refresh()
+            }
+            val openManageAct = if (manager) {
+                action("wiki_idx_manage") {
+                    if (modalBusy || !ensureWikiEnabled(player)) return@action
+                    modalBusy = true
+                    val outcome = try {
+                        openWikiModalFlow(player, WikiModalRoute(WikiModalKind.MANAGE, page = 1), standalone = false)
+                    } finally {
+                        modalBusy = false
+                    }
+                    applyWikiModalOutcome(player, selfMenu, outcome, curPage, curQuery, curFilter)
+                }
+            } else {
+                null
+            }
+
+            table(cell = { growX(); maxWidth(MenuV4Theme.WIDTH_READ); padTop(4f); padLeft(8f); padRight(8f) }) {
+                breadcrumbBar(
+                    currentTitle = "Wiki 百科",
+                    rightContent = openManageAct?.let { act ->
+                        {
+                            iconTextButton(
+                                text = MenuV4Theme.tint(MenuV4Theme.ACCENT_SOFT, "管理 Wiki"),
+                                icon = "edit",
+                                iconSize = 18f,
+                                iconGap = 6f,
+                                iconColor = MenuV4Theme.ACCENT_SOFT,
+                                style = "flatBordert",
+                                padV = 4f,
+                                padH = 12f,
+                                action = act,
+                                cell = { height(36f); minWidth(108f) },
+                            )
+                        }
+                    },
+                )
+                if (MenuNav.trail(player).isNotEmpty() || openManageAct != null) row()
+                searchBar(
+                    fieldId = "wikiSearch",
+                    value = curQuery,
+                    hint = "搜索标题、ID 或摘要（回车提交）...",
+                    maxLength = 32,
+                    onSubmit = submitSearch,
+                    onClear = clearSearch,
+                    cell = { growX(); padBottom(4f) },
+                )
+                row()
+                divider(color = MenuV4Theme.ACCENT, height = 2f, padV = 1f)
+            }
+
+            row()
+
+            region("wikiIndexBody", align = "top", cell = { grow(); maxWidth(MenuV4Theme.WIDTH_READ); padLeft(8f); padRight(8f) }) {
+                val pageData = currentPageData
+                curPage = pageData.page
+
+                if (pageData.protectedTotal > 0) {
+                    val openCount = (pageData.allTotal - pageData.protectedTotal).coerceAtLeast(0)
+                    val chips = listOf(
+                        MenuV4Chip(WIKI_FILTER_ALL, "全部 (${pageData.allTotal})"),
+                        MenuV4Chip(WIKI_FILTER_PROTECTED, "已锁定 (${pageData.protectedTotal})", icon = "lock"),
+                        MenuV4Chip(WIKI_FILTER_OPEN, "开放 ($openCount)"),
+                    )
+                    filterChipBar(
+                        chips = chips,
+                        selectedKeys = setOf(curFilter),
+                        idPrefix = "wiki_flt_",
+                        chipHeight = MenuV4Theme.CHIP_HEIGHT,
+                        onSelect = { key, _ ->
+                            if (key != curFilter) {
+                                curFilter = key
+                                curPage = 1
+                                if (!wikiEnabled()) selfMenu.refresh()
+                                currentPageData = db { queryWikiSummaries(1, WIKI_LIST_PAGE_SIZE, curQuery, curFilter) }
+                                if (!wikiEnabled()) selfMenu.refresh()
+                                selfMenu.updateRegion("wikiIndexBody")
+                            }
+                        },
+                        cell = { growX(); padTop(4f); padBottom(2f) },
+                    )
+                    row()
+                }
+
+                val summaryLine = if (curQuery.isNotBlank()) {
+                    "${MenuV4Theme.tint(MenuV4Theme.INFO, "“${compactLine(curQuery, 20)}”")}  " +
+                        "${MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, "|")}  " +
+                        MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "共匹配 ${pageData.total} 篇")
                 } else {
-                    "[cyan]服务器规则与玩法百科  [gray]|  [lightgray]共 ${pageData.total} 篇 · 点击条目开始阅读"
+                    MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "服务器公告与百科指南") +
+                        "  ${MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, "|")}  " +
+                        MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, "共 ${pageData.total} 篇 · 点击条目阅读")
                 }
-                label(tip, align = "center", wrap = true)
-            }
-            accentBar("#5ce1e6", 3f)
+                label(summaryLine, align = "left", wrap = true, cell = { growX(); padTop(4f); padBottom(6f); padLeft(2f) })
+                row()
 
-            pageItems.forEach { item ->
-                val shortPreview = compactLine(item.preview, 40)
-                option("[gold]${item.title}[]\n[lightgray]$shortPreview", icon = "book") {
-                    openWikiPage(player, item.id)
+                val hasFilter = curQuery.isNotBlank() || curFilter != WIKI_FILTER_ALL
+                val resetFilterAct = action("wiki_idx_reset") {
+                    curQuery = ""
+                    curFilter = WIKI_FILTER_ALL
+                    curPage = 1
+                    selfMenu.refresh()
                 }
-            }
-            repeat(WIKI_LIST_PAGE_SIZE - pageItems.size) { space() }
-
-            column(3) {
-                option(if (selectedPage > 1) "[cyan]◀ 上一页" else "[gray]上一页") {
-                    if (selectedPage > 1) {
-                        selectedPage -= 1
-                        refresh()
+                val itemActions = pageData.items.mapIndexed { idx, item ->
+                    val snapId = item.id
+                    val snapPage = pageData.page
+                    action("wiki_idx_item_$idx") {
+                        val snapQuery = curQuery
+                        val snapFilter = curFilter
+                        launch(Dispatchers.game) {
+                            openWikiPage(player, snapId, initialPage = 1, returnIndexPage = snapPage, returnQuery = snapQuery, returnFilter = snapFilter)
+                        }
                     }
                 }
-                option("[white]第 $selectedPage / $totalPage 页") { refresh() }
-                option(if (selectedPage < totalPage) "[cyan]下一页 ▶" else "[gray]下一页") {
-                    if (selectedPage < totalPage) {
-                        selectedPage += 1
-                        refresh()
-                    }
-                }
-            }
 
-            // 阅读比例调节条（与帖子系统共享偏好）
-            column(4) {
-                option("缩小 −") { changeWikiScale(player, -WIKI_SCALE_STEP_PCT); refresh() }
-                option("[lightgray]阅读缩放 $scalePct%") { refresh() }
-                option("放大 ＋") { changeWikiScale(player, WIKI_SCALE_STEP_PCT); refresh() }
-                option("重置") { resetWikiScale(player); refresh() }
-            }
-
-            val navBack = MenuNav.peek(player)
-            val footerCols = (if (manager) 1 else 0) + (if (navBack != null) 1 else 0)
-            if (footerCols > 0) {
-                column(footerCols) {
-                    if (manager) option("[gold]管理 Wiki", icon = "edit") { close(); openWikiManageMenu(player) }
-                    if (navBack != null) {
-                        option("返回上一页", icon = "left") {
-                            val navTarget = MenuNav.take(player)
-                            close()
-                            navTarget?.let { target ->
-                                runCatching { target.action() }.onFailure {
-                                    logger.warning("Wiki返回上一页失败: ${it.message}")
-                                }
+                pane(style = "smallPane", align = "top", cell = { grow() }) {
+                    responsiveListColumn(desktopWidth = 780f, mediumWidth = null, compactWidth = 420f, desktopBp = 820) { colWidth ->
+                        if (pageData.items.isEmpty()) {
+                            emptyState(
+                                message = if (hasFilter) {
+                                    "[yellow]未找到符合筛选条件的 Wiki 条目。"
+                                } else {
+                                    "[yellow]当前暂无 Wiki 页面。"
+                                },
+                                icon = "book",
+                                actionText = if (hasFilter) "显示全部" else null,
+                                onAction = if (hasFilter) resetFilterAct else null,
+                            )
+                        } else {
+                            val previewLimit = if (colWidth >= 700f) 56 else 28
+                            pageData.items.forEachIndexed { idx, item ->
+                                if (idx > 0) row()
+                                wikiIndexCard(item, previewLimit, itemActions[idx])
                             }
                         }
                     }
                 }
+
+                if (pageData.total > 0) {
+                    row()
+                    pagerBar(
+                        page = pageData.page,
+                        totalPages = pageData.totalPage,
+                        extraText = "共 ${pageData.total} 篇",
+                        onPrev = action("wiki_idx_prev") {
+                            if (pageData.page > 1) {
+                                curPage = pageData.page - 1
+                                currentPageData = db { queryWikiSummaries(curPage, WIKI_LIST_PAGE_SIZE, curQuery, curFilter) }
+                                if (!wikiEnabled()) selfMenu.refresh()
+                                selfMenu.updateRegion("wikiIndexBody")
+                            }
+                        },
+                        onNext = action("wiki_idx_next") {
+                            if (pageData.page < pageData.totalPage) {
+                                curPage = pageData.page + 1
+                                currentPageData = db { queryWikiSummaries(curPage, WIKI_LIST_PAGE_SIZE, curQuery, curFilter) }
+                                if (!wikiEnabled()) selfMenu.refresh()
+                                selfMenu.updateRegion("wikiIndexBody")
+                            }
+                        },
+                    )
+                }
             }
         }
-    }.send().awaitWithTimeout(WIKI_MENU_TIMEOUT_MILLIS.milliseconds)
+    }
 }
 
-private suspend fun openWikiPage(player: Player, id: String, initialPage: Int = 1) {
+private suspend fun openWikiPage(
+    player: Player,
+    id: String,
+    initialPage: Int = 1,
+    returnIndexPage: Int = 1,
+    returnQuery: String = "",
+    returnFilter: String = WIKI_FILTER_ALL,
+) {
     if (!ensureWikiEnabled(player)) return
-    val page = db { getWikiPageCached(id) } ?: run {
+    val initialDetail = db { loadWikiPageDetail(id) } ?: run {
         player.sendMessage("[yellow]未找到Wiki页面：$id")
-        openWikiIndex(player)
+        openWikiIndex(player, returnIndexPage, returnQuery, returnFilter)
         return
     }
     if (!ensureWikiEnabled(player)) return
-    val manager = canManageWiki(player)
-    val adminWiki = canAdminWiki(player)
-    val protected = db { isWikiProtected(page.id) }
-    val canEdit = manager && (!protected || adminWiki)
-    val bodyPages = splitWikiBody(MdtTextFormat.render(page.body))
-    var selectedPage = initialPage
+    var loadedOnce = false
+    var curTextPage = initialPage.coerceAtLeast(1)
+    var modalBusy = false
 
-    MenuV3(player) {
-        fillScreen = false
-        wrapInPane = false
-        rootWidth = WIKI_MENU_WIDTH
-        optionHeight = 46f
-        cellPad = 3f
-        uiScale = wikiUiScale(player)
-
+    MenuV4.open(
+        player = player,
+        title = initialDetail.page.title,
+        fillScreen = true,
+        timeout = WIKI_MENU_TIMEOUT_MILLIS.milliseconds,
+        layer = MenuV4Layer.MAIN,
+    ) {
+        val selfMenu = this
         if (!wikiEnabled()) {
             title = "Wiki 已关闭"
-            panel("wikiClosedCard", background = "pane-solid", margin = 10f) {
-                label("[yellow]Wiki 系统已被关闭，请联系管理员。", align = "center", wrap = true)
-            }
+            ui { wikiClosedBanner() }
+            return@open
+        }
+        val detail = if (!loadedOnce) {
+            loadedOnce = true
+            initialDetail
         } else {
-            selectedPage = selectedPage.coerceIn(1, bodyPages.size)
-            title = page.title
-
-            panel("wikiMetaCard", background = "pane-solid", margin = 8f) {
-                val lockText = if (protected) "[red]已锁定（仅4级可改）[]" else "[green]正常开放[]"
-                val authorPart = if (page.updatedBy.isNotBlank()) "  [gray]|  [cyan]更新：[white]${page.updatedBy}" else ""
-                label(
-                    "[cyan]ID：[white]${page.id}$authorPart  [gray]|  [cyan]第 [white]$selectedPage/${bodyPages.size}[cyan] 页  [gray]|  [cyan]保护：$lockText",
-                    align = "center",
-                    wrap = true,
-                )
-            }
-            accentBar("#5ce1e6", 3f)
-
-            // 阅读正文区：独立滚动容器 + 左对齐自动换行
-            pane("wikiBody", WIKI_READ_PANE_HEIGHT) {
-                panel("wikiBodyPaper", background = "pane-solid", margin = 10f) {
-                    label(bodyPages[selectedPage - 1], align = "left", wrap = true)
-                }
-            }
-
-            column(3) {
-                option(if (selectedPage > 1) "[cyan]◀ 上一页" else "[gray]上一页") {
-                    if (selectedPage > 1) {
-                        selectedPage -= 1
-                        refresh()
+            db { loadWikiPageDetail(id) }
+        }
+        if (!wikiEnabled()) {
+            title = "Wiki 已关闭"
+            ui { wikiClosedBanner() }
+            return@open
+        }
+        if (detail == null) {
+            title = "Wiki 页面不存在"
+            ui {
+                val backAct = action("wiki_missing_back") {
+                    launch(Dispatchers.game) {
+                        openWikiIndex(player, returnIndexPage, returnQuery, returnFilter)
                     }
                 }
-                option("[white]第 $selectedPage / ${bodyPages.size} 页") { refresh() }
-                option(if (selectedPage < bodyPages.size) "[cyan]下一页 ▶" else "[gray]下一页") {
-                    if (selectedPage < bodyPages.size) {
-                        selectedPage += 1
-                        refresh()
-                    }
+                table(cell = { growX(); maxWidth(MenuV4Theme.WIDTH_READ); pad(18f) }) {
+                    emptyState(
+                        message = "[yellow]该 Wiki 页面已不存在或已被移除。",
+                        icon = "infoCircle",
+                        actionText = "返回列表",
+                        onAction = backAct,
+                    )
                 }
             }
-            column(3) {
-                option("返回列表", icon = "left") { openWikiIndex(player) }
-                option("[lightgray]最近修改", icon = "list") { close(); openWikiHistoryMenu(player, page.id) }
-                option("[cyan]分享到聊天", icon = "chat") { shareWikiPageToChat(player, page.id) }
+            return@open
+        }
+
+        val page = detail.page
+        val isProtected = detail.protected
+        val lastEditMillis = detail.lastEditMillis
+        val manager = canManageWiki(player)
+        val adminWiki = canAdminWiki(player)
+        val canEdit = manager && (!isProtected || adminWiki)
+        val bodyPages = splitWikiBody(MdtTextFormat.render(page.body))
+        curTextPage = curTextPage.coerceIn(1, bodyPages.size)
+        title = page.title
+
+        ui {
+            val backToIndexAct = action("wiki_read_back") {
+                launch(Dispatchers.game) {
+                    openWikiIndex(player, returnIndexPage, returnQuery, returnFilter)
+                }
             }
-            if (canEdit || adminWiki) {
-                column(if (canEdit && adminWiki) 2 else 1) {
-                    if (canEdit) option("[gold]编辑此页", icon = "edit") { close(); openWikiEditMenu(player, page.id) }
-                    if (adminWiki) option(if (protected) "[green]解除保护锁" else "[orange]设置保护锁", icon = if (protected) "lockOpen" else "lock") {
-                        if (!ensureWikiEnabled(player)) return@option
-                        if (db { setWikiProtected(page.id, !protected) }) {
-                            player.sendMessage(if (protected) "[green]已解除Wiki保护锁" else "[green]已设置Wiki保护锁，4级以下不可编辑/删除")
-                        } else {
-                            player.sendMessage("[yellow]保护锁操作失败，页面可能不存在")
+            val historyAct = action("wiki_read_history") {
+                if (modalBusy || !ensureWikiEnabled(player)) return@action
+                modalBusy = true
+                val outcome = try {
+                    openWikiModalFlow(player, WikiModalRoute(WikiModalKind.HISTORY, id = page.id), standalone = false)
+                } finally {
+                    modalBusy = false
+                }
+                applyWikiModalOutcome(player, selfMenu, outcome, returnIndexPage, returnQuery, returnFilter)
+            }
+            val shareAct = action("wiki_read_share") {
+                shareWikiPageToChat(player, page.id, reopenPage = false)
+            }
+            val editAct = if (canEdit) {
+                action("wiki_read_edit") {
+                    if (modalBusy || !ensureWikiEnabled(player)) return@action
+                    modalBusy = true
+                    val outcome = try {
+                        openWikiModalFlow(player, WikiModalRoute(WikiModalKind.EDIT, id = page.id, fromManage = false), standalone = false)
+                    } finally {
+                        modalBusy = false
+                    }
+                    applyWikiModalOutcome(player, selfMenu, outcome, returnIndexPage, returnQuery, returnFilter)
+                }
+            } else {
+                null
+            }
+            val lockAct = if (adminWiki) {
+                action("wiki_read_lock") {
+                    if (!ensureWikiEnabled(player)) return@action
+                    val nextLocked = !isProtected
+                    val ok = db { setWikiProtected(page.id, nextLocked) }
+                    val msg = when {
+                        ok && nextLocked -> "[green]已设置Wiki保护锁，4级以下不可编辑/删除"
+                        ok -> "[green]已解除Wiki保护锁"
+                        else -> "[yellow]保护锁操作失败，页面可能不存在"
+                    }
+                    player.sendMessage(msg)
+                    MenuV4Toast.info(player, msg)
+                    selfMenu.refresh()
+                }
+            } else {
+                null
+            }
+
+            table(cell = { growX(); maxWidth(MenuV4Theme.WIDTH_READ); padTop(4f); padLeft(8f); padRight(8f) }) {
+                wikiTopBackRow("返回列表", backToIndexAct, rightMonoText = page.id)
+                row()
+                table(cell = { growX(); padBottom(6f) }) {
+                    image(
+                        region = "whiteui",
+                        height = 2f,
+                        scaling = Scaling.stretch,
+                        color = MenuV4Theme.ACCENT,
+                        cell = { growX(); height(2f) },
+                    )
+                    row()
+                    table(background = MenuV4Theme.SURFACE_TOOLBAR, margin = 11f, align = "left", cell = { growX() }) {
+                        table(align = "left", cell = { growX() }) {
+                            if (isProtected) {
+                                pillTag(
+                                    text = MenuV4Theme.tint(MenuV4Theme.ACCENT_SOFT, "已锁定"),
+                                    bgColor = MenuV4Theme.PILL_ACCENT_BG,
+                                    accentBarColor = MenuV4Theme.ACCENT,
+                                    padH = 7f,
+                                    padV = 2f,
+                                    cell = { padRight(8f) },
+                                )
+                            } else {
+                                pillTag(
+                                    text = MenuV4Theme.tint(MenuV4Theme.INFO, "开放百科"),
+                                    bgColor = MenuV4Theme.PILL_INFO_BG,
+                                    accentBarColor = MenuV4Theme.INFO,
+                                    padH = 7f,
+                                    padV = 2f,
+                                    cell = { padRight(8f) },
+                                )
+                            }
+                            label(
+                                text = MenuV4Theme.tint(MenuV4Theme.TEXT_PRIMARY, page.title),
+                                align = "left",
+                                wrap = true,
+                                cell = { growX() },
+                            )
                         }
-                        openWikiPage(player, page.id, selectedPage)
+                        row()
+                        region("wikiReadMeta", align = "left", cell = { growX(); padTop(5f) }) {
+                            val metaParts = buildList {
+                                add("更新：${page.updatedBy.ifBlank { "系统" }}")
+                                if (lastEditMillis != null) {
+                                    add(WIKI_HISTORY_TIME_FORMATTER.format(Instant.ofEpochMilli(lastEditMillis)))
+                                }
+                                add("${page.body.length} 字")
+                                if (bodyPages.size > 1) add("第 $curTextPage / ${bodyPages.size} 页")
+                                if (isProtected) add("仅 4 级/admin 可改")
+                            }
+                            label(
+                                text = MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, metaParts.joinToString("  ·  ")),
+                                align = "left",
+                                wrap = true,
+                                cell = { growX() },
+                            )
+                        }
                     }
                 }
+            }
+
+            row()
+
+            region("wikiReadBody", align = "top", cell = { grow(); maxWidth(MenuV4Theme.WIDTH_READ); padLeft(8f); padRight(8f) }) {
+                val safeIndex = (curTextPage - 1).coerceIn(0, bodyPages.lastIndex)
+                val pageText = bodyPages[safeIndex]
+                pane(style = "smallPane", align = "top", cell = { grow() }) {
+                    responsiveListColumn(desktopWidth = 780f, mediumWidth = null, compactWidth = 420f, desktopBp = 820) { colWidth ->
+                        val paperMargin = if (colWidth >= 700f) 16f else 11f
+                        table(
+                            background = MenuV4Theme.SURFACE_TOOLBAR,
+                            margin = paperMargin,
+                            align = "top",
+                            cell = { growX(); align("top") },
+                        ) {
+                            label(
+                                text = pageText,
+                                align = "left",
+                                wrap = true,
+                                cell = { growX(); align("topLeft") },
+                            )
+                        }
+                    }
+                }
+                if (bodyPages.size > 1) {
+                    row()
+                    pagerBar(
+                        page = curTextPage,
+                        totalPages = bodyPages.size,
+                        onPrev = action("wiki_read_prev") {
+                            if (curTextPage > 1) {
+                                curTextPage -= 1
+                                selfMenu.updateRegion("wikiReadMeta")
+                                selfMenu.updateRegion("wikiReadBody")
+                            }
+                        },
+                        onNext = action("wiki_read_next") {
+                            if (curTextPage < bodyPages.size) {
+                                curTextPage += 1
+                                selfMenu.updateRegion("wikiReadMeta")
+                                selfMenu.updateRegion("wikiReadBody")
+                            }
+                        },
+                        cell = { growX(); padTop(5f) },
+                    )
+                }
+            }
+
+            row()
+
+            val footerButtons = buildList {
+                add(WikiActionButton(MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "最近修改"), "list", MenuV4Theme.TEXT_SECONDARY, historyAct))
+                add(WikiActionButton(MenuV4Theme.tint(MenuV4Theme.INFO, "分享到聊天"), "chat", MenuV4Theme.INFO, shareAct))
+                if (editAct != null) {
+                    add(WikiActionButton(MenuV4Theme.tint(MenuV4Theme.ACCENT_SOFT, "编辑此页"), "edit", MenuV4Theme.ACCENT_SOFT, editAct))
+                }
+                if (lockAct != null) {
+                    add(
+                        WikiActionButton(
+                            text = MenuV4Theme.tint(if (isProtected) MenuV4Theme.SUCCESS else MenuV4Theme.WARNING, if (isProtected) "解除保护锁" else "设置保护锁"),
+                            icon = if (isProtected) "lockOpen" else "lock",
+                            iconColor = if (isProtected) MenuV4Theme.SUCCESS else MenuV4Theme.WARNING,
+                            action = lockAct,
+                        )
+                    )
+                }
+            }
+            table(cell = { growX(); maxWidth(MenuV4Theme.WIDTH_READ); padLeft(8f); padRight(8f); padBottom(4f) }) {
+                wikiUniformButtonGrid(footerButtons, padTop = 6f)
             }
         }
-    }.send().awaitWithTimeout(WIKI_MENU_TIMEOUT_MILLIS.milliseconds)
+    }
 }
 
-private suspend fun shareWikiPageToChat(player: Player, id: String) {
+private suspend fun shareWikiPageToChat(player: Player, id: String, reopenPage: Boolean = true) {
     if (!ensureWikiEnabled(player)) return
     val page = db { getWikiPageCached(id) } ?: run {
         player.sendMessage("[yellow]未找到Wiki页面：$id")
@@ -717,419 +1261,991 @@ private suspend fun shareWikiPageToChat(player: Player, id: String) {
         "id" to page.id,
     )
     Groups.player.forEach { it.sendMessage(message) }
-    player.sendMessage("[green]已分享到聊天栏：/wiki ${page.id}")
-    openWikiPage(player, page.id)
-}
-
-private suspend fun openWikiFormatHelp(player: Player, backId: String? = null) {
-    if (!ensureWikiEnabled(player)) return
-    MenuV3(player) {
-        fillScreen = false
-        wrapInPane = false
-        rootWidth = WIKI_MENU_WIDTH
-        optionHeight = 46f
-        cellPad = 3f
-        uiScale = wikiUiScale(player)
-
-        title = "Wiki 排版格式帮助"
-        accentBar("#5ce1e6", 3f)
-        pane("wikiFormatPane", WIKI_READ_PANE_HEIGHT) {
-            panel("wikiFormatPaper", background = "pane-solid", margin = 10f) {
-                label(MdtTextFormat.helpText, align = "left", wrap = true)
-            }
-        }
-        column(if (backId != null) 2 else 1) {
-            if (backId != null) option("[gold]返回编辑", icon = "edit") { close(); openWikiEditMenu(player, backId) }
-            option("返回 Wiki 列表", icon = "left") { openWikiIndex(player) }
-        }
-    }.send().awaitWithTimeout(WIKI_MENU_TIMEOUT_MILLIS.milliseconds)
-}
-
-private suspend fun openWikiHistoryMenu(player: Player, id: String) {
-    if (!ensureWikiEnabled(player)) return
-    val data = db { getWikiPageCached(id)?.let { it to wikiHistoryTextCached(it.id) } } ?: run {
-        player.sendMessage("[yellow]未找到Wiki页面：$id")
-        openWikiIndex(player)
-        return
+    val tip = "[green]已分享到聊天栏：/wiki ${page.id}"
+    player.sendMessage(tip)
+    MenuV4Toast.info(player, tip)
+    if (reopenPage) {
+        openWikiPage(player, page.id)
     }
-    if (!ensureWikiEnabled(player)) return
-    val page = data.first
-    val historyText = data.second
-    val canEdit = canManageWiki(player) && (!db { isWikiProtected(page.id) } || canAdminWiki(player))
-    MenuV3(player) {
-        fillScreen = false
-        wrapInPane = false
-        rootWidth = WIKI_MENU_WIDTH
-        optionHeight = 46f
-        cellPad = 3f
-        uiScale = wikiUiScale(player)
-
-        title = "最近修改：${page.title}"
-        panel("wikiHistoryTip", background = "pane-solid", margin = 6f) {
-            label("[cyan]仅记录最近 ${WIKI_HISTORY_LIMIT} 次新增/编辑", align = "center", wrap = true)
-        }
-        accentBar("#5ce1e6", 3f)
-        pane("wikiHistoryPane", 280f) {
-            panel("wikiHistoryPaper", background = "pane-solid", margin = 10f) {
-                label(historyText, align = "left", wrap = true)
-            }
-        }
-        column(if (canEdit) 2 else 1) {
-            option("返回此页", icon = "left") { openWikiPage(player, page.id) }
-            if (canEdit) option("[gold]编辑此页", icon = "edit") { close(); openWikiEditMenu(player, page.id) }
-        }
-    }.send().awaitWithTimeout(WIKI_MENU_TIMEOUT_MILLIS.milliseconds)
 }
 
-private suspend fun createWikiFlow(player: Player) {
-    if (!ensureWikiEnabled(player)) return
+private suspend fun createWikiFlow(player: Player, reopenManageOnCancel: Boolean = true): WikiPage? {
+    if (!ensureWikiEnabled(player)) return null
     if (!canManageWiki(player)) {
         player.sendMessage("[red]权限不足：只有3+级与管理员可以编辑Wiki")
-        return
+        return null
+    }
+    suspend fun cancel(msg: String): WikiPage? {
+        player.sendMessage(msg)
+        if (reopenManageOnCancel) openWikiManageMenu(player)
+        return null
     }
     val id = askWikiText(player, "新增Wiki - ID", "请输入Wiki ID，仅允许英文小写、数字、_、-，最长${WIKI_MAX_ID_LENGTH}字符。", limit = WIKI_MAX_ID_LENGTH)
         ?.let { normalizeWikiId(it) }
-    if (id == null) {
-        player.sendMessage("[yellow]已取消或ID格式错误")
-        openWikiManageMenu(player)
-        return
-    }
-    if (!ensureWikiEnabled(player)) return
-    if (db { getWikiSummary(id) != null }) {
-        player.sendMessage("[yellow]该ID已存在：$id")
-        openWikiManageMenu(player)
-        return
+        ?: return cancel("[yellow]已取消或ID格式错误")
+    if (!ensureWikiEnabled(player)) return null
+    db { getWikiPage(id, allowDeleted = true) }?.let { existing ->
+        return cancel(if (existing.deleted) "[yellow]该ID已在回收站中，请先恢复或彻底删除：$id" else "[yellow]该ID已存在：$id")
     }
     val title = askWikiText(player, "新增Wiki - 标题", "请输入Wiki标题。", limit = WIKI_MAX_TITLE_LENGTH)
-    if (title == null) {
-        player.sendMessage("[yellow]已取消输入标题")
-        openWikiManageMenu(player)
-        return
-    }
+        ?: return cancel("[yellow]已取消输入标题")
     val body = askWikiText(
         player,
         "新增Wiki - 内容",
         "请输入Wiki正文，可粘贴多行文本。\n支持 #/## 标题、- 列表、> 引用、**重点**、--- 分割线；可用 \\n 或 | 快速换行。",
         limit = WIKI_MAX_BODY_LENGTH,
-    )
-    if (body == null) {
-        player.sendMessage("[yellow]已取消输入内容")
-        openWikiManageMenu(player)
-        return
-    }
-    if (!ensureWikiEnabled(player)) return
+    ) ?: return cancel("[yellow]已取消输入内容")
+    if (!ensureWikiEnabled(player)) return null
     val editorName = player.plainName()
     val saved = db { saveWikiPage(id, title, body, editorName, "新增") }
-    if (saved == null) {
-        player.sendMessage("[red]保存失败：标题或正文为空，或ID不合法")
-        openWikiManageMenu(player)
-        return
-    }
+        ?: return cancel("[red]保存失败：标题或正文为空，或ID不合法")
     player.sendMessage("[green]已新增Wiki：[white]${saved.title}")
-    openWikiPage(player, saved.id)
+    if (reopenManageOnCancel) {
+        openWikiPage(player, saved.id)
+    }
+    return saved
 }
 
-private suspend fun openWikiEditMenu(player: Player, id: String) {
-    if (!ensureWikiEnabled(player)) return
+private suspend fun confirmDeleteWiki(player: Player, page: WikiPage): Boolean {
+    if (!ensureWikiEnabled(player)) return false
     if (!canManageWiki(player)) {
-        player.sendMessage("[red]权限不足：只有3+级与管理员可以编辑Wiki")
-        return
-    }
-    val data = db { getWikiPageCached(id)?.let { it to wikiHistoryTextCached(it.id) } } ?: run {
-        player.sendMessage("[yellow]未找到Wiki页面：$id")
-        openWikiManageMenu(player)
-        return
-    }
-    if (!ensureWikiEnabled(player)) return
-    val page = data.first
-    val historyText = data.second
-    val protected = db { isWikiProtected(page.id) }
-    val adminWiki = canAdminWiki(player)
-    if (protected && !adminWiki) {
-        player.sendMessage("[red]此Wiki已被4级/admin设置保护锁，只有4级/admin可以修改或删除。")
-        openWikiPage(player, page.id)
-        return
-    }
-    MenuBuilder<Unit>("Wiki管理：${page.title}") {
-        msg = """
-            |[cyan]ID：[white]${page.id}
-            |[cyan]标题：[white]${page.title}
-            |[cyan]正文长度：[white]${page.body.length}/${WIKI_MAX_BODY_LENGTH}
-            |[cyan]最后编辑：[white]${page.updatedBy.ifBlank { "未知" }}
-            |${if (protected) "[red]保护锁：[white]已开启，仅4级/admin可编辑或删除" else "[gray]保护锁：未开启"}
-            |
-            |[cyan]最近修改：
-            |$historyText
-        """.trimMargin()
-        option("修改标题") {
-            val newTitle = askWikiText(player, "修改Wiki标题", "当前标题：${page.title}", default = page.title, limit = WIKI_MAX_TITLE_LENGTH)
-            if (!ensureWikiEnabled(player)) return@option
-            val editorName = player.plainName()
-            if (newTitle != null && db { saveWikiPage(page.id, newTitle, page.body, editorName, "修改标题") } != null)
-                player.sendMessage("[green]已修改标题")
-            openWikiEditMenu(player, page.id)
-        }
-        option("修改正文") {
-            val newBody = askWikiText(
-                player,
-                "修改Wiki正文",
-                "可粘贴多行文本。\n支持 #/## 标题、- 列表、> 引用、**重点**、--- 分割线；可用 \\n 或 | 快速换行。",
-                default = page.body,
-                limit = WIKI_MAX_BODY_LENGTH,
-            )
-            if (!ensureWikiEnabled(player)) return@option
-            val editorName = player.plainName()
-            if (newBody != null && db { saveWikiPage(page.id, page.title, newBody, editorName, "修改正文") } != null)
-                player.sendMessage("[green]已修改正文")
-            openWikiEditMenu(player, page.id)
-        }
-        newRow()
-        option("格式帮助") { openWikiFormatHelp(player, page.id) }
-        newRow()
-        if (adminWiki) option(if (protected) "解除保护锁（4）" else "设置保护锁（4）") {
-            if (!ensureWikiEnabled(player)) return@option
-            if (db { setWikiProtected(page.id, !protected) }) {
-                player.sendMessage(if (protected) "[green]已解除Wiki保护锁" else "[green]已设置Wiki保护锁，4级以下不可编辑/删除")
-            } else {
-                player.sendMessage("[yellow]保护锁操作失败，页面可能不存在")
-            }
-            openWikiEditMenu(player, page.id)
-        }
-        option("删除此页") { confirmDeleteWiki(player, page.id) }
-        option("查看此页") { openWikiPage(player, page.id) }
-        newRow()
-        option("返回管理") { openWikiManageMenu(player) }
-        option("关闭") {}
-    }.sendTo(player, WIKI_MENU_TIMEOUT_MILLIS)
-}
-
-private suspend fun confirmDeleteWiki(player: Player, id: String) {
-    if (!ensureWikiEnabled(player)) return
-    if (!canManageWiki(player)) {
-        player.sendMessage("[red]权限不足：只有3+级与管理员可以删除Wiki")
-        return
-    }
-    val page = db { getWikiPageCached(id) } ?: run {
-        player.sendMessage("[yellow]未找到Wiki页面：$id")
-        openWikiManageMenu(player)
-        return
+        val msg = "[red]权限不足：只有3+级与管理员可以删除Wiki"
+        player.sendMessage(msg)
+        MenuV4Toast.info(player, msg)
+        return false
     }
     val protected = db { isWikiProtected(page.id) }
     if (protected && !canAdminWiki(player)) {
-        player.sendMessage("[red]此Wiki已被4级/admin设置保护锁，只有4级/admin可以删除。")
-        openWikiPage(player, page.id)
-        return
+        val msg = "[red]此Wiki已被4级/admin设置保护锁，只有4级/admin可以删除。"
+        player.sendMessage(msg)
+        MenuV4Toast.info(player, msg)
+        return false
     }
-    db { canDeleteWikiNow(player) }?.let {
-        player.sendMessage(it)
-        openWikiEditMenu(player, page.id)
-        return
+    db { canDeleteWikiNow(player) }?.let { limitMsg ->
+        player.sendMessage(limitMsg)
+        MenuV4Toast.info(player, limitMsg)
+        return false
     }
-    MenuBuilder<Unit>("确认删除Wiki") {
-        msg = "[red]确认删除Wiki：[white]${page.title}[]？\n[gray]页面会进入回收站，4级/admin可恢复或彻底删除。"
-        option("确认移入回收站") {
-            val reason = askWikiText(player, "删除Wiki理由", "请输入删除理由，最多80字。", limit = 80)
-                ?: run {
-                    player.sendMessage("[yellow]已取消删除")
-                    openWikiEditMenu(player, page.id)
-                    return@option
-                }
-            if (!ensureWikiEnabled(player)) return@option
-            val actorName = player.plainName()
-            if (db { deleteWikiPage(page.id) }) {
-                db {
-                    saveWikiDeletedMeta(page.id, actorName, reason)
-                    appendWikiHistory(page.id, actorName, "删除")
-                    recordWikiDelete(player)
-                }
-                clearWikiCache(page.id)
-                player.sendMessage("[green]已将Wiki移入回收站：[white]${page.title}")
-            } else player.sendMessage("[yellow]删除失败或页面不存在")
-            openWikiManageMenu(player)
-        }
-        option("取消") { openWikiEditMenu(player, page.id) }
-    }.sendTo(player, WIKI_MENU_TIMEOUT_MILLIS)
+    return MenuV4.confirm(
+        player = player,
+        title = "确认删除 Wiki",
+        message = "[red]确认删除 Wiki：[white]${page.title}[]？\n[lightgray]页面会进入回收站，4 级/admin 可恢复或彻底删除。",
+        confirmText = MenuV4Theme.tint(MenuV4Theme.DANGER, "移入回收站"),
+        cancelText = MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "取消"),
+        confirmIcon = "trash",
+        timeout = WIKI_MENU_TIMEOUT_MILLIS.milliseconds,
+    )
 }
 
-private suspend fun openWikiTrashMenu(player: Player, initialPage: Int = 1) {
-    if (!ensureWikiEnabled(player)) return
-    if (!canAdminWiki(player)) {
-        player.sendMessage("[red]权限不足：只有4级/admin可以查看Wiki回收站。")
-        return
-    }
-    var selectedPage = initialPage
-    object : MenuBuilder<Unit>(false) {
-        override suspend fun build() {
-            if (!wikiEnabled()) {
-                title = "Wiki已关闭"
-                msg = "[yellow]Wiki系统已被关闭，请联系管理员。"
-                option("关闭") {}
-                return
-            }
-            val pageData = db { listWikiTrashSummariesPaged(selectedPage, WIKI_LIST_PAGE_SIZE) }
-            if (!wikiEnabled()) {
-                title = "Wiki已关闭"
-                msg = "[yellow]Wiki系统已被关闭，请联系管理员。"
-                option("关闭") {}
-                return
-            }
-            selectedPage = pageData.page
-            val totalPage = pageData.totalPage
-            val pageItems = pageData.items
-
-            title = "Wiki回收站"
-            msg = "[cyan]仅4级/admin可恢复或彻底删除。当前页 ${pageItems.size} 条 / 共 ${pageData.total} 条"
-            pageItems.forEach { item ->
-                val meta = db { wikiDeletedMetaText(item.id) }
-                option("[yellow]${item.title}\n[gray]ID: ${item.id} / ${item.bodyLength}字\n$meta") {
-                    openWikiTrashPageMenu(player, item.id, selectedPage)
-                }
-                newRow()
-            }
-            repeat(WIKI_LIST_PAGE_SIZE - pageItems.size) {
-                option("") { refresh() }
-                newRow()
-            }
-            option("<-") { selectedPage = (selectedPage - 1).coerceAtLeast(1); refresh() }
-            option("$selectedPage/$totalPage") { refresh() }
-            option("->") { selectedPage = (selectedPage + 1).coerceAtMost(totalPage); refresh() }
-            newRow()
-            option("返回管理") { openWikiManageMenu(player) }
-            option("关闭") {}
-        }
-    }.sendTo(player, WIKI_MENU_TIMEOUT_MILLIS)
-}
-
-private suspend fun openWikiTrashPageMenu(player: Player, id: String, trashPage: Int = 1) {
-    if (!ensureWikiEnabled(player)) return
-    if (!canAdminWiki(player)) {
-        player.sendMessage("[red]权限不足：只有4级/admin可以管理Wiki回收站。")
-        return
-    }
-    val page = db { getWikiPage(id) } ?: run {
-        player.sendMessage("[yellow]未找到Wiki页面：$id")
-        openWikiTrashMenu(player, trashPage)
-        return
-    }
-    if (page.id !in db { wikiTrashIds() }) {
-        player.sendMessage("[yellow]该Wiki不在回收站：${page.id}")
-        openWikiPage(player, page.id)
-        return
-    }
-    val meta = db { wikiDeletedMetaText(page.id) }
-    MenuBuilder<Unit>("回收站Wiki：${page.title}") {
-        msg = """
-            |[cyan]ID：[white]${page.id}
-            |[cyan]标题：[white]${page.title}
-            |[cyan]正文长度：[white]${page.body.length}/${WIKI_MAX_BODY_LENGTH}
-            |$meta
-            |
-            |[gray]正文预览：${compactLine(page.body, 80)}
-        """.trimMargin()
-        option("恢复Wiki") {
-            if (!ensureWikiEnabled(player)) return@option
-            if (db { restoreWikiPage(page.id) }) {
-                clearWikiCache(page.id)
-                player.sendMessage("[green]已恢复Wiki：[white]${page.title}")
-                openWikiPage(player, page.id)
-            } else {
-                player.sendMessage("[yellow]恢复失败")
-                openWikiTrashMenu(player, trashPage)
-            }
-        }
-        option("彻底删除") { confirmPurgeWikiPage(player, page.id, trashPage) }
-        newRow()
-        option("返回回收站") { openWikiTrashMenu(player, trashPage) }
-        option("关闭") {}
-    }.sendTo(player, WIKI_MENU_TIMEOUT_MILLIS)
-}
-
-private suspend fun confirmPurgeWikiPage(player: Player, id: String, trashPage: Int = 1) {
-    if (!ensureWikiEnabled(player)) return
+private suspend fun confirmPurgeWikiPage(
+    player: Player,
+    id: String,
+    trashPage: Int = 1,
+    standalone: Boolean = true,
+): Boolean {
+    if (!ensureWikiEnabled(player)) return false
     if (!canAdminWiki(player)) {
         player.sendMessage("[red]权限不足：只有4级/admin可以彻底删除Wiki。")
-        return
+        return false
     }
-    val page = db { getWikiPage(id) } ?: run {
+    val page = db { getWikiPage(id, allowDeleted = true) } ?: run {
         player.sendMessage("[yellow]未找到Wiki页面：$id")
-        openWikiTrashMenu(player, trashPage)
-        return
+        if (standalone) openWikiTrashMenu(player, trashPage)
+        return false
     }
-    if (page.id !in db { wikiTrashIds() }) {
+    if (!page.deleted) {
         player.sendMessage("[yellow]只能彻底删除回收站中的Wiki，请先普通删除到回收站。")
-        openWikiPage(player, page.id)
-        return
+        if (standalone) openWikiPage(player, page.id)
+        return false
     }
-    MenuBuilder<Unit>("彻底删除Wiki") {
-        msg = "[red]确认彻底删除Wiki：[white]${page.title}[]？\n[gray]此操作会删除正文、摘要、历史和删除记录，无法从回收站恢复。"
-        option("确认彻底删除") {
-            if (!ensureWikiEnabled(player)) return@option
-            if (db { purgeWikiPage(page.id) }) {
-                clearWikiCache(page.id)
-                player.sendMessage("[green]已彻底删除Wiki：[white]${page.title}")
-            } else {
-                player.sendMessage("[yellow]彻底删除失败")
-            }
-            openWikiTrashMenu(player, trashPage)
+    val confirmed = MenuV4.confirm(
+        player = player,
+        title = "彻底删除 Wiki",
+        message = "[red]确认彻底删除 Wiki：[white]${page.title}[]？\n[lightgray]此操作会删除正文、摘要、历史和删除记录，无法从回收站恢复。",
+        confirmText = MenuV4Theme.tint(MenuV4Theme.DANGER, "确认彻底删除"),
+        cancelText = MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "取消"),
+        confirmIcon = "trash",
+        timeout = WIKI_MENU_TIMEOUT_MILLIS.milliseconds,
+    )
+    if (!confirmed) {
+        if (standalone) openWikiTrashPageMenu(player, page.id, trashPage)
+        return false
+    }
+    if (!ensureWikiEnabled(player)) return false
+    val purged = db { purgeWikiPage(page.id) }
+    if (purged) {
+        clearWikiCache(page.id)
+        val msg = "[green]已彻底删除Wiki：[white]${page.title}"
+        player.sendMessage(msg)
+        MenuV4Toast.info(player, msg)
+    } else {
+        player.sendMessage("[yellow]彻底删除失败")
+    }
+    if (standalone) {
+        openWikiTrashMenu(player, trashPage)
+    }
+    return purged
+}
+
+private suspend fun openWikiModalFlow(
+    player: Player,
+    initialRoute: WikiModalRoute,
+    standalone: Boolean,
+): WikiModalOutcome {
+    val outcome = WikiModalOutcome()
+    var route: WikiModalRoute? = initialRoute
+    while (route != null && player.con != null) {
+        if (!ensureWikiEnabled(player)) break
+        val current = route
+        route = when (current.kind) {
+            WikiModalKind.MANAGE -> showWikiManageModal(player, current, standalone, outcome)
+            WikiModalKind.EDIT -> showWikiEditModal(player, current, standalone, outcome)
+            WikiModalKind.HISTORY -> showWikiHistoryModal(player, current)
+            WikiModalKind.FORMAT_HELP -> showWikiFormatHelpModal(player, current, standalone, outcome)
+            WikiModalKind.TRASH -> showWikiTrashModal(player, current)
+            WikiModalKind.TRASH_DETAIL -> showWikiTrashDetailModal(player, current, outcome)
         }
-        option("取消") { openWikiTrashPageMenu(player, page.id, trashPage) }
-    }.sendTo(player, WIKI_MENU_TIMEOUT_MILLIS)
+    }
+    return outcome
+}
+
+private suspend fun showWikiManageModal(
+    player: Player,
+    route: WikiModalRoute,
+    standalone: Boolean,
+    outcome: WikiModalOutcome,
+): WikiModalRoute? {
+    if (!canManageWiki(player)) {
+        player.sendMessage("[red]权限不足：只有3+级与管理员可以编辑Wiki")
+        return null
+    }
+    val adminWiki = canAdminWiki(player)
+    var curPage = route.page.coerceAtLeast(1)
+    var nextRoute: WikiModalRoute? = null
+    var afterClose: (suspend () -> WikiModalRoute?)? = null
+
+    MenuV4.openModal(
+        player = player,
+        title = "Wiki 管理",
+        timeout = WIKI_MENU_TIMEOUT_MILLIS.milliseconds,
+        layer = MenuV4Layer.MODAL,
+    ) {
+        val selfMenu = this
+        if (!wikiEnabled()) {
+            title = "Wiki 已关闭"
+            ui { wikiModalShell { emptyState("[yellow]Wiki 系统已被关闭，请联系管理员。", icon = "lock") } }
+            return@openModal
+        }
+        val (pageData, trashCount) = db {
+            listWikiSummariesPagedCached(curPage, WIKI_MANAGE_PAGE_SIZE) to (if (adminWiki) countWikiTrash() else 0)
+        }
+        if (!wikiEnabled()) {
+            title = "Wiki 已关闭"
+            ui { wikiModalShell { emptyState("[yellow]Wiki 系统已被关闭，请联系管理员。", icon = "lock") } }
+            return@openModal
+        }
+        curPage = pageData.page
+
+        ui {
+            val itemActions = pageData.items.mapIndexed { idx, item ->
+                val snapId = item.id
+                action("wm_item_$idx") {
+                    nextRoute = WikiModalRoute(WikiModalKind.EDIT, id = snapId, page = curPage, fromManage = true)
+                    selfMenu.close()
+                }
+            }
+            val prevAct = action("wm_prev") {
+                if (curPage > 1) {
+                    curPage -= 1
+                    selfMenu.refresh()
+                }
+            }
+            val nextAct = action("wm_next") {
+                if (curPage < pageData.totalPage) {
+                    curPage += 1
+                    selfMenu.refresh()
+                }
+            }
+            val addAct = action("wm_add") {
+                afterClose = {
+                    val created = createWikiFlow(player, reopenManageOnCancel = false)
+                    if (created != null) {
+                        outcome.dataChanged = true
+                        outcome.openMainPageId = created.id
+                        null
+                    } else if (wikiEnabled()) {
+                        WikiModalRoute(WikiModalKind.MANAGE, page = curPage)
+                    } else {
+                        null
+                    }
+                }
+                selfMenu.close()
+            }
+            val trashAct = if (adminWiki) {
+                action("wm_trash") {
+                    nextRoute = WikiModalRoute(WikiModalKind.TRASH, page = 1)
+                    selfMenu.close()
+                }
+            } else {
+                null
+            }
+            val helpAct = action("wm_help") {
+                nextRoute = WikiModalRoute(WikiModalKind.FORMAT_HELP, backRoute = WikiModalRoute(WikiModalKind.MANAGE, page = curPage))
+                selfMenu.close()
+            }
+            val indexAct = if (standalone) {
+                action("wm_index") {
+                    outcome.openMainIndex = true
+                    selfMenu.close()
+                }
+            } else {
+                null
+            }
+
+            val buttons = buildList {
+                add(WikiActionButton(MenuV4Theme.tint(MenuV4Theme.SUCCESS, "新增 Wiki"), "add", MenuV4Theme.SUCCESS, addAct))
+                if (trashAct != null) {
+                    val label = if (trashCount > 0) "回收站 ($trashCount)" else "回收站"
+                    add(WikiActionButton(MenuV4Theme.tint(MenuV4Theme.WARNING, label), "trash", MenuV4Theme.WARNING, trashAct))
+                }
+                add(WikiActionButton(MenuV4Theme.tint(MenuV4Theme.INFO, "格式帮助"), "infoCircle", MenuV4Theme.INFO, helpAct))
+                if (indexAct != null) {
+                    add(WikiActionButton(MenuV4Theme.tint(MenuV4Theme.TEXT_PRIMARY, "打开列表"), "book", MenuV4Theme.TEXT_SECONDARY, indexAct))
+                }
+            }
+
+            wikiModalShell(desktopWidth = 600f, compactWidth = MenuV4Theme.WIDTH_MODAL_COMPACT, breakpoint = 640) { innerWidth ->
+                label(
+                    text = MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, "3+ 级与管理员可新增、编辑条目  ·  共 ${pageData.total} 篇"),
+                    align = "left",
+                    wrap = true,
+                    cell = { growX(); padBottom(6f) },
+                )
+                row()
+                pane(style = "smallPane", align = "top", cell = { growX(); maxHeight(300f) }) {
+                    val listWidth = (innerWidth - 14f).coerceAtLeast(220f)
+                    table(align = "top", cell = { width(listWidth); align("top") }) {
+                        if (pageData.items.isEmpty()) {
+                            emptyState("[yellow]当前暂无 Wiki 页面。", icon = "book")
+                        } else {
+                            pageData.items.forEachIndexed { idx, item ->
+                                if (idx > 0) row()
+                                buttonTable(
+                                    style = "flatBordert",
+                                    margin = 0f,
+                                    action = itemActions[idx],
+                                    cell = { growX(); minHeight(50f); padBottom(5f) },
+                                ) {
+                                    image(
+                                        region = "whiteui",
+                                        width = 3f,
+                                        scaling = Scaling.stretch,
+                                        color = if (item.protected) MenuV4Theme.ACCENT else MenuV4Theme.DIVIDER_SUBTLE,
+                                        cell = { fillY() },
+                                    )
+                                    table(align = "left", cell = { growX(); pad(7f, 10f); align("left") }) {
+                                        table(align = "left", cell = { growX() }) {
+                                            if (item.protected) {
+                                                pillTag(
+                                                    text = MenuV4Theme.tint(MenuV4Theme.ACCENT_SOFT, "锁定"),
+                                                    bgColor = MenuV4Theme.PILL_ACCENT_BG,
+                                                    accentBarColor = MenuV4Theme.ACCENT,
+                                                    padH = 5f,
+                                                    padV = 1f,
+                                                    cell = { padRight(6f) },
+                                                )
+                                            }
+                                            label(
+                                                text = MenuV4Theme.tint(MenuV4Theme.TEXT_PRIMARY, item.title),
+                                                align = "left",
+                                                wrap = true,
+                                                cell = { growX() },
+                                            )
+                                        }
+                                        row()
+                                        label(
+                                            text = MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, "ID: ${item.id}  ·  ${item.bodyLength} 字"),
+                                            align = "left",
+                                            wrap = true,
+                                            cell = { growX(); padTop(2f) },
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if (pageData.totalPage > 1) {
+                    row()
+                    pagerBar(page = pageData.page, totalPages = pageData.totalPage, onPrev = prevAct, onNext = nextAct)
+                }
+                row()
+                wikiUniformButtonGrid(buttons, padTop = 8f)
+            }
+        }
+    }
+    return afterClose?.invoke() ?: nextRoute
+}
+
+private suspend fun showWikiEditModal(
+    player: Player,
+    route: WikiModalRoute,
+    standalone: Boolean,
+    outcome: WikiModalOutcome,
+): WikiModalRoute? {
+    if (!canManageWiki(player)) {
+        player.sendMessage("[red]权限不足：只有3+级与管理员可以编辑Wiki")
+        return null
+    }
+    val adminWiki = canAdminWiki(player)
+    val initialCheck = db {
+        val page = getWikiPageCached(route.id) ?: return@db null
+        Triple(page, isWikiProtected(page.id), formatWikiHistory(readWikiHistoryCached(page.id)))
+    } ?: run {
+        player.sendMessage("[yellow]未找到Wiki页面：${route.id}")
+        return if (route.fromManage || standalone) WikiModalRoute(WikiModalKind.MANAGE, page = route.page) else null
+    }
+    if (initialCheck.second && !adminWiki) {
+        player.sendMessage("[red]此Wiki已被4级/admin设置保护锁，只有4级/admin可以修改或删除。")
+        if (standalone) outcome.openMainPageId = initialCheck.first.id
+        return null
+    }
+
+    var loadedOnce = false
+    var nextRoute: WikiModalRoute? = null
+    var afterClose: (suspend () -> WikiModalRoute?)? = null
+    var confirmBusy = false
+
+    MenuV4.openModal(
+        player = player,
+        title = "编辑 Wiki",
+        timeout = WIKI_MENU_TIMEOUT_MILLIS.milliseconds,
+        layer = MenuV4Layer.MODAL,
+    ) {
+        val selfMenu = this
+        if (!wikiEnabled()) {
+            title = "Wiki 已关闭"
+            ui { wikiModalShell { emptyState("[yellow]Wiki 系统已被关闭，请联系管理员。", icon = "lock") } }
+            return@openModal
+        }
+        val triple = if (!loadedOnce) {
+            loadedOnce = true
+            initialCheck
+        } else {
+            db {
+                val page = getWikiPageCached(route.id) ?: return@db null
+                Triple(page, isWikiProtected(page.id), formatWikiHistory(readWikiHistoryCached(page.id)))
+            }
+        }
+        if (triple == null) {
+            player.sendMessage("[yellow]未找到Wiki页面：${route.id}")
+            nextRoute = if (route.fromManage) WikiModalRoute(WikiModalKind.MANAGE, page = route.page) else null
+            ui { wikiModalShell { emptyState("[yellow]该 Wiki 页面已不存在。", icon = "infoCircle") } }
+            return@openModal
+        }
+        val (page, isProtected, historyText) = triple
+        title = "Wiki 管理：${compactLine(page.title, 22)}"
+
+        ui {
+            val backManageAct = if (route.fromManage) {
+                action("we_back") {
+                    nextRoute = WikiModalRoute(WikiModalKind.MANAGE, page = route.page)
+                    selfMenu.close()
+                }
+            } else {
+                null
+            }
+            val editTitleAct = action("we_title") {
+                afterClose = {
+                    val newTitle = askWikiText(player, "修改Wiki标题", "当前标题：${page.title}", default = page.title, limit = WIKI_MAX_TITLE_LENGTH)
+                    if (!ensureWikiEnabled(player)) {
+                        null
+                    } else {
+                        val editorName = player.plainName()
+                        if (newTitle != null && db { saveWikiPage(page.id, newTitle, page.body, editorName, "修改标题") } != null) {
+                            outcome.dataChanged = true
+                            player.sendMessage("[green]已修改标题")
+                        }
+                        route
+                    }
+                }
+                selfMenu.close()
+            }
+            val editBodyAct = action("we_body") {
+                afterClose = {
+                    val newBody = askWikiText(
+                        player,
+                        "修改Wiki正文",
+                        "可粘贴多行文本。\n支持 #/## 标题、- 列表、> 引用、**重点**、--- 分割线；可用 \\n 或 | 快速换行。",
+                        default = page.body,
+                        limit = WIKI_MAX_BODY_LENGTH,
+                    )
+                    if (!ensureWikiEnabled(player)) {
+                        null
+                    } else {
+                        val editorName = player.plainName()
+                        if (newBody != null && db { saveWikiPage(page.id, page.title, newBody, editorName, "修改正文") } != null) {
+                            outcome.dataChanged = true
+                            player.sendMessage("[green]已修改正文")
+                        }
+                        route
+                    }
+                }
+                selfMenu.close()
+            }
+            val helpAct = action("we_help") {
+                nextRoute = WikiModalRoute(WikiModalKind.FORMAT_HELP, backRoute = route)
+                selfMenu.close()
+            }
+            val viewAct = action("we_view") {
+                outcome.openMainPageId = page.id
+                selfMenu.close()
+            }
+            val lockAct = if (adminWiki) {
+                action("we_lock") {
+                    if (!ensureWikiEnabled(player)) return@action
+                    val nextLocked = !isProtected
+                    val ok = db { setWikiProtected(page.id, nextLocked) }
+                    val msg = when {
+                        ok && nextLocked -> "[green]已设置Wiki保护锁，4级以下不可编辑/删除"
+                        ok -> "[green]已解除Wiki保护锁"
+                        else -> "[yellow]保护锁操作失败，页面可能不存在"
+                    }
+                    if (ok) outcome.dataChanged = true
+                    player.sendMessage(msg)
+                    MenuV4Toast.info(player, msg)
+                    selfMenu.refresh()
+                }
+            } else {
+                null
+            }
+            val deleteAct = action("we_delete") {
+                if (confirmBusy) return@action
+                confirmBusy = true
+                val confirmed = try {
+                    confirmDeleteWiki(player, page)
+                } finally {
+                    confirmBusy = false
+                }
+                if (!confirmed) return@action
+                afterClose = {
+                    val reason = askWikiText(player, "删除Wiki理由", "请输入删除理由，最多80字。", limit = 80)
+                    when {
+                        reason == null -> {
+                            player.sendMessage("[yellow]已取消删除")
+                            route
+                        }
+                        !ensureWikiEnabled(player) -> null
+                        db { isWikiProtected(page.id) } && !canAdminWiki(player) -> {
+                            player.sendMessage("[red]此Wiki已被4级/admin设置保护锁，只有4级/admin可以删除。")
+                            null
+                        }
+                        else -> {
+                            val limitMsg = db { canDeleteWikiNow(player) }
+                            if (limitMsg != null) {
+                                player.sendMessage(limitMsg)
+                                route
+                            } else {
+                                val actorName = player.plainName()
+                                val deleted = db { deleteWikiPage(page.id, actorName, reason) }
+                                if (deleted) {
+                                    db { recordWikiDelete(player) }
+                                    clearWikiCache(page.id)
+                                    outcome.dataChanged = true
+                                    player.sendMessage("[green]已将Wiki移入回收站：[white]${page.title}")
+                                    if (route.fromManage || standalone) {
+                                        WikiModalRoute(WikiModalKind.MANAGE, page = route.page)
+                                    } else {
+                                        outcome.openMainIndex = true
+                                        null
+                                    }
+                                } else {
+                                    player.sendMessage("[yellow]删除失败或页面不存在")
+                                    if (route.fromManage || standalone) WikiModalRoute(WikiModalKind.MANAGE, page = route.page) else null
+                                }
+                            }
+                        }
+                    }
+                }
+                selfMenu.close()
+            }
+
+            val buttons = buildList {
+                add(WikiActionButton(MenuV4Theme.tint(MenuV4Theme.ACCENT_SOFT, "修改标题"), "edit", MenuV4Theme.ACCENT_SOFT, editTitleAct))
+                add(WikiActionButton(MenuV4Theme.tint(MenuV4Theme.ACCENT_SOFT, "修改正文"), "list", MenuV4Theme.ACCENT_SOFT, editBodyAct))
+                add(WikiActionButton(MenuV4Theme.tint(MenuV4Theme.INFO, "格式帮助"), "infoCircle", MenuV4Theme.INFO, helpAct))
+                add(WikiActionButton(MenuV4Theme.tint(MenuV4Theme.TEXT_PRIMARY, "查看此页"), "book", MenuV4Theme.TEXT_SECONDARY, viewAct))
+                if (lockAct != null) {
+                    add(
+                        WikiActionButton(
+                            text = MenuV4Theme.tint(if (isProtected) MenuV4Theme.SUCCESS else MenuV4Theme.WARNING, if (isProtected) "解除保护锁" else "设置保护锁"),
+                            icon = if (isProtected) "lockOpen" else "lock",
+                            iconColor = if (isProtected) MenuV4Theme.SUCCESS else MenuV4Theme.WARNING,
+                            action = lockAct,
+                        )
+                    )
+                }
+                add(WikiActionButton(MenuV4Theme.tint(MenuV4Theme.DANGER, "删除此页"), "trash", MenuV4Theme.DANGER, deleteAct))
+            }
+
+            wikiModalShell(desktopWidth = 560f, compactWidth = MenuV4Theme.WIDTH_MODAL_COMPACT, breakpoint = 600) { innerWidth ->
+                if (backManageAct != null) {
+                    wikiTopBackRow("返回管理", backManageAct, rightMonoText = page.id)
+                    row()
+                }
+                table(background = MenuV4Theme.SURFACE_INSET, margin = 10f, align = "left", cell = { growX() }) {
+                    table(align = "left", cell = { growX() }) {
+                        pillTag(
+                            text = MenuV4Theme.tint(
+                                if (isProtected) MenuV4Theme.ACCENT_SOFT else MenuV4Theme.INFO,
+                                if (isProtected) "已锁定" else "开放编辑",
+                            ),
+                            bgColor = if (isProtected) MenuV4Theme.PILL_ACCENT_BG else MenuV4Theme.PILL_INFO_BG,
+                            accentBarColor = if (isProtected) MenuV4Theme.ACCENT else MenuV4Theme.INFO,
+                            padH = 6f,
+                            padV = 1f,
+                            cell = { padRight(7f) },
+                        )
+                        label(
+                            text = MenuV4Theme.tint(MenuV4Theme.TEXT_PRIMARY, page.title),
+                            align = "left",
+                            wrap = true,
+                            cell = { growX() },
+                        )
+                    }
+                    row()
+                    label(
+                        text = MenuV4Theme.tint(
+                            MenuV4Theme.TEXT_MUTED,
+                            "ID：${page.id}  ·  ${page.body.length}/${WIKI_MAX_BODY_LENGTH} 字  ·  最后编辑：${page.updatedBy.ifBlank { "未知" }}",
+                        ),
+                        align = "left",
+                        wrap = true,
+                        cell = { growX(); padTop(4f) },
+                    )
+                    if (isProtected) {
+                        row()
+                        label(
+                            text = MenuV4Theme.tint(MenuV4Theme.WARNING, "保护锁已开启，仅 4 级/admin 可编辑或删除"),
+                            align = "left",
+                            wrap = true,
+                            cell = { growX(); padTop(3f) },
+                        )
+                    }
+                }
+                row()
+                accentGroupHeading("最近修改", rightHint = "最多 $WIKI_HISTORY_LIMIT 条", padTop = 8f, padBottom = 3f)
+                row()
+                pane(style = "smallPane", align = "top", cell = { growX(); maxHeight(140f) }) {
+                    val textWidth = (innerWidth - 14f).coerceAtLeast(220f)
+                    table(background = MenuV4Theme.SURFACE_INSET, margin = 9f, align = "top", cell = { width(textWidth); align("top") }) {
+                        label(text = historyText, align = "left", wrap = true, cell = { growX() })
+                    }
+                }
+                row()
+                wikiUniformButtonGrid(buttons, padTop = 8f)
+            }
+        }
+    }
+    return afterClose?.invoke() ?: nextRoute
+}
+
+private suspend fun showWikiHistoryModal(player: Player, route: WikiModalRoute): WikiModalRoute? {
+    val data = db {
+        val page = getWikiPageCached(route.id) ?: return@db null
+        val history = formatWikiHistory(readWikiHistoryCached(page.id))
+        val protected = isWikiProtected(page.id)
+        Triple(page, history, protected)
+    } ?: run {
+        player.sendMessage("[yellow]未找到Wiki页面：${route.id}")
+        return null
+    }
+    val (page, historyText, isProtected) = data
+    val canEdit = canManageWiki(player) && (!isProtected || canAdminWiki(player))
+    var nextRoute: WikiModalRoute? = null
+
+    MenuV4.openModal(
+        player = player,
+        title = "最近修改：${compactLine(page.title, 22)}",
+        timeout = WIKI_MENU_TIMEOUT_MILLIS.milliseconds,
+        layer = MenuV4Layer.MODAL,
+    ) {
+        val selfMenu = this
+        ui {
+            val editAct = if (canEdit) {
+                action("wh_edit") {
+                    nextRoute = WikiModalRoute(WikiModalKind.EDIT, id = page.id, fromManage = false)
+                    selfMenu.close()
+                }
+            } else {
+                null
+            }
+            wikiModalShell(desktopWidth = 560f, compactWidth = MenuV4Theme.WIDTH_MODAL_COMPACT, breakpoint = 600) { innerWidth ->
+                label(
+                    text = MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, "仅记录最近 $WIKI_HISTORY_LIMIT 次新增与编辑"),
+                    align = "left",
+                    wrap = true,
+                    cell = { growX(); padBottom(6f) },
+                )
+                row()
+                pane(style = "smallPane", align = "top", cell = { growX(); maxHeight(280f) }) {
+                    val textWidth = (innerWidth - 14f).coerceAtLeast(220f)
+                    table(background = MenuV4Theme.SURFACE_INSET, margin = 10f, align = "top", cell = { width(textWidth); align("top") }) {
+                        label(text = historyText, align = "left", wrap = true, cell = { growX() })
+                    }
+                }
+                if (editAct != null) {
+                    row()
+                    wikiUniformButtonGrid(
+                        listOf(WikiActionButton(MenuV4Theme.tint(MenuV4Theme.ACCENT_SOFT, "编辑此页"), "edit", MenuV4Theme.ACCENT_SOFT, editAct)),
+                        padTop = 8f,
+                    )
+                }
+            }
+        }
+    }
+    return nextRoute
+}
+
+private suspend fun showWikiFormatHelpModal(
+    player: Player,
+    route: WikiModalRoute,
+    standalone: Boolean,
+    outcome: WikiModalOutcome,
+): WikiModalRoute? {
+    var nextRoute: WikiModalRoute? = null
+    val backTarget = route.backRoute
+    val backLabel = if (backTarget?.kind == WikiModalKind.EDIT) "返回编辑" else "返回管理"
+
+    MenuV4.openModal(
+        player = player,
+        title = "Wiki 排版格式帮助",
+        timeout = WIKI_MENU_TIMEOUT_MILLIS.milliseconds,
+        layer = MenuV4Layer.MODAL,
+    ) {
+        val selfMenu = this
+        ui {
+            val backAct = backTarget?.let { target ->
+                action("wf_back") {
+                    nextRoute = target
+                    selfMenu.close()
+                }
+            }
+            val indexAct = if (standalone && backTarget == null) {
+                action("wf_index") {
+                    outcome.openMainIndex = true
+                    selfMenu.close()
+                }
+            } else {
+                null
+            }
+            wikiModalShell(
+                desktopWidth = 560f,
+                compactWidth = MenuV4Theme.WIDTH_MODAL_COMPACT,
+                breakpoint = 600,
+                accentColor = MenuV4Theme.INFO,
+            ) { innerWidth ->
+                if (backAct != null) {
+                    wikiTopBackRow(backLabel, backAct)
+                    row()
+                }
+                pane(style = "smallPane", align = "top", cell = { growX(); maxHeight(320f) }) {
+                    val textWidth = (innerWidth - 14f).coerceAtLeast(220f)
+                    table(background = MenuV4Theme.SURFACE_INSET, margin = 11f, align = "top", cell = { width(textWidth); align("top") }) {
+                        label(text = MdtTextFormat.helpText, align = "left", wrap = true, cell = { growX() })
+                    }
+                }
+                if (indexAct != null) {
+                    row()
+                    wikiUniformButtonGrid(
+                        listOf(WikiActionButton(MenuV4Theme.tint(MenuV4Theme.TEXT_PRIMARY, "打开 Wiki 列表"), "book", MenuV4Theme.TEXT_SECONDARY, indexAct)),
+                        padTop = 8f,
+                    )
+                }
+            }
+        }
+    }
+    return nextRoute
+}
+
+private suspend fun showWikiTrashModal(player: Player, route: WikiModalRoute): WikiModalRoute? {
+    if (!canAdminWiki(player)) {
+        player.sendMessage("[red]权限不足：只有4级/admin可以查看Wiki回收站。")
+        return null
+    }
+    var curPage = route.page.coerceAtLeast(1)
+    var nextRoute: WikiModalRoute? = null
+
+    MenuV4.openModal(
+        player = player,
+        title = "Wiki 回收站",
+        timeout = WIKI_MENU_TIMEOUT_MILLIS.milliseconds,
+        layer = MenuV4Layer.MODAL,
+    ) {
+        val selfMenu = this
+        if (!wikiEnabled()) {
+            title = "Wiki 已关闭"
+            ui { wikiModalShell(accentColor = MenuV4Theme.WARNING) { emptyState("[yellow]Wiki 系统已被关闭，请联系管理员。", icon = "lock") } }
+            return@openModal
+        }
+        val pageData = db { listWikiTrashPaged(curPage, WIKI_MANAGE_PAGE_SIZE) }
+        if (!wikiEnabled()) {
+            title = "Wiki 已关闭"
+            ui { wikiModalShell(accentColor = MenuV4Theme.WARNING) { emptyState("[yellow]Wiki 系统已被关闭，请联系管理员。", icon = "lock") } }
+            return@openModal
+        }
+        curPage = pageData.page
+
+        ui {
+            val backManageAct = action("wt_back") {
+                nextRoute = WikiModalRoute(WikiModalKind.MANAGE, page = 1)
+                selfMenu.close()
+            }
+            val itemActions = pageData.items.mapIndexed { idx, entry ->
+                val snapId = entry.summary.id
+                action("wt_item_$idx") {
+                    nextRoute = WikiModalRoute(WikiModalKind.TRASH_DETAIL, id = snapId, page = curPage)
+                    selfMenu.close()
+                }
+            }
+            val prevAct = action("wt_prev") {
+                if (curPage > 1) {
+                    curPage -= 1
+                    selfMenu.refresh()
+                }
+            }
+            val nextAct = action("wt_next") {
+                if (curPage < pageData.totalPage) {
+                    curPage += 1
+                    selfMenu.refresh()
+                }
+            }
+
+            wikiModalShell(
+                desktopWidth = 600f,
+                compactWidth = MenuV4Theme.WIDTH_MODAL_COMPACT,
+                breakpoint = 640,
+                accentColor = MenuV4Theme.WARNING,
+            ) { innerWidth ->
+                wikiTopBackRow("返回管理", backManageAct)
+                row()
+                label(
+                    text = MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, "仅 4 级/admin 可恢复或彻底删除  ·  共 ${pageData.total} 条"),
+                    align = "left",
+                    wrap = true,
+                    cell = { growX(); padBottom(6f) },
+                )
+                row()
+                pane(style = "smallPane", align = "top", cell = { growX(); maxHeight(300f) }) {
+                    val listWidth = (innerWidth - 14f).coerceAtLeast(220f)
+                    table(align = "top", cell = { width(listWidth); align("top") }) {
+                        if (pageData.items.isEmpty()) {
+                            emptyState("[lightgray]回收站为空。", icon = "trash")
+                        } else {
+                            pageData.items.forEachIndexed { idx, entry ->
+                                if (idx > 0) row()
+                                val item = entry.summary
+                                buttonTable(
+                                    style = "flatBordert",
+                                    margin = 0f,
+                                    action = itemActions[idx],
+                                    cell = { growX(); minHeight(56f); padBottom(5f) },
+                                ) {
+                                    image(
+                                        region = "whiteui",
+                                        width = 3f,
+                                        scaling = Scaling.stretch,
+                                        color = MenuV4Theme.WARNING,
+                                        cell = { fillY() },
+                                    )
+                                    table(align = "left", cell = { growX(); pad(7f, 10f); align("left") }) {
+                                        label(
+                                            text = MenuV4Theme.tint(MenuV4Theme.ACCENT_SOFT, item.title),
+                                            align = "left",
+                                            wrap = true,
+                                            cell = { growX() },
+                                        )
+                                        row()
+                                        label(
+                                            text = MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "ID: ${item.id}  ·  ${item.bodyLength} 字"),
+                                            align = "left",
+                                            wrap = true,
+                                            cell = { growX(); padTop(2f) },
+                                        )
+                                        row()
+                                        label(
+                                            text = entry.deletedMeta,
+                                            align = "left",
+                                            wrap = true,
+                                            cell = { growX(); padTop(2f) },
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if (pageData.totalPage > 1) {
+                    row()
+                    pagerBar(page = pageData.page, totalPages = pageData.totalPage, onPrev = prevAct, onNext = nextAct)
+                }
+            }
+        }
+    }
+    return nextRoute
+}
+
+private suspend fun showWikiTrashDetailModal(
+    player: Player,
+    route: WikiModalRoute,
+    outcome: WikiModalOutcome,
+): WikiModalRoute? {
+    if (!canAdminWiki(player)) {
+        player.sendMessage("[red]权限不足：只有4级/admin可以管理Wiki回收站。")
+        return null
+    }
+    val data = db {
+        val page = getWikiPage(route.id, allowDeleted = true) ?: return@db null
+        Triple(page, page.deleted, formatWikiDeletedMeta(page.deletedMeta))
+    } ?: run {
+        player.sendMessage("[yellow]未找到Wiki页面：${route.id}")
+        return WikiModalRoute(WikiModalKind.TRASH, page = route.page)
+    }
+    val (page, inTrash, meta) = data
+    if (!inTrash) {
+        player.sendMessage("[yellow]该Wiki不在回收站：${page.id}")
+        outcome.openMainPageId = page.id
+        return null
+    }
+    var nextRoute: WikiModalRoute? = null
+    var confirmBusy = false
+
+    MenuV4.openModal(
+        player = player,
+        title = "回收站：${compactLine(page.title, 22)}",
+        timeout = WIKI_MENU_TIMEOUT_MILLIS.milliseconds,
+        layer = MenuV4Layer.MODAL,
+    ) {
+        val selfMenu = this
+        ui {
+            val backTrashAct = action("wtd_back") {
+                nextRoute = WikiModalRoute(WikiModalKind.TRASH, page = route.page)
+                selfMenu.close()
+            }
+            val restoreAct = action("wtd_restore") {
+                if (!ensureWikiEnabled(player)) {
+                    selfMenu.close()
+                    return@action
+                }
+                if (db { restoreWikiPage(page.id) }) {
+                    clearWikiCache(page.id)
+                    outcome.dataChanged = true
+                    outcome.openMainPageId = page.id
+                    player.sendMessage("[green]已恢复Wiki：[white]${page.title}")
+                } else {
+                    player.sendMessage("[yellow]恢复失败")
+                    nextRoute = WikiModalRoute(WikiModalKind.TRASH, page = route.page)
+                }
+                selfMenu.close()
+            }
+            val purgeAct = action("wtd_purge") {
+                if (confirmBusy) return@action
+                confirmBusy = true
+                val purged = try {
+                    confirmPurgeWikiPage(player, page.id, route.page, standalone = false)
+                } finally {
+                    confirmBusy = false
+                }
+                if (purged) {
+                    outcome.dataChanged = true
+                    nextRoute = WikiModalRoute(WikiModalKind.TRASH, page = route.page)
+                    selfMenu.close()
+                }
+            }
+
+            wikiModalShell(
+                desktopWidth = 540f,
+                compactWidth = MenuV4Theme.WIDTH_MODAL_COMPACT,
+                breakpoint = 580,
+                accentColor = MenuV4Theme.WARNING,
+            ) {
+                wikiTopBackRow("返回回收站", backTrashAct, rightMonoText = page.id)
+                row()
+                table(background = MenuV4Theme.SURFACE_INSET, margin = 10f, align = "left", cell = { growX() }) {
+                    table(align = "left", cell = { growX() }) {
+                        pillTag(
+                            text = MenuV4Theme.tint(MenuV4Theme.WARNING, "已删除"),
+                            bgColor = MenuV4Theme.SURFACE_ALERT_BG,
+                            accentBarColor = MenuV4Theme.WARNING,
+                            padH = 6f,
+                            padV = 1f,
+                            cell = { padRight(7f) },
+                        )
+                        label(
+                            text = MenuV4Theme.tint(MenuV4Theme.TEXT_PRIMARY, page.title),
+                            align = "left",
+                            wrap = true,
+                            cell = { growX() },
+                        )
+                    }
+                    row()
+                    label(
+                        text = MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, "正文长度：${page.body.length}/${WIKI_MAX_BODY_LENGTH} 字"),
+                        align = "left",
+                        wrap = true,
+                        cell = { growX(); padTop(4f) },
+                    )
+                    row()
+                    label(text = meta, align = "left", wrap = true, cell = { growX(); padTop(3f) })
+                    row()
+                    divider(color = MenuV4Theme.DIVIDER_SUBTLE, height = 1f, padV = 6f)
+                    row()
+                    label(
+                        text = MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "预览：${compactLine(page.body, 80)}"),
+                        align = "left",
+                        wrap = true,
+                        cell = { growX() },
+                    )
+                }
+                row()
+                wikiUniformButtonGrid(
+                    listOf(
+                        WikiActionButton(MenuV4Theme.tint(MenuV4Theme.SUCCESS, "恢复 Wiki"), "refresh", MenuV4Theme.SUCCESS, restoreAct),
+                        WikiActionButton(MenuV4Theme.tint(MenuV4Theme.DANGER, "彻底删除"), "trash", MenuV4Theme.DANGER, purgeAct),
+                    ),
+                    padTop = 10f,
+                )
+            }
+        }
+    }
+    return nextRoute
 }
 
 private suspend fun openWikiManageMenu(player: Player, initialPage: Int = 1) {
-    if (!ensureWikiEnabled(player)) return
-    if (!canManageWiki(player)) {
-        player.sendMessage("[red]权限不足：只有3+级与管理员可以编辑Wiki")
-        return
-    }
-    var selectedPage = initialPage
-    object : MenuBuilder<Unit>(false) {
-        override suspend fun build() {
-            if (!wikiEnabled()) {
-                title = "Wiki已关闭"
-                msg = "[yellow]Wiki系统已被关闭，请联系管理员。"
-                option("关闭") {}
-                return
-            }
-            val pageData = db { listWikiSummariesPagedCached(selectedPage, WIKI_LIST_PAGE_SIZE) }
-            if (!wikiEnabled()) {
-                title = "Wiki已关闭"
-                msg = "[yellow]Wiki系统已被关闭，请联系管理员。"
-                option("关闭") {}
-                return
-            }
-            selectedPage = pageData.page
-            val totalPage = pageData.totalPage
-            val pageItems = pageData.items
+    val outcome = openWikiModalFlow(player, WikiModalRoute(WikiModalKind.MANAGE, page = initialPage), standalone = true)
+    applyWikiModalOutcome(player, null, outcome)
+}
 
-            title = "Wiki管理"
-            msg = "[cyan]3+级与管理员可在此新增、编辑或删除Wiki。\n[gray]管理列表仅加载当前页摘要。"
-            pageItems.forEach { item ->
-                option("[gold]${item.title}\n[gray]ID: ${item.id} / ${item.bodyLength}字") { openWikiEditMenu(player, item.id) }
-                newRow()
-            }
-            repeat(WIKI_LIST_PAGE_SIZE - pageItems.size) {
-                option("") { refresh() }
-                newRow()
-            }
-            option("<-") { selectedPage = (selectedPage - 1).coerceAtLeast(1); refresh() }
-            option("$selectedPage/$totalPage") { refresh() }
-            option("->") { selectedPage = (selectedPage + 1).coerceAtMost(totalPage); refresh() }
-            newRow()
-            option("新增Wiki") { createWikiFlow(player) }
-            if (canAdminWiki(player)) option("回收站") { openWikiTrashMenu(player) }
-            option("格式帮助") { openWikiFormatHelp(player) }
-            option("返回Wiki列表") { openWikiIndex(player) }
-            option("关闭") {}
-        }
-    }.sendTo(player, WIKI_MENU_TIMEOUT_MILLIS)
+private suspend fun openWikiEditMenu(player: Player, id: String) {
+    val outcome = openWikiModalFlow(player, WikiModalRoute(WikiModalKind.EDIT, id = id, fromManage = false), standalone = true)
+    applyWikiModalOutcome(player, null, outcome)
+}
+
+private suspend fun openWikiTrashMenu(player: Player, initialPage: Int = 1) {
+    val outcome = openWikiModalFlow(player, WikiModalRoute(WikiModalKind.TRASH, page = initialPage), standalone = true)
+    applyWikiModalOutcome(player, null, outcome)
+}
+
+private suspend fun openWikiTrashPageMenu(player: Player, id: String, trashPage: Int = 1) {
+    val outcome = openWikiModalFlow(player, WikiModalRoute(WikiModalKind.TRASH_DETAIL, id = id, page = trashPage), standalone = true)
+    applyWikiModalOutcome(player, null, outcome)
 }
 
 private fun seedInitialWikiIfNeeded() {
     if (!wikiEnabled()) return
     if (MdtStorage.getSetting(WIKI_SEEDED_KEY) == "true") return
     if (!wikiEnabled()) return
-    if (getWikiPage(initialWikiId) == null) {
+    if (MdtStorage.getWikiPageRecord(initialWikiId) == null && MdtStorage.isWikiEmpty()) {
         if (!wikiEnabled()) return
         saveWikiPage(initialWikiId, initialWikiTitle, initialWikiBody, null)
     }

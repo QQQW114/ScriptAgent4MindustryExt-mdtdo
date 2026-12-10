@@ -7,6 +7,9 @@ package wayzer.map
 
 import arc.util.Strings.stripColors
 import arc.util.Strings.truncate
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import mindustry.game.Gamemode
 import mindustry.gen.Player
 import wayzer.GetNextMapEvent
@@ -26,46 +29,62 @@ private val PERF_FORCE_MAP_BYPASS_KEY = "performanceGuard.experimental.forceChan
 
 private val trustLevel = contextScript<TrustLevel>()
 
+@Volatile private var bannedMapIdsCache: Set<Int> = emptySet()
+@Volatile private var pvpDisabledDateCache: String? = null
+@Volatile private var perfForceMapBypassCache: Boolean = false
+
 private fun todayString(): String = LocalDate.now().toString()
 
-fun bannedMapIds(): Set<Int> =
-    MdtStorage.getSetting(BANNED_MAP_IDS_KEY)
-        .orEmpty()
-        .split(',')
-        .mapNotNull { it.trim().toIntOrNull() }
-        .filter { it > 0 }
-        .toSet()
+fun bannedMapIds(): Set<Int> = bannedMapIdsCache
 
 private fun saveBannedMapIds(ids: Set<Int>) {
-    val value = ids.filter { it > 0 }.sorted().joinToString(",")
-    MdtStorage.setSetting(BANNED_MAP_IDS_KEY, value.takeIf { it.isNotEmpty() })
+    val fixed = ids.filter { it > 0 }.toSet()
+    bannedMapIdsCache = fixed
+    val value = fixed.sorted().joinToString(",")
+    launch(Dispatchers.IO) {
+        runCatching { MdtStorage.setSetting(BANNED_MAP_IDS_KEY, value.takeIf { it.isNotEmpty() }) }
+    }
 }
 
-fun isMapBanned(id: Int): Boolean = id in bannedMapIds()
+fun isMapBanned(id: Int): Boolean = id in bannedMapIdsCache
 
 fun banMapId(id: Int): Boolean {
     if (id <= 0) return false
-    val ids = bannedMapIds().toMutableSet()
+    val ids = bannedMapIdsCache.toMutableSet()
     val added = ids.add(id)
     if (added) saveBannedMapIds(ids)
     return added
 }
 
 fun unbanMapId(id: Int): Boolean {
-    val ids = bannedMapIds().toMutableSet()
+    val ids = bannedMapIdsCache.toMutableSet()
     val removed = ids.remove(id)
     if (removed) saveBannedMapIds(ids)
     return removed
 }
 
-fun isPvpClosedToday(): Boolean = MdtStorage.getSetting(PVP_DISABLED_DATE_KEY) == todayString()
+fun isPvpClosedToday(): Boolean = pvpDisabledDateCache == todayString()
 
 fun closePvpToday() {
-    MdtStorage.setSetting(PVP_DISABLED_DATE_KEY, todayString())
+    val today = todayString()
+    pvpDisabledDateCache = today
+    launch(Dispatchers.IO) {
+        runCatching { MdtStorage.setSetting(PVP_DISABLED_DATE_KEY, today) }
+    }
 }
 
 fun openPvpToday() {
-    MdtStorage.setSetting(PVP_DISABLED_DATE_KEY, null)
+    pvpDisabledDateCache = null
+    launch(Dispatchers.IO) {
+        runCatching { MdtStorage.setSetting(PVP_DISABLED_DATE_KEY, null) }
+    }
+}
+
+fun setPerformanceForceChangingMap(active: Boolean) {
+    perfForceMapBypassCache = active
+    launch(Dispatchers.IO) {
+        runCatching { MdtStorage.setSetting(PERF_FORCE_MAP_BYPASS_KEY, if (active) "true" else null) }
+    }
 }
 
 fun blockReason(info: MapInfo): String? = when {
@@ -74,8 +93,7 @@ fun blockReason(info: MapInfo): String? = when {
     else -> null
 }
 
-private fun isPerformanceForceChangingMap(): Boolean =
-    MdtStorage.getSetting(PERF_FORCE_MAP_BYPASS_KEY) == "true"
+private fun isPerformanceForceChangingMap(): Boolean = perfForceMapBypassCache
 
 private fun canManageMapFilter(operator: Player?): Boolean {
     if (operator == null) return true // 控制台
@@ -170,6 +188,19 @@ listenTo<MapChangeEvent>(Event.Priority.Intercept) {
 }
 
 onEnable {
+    launch(Dispatchers.IO) {
+        val values = runCatching {
+            MdtStorage.getSettings(listOf(BANNED_MAP_IDS_KEY, PVP_DISABLED_DATE_KEY, PERF_FORCE_MAP_BYPASS_KEY))
+        }.getOrDefault(emptyMap())
+        bannedMapIdsCache = values[BANNED_MAP_IDS_KEY]
+            .orEmpty()
+            .split(',')
+            .mapNotNull { it.trim().toIntOrNull() }
+            .filter { it > 0 }
+            .toSet()
+        pvpDisabledDateCache = values[PVP_DISABLED_DATE_KEY]
+        perfForceMapBypassCache = values[PERF_FORCE_MAP_BYPASS_KEY] == "true"
+    }
     val script = this
     VoteEvent.VoteCommands += CommandInfo(script, "banmap", "[green]封禁问题地图[gray]（需50%同意）") {
         aliases = listOf("封禁地图", "地图封禁")

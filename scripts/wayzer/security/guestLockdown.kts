@@ -25,7 +25,7 @@ name = "游客一键全封闭锁定"
 // 一刀切防御开关：开启后未登录游客（!PlayerData[player].authed）被剥夺全部攻击面：
 // 1) 无法游玩：强制切入观察者队伍（spectateTeam），登录成功后自动解除；
 // 2) 无法发消息与指令刷屏：拦截公屏、/t、/a、/r 与所有非白名单指令（含 /register）；
-// 3) 无法打开登录以外的任何菜单/输入框（MenuBuilder / MenuV2 / MenuV3 / UtilTextInput 全覆盖）；
+// 3) 无法打开登录以外的任何菜单/输入框（MenuBuilder / MenuV2 / MenuV4 / UtilTextInput 全覆盖）；
 // 4) 无法发起或参与任何服务器投票（含自救投票）。
 // 仅 3++ 协管 / 4 级管理 / 原生 admin / 控制台可一键开关，状态持久化至 MdtSettings。
 

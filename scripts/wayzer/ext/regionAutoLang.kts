@@ -3,6 +3,10 @@
 
 package wayzer.ext
 
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import wayzer.lib.PlayerData
 
 name = "地区自动语言"
@@ -22,13 +26,10 @@ private fun targetLang(player: Player): String {
     return if (country == "中国" || locale.startsWith("zh")) chinaLang else foreignLang
 }
 
-private fun hasManualLang(uid: String): Boolean =
-    with(userLang) { hasManualLangSetting(uid) }
-
-private fun applyAutoLang(player: Player) {
+private fun applyAutoLang(player: Player, hasManual: Boolean) {
     if (!autoLangEnabled) return
     val data = PlayerData[player]
-    if (!overrideManual && hasManualLang(data.id)) return
+    if (!overrideManual && hasManual) return
     val target = targetLang(player)
     val old = with(userLang) { data.lang }
     if (old == target) return
@@ -42,6 +43,11 @@ listen<EventType.PlayerJoin> {
     val player = it.player
     launch(Dispatchers.game) {
         delay(1_500)
-        if (player.con != null) applyAutoLang(player)
+        if (player.con == null) return@launch
+        val uid = PlayerData[player].id
+        val hasManual = withContext(Dispatchers.IO) {
+            with(userLang) { preloadPlayerLang(uid) != null }
+        }
+        if (player.con != null) applyAutoLang(player, hasManual)
     }
 }

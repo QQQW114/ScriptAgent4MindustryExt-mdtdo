@@ -72,6 +72,18 @@ class MenuV4Result(val raw: MenuResult) {
     fun bool(id: String, default: Boolean): Boolean = bool(id) ?: default
 }
 
+private val BUTTON_STYLE_NAMES_NOT_DRAWABLE = setOf(
+    "grayt", "cleart", "defaultt", "nonet", "togglet", "transt",
+    "flatBordert", "flatTogglet", "flatBorderi", "clearNonei", "defaulti", "graySquarei", "grayTogglei",
+)
+
+/**
+ * 防呆兜底：防止误将 ButtonStyle 名称传给 Table.background(Drawable)，
+ * 否则客户端图集查找失败会渲染成白底红条缺失贴图（error）。
+ */
+private fun normalizeDrawableBackground(background: String): String =
+    if (background in BUTTON_STYLE_NAMES_NOT_DRAWABLE) MenuV4Theme.SURFACE_CARD_BG else background
+
 @DslMarker
 annotation class MenuV4Dsl
 
@@ -171,7 +183,7 @@ class UiContainerScope internal constructor(
     ) {
         val node = UiBuilder.table()
         if (id != null) node.id(id)
-        if (background != null) node.background(background)
+        if (background != null) node.background(normalizeDrawableBackground(background))
         if (margin != null) node.margin(margin)
         if (align != null) node.align(align)
         if (wrap) node.wrap(true)
@@ -200,16 +212,18 @@ class UiContainerScope internal constructor(
         )
     }
 
-    /** 原版 ScrollPane 滚动容器，支持 defaultPane / smallPane / noBarPane / horizontalPane。 */
+    /** 原版 ScrollPane 滚动容器，默认内表顶部对齐（避免内容不足一屏时悬停在黑边正中央）。 */
     fun pane(
         id: String? = null,
         style: String? = null,
+        align: String? = "top",
         cell: UiCellConfig.() -> Unit = { grow() },
         content: UiContainerScope.() -> Unit,
     ) {
         val node = UiBuilder.pane()
         if (id != null) node.id(id)
         if (style != null) node.style(style)
+        if (align != null) node.align(align)
         UiCellConfig(node).cell()
         UiContainerScope(menu, node, scopeKey).content()
         container.add(node)
@@ -244,9 +258,9 @@ class UiContainerScope internal constructor(
         content: UiContainerScope.() -> Unit,
     ) {
         val regionScope = MenuV4.regionScopeKey(id)
-        menu.registerRegion(id, content)
+        menu.registerRegion(id, scopeKey, content)
         val node = UiBuilder.table().id(id)
-        if (background != null) node.background(background)
+        if (background != null) node.background(normalizeDrawableBackground(background))
         if (margin != null) node.margin(margin)
         if (align != null) node.align(align)
         if (wrap) node.wrap(true)
@@ -255,17 +269,19 @@ class UiContainerScope internal constructor(
         container.add(node)
     }
 
-    /** 声明一个可通过 menu.updateRegion(id) 原地热更新的 ScrollPane 滚动区域。 */
+    /** 声明一个可通过 menu.updateRegion(id) 原地热更新的 ScrollPane 滚动区域（默认顶部对齐）。 */
     fun scrollRegion(
         id: String,
         style: String? = "smallPane",
+        align: String? = "top",
         cell: UiCellConfig.() -> Unit = { grow() },
         content: UiContainerScope.() -> Unit,
     ) {
         val regionScope = MenuV4.regionScopeKey(id)
-        menu.registerRegion(id, content)
+        menu.registerRegion(id, scopeKey, content)
         val node = UiBuilder.pane().id(id)
         if (style != null) node.style(style)
+        if (align != null) node.align(align)
         UiCellConfig(node).cell()
         UiContainerScope(menu, node, regionScope).content()
         container.add(node)
@@ -285,7 +301,12 @@ class UiContainerScope internal constructor(
         container.add(node)
     }
 
-    /** 原版文本标签，支持 defaultLabel / outlineLabel / techLabel / monoLabel。 */
+    /**
+     * 原版文本标签，支持 defaultLabel / outlineLabel / techLabel / monoLabel。
+     *
+     * 防呆：monoLabel / techLabel 在客户端关闭了 markupEnabled，若误传内联色标会自动剥离并记录一次告警，
+     * 避免真机屏幕裸露 "[lightgray]" 这类字面量；这两种字体请通过 [color] 参数着色。
+     */
     fun label(
         text: String,
         style: String? = null,
@@ -294,7 +315,13 @@ class UiContainerScope internal constructor(
         color: String? = null,
         cell: UiCellConfig.() -> Unit = {},
     ) {
-        val node = UiBuilder.label(text)
+        val safeText = if (MenuV4Theme.isPlainFontStyle(style) && MenuV4Theme.containsColorMarkup(text)) {
+            MenuV4.warnPlainFontMarkupOnce(style ?: "", text)
+            MenuV4Theme.stripColorMarkup(text)
+        } else {
+            text
+        }
+        val node = UiBuilder.label(safeText)
         if (wrap) node.wrap()
         if (style != null) node.style(style)
         if (align != null) {
@@ -304,6 +331,24 @@ class UiContainerScope internal constructor(
         if (color != null) node.color(color)
         UiCellConfig(node).cell()
         container.add(node)
+    }
+
+    /** 等宽信息标签（编号、指令、坐标、UUID 等），通过 Cell.color 安全着色，不解析内联色标。 */
+    fun monoLabel(
+        text: String,
+        color: String = MenuV4Theme.TEXT_SECONDARY,
+        align: String? = null,
+        wrap: Boolean = false,
+        cell: UiCellConfig.() -> Unit = {},
+    ) {
+        label(
+            text = text,
+            style = "monoLabel",
+            align = align,
+            wrap = wrap,
+            color = color,
+            cell = cell,
+        )
     }
 
     /** 原版图片（支持图集名、原版内容名、Icon 名与 net- 流式贴图）。 */
@@ -385,11 +430,19 @@ class UiContainerScope internal constructor(
         )
     }
 
-    /** 原版纯图标按钮，支持全部 18 种 ImageButtonStyle（如 clearNonei / emptyi / cleari / squareTogglei）。 */
+    /**
+     * 纯图标按钮（兼容全部 TextButtonStyle 与 ImageButtonStyle）。
+     *
+     * 避坑：Mindustry v160 原版 UiTreeBuilder.addNode(imageButton) 会先 new ImageButton(icon) 再调 setStyle(style)，
+     * 直接用静态样式里的 imageUp = null 覆盖掉传入图标导致按钮完全隐身；因此底层改用 buttonTable + image 实现，
+     * 既完整保留样式与 checked/disabled 态，也支持 net- 动态贴图到达后自动刷新。
+     */
     fun imageButton(
         icon: String,
         placeholder: String? = null,
         style: String = "defaulti",
+        iconSize: Float = 22f,
+        iconColor: String? = null,
         disabled: Boolean = false,
         checked: Boolean = false,
         group: String? = null,
@@ -398,16 +451,94 @@ class UiContainerScope internal constructor(
         cell: UiCellConfig.() -> Unit = {},
         onClick: (suspend (MenuV4Result) -> Unit)? = null,
     ) {
-        val resolvedAction = action ?: if (!disabled && onClick != null) action(onClick) else null
-        val node = UiBuilder.imageButton(icon).style(style)
-        if (placeholder != null) node.placeholder(placeholder)
-        if (disabled) node.disabled(true)
-        if (checked) node.checked(true)
-        if (group != null) node.group(group)
-        if (id != null) node.id(id)
-        if (resolvedAction != null && !disabled) node.clicked(resolvedAction.id)
-        UiCellConfig(node).cell()
-        container.add(node)
+        buttonTable(
+            style = style,
+            margin = 0f,
+            disabled = disabled,
+            checked = checked,
+            group = group,
+            id = id,
+            action = action,
+            onClick = onClick,
+            cell = cell,
+        ) {
+            image(
+                region = icon,
+                size = iconSize,
+                placeholder = placeholder,
+                scaling = Scaling.fit,
+                color = iconColor,
+            )
+        }
+    }
+
+    /**
+     * 图标比例与图文间距可控的按钮（规避原版 UiBuilder.button 硬编码 32f 图标且 0 间距的问题）。
+     * 当 iconSize <= 22f 时默认映射到原版 *Small 图标（18sp，搭配 placeholder 回退原名），
+     * 避免原版 Icon.icons 按固有 30sp 绘制导致压字。
+     */
+    fun iconTextButton(
+        text: String,
+        icon: String? = null,
+        iconRight: Boolean = false,
+        iconSize: Float = 20f,
+        iconGap: Float = 8f,
+        iconColor: String? = null,
+        placeholder: String? = null,
+        style: String = "flatBordert",
+        padV: Float = 5f,
+        padH: Float = 12f,
+        contentAlign: String = "center",
+        disabled: Boolean = false,
+        checked: Boolean = false,
+        group: String? = null,
+        id: String? = null,
+        action: MenuV4Action? = null,
+        cell: UiCellConfig.() -> Unit = {},
+        onClick: (suspend (MenuV4Result) -> Unit)? = null,
+    ) {
+        val resolvedIcon = icon?.let { if (iconSize <= 22f) MenuV4Theme.preferSmallIcon(it) else it }
+        val resolvedPlaceholder = placeholder ?: icon
+        val layoutIconSize = if (resolvedIcon != null && resolvedIcon.endsWith("Small")) {
+            iconSize.coerceAtLeast(18f)
+        } else {
+            iconSize.coerceAtLeast(28f)
+        }
+        buttonTable(
+            style = style,
+            margin = 0f,
+            disabled = disabled,
+            checked = checked,
+            group = group,
+            id = id,
+            action = action,
+            onClick = onClick,
+            cell = cell,
+        ) {
+            table(align = contentAlign, cell = { pad(padV, padH); if (contentAlign == "left") growX() }) {
+                if (resolvedIcon != null && !iconRight) {
+                    image(
+                        region = resolvedIcon,
+                        size = layoutIconSize,
+                        placeholder = resolvedPlaceholder,
+                        scaling = Scaling.fit,
+                        color = iconColor,
+                        cell = { padRight(iconGap) },
+                    )
+                }
+                label(text, align = contentAlign, cell = { if (contentAlign == "left") growX() })
+                if (resolvedIcon != null && iconRight) {
+                    image(
+                        region = resolvedIcon,
+                        size = layoutIconSize,
+                        placeholder = resolvedPlaceholder,
+                        scaling = Scaling.fit,
+                        color = iconColor,
+                        cell = { padLeft(iconGap) },
+                    )
+                }
+            }
+        }
     }
 
     /** 原版富卡片可点击按钮（ButtonTable），内部可自由嵌套图片、多行文本、分隔线与进度条。 */
@@ -424,7 +555,10 @@ class UiContainerScope internal constructor(
         content: UiContainerScope.() -> Unit,
     ) {
         val resolvedAction = action ?: if (!disabled && onClick != null) action(onClick) else null
-        val node = UiBuilder.buttonTable().style(style).margin(margin)
+        // 避坑：Arc Button.getMinWidth() 覆写为 getPrefWidth()，而 v160 Label.setWrap(true) 默认 wrapFit=false
+        // （getPrefWidth() 仍返回未折行整行宽）。先显式写入 minWidth(0f) 防止单条长文案卡片撑破容器居中溢出；
+        // 紧随其后的 cell() 若显式指定 minWidth / width / size 会正常覆盖此默认值。
+        val node = UiBuilder.buttonTable().style(style).margin(margin).minWidth(0f)
         if (disabled) node.disabled(true)
         if (checked) node.checked(true)
         if (group != null) node.group(group)
@@ -581,7 +715,7 @@ private fun quoteDslString(raw: String): String {
  * - 固定 3 层叠窗（MAIN / MODAL / CONFIRM），零监听器泄漏；
  * - 原生 menuBuilderUpdate 局部热更新（region / scrollRegion / updateRegion），零整窗闪烁；
  * - 语义化 Action ID，原生支持多分支 condition 客户端响应式布局；
- * - 与 MenuV3、MenuNav、IMenuOpenGuard 零冲突并存。
+ * - 与 MenuNav、IMenuOpenGuard 零冲突并存。
  */
 @MenuV4Dsl
 open class MenuV4(
@@ -611,6 +745,7 @@ open class MenuV4(
 
     private val callbacks = LinkedHashMap<String, CallbackEntry>()
     private val regions = LinkedHashMap<String, UiContainerScope.() -> Unit>()
+    private val regionParentScopes = LinkedHashMap<String, String>()
     private var rootContentBlock: (UiContainerScope.() -> Unit)? = null
     private var actionSeq = 0
     private var sessionToken: Long = 0L
@@ -659,14 +794,38 @@ open class MenuV4(
         return registerAction(scopeKey, id, handler)
     }
 
-    internal fun registerRegion(id: String, content: UiContainerScope.() -> Unit) {
+    internal fun registerRegion(id: String, parentScope: String, content: UiContainerScope.() -> Unit) {
         regions[id] = content
+        regionParentScopes[id] = parentScope
     }
 
-    private fun clearCallbacksForScope(scopeKey: String) {
+    private fun collectDescendantScopes(rootScope: String): Set<String> {
+        val scopes = LinkedHashSet<String>()
+        scopes += rootScope
+        var expanded = true
+        while (expanded) {
+            expanded = false
+            regionParentScopes.forEach { (childId, parent) ->
+                val childScope = regionScopeKey(childId)
+                if (parent in scopes && scopes.add(childScope)) {
+                    expanded = true
+                }
+            }
+        }
+        return scopes
+    }
+
+    private fun clearCallbacksForScopeTree(scopeKey: String) {
+        val scopes = collectDescendantScopes(scopeKey)
         val it = callbacks.entries.iterator()
         while (it.hasNext()) {
-            if (it.next().value.scopeKey == scopeKey) it.remove()
+            if (it.next().value.scopeKey in scopes) it.remove()
+        }
+        if (scopes.size > 1) {
+            regionParentScopes.entries.removeIf { (childId, _) ->
+                val cs = regionScopeKey(childId)
+                cs != scopeKey && cs in scopes
+            }
         }
     }
 
@@ -675,7 +834,7 @@ open class MenuV4(
     private fun buildRootNode(): TableBuilder {
         val root = UiBuilder.table().align(rootAlign)
         rootMargin?.let { root.margin(it) }
-        rootBackground?.let { root.background(it) }
+        rootBackground?.let { root.background(normalizeDrawableBackground(it)) }
         val block = rootContentBlock ?: return root
         UiContainerScope(this, root, ROOT_SCOPE).block()
         return root
@@ -687,6 +846,7 @@ open class MenuV4(
         if (rebuild) {
             callbacks.clear()
             regions.clear()
+            regionParentScopes.clear()
             rootContentBlock = null
             actionSeq = 0
             prepare()
@@ -706,6 +866,7 @@ open class MenuV4(
 
         val rootNode = buildRootNode()
         warnIfPacketLarge("send($title)", rootNode)
+
 
         // 仅回收本实例及同一玩家同一分层的旧会话，不干扰其他分层叠窗
         val staleTokens = mutableListOf<Long>()
@@ -753,7 +914,7 @@ open class MenuV4(
         if (overrideContent != null) regions[regionId] = overrideContent
 
         val scopeKey = regionScopeKey(regionId)
-        clearCallbacksForScope(scopeKey)
+        clearCallbacksForScopeTree(scopeKey)
 
         val fragment = UiBuilder.table()
         UiContainerScope(this, fragment, scopeKey).renderer()
@@ -851,6 +1012,16 @@ open class MenuV4(
         private val script = thisContextScript()
         private val tokenSeq = AtomicLong(System.nanoTime() xor 0x4D563400L)
         private val activeSessions = ConcurrentHashMap<Long, MenuV4>()
+        private val warnedPlainFontKeys = ConcurrentHashMap.newKeySet<String>()
+
+        internal fun warnPlainFontMarkupOnce(style: String, text: String) {
+            val key = "$style:${text.take(40)}"
+            if (warnedPlainFontKeys.size < 128 && warnedPlainFontKeys.add(key)) {
+                script.logger.warning(
+                    "[MenuV4] 样式 '$style' 在客户端关闭了 markupEnabled，已自动剥离内联色标（请改用 color 参数）：${text.take(60)}"
+                )
+            }
+        }
 
         internal fun regionScopeKey(regionId: String): String = "rg_$regionId"
 
@@ -950,33 +1121,57 @@ open class MenuV4(
             m.send().awaitWithTimeout(timeout)
         }
 
-        /** 便捷入口：在顶层弹出轻量二次确认框，返回玩家是否确认。 */
+        /** 便捷入口：在顶层弹出轻量二次确认框（自适应窄屏），返回玩家是否确认。 */
         suspend fun confirm(
             player: Player,
             title: String,
             message: String,
-            confirmText: String = "[green]确认",
-            cancelText: String = "[lightgray]取消",
+            confirmText: String = MenuV4Theme.tint(MenuV4Theme.SUCCESS, "确认"),
+            cancelText: String = MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "取消"),
             confirmIcon: String = "ok",
-            width: Float = 460f,
+            width: Float = MenuV4Theme.WIDTH_CONFIRM,
+            compactWidth: Float = MenuV4Theme.WIDTH_CONFIRM_COMPACT,
             timeout: Duration = 60.seconds,
         ): Boolean {
             var confirmed = false
             openModal(player, title = title, timeout = timeout, layer = MenuV4Layer.CONFIRM) {
                 ui {
-                    table(background = "pane-solid", margin = 12f, cell = { width(width); pad(4f) }) {
-                        label(message, align = "center", wrap = true, cell = { growX(); padBottom(10f) })
+                    val confirmAct = action("confirm_ok") {
+                        confirmed = true
+                        menu.close()
+                    }
+                    val cancelAct = action("confirm_cancel") {
+                        confirmed = false
+                        menu.close()
+                    }
+                    responsiveModal(
+                        desktopWidth = width,
+                        compactWidth = compactWidth,
+                        breakpoint = MenuV4Theme.BP_COMPACT_CONFIRM,
+                        margin = 14f,
+                    ) {
+                        label(message, align = "center", wrap = true, cell = { growX(); padTop(4f); padBottom(14f) })
                         row()
                         table(cell = { growX() }) {
-                            defaults { height(46f); pad(4f); uniformX(); growX() }
-                            button(confirmText, icon = confirmIcon, style = "flatBordert") {
-                                confirmed = true
-                                menu.close()
-                            }
-                            button(cancelText, icon = "cancel", style = "flatBordert") {
-                                confirmed = false
-                                menu.close()
-                            }
+                            defaults { height(MenuV4Theme.ROW_HEIGHT_ACTION); pad(4f); uniformX(); growX() }
+                            iconTextButton(
+                                text = confirmText,
+                                icon = confirmIcon,
+                                iconSize = 18f,
+                                iconGap = 8f,
+                                iconColor = MenuV4Theme.SUCCESS,
+                                style = "flatBordert",
+                                action = confirmAct,
+                            )
+                            iconTextButton(
+                                text = cancelText,
+                                icon = "cancel",
+                                iconSize = 18f,
+                                iconGap = 8f,
+                                iconColor = MenuV4Theme.TEXT_SECONDARY,
+                                style = "flatBordert",
+                                action = cancelAct,
+                            )
                         }
                     }
                 }
