@@ -1,12 +1,21 @@
 @file:Depends("wayzer/mdtDatabase", "MDT数据库持久化")
-@file:Depends("wayzer/user/trustPoint", "MDC")
+@file:Depends("coreMindustry/menu", "随机形态菜单")
 @file:Depends("wayzer/user/nameExt", "玩家名字前后缀")
 
 package wayzer.ext
 
 import arc.graphics.Color
+import arc.util.Scaling
 import com.google.common.cache.Cache
 import com.google.common.cache.CacheBuilder
+import coreMindustry.lib.MenuNav
+import coreMindustry.lib.MenuV4
+import coreMindustry.lib.MenuV4Layer
+import coreMindustry.lib.MenuV4Theme
+import coreMindustry.lib.MenuV4Toast
+import coreMindustry.lib.breadcrumbBar
+import coreMindustry.lib.pillTag
+import coreMindustry.lib.responsiveListColumn
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -16,22 +25,22 @@ import mindustry.net.Administration
 import wayzer.lib.MdtStorage
 import wayzer.lib.PlayerData
 import wayzer.lib.RandomFormChangedEvent
-import java.time.LocalDate
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.random.Random
+import kotlin.time.Duration.Companion.seconds
 
 private data class RandomForm(
     val code: String,
     val displayName: String,
     val forcedTitle: String,
-    val rewardPoints: Int,
-    val rewardDesc: String,
+    val hexColor: String,
+    val description: String,
+    val samplePreview: String,
     val color: Color,
     val trailColor: Color?,
     val messageTemplates: List<String>,
 )
 
-private val trustPoint = contextScript<wayzer.user.TrustPoint>()
 private val nameExt = contextScript<wayzer.user.NameExt>()
 
 private val pink = Color.valueOf("ff77cc")
@@ -47,8 +56,9 @@ private val randomForms = listOf(
         code = "catgirl",
         displayName = "猫娘",
         forcedTitle = "[pink]猫娘[white]",
-        rewardPoints = 15,
-        rewardDesc = "变成猫娘",
+        hexColor = "#ff77cc",
+        description = "猫耳语尾改写 · 粉色拖尾特效",
+        samplePreview = "你好喵~",
         color = pink,
         trailColor = pink,
         messageTemplates = listOf(
@@ -66,8 +76,9 @@ private val randomForms = listOf(
         code = "gpt",
         displayName = "chatgpt",
         forcedTitle = "[white]chatgpt",
-        rewardPoints = 10,
-        rewardDesc = "变成chatgpt",
+        hexColor = "#ffffff",
+        description = "AI 助手口吻改写 · 无粒子拖尾",
+        samplePreview = "#一句话总结：你好",
         color = gptWhite,
         trailColor = null,
         messageTemplates = listOf(
@@ -88,8 +99,9 @@ private val randomForms = listOf(
         code = "jiahao",
         displayName = "嘉豪",
         forcedTitle = "[gold]嘉豪[white]",
-        rewardPoints = 5,
-        rewardDesc = "变成嘉豪",
+        hexColor = "#ffd45a",
+        description = "松弛玩梗语录 · 金色拖尾特效",
+        samplePreview = "ok也是你好了好吧",
         color = gold,
         trailColor = gold,
         messageTemplates = listOf(
@@ -105,8 +117,9 @@ private val randomForms = listOf(
         code = "wenyan",
         displayName = "文言夫子",
         forcedTitle = "[cyan]夫子[white]",
-        rewardPoints = 12,
-        rewardDesc = "化身文言夫子",
+        hexColor = "#7fd8ff",
+        description = "文言古风改写 · 青色拖尾特效",
+        samplePreview = "子曰：你好，君子当慎之。",
         color = wenyanCyan,
         trailColor = wenyanCyan,
         messageTemplates = listOf(
@@ -125,8 +138,9 @@ private val randomForms = listOf(
         code = "chuuni",
         displayName = "中二病",
         forcedTitle = "[purple]暗影魔导[white]",
-        rewardPoints = 10,
-        rewardDesc = "觉醒中二形态",
+        hexColor = "#c084fc",
+        description = "暗影魔导语录 · 紫色拖尾特效",
+        samplePreview = "以吾暗黑契约起誓：你好！！",
         color = chuuniPurple,
         trailColor = chuuniPurple,
         messageTemplates = listOf(
@@ -142,8 +156,9 @@ private val randomForms = listOf(
         code = "kefu",
         displayName = "人工客服",
         forcedTitle = "[lime]人工客服[white]",
-        rewardPoints = 8,
-        rewardDesc = "变成人工客服",
+        hexColor = "#98f582",
+        description = "热情客服话术 · 翠绿拖尾特效",
+        samplePreview = "亲亲，这边已收到您的反馈「你好」哦~",
         color = kefuLime,
         trailColor = kefuLime,
         messageTemplates = listOf(
@@ -159,8 +174,9 @@ private val randomForms = listOf(
         code = "ceo",
         displayName = "霸道总裁",
         forcedTitle = "[crimson]霸总[white]",
-        rewardPoints = 10,
-        rewardDesc = "变成霸道总裁",
+        hexColor = "#ff6b6b",
+        description = "霸总气场语录 · 绯红拖尾特效",
+        samplePreview = "很好，你成功引起了我的注意——关于「你好」。",
         color = ceoCrimson,
         trailColor = ceoCrimson,
         messageTemplates = listOf(
@@ -282,26 +298,11 @@ private fun playTrailEffect(player: Player, form: RandomForm) {
     Call.effect(Fx.healBlock, x, y, 1.2f, color)
 }
 
-private suspend fun tryGiveDailyReward(player: Player, uid: String, ids: Set<String>, form: RandomForm) {
-    if (!MdtStorage.isPersistentAccountUid(uid)) {
-        player.sendMessage("[gray]未登录游客变换形态不发放 MDC 奖励；[gold]/login[gray] 或 [gold]/register[gray] 后可领取每日奖励。")
-        return
+private suspend fun findActiveFormLocked(ids: Set<String>): RandomForm? {
+    val code = withContext(Dispatchers.IO) {
+        ids.firstNotNullOfOrNull { id -> loadActiveFormCode(id)?.takeIf(formByCode::containsKey) }
     }
-    val rewardIds = ids.filter(MdtStorage::isPersistentAccountUid)
-    val today = LocalDate.now().toString()
-    val awarded = withContext(Dispatchers.IO) {
-        if (rewardIds.any { MdtStorage.getRandomFormRewardDate(it) == today }) return@withContext false
-        rewardIds.forEach { MdtStorage.setRandomFormRewardDate(it, today) }
-        with(trustPoint) { addTrustPoints(uid, form.rewardPoints, form.rewardDesc) }
-        true
-    }
-    if (!awarded) {
-        player.sendMessage("[yellow]今天已经通过变换形态获取过MDC了哦！")
-        return
-    }
-
-    player.sendMessage("[green]+${form.rewardPoints} MDC[white][${form.rewardDesc}]")
-    player.sendMessage("[yellow]一天仅可通过变换形态获取一次MDC哦！（每种形态提供的MDC也不同）")
+    return formByCode[code]
 }
 
 suspend fun toggleRandomForm(player: Player) = withContext(Dispatchers.game) {
@@ -310,19 +311,47 @@ suspend fun toggleRandomForm(player: Player) = withContext(Dispatchers.game) {
         val data = PlayerData[player]
         val uid = data.id
         val ids = setOf(uid) + data.ids
-        val hasForm = withContext(Dispatchers.IO) {
-            ids.any { loadActiveFormCode(it)?.let(formByCode::containsKey) == true }
-        }
+        val active = findActiveFormLocked(ids)
         if (!Groups.player.contains(player)) return@withLock
-        if (hasForm) {
+        if (active != null) {
             clearCurrentForm(ids)
             if (Groups.player.contains(player)) {
                 refreshName(player)
                 player.sendMessage("[green]你恢复了原本的状态")
             }
         } else {
-            applyForm(player, uid, ids, randomForms.random(), reward = true, announce = true)
+            applyForm(player, uid, ids, randomForms.random(), announce = true)
         }
+    }
+}
+
+suspend fun rollRandomForm(player: Player): String? = withContext(Dispatchers.game) {
+    formMutex.withLock {
+        if (!Groups.player.contains(player)) return@withLock null
+        val data = PlayerData[player]
+        val uid = data.id
+        val ids = setOf(uid) + data.ids
+        val active = findActiveFormLocked(ids)
+        if (!Groups.player.contains(player)) return@withLock null
+        val pool = randomForms.filter { it.code != active?.code }.ifEmpty { randomForms }
+        val chosen = pool.random()
+        if (applyForm(player, uid, ids, chosen, announce = true)) chosen.code else null
+    }
+}
+
+suspend fun clearRandomForm(player: Player): Boolean = withContext(Dispatchers.game) {
+    formMutex.withLock {
+        if (!Groups.player.contains(player)) return@withLock false
+        val data = PlayerData[player]
+        val ids = setOf(data.id) + data.ids
+        val active = findActiveFormLocked(ids)
+        if (!Groups.player.contains(player) || active == null) return@withLock false
+        clearCurrentForm(ids)
+        if (Groups.player.contains(player)) {
+            refreshName(player)
+            player.sendMessage("[green]你恢复了原本的状态")
+        }
+        true
     }
 }
 
@@ -331,7 +360,6 @@ private suspend fun applyForm(
     uid: String,
     ids: Set<String>,
     form: RandomForm,
-    reward: Boolean,
     announce: Boolean,
 ): Boolean {
     val oldName = player.name
@@ -342,22 +370,266 @@ private suspend fun applyForm(
     if (announce) {
         broadcast("[gold]${oldName}[yellow]变成了[white]${form.displayName}[yellow]！".with())
     }
-    if (reward) tryGiveDailyReward(player, uid, ids, form)
     return true
 }
 
-suspend fun setRandomForm(player: Player, code: String, reward: Boolean = false, announce: Boolean = true): Boolean =
+suspend fun setRandomForm(player: Player, code: String, announce: Boolean = true): Boolean =
     withContext(Dispatchers.game) {
         val form = formByCode[code] ?: return@withContext false
         formMutex.withLock {
             if (!Groups.player.contains(player)) return@withLock false
             val data = PlayerData[player]
-            applyForm(player, data.id, setOf(data.id) + data.ids, form, reward, announce)
+            applyForm(player, data.id, setOf(data.id) + data.ids, form, announce)
         }
     }
 
-suspend fun setCatgirlForm(player: Player, reward: Boolean = false, announce: Boolean = true): Boolean =
-    setRandomForm(player, "catgirl", reward, announce)
+suspend fun setCatgirlForm(player: Player, announce: Boolean = true): Boolean =
+    setRandomForm(player, "catgirl", announce)
+
+private fun resolveFormByArg(raw: String): RandomForm? {
+    val key = raw.trim()
+    if (key.isEmpty()) return null
+    return randomForms.firstOrNull {
+        it.code.equals(key, ignoreCase = true) || it.displayName.equals(key, ignoreCase = true)
+    }
+}
+
+suspend fun showRandomFormMenu(player: Player) {
+    MenuV4.open(
+        player = player,
+        title = "随机形态",
+        fillScreen = true,
+        timeout = 180.seconds,
+        layer = MenuV4Layer.MAIN,
+    ) {
+        if (!Groups.player.contains(player)) {
+            close()
+            return@open
+        }
+        val data = PlayerData[player]
+        val ids = setOf(data.id) + data.ids
+        val curForm = formMutex.withLock { findActiveFormLocked(ids) }
+        if (!Groups.player.contains(player)) {
+            close()
+            return@open
+        }
+
+        ui {
+            val randomAct = action("form_roll_random") {
+                val chosenCode = rollRandomForm(player)
+                val chosen = chosenCode?.let(formByCode::get)
+                if (chosen != null && Groups.player.contains(player)) {
+                    MenuV4Toast.info(player, "[green]随机变身：${chosen.forcedTitle}[]", 2.5f)
+                    menu.refresh()
+                }
+            }
+            val clearAct = action("form_clear") {
+                val cleared = clearRandomForm(player)
+                if (Groups.player.contains(player)) {
+                    if (cleared) {
+                        MenuV4Toast.info(player, "[green]已恢复原本状态", 2.5f)
+                    } else {
+                        MenuV4Toast.info(player, "[yellow]当前未处于任何特殊形态", 2.0f)
+                    }
+                    menu.refresh()
+                }
+            }
+            val formActions = randomForms.mapIndexed { idx, form ->
+                action("form_pick_$idx") {
+                    if (curForm?.code == form.code) {
+                        playTransformEffect(player, form)
+                        MenuV4Toast.info(player, "[#d7bcff]当前已是「${form.displayName}」形态（点上方「恢复原状」可退出）", 2.5f)
+                        return@action
+                    }
+                    val ok = setRandomForm(player, form.code, announce = true)
+                    if (ok && Groups.player.contains(player)) {
+                        MenuV4Toast.info(player, "[green]已变身为：${form.forcedTitle}[]", 2.5f)
+                        menu.refresh()
+                    }
+                }
+            }
+
+            table(align = "top", cell = { growX(); maxWidth(MenuV4Theme.WIDTH_READ); padTop(4f); padLeft(8f); padRight(8f) }) {
+                defaults { minWidth(0f) }
+                if (MenuNav.peek(player) != null) {
+                    breadcrumbBar(
+                        currentTitle = "随机形态",
+                        cell = { growX(); padBottom(4f) },
+                    )
+                    row()
+                }
+                table(cell = { growX(); padBottom(6f) }) {
+                    defaults { minWidth(0f) }
+                    image(
+                        region = "whiteui",
+                        height = 3f,
+                        scaling = Scaling.stretch,
+                        color = curForm?.hexColor ?: MenuV4Theme.EPIC,
+                        cell = { growX(); height(3f) },
+                    )
+                    row()
+                    table(background = MenuV4Theme.SURFACE_TOOLBAR, margin = 10f, cell = { growX() }) {
+                        defaults { minWidth(0f) }
+                        table(align = "left", cell = { growX(); align("left") }) {
+                            defaults { minWidth(0f) }
+                            table(align = "left", cell = { growX(); align("left") }) {
+                                if (curForm != null) {
+                                    pillTag(
+                                        text = "当前：${curForm.forcedTitle}[]",
+                                        bgColor = MenuV4Theme.PILL_EPIC_BG,
+                                        accentBarColor = curForm.hexColor,
+                                        padH = 8f,
+                                        padV = 3f,
+                                    )
+                                } else {
+                                    pillTag(
+                                        text = MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, "当前：原始状态"),
+                                        bgColor = MenuV4Theme.PILL_MUTED_BG,
+                                        padH = 8f,
+                                        padV = 3f,
+                                    )
+                                }
+                                label(
+                                    text = "[#b6beca]可选 [white]${randomForms.size}[#b6beca] 种形态[]",
+                                    align = "left",
+                                    cell = { padLeft(4f); growX() },
+                                )
+                            }
+                            row()
+                            label(
+                                text = "${MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, "名字预览：")}[white]${player.name}[]",
+                                align = "left",
+                                wrap = true,
+                                cell = { growX(); padTop(5f) },
+                            )
+                            row()
+                            label(
+                                text = "[#9aa5b6]点击下方任意形态即可变身，或随机抽取（含发言改写与粒子特效）[]",
+                                align = "left",
+                                wrap = true,
+                                cell = { growX(); padTop(4f) },
+                            )
+                            row()
+                            table(cell = { growX(); padTop(8f) }) {
+                                defaults { height(38f); pad(3f); uniformX(); growX() }
+                                iconTextButton(
+                                    id = "form_roll_btn",
+                                    text = MenuV4Theme.tint(MenuV4Theme.EPIC, "随机变身"),
+                                    icon = "refresh",
+                                    placeholder = "refresh",
+                                    iconSize = 18f,
+                                    iconGap = 6f,
+                                    iconColor = MenuV4Theme.EPIC,
+                                    style = "flatBordert",
+                                    padV = 4f,
+                                    padH = 10f,
+                                    action = randomAct,
+                                )
+                                iconTextButton(
+                                    id = "form_clear_btn",
+                                    text = if (curForm == null) MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, "恢复原状") else MenuV4Theme.tint(MenuV4Theme.SUCCESS, "恢复原状"),
+                                    icon = "cancel",
+                                    placeholder = "cancel",
+                                    iconSize = 18f,
+                                    iconGap = 6f,
+                                    iconColor = if (curForm == null) MenuV4Theme.TEXT_MUTED else MenuV4Theme.SUCCESS,
+                                    style = "flatBordert",
+                                    padV = 4f,
+                                    padH = 10f,
+                                    disabled = (curForm == null),
+                                    action = clearAct,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            row()
+
+            region(
+                id = "formBody",
+                align = "top",
+                cell = { grow(); maxWidth(MenuV4Theme.WIDTH_READ); padLeft(8f); padRight(8f); padBottom(6f) },
+            ) {
+                pane(style = "smallPane", align = "top", cell = { grow() }) {
+                    responsiveListColumn(
+                        desktopWidth = 780f,
+                        mediumWidth = 590f,
+                        compactWidth = 420f,
+                        desktopBp = 820,
+                    ) {
+                        randomForms.forEachIndexed { idx, form ->
+                            val isCurrent = form.code == curForm?.code
+                            buttonTable(
+                                id = "form_card_${form.code}",
+                                style = if (isCurrent) MenuV4Theme.SURFACE_CARD else "flatBordert",
+                                margin = 0f,
+                                action = formActions[idx],
+                                cell = { growX(); minHeight(MenuV4Theme.ROW_HEIGHT); padBottom(MenuV4Theme.ROW_GAP) },
+                            ) {
+                                image(
+                                    region = "whiteui",
+                                    width = if (isCurrent) 4f else 3f,
+                                    scaling = Scaling.stretch,
+                                    color = form.hexColor,
+                                    cell = { fillY() },
+                                )
+                                table(align = "left", cell = { growX(); pad(8f, 10f); align("left") }) {
+                                    table(align = "left", cell = { growX(); align("left") }) {
+                                        table(align = "left", cell = { growX() }) {
+                                            label(
+                                                text = "[#f2f4f8]${form.displayName}[]",
+                                                align = "left",
+                                                cell = { align("left") },
+                                            )
+                                            pillTag(
+                                                text = "${form.forcedTitle}[]",
+                                                bgColor = if (isCurrent) MenuV4Theme.PILL_EPIC_BG else MenuV4Theme.PILL_MUTED_BG,
+                                                accentBarColor = form.hexColor,
+                                                padH = 8f,
+                                                padV = 2f,
+                                                cell = { padLeft(8f); align("left") },
+                                            )
+                                            space(growX = true)
+                                        }
+                                        row()
+                                        label(
+                                            text = MenuV4Theme.tint(
+                                                MenuV4Theme.TEXT_SECONDARY,
+                                                "${form.description}  ·  示例：「${form.samplePreview}」",
+                                            ),
+                                            align = "left",
+                                            wrap = true,
+                                            cell = { growX(); padTop(4f) },
+                                        )
+                                    }
+                                    if (isCurrent) {
+                                        pillTag(
+                                            text = MenuV4Theme.tint(MenuV4Theme.SUCCESS, "使用中"),
+                                            bgColor = "#163320e0",
+                                            accentBarColor = MenuV4Theme.SUCCESS,
+                                            padH = 8f,
+                                            padV = 3f,
+                                            cell = { padLeft(8f); align("right") },
+                                        )
+                                    } else {
+                                        label(
+                                            text = MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, "点击变身"),
+                                            align = "right",
+                                            cell = { padLeft(8f); align("right") },
+                                        )
+                                    }
+                                }
+                            }
+                            row()
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
 
 private val formChatFilter = Administration.ChatFilter { player, msg ->
     currentForm(player)?.let { rewriteMessage(it, msg) } ?: msg
@@ -395,10 +667,42 @@ onEnable {
     }
 }
 
-command("randomform", "随机变换形态") {
+command("randomform", "打开形态选择面板（可自选或随机变换形态）") {
     aliases = listOf("随机形态", "变换形态")
+    usage = "[形态名/code|random|clear]"
     attr(ClientOnly)
     body {
-        toggleRandomForm(player!!)
+        val p = player!!
+        val raw = arg.joinToString(" ").trim()
+        if (raw.isEmpty()) {
+            showRandomFormMenu(p)
+            return@body
+        }
+        when (raw.lowercase()) {
+            "random", "随机", "roll", "draw" -> {
+                rollRandomForm(p)
+            }
+            "clear", "off", "none", "reset", "取消", "恢复", "还原" -> {
+                if (!clearRandomForm(p)) {
+                    p.sendMessage("[yellow]你当前未处于任何特殊形态。")
+                }
+            }
+            else -> {
+                val targetForm = resolveFormByArg(raw)
+                if (targetForm == null) {
+                    val available = randomForms.joinToString(" / ") { "${it.displayName}(${it.code})" }
+                    returnReply("[yellow]未找到形态「$raw」。可选：$available，或留空直接打开菜单。".with())
+                }
+                val alreadyActive = formMutex.withLock {
+                    val data = PlayerData[p]
+                    findActiveFormLocked(setOf(data.id) + data.ids)?.code == targetForm.code
+                }
+                if (alreadyActive) {
+                    p.sendMessage("[#d7bcff]你当前已是「${targetForm.displayName}」形态。")
+                } else {
+                    setRandomForm(p, targetForm.code, announce = true)
+                }
+            }
+        }
     }
 }

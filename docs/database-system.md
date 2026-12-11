@@ -190,7 +190,7 @@ H2 文件模式使用 `com.h2database:h2:2.0.206` 与 `org.h2.Driver`，默认 `
 
 ### 随机形态与处罚
 
-- `MdtRandomForms` 保存账号当前形态及每日奖励日期。
+- `MdtRandomForms` 保存账号当前形态（`daily_reward_date` 为历史兼容保留字段，已不再写入）。
 - `MdtMutedPlayers` 保存禁言对象、理由及处理人。
 - `PlayerBanV2` 保存封禁记录，按结束时间索引。`PlayerBanIds` 关联封禁记录与目标 ID、短 ID，两种目标均按等值索引查询。
 - `MdtPunishmentReports` 保存被检举对象的累计次数、限制到期与投票发起限制到期。检举冷却存入 `MdtKvExpirable`。
