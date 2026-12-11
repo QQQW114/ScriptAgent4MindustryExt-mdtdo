@@ -231,7 +231,9 @@ private fun getOrCreateDraft(identity: TrustLevel.MailActorIdentity): MailDraft 
 
 private data class MailRewardValidationContext(
     val actor: TrustLevel.MailActorIdentity,
+    val isAdmin4: Boolean,
     val remainingDailyMdc: Int,
+    val remainingDailyTickets: Int,
 )
 
 private data class MailRewardClaimSummary(
@@ -257,9 +259,9 @@ private val MAIL_REWARD_HANDLERS: List<MailRewardHandler> = listOf(
         validate = { amount, _, ctx ->
             when {
                 amount < 0 || amount > MdtStorage.DAILY_MAIL_MDC_LIMIT ->
-                    "单人 MDC 额度必须在 0~${MdtStorage.DAILY_MAIL_MDC_LIMIT} 之间。"
+                    "每人单人可领 MDC 必须在 0~${MdtStorage.DAILY_MAIL_MDC_LIMIT} 之间（按单人面额计，不乘人数）。"
                 amount > ctx.remainingDailyMdc ->
-                    "今日个人剩余 MDC 额度不足（剩余 ${ctx.remainingDailyMdc} / ${MdtStorage.DAILY_MAIL_MDC_LIMIT}）。"
+                    "每人今日剩余 MDC 面额不足（剩余 ${ctx.remainingDailyMdc} / ${MdtStorage.DAILY_MAIL_MDC_LIMIT}，全服派发按单人面额扣减）。"
                 else -> null
             }
         },
@@ -279,8 +281,16 @@ private val MAIL_REWARD_HANDLERS: List<MailRewardHandler> = listOf(
             if (claimDeadline != null) "有效期同截止时间 (${MAIL_SHORT_TIME_FORMATTER.format(claimDeadline)})"
             else "永久有效"
         },
-        validate = { amount, _, _ ->
-            if (amount < 0 || amount > MAIL_MAX_TICKET_AMOUNT) {
+        validate = { amount, _, ctx ->
+            if (!ctx.isAdmin4) {
+                when {
+                    amount < 0 || amount > MdtStorage.DAILY_3PP_MAIL_TICKET_LIMIT ->
+                        "3++ 协管每人每天单人可领抽奖券上限为 ${MdtStorage.DAILY_3PP_MAIL_TICKET_LIMIT} 张。"
+                    amount > ctx.remainingDailyTickets ->
+                        "今日 3++ 抽奖券单人面额余量不足（剩余 ${ctx.remainingDailyTickets} / ${MdtStorage.DAILY_3PP_MAIL_TICKET_LIMIT} 张）。"
+                    else -> null
+                }
+            } else if (amount < 0 || amount > MAIL_MAX_TICKET_AMOUNT) {
                 "单抽免费券数量必须在 0~$MAIL_MAX_TICKET_AMOUNT 之间。"
             } else {
                 null
@@ -495,6 +505,7 @@ private fun validateDraftForSend(
     draft: MailDraft,
     identity: TrustLevel.MailActorIdentity,
     remainingDailyMdc: Int,
+    remainingDailyTickets: Int,
 ): String? {
     val tpl = draft.templateKey?.let { MAIL_TEMPLATE_MAP[it] }
     if (identity.trustLevelCode != "4" && tpl == null) {
@@ -519,7 +530,12 @@ private fun validateDraftForSend(
     if (draft.mdcAmount < 0 || draft.lotteryTickets < 0) {
         return "奖励数量不能为负数。"
     }
-    val validationCtx = MailRewardValidationContext(identity, remainingDailyMdc)
+    val validationCtx = MailRewardValidationContext(
+        actor = identity,
+        isAdmin4 = identity.trustLevelCode == "4",
+        remainingDailyMdc = remainingDailyMdc,
+        remainingDailyTickets = remainingDailyTickets,
+    )
     for (spec in draft.buildRewards()) {
         val handler = MAIL_REWARD_HANDLER_MAP[spec.rewardType.uppercase()]
             ?: return "包含未注册的奖励类型：${spec.rewardType}"
@@ -907,6 +923,8 @@ private suspend fun openMailAdminHome(player: Player) {
         val selfMenu = this
         val usedToday = db { MdtStorage.getDailyMailMdcUsed(actor.subjectUid) }
         val remainingToday = (MdtStorage.DAILY_MAIL_MDC_LIMIT - usedToday).coerceAtLeast(0)
+        val usedTicketsToday = if (actor.trustLevelCode == "4") 0 else db { MdtStorage.getDailyMailTicketsUsed(actor.subjectUid) }
+        val remainingTicketsToday = (MdtStorage.DAILY_3PP_MAIL_TICKET_LIMIT - usedTicketsToday).coerceAtLeast(0)
         val sentPreview = db { MdtStorage.listAdminMailsPaged(if (actor.trustLevelCode == "4") null else actor.subjectUid, 0, 1) }
         val draft = getOrCreateDraft(actor)
 
@@ -941,9 +959,9 @@ private suspend fun openMailAdminHome(player: Player) {
                     sectionHeader(
                         title = "[gold]游戏内邮件管理中心[]",
                         subtitle = if (actor.trustLevelCode == "4") {
-                            "4 级全局权限：支持自由发信、多模板发信与全服撤回"
+                            "4 级全局权限：自由/模板发信与全服撤回 · 单人面额上限 ${MdtStorage.DAILY_MAIL_MDC_LIMIT} MDC/日"
                         } else {
-                            "3++ 协管权限：支持预设模板发信与撤回本人所发邮件"
+                            "3++ 模板发信与本人撤回 · 每人今日上限 500 MDC + 券余 $remainingTicketsToday/${MdtStorage.DAILY_3PP_MAIL_TICKET_LIMIT} 张"
                         },
                         rightContent = {
                             pillTag(
@@ -956,13 +974,13 @@ private suspend fun openMailAdminHome(player: Player) {
                     table(cell = { growX(); padTop(4f); padBottom(6f) }) {
                         defaults { growX(); uniformX(); pad(3f) }
                         kpiTile(
-                            caption = "今日已用 MDC",
+                            caption = "每人今日已发 MDC",
                             valueMarkup = "[gold]$usedToday[] / ${MdtStorage.DAILY_MAIL_MDC_LIMIT}",
                             accentColor = MenuV4Theme.ACCENT,
                             icon = "star",
                         )
                         kpiTile(
-                            caption = "今日剩余可发",
+                            caption = "每人今日剩余 MDC",
                             valueMarkup = if (remainingToday > 0) "[green]$remainingToday[]" else "[red]0[]",
                             accentColor = if (remainingToday > 0) MenuV4Theme.SUCCESS else MenuV4Theme.DANGER,
                             icon = "ok",
@@ -1025,6 +1043,11 @@ private suspend fun openMailComposer(player: Player) {
     MenuV4(player, layer = MenuV4Layer.MAIN) {
         val selfMenu = this
         val remainingDailyMdc = db { MdtStorage.getDailyMailMdcRemaining(actor.subjectUid) }
+        val remainingDailyTickets = if (isAdmin4) {
+            MAIL_MAX_TICKET_AMOUNT
+        } else {
+            db { MdtStorage.getDailyMailTicketsRemaining(actor.subjectUid) }
+        }
         val activeTpl = draft.templateKey?.let { MAIL_TEMPLATE_MAP[it] }
         val senderDisplay = plainPlayerDisplayName(player)
         val rewards = draft.buildRewards()
@@ -1134,8 +1157,8 @@ private suspend fun openMailComposer(player: Player) {
             val setMdcAct = action("draft_set_mdc") {
                 val input = askMailText(
                     player,
-                    promptTitle = "设置单人发放 MDC",
-                    message = "输入单人可领 MDC（0~$remainingDailyMdc；今日个人池上限 ${MdtStorage.DAILY_MAIL_MDC_LIMIT}）",
+                    promptTitle = "设置每人单人 MDC 面额",
+                    message = "输入每人可领 MDC（0~$remainingDailyMdc；按单人面额计扣，全服不乘人数，每日上限 ${MdtStorage.DAILY_MAIL_MDC_LIMIT}）",
                     default = draft.mdcAmount.toString(),
                     limit = 6,
                     isNumeric = true,
@@ -1144,25 +1167,30 @@ private suspend fun openMailComposer(player: Player) {
                 if (parsed != null) {
                     when {
                         parsed < 0 -> MenuV4Toast.warn(player, '!', "MDC 不能为负数")
-                        parsed > remainingDailyMdc -> MenuV4Toast.warn(player, '!', "超出今日剩余额度 $remainingDailyMdc MDC")
+                        parsed > remainingDailyMdc -> MenuV4Toast.warn(player, '!', "超出每人今日剩余 MDC 面额 $remainingDailyMdc")
                         else -> draft.mdcAmount = parsed
                     }
                 }
                 selfMenu.refresh()
             }
             val setTicketAct = action("draft_set_tickets") {
+                val maxAllowedTickets = if (isAdmin4) MAIL_MAX_TICKET_AMOUNT else remainingDailyTickets
                 val input = askMailText(
                     player,
                     promptTitle = "设置单抽免费券数量",
-                    message = "输入每人可领单抽免费券数量（0~$MAIL_MAX_TICKET_AMOUNT）",
+                    message = if (isAdmin4) {
+                        "输入每人可领单抽免费券数量（0~$MAIL_MAX_TICKET_AMOUNT 张，4 级不限每日张数）"
+                    } else {
+                        "输入每人可领单抽免费券数量（0~$maxAllowedTickets 张；3++ 每人今日单人面额上限 ${MdtStorage.DAILY_3PP_MAIL_TICKET_LIMIT} 张）"
+                    },
                     default = draft.lotteryTickets.toString(),
                     limit = 4,
                     isNumeric = true,
                 )
                 val parsed = input?.toIntOrNull()
                 if (parsed != null) {
-                    if (parsed !in 0..MAIL_MAX_TICKET_AMOUNT) {
-                        MenuV4Toast.warn(player, '!', "单抽券数量需在 0~$MAIL_MAX_TICKET_AMOUNT 之间")
+                    if (parsed !in 0..maxAllowedTickets) {
+                        MenuV4Toast.warn(player, '!', "当前单人抽奖券数量需在 0~$maxAllowedTickets 之间")
                     } else {
                         draft.lotteryTickets = parsed
                     }
@@ -1218,12 +1246,19 @@ private suspend fun openMailComposer(player: Player) {
                 selfMenu.refresh()
             }
             val previewSendAct = action("draft_preview_send") {
-                val error = validateDraftForSend(draft, actor, remainingDailyMdc)
+                val error = validateDraftForSend(draft, actor, remainingDailyMdc, remainingDailyTickets)
                 if (error != null) {
                     MenuV4Toast.warn(player, '!', error)
                     return@action
                 }
-                val sentMailId = openComposePreviewModal(player, actor, draft, senderDisplay, remainingDailyMdc)
+                val sentMailId = openComposePreviewModal(
+                    player = player,
+                    actor = actor,
+                    draft = draft,
+                    senderDisplay = senderDisplay,
+                    remainingDailyMdc = remainingDailyMdc,
+                    remainingDailyTickets = remainingDailyTickets,
+                )
                 if (sentMailId != null) {
                     mailDraftStore.remove(actor.subjectUid)
                     selfMenu.close()
@@ -1243,7 +1278,14 @@ private suspend fun openMailComposer(player: Player) {
                     breadcrumbBar(
                         currentTitle = "编辑邮件",
                         rightContent = {
-                            pillTag("今日剩余 MDC: $remainingDailyMdc/${MdtStorage.DAILY_MAIL_MDC_LIMIT}", accentBarColor = MenuV4Theme.ACCENT)
+                            pillTag(
+                                text = if (isAdmin4) {
+                                    "每人今日余: $remainingDailyMdc/${MdtStorage.DAILY_MAIL_MDC_LIMIT} MDC"
+                                } else {
+                                    "每人今日余: $remainingDailyMdc/500 MDC · ${remainingDailyTickets}/${MdtStorage.DAILY_3PP_MAIL_TICKET_LIMIT}券"
+                                },
+                                accentBarColor = MenuV4Theme.ACCENT,
+                            )
                         },
                     )
                     row()
@@ -1275,6 +1317,13 @@ private suspend fun openMailComposer(player: Player) {
                             text = "[white]期限：[]${draft.expirySummaryText()}  [gray]|[]  [white]补发：[]${
                                 if (draft.backfillPolicy == "ALLOWED") "[green]截止前登录补发[]" else "[gray]不补发[]"
                             }  [gray]|[]  [white]署名：[]${signatureText(senderDisplay, draft.senderMode)}",
+                            align = "left",
+                            wrap = true,
+                            cell = { growX(); padTop(2f) },
+                        )
+                        row()
+                        label(
+                            text = "[gray]扣减口径：按每人单人可领面额扣减今日额度（全服派发不乘收件人数）[]",
                             align = "left",
                             wrap = true,
                             cell = { growX(); padTop(2f) },
@@ -1360,7 +1409,7 @@ private suspend fun openMailComposer(player: Player) {
                     table(cell = { growX(); padBottom(MenuV4Theme.ROW_GAP) }) {
                         defaults { height(MenuV4Theme.ROW_HEIGHT_ACTION); pad(2f); growX(); uniformX() }
                         iconTextButton(
-                            text = "MDC：[gold]${draft.mdcAmount}[] (余$remainingDailyMdc)",
+                            text = "MDC：[gold]${draft.mdcAmount}[] (每人余$remainingDailyMdc)",
                             icon = "star",
                             iconSize = 18f,
                             iconColor = MenuV4Theme.ACCENT,
@@ -1368,7 +1417,11 @@ private suspend fun openMailComposer(player: Player) {
                             action = setMdcAct,
                         )
                         iconTextButton(
-                            text = "单抽券：[cyan]${draft.lotteryTickets} 张[]",
+                            text = if (isAdmin4) {
+                                "单抽券：[cyan]${draft.lotteryTickets} 张[]"
+                            } else {
+                                "单抽券：[cyan]${draft.lotteryTickets}[] (每人余$remainingDailyTickets/${MdtStorage.DAILY_3PP_MAIL_TICKET_LIMIT})"
+                            },
                             icon = "play",
                             iconSize = 18f,
                             iconColor = MenuV4Theme.INFO,
@@ -1505,6 +1558,13 @@ private suspend fun openTemplateAndModeModal(
 private suspend fun openTargetPickerModal(player: Player, draft: MailDraft) {
     MenuV4.openModal(player, title = "指定收件人管理") {
         val selfModal = this
+        // 统一在游戏主线程抓取在线玩家列表快照，避免后台协程直接遍历 Groups.player。
+        val onlineCandidates = withContext(Dispatchers.game) {
+            Groups.player.mapNotNull { online ->
+                val id = resolveMailIdentity(online) ?: return@mapNotNull null
+                id.subjectUid to "${plainPlayerDisplayName(online)} [${id.trustLevelCode}]"
+            }.distinctBy { it.first }
+        }
 
         ui {
             val addByQueryAct = action("target_add_query") {
@@ -1521,11 +1581,13 @@ private suspend fun openTargetPickerModal(player: Player, draft: MailDraft) {
                         MdtStorage.resolveMailTargetByQuery(query)
                             ?: shortResolved?.let { MdtStorage.resolveMailTargetByQuery(it) }
                     }
-                    val onlineMatch = Groups.player.find {
-                        it.uuid() == query || PlayerData[it].shortId == query
-                    }?.let { online ->
-                        resolveMailIdentity(online)?.let { id ->
-                            id.subjectUid to "${plainPlayerDisplayName(online)} (${id.trustLevelCode})"
+                    val onlineMatch = withContext(Dispatchers.game) {
+                        Groups.player.find {
+                            it.uuid() == query || PlayerData[it].shortId == query
+                        }?.let { online ->
+                            resolveMailIdentity(online)?.let { id ->
+                                id.subjectUid to "${plainPlayerDisplayName(online)} (${id.trustLevelCode})"
+                            }
                         }
                     }
                     val resolved = info?.let { it.uid to it.label } ?: onlineMatch
@@ -1544,10 +1606,6 @@ private suspend fun openTargetPickerModal(player: Player, draft: MailDraft) {
                 selfModal.refresh()
             }
             val doneAct = action("target_done") { selfModal.close() }
-            val onlineCandidates = Groups.player.mapNotNull { online ->
-                val id = resolveMailIdentity(online) ?: return@mapNotNull null
-                id.subjectUid to "${plainPlayerDisplayName(online)} [${id.trustLevelCode}]"
-            }.distinctBy { it.first }
             val onlineActs = onlineCandidates.associate { (uid, label) ->
                 uid to action("toggle_online_${uid.hashCode()}") {
                     draft.targetMode = "SELECTED"
@@ -1694,7 +1752,9 @@ private suspend fun openComposePreviewModal(
     draft: MailDraft,
     senderDisplay: String,
     remainingDailyMdc: Int,
+    remainingDailyTickets: Int,
 ): Int? {
+    val isAdmin4 = actor.trustLevelCode == "4"
     var createdMailId: Int? = null
     val previewNow = Instant.now()
     val deadline = draft.resolveDeadline(previewNow)
@@ -1711,6 +1771,12 @@ private suspend fun openComposePreviewModal(
         deadlineHint = draft.expirySummaryText(),
     )
     val pages = splitRenderedPages(rendered)
+    val previewStaffSnapshot = withContext(Dispatchers.game) { onlineEligibleStaffUids() }
+    val estTargetCount = if (draft.targetMode == "ALL") {
+        db { MdtStorage.listAllMailTargetUids(previewStaffSnapshot).size }
+    } else {
+        draft.selectedTargets.size
+    }
 
     MenuV4.openModal(player, title = "发信效果预览") {
         val selfModal = this
@@ -1726,12 +1792,42 @@ private suspend fun openComposePreviewModal(
                 selfModal.refresh()
             }
             val sendAct = action("confirm_send_mail") {
-                val targetDesc = if (draft.targetMode == "ALL") "全服所有有效账号" else "指定 ${draft.selectedTargets.size} 名玩家"
+                val sendStaffSnapshot = withContext(Dispatchers.game) { onlineEligibleStaffUids() }
+                val actualTargetsEst = if (draft.targetMode == "ALL") {
+                    db { MdtStorage.listAllMailTargetUids(sendStaffSnapshot).size }
+                } else {
+                    draft.selectedTargets.size
+                }
+                val afterMdc = (remainingDailyMdc - draft.mdcAmount).coerceAtLeast(0)
+                val afterTickets = (remainingDailyTickets - draft.lotteryTickets).coerceAtLeast(0)
+                val totalEstMdc = draft.mdcAmount.toLong() * actualTargetsEst
+                val totalEstTickets = draft.lotteryTickets.toLong() * actualTargetsEst
+                val targetDesc = if (draft.targetMode == "ALL") {
+                    "全服所有有效账号（当前约 $actualTargetsEst 人）"
+                } else {
+                    "指定 $actualTargetsEst 名玩家"
+                }
+                val ticketQuotaLine = if (!isAdmin4) {
+                    "\n3++ 每人今日券扣减：${draft.lotteryTickets} 张（发后每人今日剩余 $afterTickets / ${MdtStorage.DAILY_3PP_MAIL_TICKET_LIMIT}）"
+                } else {
+                    ""
+                }
+                val totalPayoutParts = mutableListOf<String>()
+                if (totalEstMdc > 0) totalPayoutParts += "约 $totalEstMdc MDC"
+                if (totalEstTickets > 0) totalPayoutParts += "约 $totalEstTickets 张抽奖券"
+                val totalPayoutLine = if (totalPayoutParts.isNotEmpty()) {
+                    "\n全服/总计预计可领：${totalPayoutParts.joinToString("、")}（额度按单人面额计扣，不乘人数）"
+                } else {
+                    ""
+                }
                 val confirmed = MenuV4.confirm(
                     player = player,
                     title = "确认发送邮件",
                     message = "标题：${draft.title}\n目标：$targetDesc\n附件：${formatRewardsInline(rewards)}\n" +
-                        "扣减今日额度：${draft.mdcAmount} MDC（发后剩余 ${(remainingDailyMdc - draft.mdcAmount).coerceAtLeast(0)}）\n\n确认立即派发？",
+                        "每人今日 MDC 扣减：${draft.mdcAmount} MDC（发后每人今日剩余 $afterMdc / ${MdtStorage.DAILY_MAIL_MDC_LIMIT}）" +
+                        ticketQuotaLine +
+                        totalPayoutLine +
+                        "\n\n确认立即派发？",
                     confirmText = MenuV4Theme.tint(MenuV4Theme.SUCCESS, "立即发送"),
                 )
                 if (!confirmed) return@action
@@ -1748,7 +1844,7 @@ private suspend fun openComposePreviewModal(
                         senderMode = draft.senderMode,
                         targetMode = draft.targetMode,
                         explicitTargetUids = draft.selectedTargets.keys.toList(),
-                        extraOnlineStaffUids = onlineEligibleStaffUids(),
+                        extraOnlineStaffUids = sendStaffSnapshot,
                         perPersonMdc = draft.mdcAmount,
                         rewards = rewards,
                         backfillPolicy = draft.backfillPolicy,
@@ -1778,13 +1874,16 @@ private suspend fun openComposePreviewModal(
             val backAct = action("back_to_edit") { selfModal.close() }
 
             val safePage = page.coerceIn(1, pages.size)
+            val estTotalMdc = draft.mdcAmount.toLong() * estTargetCount
             responsiveModal(desktopWidth = 640f, compactWidth = MenuV4Theme.WIDTH_MODAL_COMPACT, margin = 14f) {
                 label("[gold]${draft.title}[]", align = "left", wrap = true, cell = { growX(); padBottom(4f) })
                 row()
                 label(
-                    text = "[gray]目标:[] ${if (draft.targetMode == "ALL") "全服账号" else "指定 ${draft.selectedTargets.size} 人"}  " +
+                    text = "[gray]目标:[] ${if (draft.targetMode == "ALL") "全服(约$estTargetCount)" else "指定 ${draft.selectedTargets.size} 人"}  " +
                         "[gray]| 补发:[] ${if (draft.backfillPolicy == "ALLOWED") "允许" else "不补发"}  " +
-                        "[gray]| 额度:[] -${draft.mdcAmount} MDC",
+                        "[gray]| 单人面额:[] -${draft.mdcAmount} MDC" +
+                        (if (!isAdmin4 && draft.lotteryTickets > 0) " / -${draft.lotteryTickets}券" else "") +
+                        (if (estTotalMdc > 0) " [gray](预计总派发 $estTotalMdc MDC)[]" else ""),
                     align = "left",
                     wrap = true,
                     cell = { growX(); padBottom(6f) },
