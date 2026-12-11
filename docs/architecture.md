@@ -66,6 +66,7 @@ MDT DO 是一套完整的 Mindustry 专服产品，统一维护游戏服务端�
 | QQ 邮箱绑定（主服） | `scripts/wayzer/user/emailBind.kts`、`emailOnboarding.kts`、`accountMigrate.kts` | [account-email-binding.md](account-email-binding.md) |
 | 邮箱发信服务（主服） | `email-service/` | [email-service.md](email-service.md) / [../email-service/README.md](../email-service/README.md) |
 | 信任、资历与 MDC 经济 | `scripts/wayzer/user/trust*.kts`、`seniority*.kts`、`playerTitle.kts` | [trust-system.md](trust-system.md) |
+| 游戏内邮件与计数型资产交换 | `scripts/wayzer/user/mailSystem.kts`、`scripts/wayzer/lib/MdtStorage.kt` | [mail-system.md](mail-system.md) |
 | 惩罚与检举体系 | `scripts/wayzer/ext/playerMute.kts`、`playerBuildBan.kts`、`cmds/voteOb.kts`、`voteMute.kts`、`user/punishmentReport.kts` | [punishment-system-design.md](punishment-system-design.md) |
 | 数据库与持久化 | `scripts/coreLibrary/db/`、`DBConnector.kts`、`wayzer/lib/MdtStorage.kt`、`tools/db-migration/` | [database-system.md](database-system.md) |
 | 技能系统 | `scripts/wayzer/user/ext/skills*.kts`、`wayzer/user/skillShop.kts` | [skill-system.md](skill-system.md) |

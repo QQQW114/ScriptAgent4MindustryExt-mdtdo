@@ -70,6 +70,13 @@ private fun mdcTransferDisabledMessage(): String =
 fun isMdcAccountUid(uid: String): Boolean =
     uid.startsWith("account:") && (uid.substringAfter("account:").toIntOrNull()?.let { it > 0 } == true)
 
+/**
+ * 邮件/领奖/抽奖白名单主体校验：
+ * 保留 isMdcAccountUid 对普通游客裸 UUID 的绝对拦截，仅额外向经双因子核验的 staff:<uuid> 放行。
+ */
+fun isMailMdcEligibleUid(uid: String): Boolean =
+    isMdcAccountUid(uid) || MdtStorage.isStaffSubjectUid(uid)
+
 fun isMdcAuthed(player: Player): Boolean {
     val data = PlayerData[player]
     return data.authed && isMdcAccountUid(data.id)
@@ -81,37 +88,42 @@ fun getTrustPoints(uid: String): Int =
 fun getTotalTrustPoints(uid: String): Int =
     if (isMdcAccountUid(uid)) MdtStorage.getTotalTrustPoints(uid) else 0
 
-fun getCachedTrustPoints(uid: String): Int {
-    if (!isMdcAccountUid(uid)) return 0
-    currentPointCache.getIfPresent(uid)?.let { return it }
-    if (Thread.currentThread().name == "HeadlessApplication") {
-        preloadTrustPointCacheAsync(uid)
-        return 0
-    }
-    return loadTrustPointCacheSync(uid).current
-}
+private fun isEligibleUid(uid: String, allowMailStaff: Boolean): Boolean =
+    if (allowMailStaff) isMailMdcEligibleUid(uid) else isMdcAccountUid(uid)
+
+fun getCachedTrustPoints(uid: String): Int = getCachedPointsInternal(uid, allowMailStaff = false)
 
 fun getCachedTotalTrustPoints(uid: String): Int {
     if (!isMdcAccountUid(uid)) return 0
     totalPointCache.getIfPresent(uid)?.let { return it }
     if (Thread.currentThread().name == "HeadlessApplication") {
-        preloadTrustPointCacheAsync(uid)
+        preloadTrustPointCacheAsync(uid, allowMailStaff = false)
         return 0
     }
-    return loadTrustPointCacheSync(uid).total
+    return loadTrustPointCacheSync(uid, allowMailStaff = false).total
 }
 
-private fun loadTrustPointCacheSync(uid: String): MdtStorage.TrustPointCounts {
-    val counts = MdtStorage.getTrustPointCounts(uid)
+private fun getCachedPointsInternal(uid: String, allowMailStaff: Boolean): Int {
+    if (!isEligibleUid(uid, allowMailStaff)) return 0
+    currentPointCache.getIfPresent(uid)?.let { return it }
+    if (Thread.currentThread().name == "HeadlessApplication") {
+        preloadTrustPointCacheAsync(uid, allowMailStaff)
+        return 0
+    }
+    return loadTrustPointCacheSync(uid, allowMailStaff).current
+}
+
+private fun loadTrustPointCacheSync(uid: String, allowMailStaff: Boolean = false): MdtStorage.TrustPointCounts {
+    val counts = if (allowMailStaff) MdtStorage.getMailMdcPointCounts(uid) else MdtStorage.getTrustPointCounts(uid)
     currentPointCache.put(uid, counts.current)
     totalPointCache.put(uid, counts.total)
     return counts
 }
 
-private fun preloadTrustPointCacheAsync(uid: String) {
-    if (!isMdcAccountUid(uid)) return
+private fun preloadTrustPointCacheAsync(uid: String, allowMailStaff: Boolean = false) {
+    if (!isEligibleUid(uid, allowMailStaff)) return
     launch(Dispatchers.IO) {
-        runCatching { loadTrustPointCacheSync(uid) }
+        runCatching { loadTrustPointCacheSync(uid, allowMailStaff) }
             .onFailure { logger.warning("[MDC] 异步预加载MDC缓存失败 uid=$uid: ${it.message}") }
     }
 }
@@ -163,7 +175,10 @@ private fun emitMdcGranted(uid: String, amount: Int, desc: String) {
 }
 
 private fun onlinePlayerByUid(uid: String): Player? =
-    Groups.player.find { PlayerData[it].id == uid }
+    Groups.player.find {
+        PlayerData[it].id == uid ||
+            (MdtStorage.isStaffSubjectUid(uid) && MdtStorage.staffSubjectUid(it.uuid()) == uid)
+    }
 
 private fun mdcChangeReason(desc: String, amount: Int): String {
     val fixed = desc.trim()
@@ -181,6 +196,8 @@ private fun mdcChangeReason(desc: String, amount: Int): String {
         fixed.startsWith("RedPacket:send") -> "红包发送"
         fixed.startsWith("RedPacket:grab") -> "红包领取"
         fixed.startsWith("RedPacket:return") -> "红包退回"
+        fixed.startsWith("Mail:exchange") -> if (amount >= 0) "资产交换转入" else "资产交换转出"
+        fixed.startsWith("Mail:") -> if (amount >= 0) "邮件奖励" else "邮件系统消耗"
         else -> fixed.take(24)
     }
 }
@@ -207,10 +224,12 @@ private fun bumpCachedTotalTrustPoints(uid: String, delta: Int) {
     totalPointCache.getIfPresent(uid)?.let { totalPointCache.put(uid, it + delta) }
 }
 
-fun addTrustPoints(uid: String, amount: Int, desc: String = ""): Int {
-    if (amount == 0 || !isMdcAccountUid(uid)) return getTrustPoints(uid)
-    val oldPoints = getCachedTrustPoints(uid)
-    val newPoints = MdtStorage.addTrustPoints(uid, amount)
+private fun addTrustPointsInternal(uid: String, amount: Int, desc: String, allowMailStaff: Boolean): Int {
+    if (amount == 0 || !isEligibleUid(uid, allowMailStaff)) {
+        return if (allowMailStaff) getMailMdcPoints(uid) else getTrustPoints(uid)
+    }
+    val oldPoints = getCachedPointsInternal(uid, allowMailStaff)
+    val newPoints = if (allowMailStaff) MdtStorage.addMailMdcPoints(uid, amount) else MdtStorage.addTrustPoints(uid, amount)
     setCachedTrustPoints(uid, newPoints)
     bumpCachedTotalTrustPoints(uid, amount)
     notifyMdcChanged(uid, newPoints - oldPoints, desc, newPoints)
@@ -218,6 +237,23 @@ fun addTrustPoints(uid: String, amount: Int, desc: String = ""): Int {
     emitTrustPointChanged(uid)
     return newPoints
 }
+
+private fun spendTrustPointsInternal(uid: String, amount: Int, desc: String, allowMailStaff: Boolean): Boolean {
+    if (amount <= 0) return true
+    if (!isEligibleUid(uid, allowMailStaff)) return false
+    val oldPoints = getCachedPointsInternal(uid, allowMailStaff)
+    val success = if (allowMailStaff) MdtStorage.spendMailMdcPoints(uid, amount) else MdtStorage.spendTrustPoints(uid, amount)
+    if (success) {
+        val newPoints = (oldPoints - amount).coerceAtLeast(0)
+        setCachedTrustPoints(uid, newPoints)
+        notifyMdcChanged(uid, -amount, desc, newPoints)
+        emitTrustPointChanged(uid)
+    }
+    return success
+}
+
+fun addTrustPoints(uid: String, amount: Int, desc: String = ""): Int =
+    addTrustPointsInternal(uid, amount, desc, allowMailStaff = false)
 
 fun addTrustPointsBatch(rewards: Map<String, Int>, desc: String = ""): Map<String, Int> {
     val fixed = rewards.filter { (uid, amount) -> isMdcAccountUid(uid) && amount > 0 }
@@ -243,18 +279,78 @@ fun addCurrentTrustPoints(uid: String, amount: Int, desc: String = ""): Int {
     return newPoints
 }
 
-fun spendTrustPoints(uid: String, amount: Int, desc: String = ""): Boolean {
-    if (amount <= 0) return true
-    if (!isMdcAccountUid(uid)) return false
-    val oldPoints = getCachedTrustPoints(uid)
-    val success = MdtStorage.spendTrustPoints(uid, amount)
-    if (success) {
-        val newPoints = (oldPoints - amount).coerceAtLeast(0)
-        setCachedTrustPoints(uid, newPoints)
-        notifyMdcChanged(uid, -amount, desc, newPoints)
-        emitTrustPointChanged(uid)
+fun spendTrustPoints(uid: String, amount: Int, desc: String = ""): Boolean =
+    spendTrustPointsInternal(uid, amount, desc, allowMailStaff = false)
+
+fun getMailMdcPoints(uid: String): Int =
+    if (isMailMdcEligibleUid(uid)) MdtStorage.getMailMdcPointCounts(uid).current else 0
+
+fun getCachedMailMdcPoints(uid: String): Int = getCachedPointsInternal(uid, allowMailStaff = true)
+
+fun addMailMdcPoints(uid: String, amount: Int, desc: String = "Mail:reward"): Int =
+    addTrustPointsInternal(uid, amount, desc, allowMailStaff = true)
+
+fun spendMailMdcPoints(uid: String, amount: Int, desc: String = "Mail:spend"): Boolean =
+    spendTrustPointsInternal(uid, amount, desc, allowMailStaff = true)
+
+fun addCurrentMailMdcPoints(uid: String, amount: Int, desc: String = "Mail:reward"): Int {
+    if (amount == 0 || !isMailMdcEligibleUid(uid)) return getMailMdcPoints(uid)
+    val oldPoints = getCachedMailMdcPoints(uid)
+    val newPoints = MdtStorage.addCurrentMailMdcPoints(uid, amount)
+    setCachedTrustPoints(uid, newPoints)
+    notifyMdcChanged(uid, newPoints - oldPoints, desc, newPoints)
+    emitTrustPointChanged(uid)
+    return newPoints
+}
+
+fun onMailMdcSpent(uid: String, spentAmount: Int, newCurrentPoints: Int, desc: String = "Lottery:draw") {
+    if (!isMailMdcEligibleUid(uid) || spentAmount <= 0) return
+    setCachedTrustPoints(uid, newCurrentPoints)
+    notifyMdcChanged(uid, -spentAmount, desc, newCurrentPoints)
+    emitTrustPointChanged(uid)
+}
+
+fun onMailCurrentMdcSync(uid: String, deltaAmount: Int, newCurrentPoints: Int, desc: String = "Lottery:reward") {
+    if (!isMailMdcEligibleUid(uid) || deltaAmount == 0) return
+    setCachedTrustPoints(uid, newCurrentPoints)
+    notifyMdcChanged(uid, deltaAmount, desc, newCurrentPoints)
+    emitTrustPointChanged(uid)
+}
+
+/**
+ * 供邮件领奖单事务落库后同步刷新内存 MDC 缓存并触发晋升/变更事件。
+ */
+fun onMailMdcClaimed(uid: String, grantedAmount: Int, newCurrentPoints: Int, mailId: Int) {
+    if (!isMailMdcEligibleUid(uid) || grantedAmount <= 0) return
+    setCachedTrustPoints(uid, newCurrentPoints)
+    bumpCachedTotalTrustPoints(uid, grantedAmount)
+    notifyMdcChanged(uid, grantedAmount, "Mail:#$mailId", newCurrentPoints)
+    emitMdcGranted(uid, grantedAmount, "Mail:#$mailId")
+    emitTrustPointChanged(uid)
+}
+
+/**
+ * 将经过 UUID+USID 核验的未注册管理员临时主体 (staff:<uuid>) 下的 MDC、邮件与抽奖券批次
+ * 一次性迁回正式账号 (account:<id>)。
+ */
+fun migrateStaffMdcAndMailToAccount(
+    gameUuid: String,
+    targetAccountUid: String,
+    actorName: String,
+): MdtStorage.StaffMigrationResult? {
+    if (gameUuid.isBlank() || !isMdcAccountUid(targetAccountUid)) return null
+    val staffUid = MdtStorage.staffSubjectUid(gameUuid)
+    val result = runCatching { MdtStorage.migrateStaffSubjectToAccount(gameUuid, targetAccountUid, actorName) }
+        .onFailure { logger.warning("[MailStaff] 迁回正式账号失败 uuid=$gameUuid account=$targetAccountUid: ${it.message}") }
+        .getOrNull() ?: return null
+    currentPointCache.invalidate(staffUid)
+    currentPointCache.invalidate(targetAccountUid)
+    totalPointCache.invalidate(staffUid)
+    totalPointCache.invalidate(targetAccountUid)
+    if (result.mdcMigration.changed) {
+        emitTrustPointChanged(setOf(staffUid, targetAccountUid))
     }
-    return success
+    return result
 }
 
 fun transferTrustPoints(fromUid: String, toUid: String, amount: Int, desc: String = ""): Boolean {

@@ -43,6 +43,7 @@ import org.jetbrains.exposed.sql.sum
 import org.jetbrains.exposed.sql.transactions.TransactionManager
 import org.jetbrains.exposed.sql.transactions.transaction as exposedTransaction
 import org.jetbrains.exposed.sql.update
+import java.sql.SQLException
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
@@ -752,6 +753,87 @@ object MdtStorage {
         val updatedAt = timestamp("updated_at").defaultExpression(CurrentTimestamp)
     }
 
+    /** 游戏内邮件主表（禁用级联删除外键，采用逻辑删除与发送者快照）。 */
+    object MailMessages : IntIdTable("MdtMail") {
+        val title = varchar("title", 128)
+        val body = text("body", eagerLoading = true)
+        val templateKey = varchar("template_key", 64).nullable()
+        val slotsJson = text("slots_json", eagerLoading = true).default("")
+        val senderUid = varchar("sender_uid", UID_LENGTH).index()
+        val senderName = varchar("sender_name", 64)
+        val senderLevel = varchar("sender_level", 16)
+        val senderMode = varchar("sender_mode", 16).default("SERVER")
+        val targetMode = varchar("target_mode", 16)
+        val targetCount = integer("target_count").default(0)
+        val perPersonMdc = integer("per_person_mdc").default(0)
+        val backfillPolicy = varchar("backfill_policy", 16).default("NONE")
+        val claimDeadline = timestamp("claim_deadline").nullable()
+        val status = varchar("status", 16).default("ACTIVE").index()
+        val sentAt = timestamp("sent_at").defaultExpression(CurrentTimestamp).index()
+        val recalledAt = timestamp("recalled_at").nullable()
+        val recalledByUid = varchar("recalled_by_uid", UID_LENGTH).nullable()
+        val recalledByName = varchar("recalled_by_name", 64).nullable()
+        val deleted = bool("deleted").default(false).index()
+    }
+
+    /** 游戏内邮件收件人与领取状态表（禁用级联外键，唯一索引保证幂等）。 */
+    object MailRecipients : IntIdTable("MdtMailRecipient") {
+        val mailId = integer("mail_id").index()
+        val recipientUid = varchar("recipient_uid", UID_LENGTH).index()
+        val status = varchar("status", 16).default("UNCLAIMED").index()
+        val isBackfilled = bool("is_backfilled").default(false)
+        val readAt = timestamp("read_at").nullable()
+        val claimedAt = timestamp("claimed_at").nullable()
+        val deleted = bool("deleted").default(false).index()
+        val createdAt = timestamp("created_at").defaultExpression(CurrentTimestamp)
+        val uniqueRecipient = uniqueIndex(mailId, recipientUid)
+        val inboxIdx = index(isUnique = false, recipientUid, status, deleted)
+    }
+
+    /** 游戏内邮件奖励附件明细表（禁用级联外键）。 */
+    object MailRewards : IntIdTable("MdtMailReward") {
+        val mailId = integer("mail_id").index()
+        val rewardType = varchar("reward_type", 32)
+        val amount = integer("amount")
+        val metaJson = text("meta_json", eagerLoading = true).default("")
+        val sortOrder = integer("sort_order").default(0)
+    }
+
+    /** 游戏内邮件操作审计日志表。 */
+    object MailAudits : IntIdTable("MdtMailAudit") {
+        val action = varchar("action", 32).index()
+        val actorUid = varchar("actor_uid", UID_LENGTH).index()
+        val actorName = varchar("actor_name", 64)
+        val mailId = integer("mail_id").nullable().index()
+        val targetUid = varchar("target_uid", UID_LENGTH).nullable().index()
+        val detail = text("detail", eagerLoading = true).default("")
+        val createdAt = timestamp("created_at").defaultExpression(CurrentTimestamp).index()
+    }
+
+    /** 邮件发放的抽奖券批次表（支持 FEFO 按最早截止时间扣减）。 */
+    object MailTicketLots : IntIdTable("MdtMailTicketLot") {
+        val ownerUid = varchar("owner_uid", UID_LENGTH).index()
+        val mailId = integer("mail_id").index()
+        val totalCount = integer("total_count")
+        val remainingCount = integer("remaining_count")
+        val expiresAt = timestamp("expires_at").nullable().index()
+        val createdAt = timestamp("created_at").defaultExpression(CurrentTimestamp)
+        val fefoIdx = index(isUnique = false, ownerUid, remainingCount, expiresAt)
+    }
+
+    /** 未注册 3++/4 级管理员的双因子凭据表（UUID + USID 绑定）。 */
+    object MailStaffCredentials : IdTable<String>("MdtMailStaffCredentials") {
+        override val id: Column<EntityID<String>> = varchar("uuid", UID_LENGTH).entityId()
+        override val primaryKey: PrimaryKey = PrimaryKey(id)
+        val usid = varchar("usid", 64)
+        val levelCode = varchar("level_code", 8).default("3++")
+        val boundByUid = varchar("bound_by_uid", UID_LENGTH)
+        val boundByName = varchar("bound_by_name", 64)
+        val enabled = bool("enabled").default(true)
+        val createdAt = timestamp("created_at").defaultExpression(CurrentTimestamp)
+        val updatedAt = timestamp("updated_at").defaultExpression(CurrentTimestamp)
+    }
+
     fun tables(): Array<Table> = arrayOf(
         Accounts,
         AccountBindings,
@@ -791,9 +873,34 @@ object MdtStorage {
         KvExpirable,
         WikiPages,
         PunishmentReports,
+        MailMessages,
+        MailRecipients,
+        MailRewards,
+        MailAudits,
+        MailTicketLots,
+        MailStaffCredentials,
     )
 
+    val SHANGHAI_ZONE: ZoneId = ZoneId.of("Asia/Shanghai")
+    const val STAFF_UID_PREFIX = "staff:"
+    const val DAILY_MAIL_MDC_LIMIT = 500
+    const val STALE_DISPATCHING_MAIL_MINUTES = 5L
+
     private fun now(): Instant = Instant.now()
+
+    fun shanghaiTodayStartInstant(reference: Instant = now()): Instant =
+        reference.atZone(SHANGHAI_ZONE).toLocalDate().atStartOfDay(SHANGHAI_ZONE).toInstant()
+
+    fun shanghaiDateString(reference: Instant = now()): String =
+        reference.atZone(SHANGHAI_ZONE).toLocalDate().toString()
+
+    fun staffSubjectUid(gameUuid: String): String = "$STAFF_UID_PREFIX$gameUuid"
+
+    fun isStaffSubjectUid(uid: String?): Boolean =
+        !uid.isNullOrBlank() && uid.startsWith(STAFF_UID_PREFIX) && uid.length > STAFF_UID_PREFIX.length
+
+    fun isMailEligibleUid(uid: String?): Boolean =
+        isPersistentAccountUid(uid) || isStaffSubjectUid(uid)
 
     fun isPersistentAccountUid(uid: String?): Boolean {
         if (uid.isNullOrBlank() || !uid.startsWith("account:")) return false
@@ -847,6 +954,38 @@ object MdtStorage {
                 dbLogger.warning("[数据库] $level: ${slowDbCaller()} cost=${costMs}ms thread=$threadName$failed")
             }
         }
+    }
+
+    private fun isRetryableDeadlockOrSerialization(t: Throwable): Boolean {
+        var cur: Throwable? = t
+        var depth = 0
+        while (cur != null && depth < 12) {
+            if (cur is SQLException && cur.sqlState in setOf("40P01", "40001")) {
+                return true
+            }
+            cur = cur.cause
+            depth++
+        }
+        return false
+    }
+
+    /** 仅用于无副作用重入的安全数据库事务（遇 PostgreSQL 死锁/序列化冲突 40P01/40001 时短退避重试）。 */
+    private fun <T> transactionWithDeadlockRetry(maxAttempts: Int = 3, block: Transaction.() -> T): T {
+        val attempts = maxAttempts.coerceIn(1, 5)
+        var lastError: Throwable? = null
+        for (attempt in 1..attempts) {
+            try {
+                return transaction(block)
+            } catch (t: Throwable) {
+                lastError = t
+                if (attempt >= attempts || !isRetryableDeadlockOrSerialization(t)) throw t
+                dbLogger.warning("[数据库][死锁重试] 第 $attempt 次遇到并发冲突 (${t.message}), 将短暂退避重试")
+                if (Thread.currentThread().name != "HeadlessApplication") {
+                    runCatching { Thread.sleep(15L * attempt) }
+                }
+            }
+        }
+        throw lastError ?: IllegalStateException("Unexpected retry exit")
     }
 
     private fun ResultRow.toAccountRecord() = AccountRecord(
@@ -2403,13 +2542,14 @@ object MdtStorage {
     }
 
     fun getTrustPointCounts(uid: String): TrustPointCounts = transaction {
-        if (!isPersistentAccountUid(uid)) return@transaction TrustPointCounts()
-        TrustProfiles.selectAll().where { TrustProfiles.id eq uid }.firstOrNull()?.let {
-            TrustPointCounts(
-                current = it[TrustProfiles.currentPoints],
-                total = it[TrustProfiles.totalPoints],
-            )
-        } ?: TrustPointCounts()
+        getTrustPointCountsInternal(uid, allowStaffSubject = false)
+    }
+
+    private fun getTrustPointCountsInternal(uid: String, allowStaffSubject: Boolean): TrustPointCounts {
+        val allowed = if (allowStaffSubject) isMailEligibleUid(uid) else isPersistentAccountUid(uid)
+        if (!allowed) return TrustPointCounts()
+        return TrustProfiles.selectAll().where { TrustProfiles.id eq uid }.firstOrNull()?.toTrustPointCounts()
+            ?: TrustPointCounts()
     }
 
     private fun ResultRow.toTrustPointCounts() = TrustPointCounts(
@@ -2596,8 +2736,14 @@ object MdtStorage {
     fun setDefaultBoundTrustLevelAndRaise(settingKey: String, levelCode: String): BoundTrustLevelUpgradeResult =
         setDefaultBoundPlayerLevelAndRaise(settingKey, levelCode)
 
-    private fun adjustCurrentTrustPointsInTx(uid: String, delta: Int, countTowardTotal: Boolean): Int {
-        if (!isPersistentAccountUid(uid)) return 0
+    private fun adjustCurrentTrustPointsInTx(
+        uid: String,
+        delta: Int,
+        countTowardTotal: Boolean,
+        allowStaffSubject: Boolean = false,
+    ): Int {
+        val allowed = if (allowStaffSubject) isMailEligibleUid(uid) else isPersistentAccountUid(uid)
+        if (!allowed) return 0
         ensureTrustProfile(uid)
         val ts = now()
         when {
@@ -2674,15 +2820,29 @@ object MdtStorage {
         result
     }
 
-    private fun addCurrentTrustPointsInTx(uid: String, amount: Int): Int =
-        adjustCurrentTrustPointsInTx(uid, amount, countTowardTotal = false)
+    private fun addCurrentTrustPointsInTx(
+        uid: String,
+        amount: Int,
+        allowStaffSubject: Boolean = false,
+    ): Int = adjustCurrentTrustPointsInTx(uid, amount, countTowardTotal = false, allowStaffSubject = allowStaffSubject)
 
     fun addCurrentTrustPoints(uid: String, amount: Int): Int = transaction {
         addCurrentTrustPointsInTx(uid, amount)
     }
 
-    private fun debitCurrentTrustPointsInTx(uid: String, amount: Int): Boolean {
-        if (!isPersistentAccountUid(uid)) return false
+    fun addCurrentMailMdcPoints(uid: String, amount: Int): Int = transaction {
+        if (!isMailEligibleUid(uid)) return@transaction 0
+        if (amount == 0) return@transaction getTrustPointCountsInternal(uid, allowStaffSubject = true).current
+        addCurrentTrustPointsInTx(uid, amount, allowStaffSubject = true)
+    }
+
+    private fun debitCurrentTrustPointsInTx(
+        uid: String,
+        amount: Int,
+        allowStaffSubject: Boolean = false,
+    ): Boolean {
+        val allowed = if (allowStaffSubject) isMailEligibleUid(uid) else isPersistentAccountUid(uid)
+        if (!allowed) return false
         if (amount <= 0) return true
         ensureTrustProfile(uid)
         val updated = TrustProfiles.update({
@@ -2715,21 +2875,25 @@ object MdtStorage {
      * 若来源行没有其它信任元数据，迁移后会删除来源行；否则仅把来源 MDC 清零，避免后续重复使用。
      */
     fun migrateTrustPoints(fromUid: String, toUid: String): TrustPointMigrationResult = transaction {
-        if (!isPersistentAccountUid(toUid)) return@transaction TrustPointMigrationResult()
+        migrateTrustPointsInTx(fromUid, toUid)
+    }
+
+    private fun migrateTrustPointsInTx(fromUid: String, toUid: String): TrustPointMigrationResult {
+        if (!isPersistentAccountUid(toUid)) return TrustPointMigrationResult()
         if (fromUid == toUid) {
             val target = TrustProfiles.selectAll().where { TrustProfiles.id eq toUid }.firstOrNull()?.toTrustPointCounts()
                 ?: TrustPointCounts()
-            return@transaction TrustPointMigrationResult(targetCurrent = target.current, targetTotal = target.total)
+            return TrustPointMigrationResult(targetCurrent = target.current, targetTotal = target.total)
         }
 
         val fromRow = TrustProfiles.selectAll().where { TrustProfiles.id eq fromUid }.firstOrNull()
-            ?: return@transaction TrustPointMigrationResult()
+            ?: return TrustPointMigrationResult()
         val rawCurrent = fromRow[TrustProfiles.currentPoints]
         val rawTotal = fromRow[TrustProfiles.totalPoints]
         val migratedCurrent = rawCurrent.coerceAtLeast(0)
         val migratedTotal = rawTotal.coerceAtLeast(0)
         if (migratedCurrent == 0 && migratedTotal == 0) {
-            return@transaction TrustPointMigrationResult()
+            return TrustPointMigrationResult()
         }
 
         // 先按乐观条件原子清零/删除来源行，防止并发重复迁移同一份历史余额。
@@ -2754,7 +2918,7 @@ object MdtStorage {
         if (claimed <= 0) {
             val target = TrustProfiles.selectAll().where { TrustProfiles.id eq toUid }.firstOrNull()?.toTrustPointCounts()
                 ?: TrustPointCounts()
-            return@transaction TrustPointMigrationResult(targetCurrent = target.current, targetTotal = target.total)
+            return TrustPointMigrationResult(targetCurrent = target.current, targetTotal = target.total)
         }
 
         ensureTrustProfile(toUid)
@@ -2766,7 +2930,7 @@ object MdtStorage {
             it[updatedAt] = now()
         }
         val toRow = TrustProfiles.selectAll().where { TrustProfiles.id eq toUid }.first()
-        TrustPointMigrationResult(
+        return TrustPointMigrationResult(
             migratedCurrent,
             migratedTotal,
             toRow[TrustProfiles.currentPoints],
@@ -4283,8 +4447,8 @@ object MdtStorage {
     private fun isSystemRedPacketSender(senderUid: String): Boolean =
         senderUid.startsWith("system:")
 
-    private fun addTrustPointsInTx(uid: String, amount: Int): Int =
-        adjustCurrentTrustPointsInTx(uid, amount, countTowardTotal = true)
+    private fun addTrustPointsInTx(uid: String, amount: Int, allowStaffSubject: Boolean = false): Int =
+        adjustCurrentTrustPointsInTx(uid, amount, countTowardTotal = true, allowStaffSubject = allowStaffSubject)
 
     private fun expireRedPacketsInTx(now: Instant = now()): List<RedPacketRecord> {
         val candidates = RedPackets.selectAll()
@@ -4484,5 +4648,1676 @@ object MdtStorage {
 
     fun clearMute(uid: String): Boolean = transaction {
         MutedPlayers.deleteWhere { MutedPlayers.id eq uid } > 0
+    }
+
+    // Mail system P0 foundation
+    data class MailStaffCredentialRecord(
+        val uuid: String,
+        val usid: String,
+        val levelCode: String,
+        val boundByUid: String,
+        val boundByName: String,
+        val enabled: Boolean,
+        val createdAt: Instant,
+        val updatedAt: Instant,
+    )
+
+    data class StaffMigrationResult(
+        val mdcMigration: TrustPointMigrationResult = TrustPointMigrationResult(),
+        val migratedRecipients: Int = 0,
+        val deduplicatedRecipients: Int = 0,
+        val migratedTicketLots: Int = 0,
+        val credentialDisabled: Boolean = false,
+    ) {
+        val changed: Boolean
+            get() = mdcMigration.changed || migratedRecipients > 0 || deduplicatedRecipients > 0 ||
+                migratedTicketLots > 0 || credentialDisabled
+    }
+
+    private fun ResultRow.toMailStaffCredentialRecord() = MailStaffCredentialRecord(
+        uuid = get(MailStaffCredentials.id).value,
+        usid = get(MailStaffCredentials.usid),
+        levelCode = get(MailStaffCredentials.levelCode),
+        boundByUid = get(MailStaffCredentials.boundByUid),
+        boundByName = get(MailStaffCredentials.boundByName),
+        enabled = get(MailStaffCredentials.enabled),
+        createdAt = get(MailStaffCredentials.createdAt),
+        updatedAt = get(MailStaffCredentials.updatedAt),
+    )
+
+    fun listEnabledMailStaffCredentials(): List<MailStaffCredentialRecord> = transaction {
+        MailStaffCredentials.selectAll()
+            .where { MailStaffCredentials.enabled eq true }
+            .map { it.toMailStaffCredentialRecord() }
+    }
+
+    fun getMailStaffCredential(uuid: String): MailStaffCredentialRecord? = transaction {
+        if (uuid.isBlank()) return@transaction null
+        MailStaffCredentials.selectAll()
+            .where { MailStaffCredentials.id eq uuid }
+            .firstOrNull()
+            ?.toMailStaffCredentialRecord()
+    }
+
+    fun upsertMailStaffCredential(
+        uuid: String,
+        usid: String,
+        levelCode: String,
+        boundByUid: String,
+        boundByName: String,
+    ): MailStaffCredentialRecord? = transaction {
+        val cleanUuid = uuid.trim()
+        val cleanUsid = usid.trim()
+        val cleanLevel = levelCode.trim()
+        if (cleanUuid.isBlank() || cleanUsid.isBlank() || cleanLevel !in setOf("3++", "4")) {
+            return@transaction null
+        }
+        val ts = now()
+        val existing = MailStaffCredentials.selectAll().where { MailStaffCredentials.id eq cleanUuid }.firstOrNull()
+        if (existing == null) {
+            MailStaffCredentials.insert {
+                it[id] = cleanUuid
+                it[MailStaffCredentials.usid] = cleanUsid.take(64)
+                it[MailStaffCredentials.levelCode] = cleanLevel
+                it[MailStaffCredentials.boundByUid] = boundByUid.take(UID_LENGTH)
+                it[MailStaffCredentials.boundByName] = boundByName.take(64)
+                it[enabled] = true
+                it[createdAt] = ts
+                it[updatedAt] = ts
+            }
+        } else {
+            MailStaffCredentials.update({ MailStaffCredentials.id eq cleanUuid }) {
+                it[MailStaffCredentials.usid] = cleanUsid.take(64)
+                it[MailStaffCredentials.levelCode] = cleanLevel
+                it[MailStaffCredentials.boundByUid] = boundByUid.take(UID_LENGTH)
+                it[MailStaffCredentials.boundByName] = boundByName.take(64)
+                it[enabled] = true
+                it[updatedAt] = ts
+            }
+        }
+        appendMailAuditInTx(
+            action = "STAFF_BIND",
+            actorUid = boundByUid,
+            actorName = boundByName,
+            mailId = null,
+            targetUid = staffSubjectUid(cleanUuid),
+            detail = "level=$cleanLevel",
+        )
+        MailStaffCredentials.selectAll().where { MailStaffCredentials.id eq cleanUuid }.firstOrNull()?.toMailStaffCredentialRecord()
+    }
+
+    fun disableMailStaffCredential(
+        uuid: String,
+        actorUid: String,
+        actorName: String,
+        reason: String = "manual",
+    ): Boolean = transaction {
+        val cleanUuid = uuid.trim()
+        if (cleanUuid.isBlank()) return@transaction false
+        val updated = MailStaffCredentials.update({
+            (MailStaffCredentials.id eq cleanUuid) and (MailStaffCredentials.enabled eq true)
+        }) {
+            it[enabled] = false
+            it[updatedAt] = now()
+        }
+        if (updated > 0) {
+            appendMailAuditInTx(
+                action = "STAFF_UNBIND",
+                actorUid = actorUid,
+                actorName = actorName,
+                mailId = null,
+                targetUid = staffSubjectUid(cleanUuid),
+                detail = reason.take(128),
+            )
+        }
+        updated > 0
+    }
+
+    private fun getDailyMailMdcUsedInTx(senderUid: String, reference: Instant = now()): Int {
+        if (!isMailEligibleUid(senderUid)) return 0
+        val dayStart = shanghaiTodayStartInstant(reference)
+        val sumCol = MailMessages.perPersonMdc.sum()
+        return MailMessages.select(sumCol)
+            .where {
+                (MailMessages.senderUid eq senderUid) and
+                    (MailMessages.sentAt greaterEq dayStart) and
+                    (MailMessages.perPersonMdc greater 0) and
+                    (MailMessages.status neq "FAILED") and
+                    (MailMessages.deleted eq false)
+            }
+            .firstOrNull()
+            ?.get(sumCol) ?: 0
+    }
+
+    fun getDailyMailMdcUsed(senderUid: String, reference: Instant = now()): Int = transaction {
+        getDailyMailMdcUsedInTx(senderUid, reference)
+    }
+
+    fun getDailyMailMdcRemaining(senderUid: String, reference: Instant = now()): Int =
+        (DAILY_MAIL_MDC_LIMIT - getDailyMailMdcUsed(senderUid, reference)).coerceAtLeast(0)
+
+    private fun appendMailAuditInTx(
+        action: String,
+        actorUid: String,
+        actorName: String,
+        mailId: Int? = null,
+        targetUid: String? = null,
+        detail: String = "",
+    ): Int = MailAudits.insertAndGetId {
+        it[MailAudits.action] = action.take(32)
+        it[MailAudits.actorUid] = actorUid.take(UID_LENGTH)
+        it[MailAudits.actorName] = actorName.take(64)
+        it[MailAudits.mailId] = mailId
+        it[MailAudits.targetUid] = targetUid?.take(UID_LENGTH)
+        it[MailAudits.detail] = detail
+        it[createdAt] = now()
+    }.value
+
+    fun appendMailAudit(
+        action: String,
+        actorUid: String,
+        actorName: String,
+        mailId: Int? = null,
+        targetUid: String? = null,
+        detail: String = "",
+    ): Int = transaction {
+        appendMailAuditInTx(action, actorUid, actorName, mailId, targetUid, detail)
+    }
+
+    fun getMailMdcPointCounts(uid: String): TrustPointCounts = transaction {
+        getTrustPointCountsInternal(uid, allowStaffSubject = true)
+    }
+
+    fun addMailMdcPoints(uid: String, amount: Int): Int = transaction {
+        if (!isMailEligibleUid(uid)) return@transaction 0
+        if (amount == 0) return@transaction getTrustPointCountsInternal(uid, allowStaffSubject = true).current
+        addTrustPointsInTx(uid, amount, allowStaffSubject = true)
+    }
+
+    fun spendMailMdcPoints(uid: String, amount: Int): Boolean = transaction {
+        debitCurrentTrustPointsInTx(uid, amount, allowStaffSubject = true)
+    }
+
+    /**
+     * 将已核验通过 UUID+USID 的未注册管理员临时主体 (staff:<uuid>) 下的邮件、MDC 与未过期抽奖券批次
+     * 一次性迁移至正式账号主体 (account:<id>)。
+     */
+    fun migrateStaffSubjectToAccount(
+        gameUuid: String,
+        targetAccountUid: String,
+        actorName: String,
+    ): StaffMigrationResult = transactionWithDeadlockRetry {
+        if (gameUuid.isBlank() || !isPersistentAccountUid(targetAccountUid)) {
+            return@transactionWithDeadlockRetry StaffMigrationResult()
+        }
+        val staffUid = staffSubjectUid(gameUuid)
+        if (staffUid == targetAccountUid) return@transactionWithDeadlockRetry StaffMigrationResult()
+
+        val ts = now()
+        val hadStaffProfileBeforeLock = TrustProfiles.select(TrustProfiles.id)
+            .where { TrustProfiles.id eq staffUid }
+            .firstOrNull() != null
+        // 统一先按 UID 字典序锁齐双主体，与资产交换/互换事务保持完全一致的加锁顺序，防止并发迁移与资产划转互锁。
+        lockMailSubjectsSortedInTx(staffUid, targetAccountUid, ts = ts)
+
+        val mdcMigration = migrateTrustPointsInTx(staffUid, targetAccountUid)
+
+        // 迁移邮件收件人记录：若目标账号已存在同一封邮件的收件记录，则保留较优状态并删除重复 staff 记录。
+        val staffRecipients = MailRecipients.selectAll()
+            .where { MailRecipients.recipientUid eq staffUid }
+            .map {
+                Triple(
+                    it[MailRecipients.id].value,
+                    it[MailRecipients.mailId],
+                    it[MailRecipients.status] to it[MailRecipients.claimedAt],
+                )
+            }
+        var migratedRecipients = 0
+        var deduplicatedRecipients = 0
+        if (staffRecipients.isNotEmpty()) {
+            val mailIds = staffRecipients.map { it.second }.distinct()
+            val existingAccountRows = MailRecipients.selectAll()
+                .where { (MailRecipients.recipientUid eq targetAccountUid) and (MailRecipients.mailId inList mailIds) }
+                .associate { it[MailRecipients.mailId] to (it[MailRecipients.id].value to it[MailRecipients.status]) }
+            staffRecipients.forEach { (recId, mailId, statusPair) ->
+                val accountEntry = existingAccountRows[mailId]
+                if (accountEntry == null) {
+                    MailRecipients.update({ MailRecipients.id eq recId }) {
+                        it[recipientUid] = targetAccountUid
+                    }
+                    migratedRecipients++
+                } else {
+                    if (statusPair.first == "CLAIMED" && accountEntry.second != "CLAIMED") {
+                        MailRecipients.update({ MailRecipients.id eq accountEntry.first }) {
+                            it[status] = "CLAIMED"
+                            it[claimedAt] = statusPair.second ?: now()
+                        }
+                    }
+                    MailRecipients.deleteWhere { MailRecipients.id eq recId }
+                    deduplicatedRecipients++
+                }
+            }
+        }
+
+        // 迁移未过期且仍有余量的抽奖券批次
+        val migratedTicketLots = MailTicketLots.update({
+            (MailTicketLots.ownerUid eq staffUid) and
+                (MailTicketLots.remainingCount greater 0) and
+                (MailTicketLots.expiresAt.isNull() or (MailTicketLots.expiresAt greater ts))
+        }) {
+            it[ownerUid] = targetAccountUid
+        }
+
+        val credentialDisabled = MailStaffCredentials.update({
+            (MailStaffCredentials.id eq gameUuid) and (MailStaffCredentials.enabled eq true)
+        }) {
+            it[enabled] = false
+            it[updatedAt] = ts
+        } > 0
+
+        if (!hadStaffProfileBeforeLock) {
+            val transientRow = TrustProfiles.selectAll().where { TrustProfiles.id eq staffUid }.firstOrNull()
+            if (transientRow != null &&
+                transientRow[TrustProfiles.manualLevelCode] == null &&
+                !transientRow[TrustProfiles.levelLocked] &&
+                transientRow[TrustProfiles.currentPoints] == 0 &&
+                transientRow[TrustProfiles.totalPoints] == 0
+            ) {
+                TrustProfiles.deleteWhere { TrustProfiles.id eq staffUid }
+            }
+        }
+
+        val result = StaffMigrationResult(
+            mdcMigration = mdcMigration,
+            migratedRecipients = migratedRecipients,
+            deduplicatedRecipients = deduplicatedRecipients,
+            migratedTicketLots = migratedTicketLots,
+            credentialDisabled = credentialDisabled,
+        )
+        if (result.changed) {
+            appendMailAuditInTx(
+                action = "STAFF_MIGRATE",
+                actorUid = targetAccountUid,
+                actorName = actorName,
+                mailId = null,
+                targetUid = staffUid,
+                detail = "mdc=${mdcMigration.migratedCurrent}/${mdcMigration.migratedTotal}," +
+                    "mail=$migratedRecipients,dedup=$deduplicatedRecipients,lots=$migratedTicketLots",
+            )
+        }
+        result
+    }
+
+    // Mail system P1 admin dispatch & recall
+    data class MailRewardSpec(
+        val rewardType: String,
+        val amount: Int,
+        val metaJson: String = "",
+    )
+
+    data class MailRewardRecord(
+        val id: Int,
+        val mailId: Int,
+        val rewardType: String,
+        val amount: Int,
+        val metaJson: String,
+        val sortOrder: Int,
+    )
+
+    data class MailMessageRecord(
+        val id: Int,
+        val title: String,
+        val body: String,
+        val templateKey: String?,
+        val slotsJson: String,
+        val senderUid: String,
+        val senderName: String,
+        val senderLevel: String,
+        val senderMode: String,
+        val targetMode: String,
+        val targetCount: Int,
+        val perPersonMdc: Int,
+        val backfillPolicy: String,
+        val claimDeadline: Instant?,
+        val status: String,
+        val sentAt: Instant,
+        val recalledAt: Instant?,
+        val recalledByUid: String?,
+        val recalledByName: String?,
+        val deleted: Boolean,
+        val rewards: List<MailRewardRecord> = emptyList(),
+    )
+
+    data class MailAdminSummaryRecord(
+        val mail: MailMessageRecord,
+        val totalRecipients: Int,
+        val claimedCount: Int,
+        val unclaimedCount: Int,
+    )
+
+    data class MailTargetInfo(
+        val uid: String,
+        val label: String,
+    )
+
+    data class MailCreateResult(
+        val success: Boolean,
+        val code: String,
+        val message: String,
+        val mail: MailMessageRecord? = null,
+        val dispatchedCount: Int = 0,
+    )
+
+    data class MailRecallResult(
+        val success: Boolean,
+        val code: String,
+        val message: String,
+        val mail: MailMessageRecord? = null,
+    )
+
+    private fun ResultRow.toMailRewardRecord() = MailRewardRecord(
+        id = get(MailRewards.id).value,
+        mailId = get(MailRewards.mailId),
+        rewardType = get(MailRewards.rewardType),
+        amount = get(MailRewards.amount),
+        metaJson = get(MailRewards.metaJson),
+        sortOrder = get(MailRewards.sortOrder),
+    )
+
+    private fun ResultRow.toMailMessageRecord(rewards: List<MailRewardRecord> = emptyList()) = MailMessageRecord(
+        id = get(MailMessages.id).value,
+        title = get(MailMessages.title),
+        body = get(MailMessages.body),
+        templateKey = get(MailMessages.templateKey),
+        slotsJson = get(MailMessages.slotsJson),
+        senderUid = get(MailMessages.senderUid),
+        senderName = get(MailMessages.senderName),
+        senderLevel = get(MailMessages.senderLevel),
+        senderMode = get(MailMessages.senderMode),
+        targetMode = get(MailMessages.targetMode),
+        targetCount = get(MailMessages.targetCount),
+        perPersonMdc = get(MailMessages.perPersonMdc),
+        backfillPolicy = get(MailMessages.backfillPolicy),
+        claimDeadline = get(MailMessages.claimDeadline),
+        status = get(MailMessages.status),
+        sentAt = get(MailMessages.sentAt),
+        recalledAt = get(MailMessages.recalledAt),
+        recalledByUid = get(MailMessages.recalledByUid),
+        recalledByName = get(MailMessages.recalledByName),
+        deleted = get(MailMessages.deleted),
+        rewards = rewards,
+    )
+
+    private fun loadMailRewardsMapInTx(mailIds: List<Int>): Map<Int, List<MailRewardRecord>> {
+        if (mailIds.isEmpty()) return emptyMap()
+        return MailRewards.selectAll()
+            .where { MailRewards.mailId inList mailIds }
+            .orderBy(MailRewards.sortOrder to SortOrder.ASC, MailRewards.id to SortOrder.ASC)
+            .map { it.toMailRewardRecord() }
+            .groupBy { it.mailId }
+    }
+
+    fun resolveMailTargetByQuery(query: String): MailTargetInfo? = transaction {
+        val raw = query.trim()
+        if (raw.isBlank()) return@transaction null
+        if (raw.startsWith("account:")) {
+            val id = raw.substringAfter("account:").toIntOrNull() ?: return@transaction null
+            val acc = findAccountByIdInTx(id)?.takeIf { it.status == "normal" } ?: return@transaction null
+            return@transaction MailTargetInfo(accountSubjectUid(acc.id), "账号#${acc.id} (${acc.qq})")
+        }
+        if (raw.startsWith("#")) {
+            val id = raw.removePrefix("#").toIntOrNull() ?: return@transaction null
+            val acc = findAccountByIdInTx(id)?.takeIf { it.status == "normal" } ?: return@transaction null
+            return@transaction MailTargetInfo(accountSubjectUid(acc.id), "账号#${acc.id} (${acc.qq})")
+        }
+        if (raw.startsWith(STAFF_UID_PREFIX)) {
+            val uuid = raw.removePrefix(STAFF_UID_PREFIX)
+            val cred = MailStaffCredentials.selectAll()
+                .where { (MailStaffCredentials.id eq uuid) and (MailStaffCredentials.enabled eq true) }
+                .firstOrNull()
+                ?.toMailStaffCredentialRecord()
+                ?: return@transaction null
+            return@transaction MailTargetInfo(staffSubjectUid(cred.uuid), "管理员凭证(${cred.levelCode})")
+        }
+        val byUsername = Accounts.selectAll()
+            .where { (Accounts.username eq raw) and (Accounts.status eq "normal") }
+            .firstOrNull()
+            ?.toAccountRecord()
+        if (byUsername != null) {
+            return@transaction MailTargetInfo(accountSubjectUid(byUsername.id), "账号#${byUsername.id} (${byUsername.qq})")
+        }
+        raw.toIntOrNull()?.let { numId ->
+            val byId = findAccountByIdInTx(numId)?.takeIf { it.status == "normal" }
+            if (byId != null) {
+                return@transaction MailTargetInfo(accountSubjectUid(byId.id), "账号#${byId.id} (${byId.qq})")
+            }
+        }
+        val subjectRow = PlayerSubjects.selectAll()
+            .where { PlayerSubjects.id eq raw }
+            .firstOrNull()
+        val mappedAccount = subjectRow?.get(PlayerSubjects.account)?.value
+        if (mappedAccount != null) {
+            val acc = findAccountByIdInTx(mappedAccount)?.takeIf { it.status == "normal" }
+            if (acc != null) {
+                return@transaction MailTargetInfo(accountSubjectUid(acc.id), "账号#${acc.id} (${acc.qq})")
+            }
+        }
+        val staffCred = MailStaffCredentials.selectAll()
+            .where { (MailStaffCredentials.id eq raw) and (MailStaffCredentials.enabled eq true) }
+            .firstOrNull()
+            ?.toMailStaffCredentialRecord()
+        if (staffCred != null) {
+            return@transaction MailTargetInfo(staffSubjectUid(staffCred.uuid), "管理员凭证(${staffCred.levelCode})")
+        }
+        null
+    }
+
+    fun listAllMailTargetUids(extraOnlineStaffUids: Collection<String> = emptyList()): List<String> = transaction {
+        val result = LinkedHashSet<String>()
+        Accounts.select(Accounts.id)
+            .where { Accounts.status eq "normal" }
+            .forEach { result += accountSubjectUid(it[Accounts.id].value) }
+        MailStaffCredentials.select(MailStaffCredentials.id)
+            .where { MailStaffCredentials.enabled eq true }
+            .forEach { result += staffSubjectUid(it[MailStaffCredentials.id].value) }
+        extraOnlineStaffUids.filter(::isStaffSubjectUid).forEach { result += it }
+        result.toList()
+    }
+
+    fun createMailAndDispatch(
+        title: String,
+        body: String,
+        templateKey: String?,
+        slotsJson: String,
+        senderUid: String,
+        senderName: String,
+        senderLevel: String,
+        senderMode: String,
+        targetMode: String,
+        explicitTargetUids: List<String>,
+        extraOnlineStaffUids: Collection<String>,
+        perPersonMdc: Int,
+        rewards: List<MailRewardSpec>,
+        backfillPolicy: String,
+        claimDeadline: Instant?,
+    ): MailCreateResult {
+        val cleanTitle = title.trim().take(128)
+        val cleanBody = body.trim()
+        if (cleanTitle.isBlank()) {
+            return MailCreateResult(false, "empty_title", "邮件标题不能为空。")
+        }
+        if (cleanBody.isBlank()) {
+            return MailCreateResult(false, "empty_body", "邮件正文不能为空。")
+        }
+        if (!isMailEligibleUid(senderUid)) {
+            return MailCreateResult(false, "invalid_sender", "发送者主体无效，未通过账号或双因子核验。")
+        }
+        if (!senderLevel.trim().equals("4", ignoreCase = true)) {
+            return MailCreateResult(false, "forbidden", "权限不足：仅 4 级管理员可以发送游戏内邮件。")
+        }
+        if (perPersonMdc < 0 || perPersonMdc > DAILY_MAIL_MDC_LIMIT) {
+            return MailCreateResult(false, "invalid_mdc", "单人单次 MDC 额度必须在 0~${DAILY_MAIL_MDC_LIMIT} 之间。")
+        }
+        if (backfillPolicy !in setOf("NONE", "ALLOWED")) {
+            return MailCreateResult(false, "invalid_backfill", "无效的补发策略。")
+        }
+        if (backfillPolicy == "ALLOWED" && claimDeadline == null) {
+            return MailCreateResult(false, "backfill_requires_deadline", "允许登录补发与永久有效硬性互斥，请设置截止时间。")
+        }
+        if (targetMode !in setOf("ALL", "SELECTED")) {
+            return MailCreateResult(false, "invalid_target_mode", "无效的发送目标模式。")
+        }
+
+        val cleanRewards = rewards
+            .mapNotNull { spec ->
+                val type = spec.rewardType.trim().uppercase().take(32)
+                if (type.isBlank() || spec.amount <= 0) null
+                else MailRewardSpec(type, spec.amount, spec.metaJson)
+            }
+
+        val targets = if (targetMode == "ALL") {
+            listAllMailTargetUids(extraOnlineStaffUids)
+        } else {
+            explicitTargetUids.filter(::isMailEligibleUid).distinct()
+        }
+        if (targets.isEmpty() && backfillPolicy != "ALLOWED") {
+            return MailCreateResult(false, "no_targets", "没有符合条件的有效收件人。")
+        }
+
+        val normSenderMode = if (senderMode.trim().equals("ADMIN", ignoreCase = true)) "ADMIN" else "SERVER"
+
+        val createdMailId = try {
+            transaction {
+                val ts = now()
+                // PG 行锁同一发送者主体，防止毫秒级并发连发突破每人每日单人面额 500 MDC 上限。
+                ensureTrustProfile(senderUid)
+                TrustProfiles.update({ TrustProfiles.id eq senderUid }) {
+                    it[updatedAt] = ts
+                }
+                val usedToday = getDailyMailMdcUsedInTx(senderUid, ts)
+                if (perPersonMdc > 0 && usedToday + perPersonMdc > DAILY_MAIL_MDC_LIMIT) {
+                    return@transaction -1
+                }
+                val mailId = MailMessages.insertAndGetId {
+                    it[MailMessages.title] = cleanTitle
+                    it[MailMessages.body] = cleanBody
+                    it[MailMessages.templateKey] = templateKey?.trim()?.take(64)?.takeIf { k -> k.isNotEmpty() }
+                    it[MailMessages.slotsJson] = slotsJson
+                    it[MailMessages.senderUid] = senderUid.take(UID_LENGTH)
+                    it[MailMessages.senderName] = senderName.trim().take(64).ifBlank { "未知管理" }
+                    it[MailMessages.senderLevel] = "4"
+                    it[MailMessages.senderMode] = normSenderMode
+                    it[MailMessages.targetMode] = targetMode
+                    it[MailMessages.targetCount] = targets.size
+                    it[MailMessages.perPersonMdc] = perPersonMdc
+                    it[MailMessages.backfillPolicy] = backfillPolicy
+                    it[MailMessages.claimDeadline] = claimDeadline
+                    it[MailMessages.status] = "DISPATCHING"
+                    it[MailMessages.sentAt] = ts
+                    it[MailMessages.deleted] = false
+                }.value
+
+                cleanRewards.forEachIndexed { idx, spec ->
+                    MailRewards.insert {
+                        it[MailRewards.mailId] = mailId
+                        it[MailRewards.rewardType] = spec.rewardType
+                        it[MailRewards.amount] = spec.amount
+                        it[MailRewards.metaJson] = spec.metaJson
+                        it[MailRewards.sortOrder] = idx
+                    }
+                }
+                mailId
+            }
+        } catch (t: Throwable) {
+            return MailCreateResult(false, "db_error", "创建邮件失败：${t.message ?: t.javaClass.simpleName}")
+        }
+
+        if (createdMailId == -1) {
+            val remaining = getDailyMailMdcRemaining(senderUid)
+            return MailCreateResult(
+                false,
+                "quota_exceeded",
+                "每人今日单人发信 MDC 额度不足（剩余 $remaining / $DAILY_MAIL_MDC_LIMIT，本次单人需要 $perPersonMdc）。",
+            )
+        }
+        if (createdMailId <= 0) {
+            return MailCreateResult(false, "db_error", "创建邮件失败（未知状态 $createdMailId）。")
+        }
+
+        return try {
+            val batchTs = now()
+            targets.chunked(300).forEach { chunk ->
+                transaction {
+                    MailRecipients.batchInsert(chunk, ignore = true) { uid ->
+                        this[MailRecipients.mailId] = createdMailId
+                        this[MailRecipients.recipientUid] = uid
+                        this[MailRecipients.status] = "UNCLAIMED"
+                        this[MailRecipients.isBackfilled] = false
+                        this[MailRecipients.deleted] = false
+                        this[MailRecipients.createdAt] = batchTs
+                    }
+                }
+            }
+            val finalMail = transaction {
+                MailMessages.update({ MailMessages.id eq createdMailId }) {
+                    it[status] = "ACTIVE"
+                    it[targetCount] = targets.size
+                }
+                appendMailAuditInTx(
+                    action = "SEND",
+                    actorUid = senderUid,
+                    actorName = senderName,
+                    mailId = createdMailId,
+                    targetUid = if (targetMode == "SELECTED" && targets.size == 1) targets.first() else null,
+                    detail = "mode=$targetMode,targets=${targets.size},mdc=$perPersonMdc,backfill=$backfillPolicy",
+                )
+                val rewardsMap = loadMailRewardsMapInTx(listOf(createdMailId))
+                MailMessages.selectAll().where { MailMessages.id eq createdMailId }.first()
+                    .toMailMessageRecord(rewardsMap[createdMailId].orEmpty())
+            }
+            MailCreateResult(true, "ok", "邮件 #$createdMailId 已发送，共覆盖 ${targets.size} 个账号。", finalMail, targets.size)
+        } catch (t: Throwable) {
+            runCatching {
+                transaction {
+                    MailMessages.update({ MailMessages.id eq createdMailId }) {
+                        it[status] = "FAILED"
+                        it[deleted] = true
+                    }
+                    appendMailAuditInTx(
+                        action = "SEND_FAILED",
+                        actorUid = senderUid,
+                        actorName = senderName,
+                        mailId = createdMailId,
+                        detail = (t.message ?: t.javaClass.simpleName).take(256),
+                    )
+                }
+            }
+            MailCreateResult(false, "dispatch_failed", "批写收件人失败，已自动作废该邮件：${t.message ?: t.javaClass.simpleName}")
+        }
+    }
+
+    private fun buildMailRecipientStatsMapInTx(mailIds: List<Int>): Map<Int, Pair<Int, Int>> {
+        if (mailIds.isEmpty()) return emptyMap()
+        val countExpr = MailRecipients.id.count()
+        val map = HashMap<Int, Pair<Int, Int>>()
+        MailRecipients.select(MailRecipients.mailId, MailRecipients.status, countExpr)
+            .where { (MailRecipients.mailId inList mailIds) and (MailRecipients.deleted eq false) }
+            .groupBy(MailRecipients.mailId, MailRecipients.status)
+            .forEach { row ->
+                val mid = row[MailRecipients.mailId]
+                val st = row[MailRecipients.status]
+                val cnt = row[countExpr].toInt()
+                val prev = map[mid] ?: (0 to 0)
+                map[mid] = when (st) {
+                    "CLAIMED" -> (prev.first + cnt) to prev.second
+                    else -> prev.first to (prev.second + cnt)
+                }
+            }
+        return map
+    }
+
+    fun listAdminMailsPaged(
+        senderUidFilter: String? = null,
+        offset: Int = 0,
+        limit: Int = 6,
+    ): Pair<List<MailAdminSummaryRecord>, Int> = transaction {
+        val cond = if (senderUidFilter != null) {
+            (MailMessages.deleted eq false) and (MailMessages.status neq "FAILED") and (MailMessages.senderUid eq senderUidFilter)
+        } else {
+            (MailMessages.deleted eq false) and (MailMessages.status neq "FAILED")
+        }
+        val total = MailMessages.select(MailMessages.id).where { cond }.count().toInt()
+        if (total == 0) return@transaction emptyList<MailAdminSummaryRecord>() to 0
+        val rows = MailMessages.selectAll()
+            .where { cond }
+            .orderBy(MailMessages.id to SortOrder.DESC)
+            .limit(limit.coerceAtLeast(1))
+            .offset(offset.coerceAtLeast(0).toLong())
+            .toList()
+        val mailIds = rows.map { it[MailMessages.id].value }
+        val rewardsMap = loadMailRewardsMapInTx(mailIds)
+        val statsMap = buildMailRecipientStatsMapInTx(mailIds)
+        val items = rows.map { row ->
+            val mid = row[MailMessages.id].value
+            val mail = row.toMailMessageRecord(rewardsMap[mid].orEmpty())
+            val stats = statsMap[mid] ?: (0 to 0)
+            MailAdminSummaryRecord(
+                mail = mail,
+                totalRecipients = stats.first + stats.second,
+                claimedCount = stats.first,
+                unclaimedCount = stats.second,
+            )
+        }
+        items to total
+    }
+
+    fun getMailAdminSummary(mailId: Int): MailAdminSummaryRecord? = transaction {
+        val row = MailMessages.selectAll()
+            .where { (MailMessages.id eq mailId) and (MailMessages.deleted eq false) }
+            .firstOrNull() ?: return@transaction null
+        val rewardsMap = loadMailRewardsMapInTx(listOf(mailId))
+        val stats = buildMailRecipientStatsMapInTx(listOf(mailId))[mailId] ?: (0 to 0)
+        MailAdminSummaryRecord(
+            mail = row.toMailMessageRecord(rewardsMap[mailId].orEmpty()),
+            totalRecipients = stats.first + stats.second,
+            claimedCount = stats.first,
+            unclaimedCount = stats.second,
+        )
+    }
+
+    fun recallMail(
+        mailId: Int,
+        operatorUid: String,
+        operatorName: String,
+        canRecallAny: Boolean,
+    ): MailRecallResult = transaction {
+        if (!isMailEligibleUid(operatorUid)) {
+            return@transaction MailRecallResult(false, "invalid_operator", "操作者身份未通过核验。")
+        }
+        val row = MailMessages.selectAll()
+            .where { (MailMessages.id eq mailId) and (MailMessages.deleted eq false) }
+            .firstOrNull() ?: return@transaction MailRecallResult(false, "not_found", "邮件 #$mailId 不存在。")
+        if (!canRecallAny) {
+            return@transaction MailRecallResult(false, "forbidden", "权限不足：仅 4 级管理员可撤回邮件。")
+        }
+        val curStatus = row[MailMessages.status]
+        if (curStatus == "RECALLED") {
+            return@transaction MailRecallResult(false, "already_recalled", "邮件 #$mailId 已经被撤回。")
+        }
+        if (curStatus != "ACTIVE") {
+            return@transaction MailRecallResult(false, "invalid_status", "邮件 #$mailId 当前状态($curStatus)不可撤回。")
+        }
+        val ts = now()
+        val updated = MailMessages.update({
+            (MailMessages.id eq mailId) and (MailMessages.status eq "ACTIVE")
+        }) {
+            it[status] = "RECALLED"
+            it[recalledAt] = ts
+            it[recalledByUid] = operatorUid.take(UID_LENGTH)
+            it[recalledByName] = operatorName.trim().take(64).ifBlank { "未知管理" }
+        }
+        if (updated <= 0) {
+            return@transaction MailRecallResult(false, "busy", "邮件状态已变化，请刷新后重试。")
+        }
+        appendMailAuditInTx(
+            action = "RECALL",
+            actorUid = operatorUid,
+            actorName = operatorName,
+            mailId = mailId,
+            detail = "previousStatus=$curStatus",
+        )
+        val rewardsMap = loadMailRewardsMapInTx(listOf(mailId))
+        val updatedMail = MailMessages.selectAll().where { MailMessages.id eq mailId }.first()
+            .toMailMessageRecord(rewardsMap[mailId].orEmpty())
+        MailRecallResult(true, "ok", "邮件 #$mailId 已撤回；未领取玩家将无法领取，已到账奖励不会追回。", updatedMail)
+    }
+
+    /**
+     * 清理超过 [staleMinutes] 仍卡在 DISPATCHING 状态的僵尸邮件，标记为 FAILED + deleted=true 并释放发信人当日额度。
+     * 按时间阈值筛选可避免多服共用数据库时误伤其他节点正在跨批派发的新邮件。
+     */
+    @JvmOverloads
+    fun cleanupStaleDispatchingMails(
+        staleMinutes: Long = STALE_DISPATCHING_MAIL_MINUTES,
+        reference: Instant = now(),
+    ): List<Int> = transaction {
+        val safeMinutes = staleMinutes.coerceAtLeast(1L)
+        val cutoff = reference.minusSeconds(safeMinutes * 60L)
+        val staleIds = MailMessages.select(MailMessages.id)
+            .where {
+                (MailMessages.deleted eq false) and
+                    (MailMessages.status eq "DISPATCHING") and
+                    (MailMessages.sentAt lessEq cutoff)
+            }
+            .map { it[MailMessages.id].value }
+        if (staleIds.isEmpty()) return@transaction emptyList()
+
+        val cleaned = mutableListOf<Int>()
+        staleIds.forEach { mailId ->
+            val updated = MailMessages.update({
+                (MailMessages.id eq mailId) and
+                    (MailMessages.status eq "DISPATCHING") and
+                    (MailMessages.deleted eq false)
+            }) {
+                it[status] = "FAILED"
+                it[deleted] = true
+            }
+            if (updated > 0) {
+                appendMailAuditInTx(
+                    action = "SEND_STALE_FAILED",
+                    actorUid = "system",
+                    actorName = "system",
+                    mailId = mailId,
+                    detail = "stale_dispatching_cleanup cutoffMinutes=$safeMinutes",
+                )
+                cleaned += mailId
+            }
+        }
+        cleaned
+    }
+
+    /**
+     * 由管理员手工将长期滞留于 DISPATCHING 状态的半成品邮件作废清理，避免占列表并释放被占用的当日额度。
+     */
+    @JvmOverloads
+    fun discardStuckDispatchingMail(
+        mailId: Int,
+        operatorUid: String,
+        operatorName: String,
+        canDiscardAny: Boolean,
+        minAgeMinutes: Long = STALE_DISPATCHING_MAIL_MINUTES,
+        reference: Instant = now(),
+    ): MailRecallResult = transaction {
+        if (!isMailEligibleUid(operatorUid)) {
+            return@transaction MailRecallResult(false, "invalid_operator", "操作者身份未通过核验。")
+        }
+        val row = MailMessages.selectAll()
+            .where { (MailMessages.id eq mailId) and (MailMessages.deleted eq false) }
+            .firstOrNull() ?: return@transaction MailRecallResult(false, "not_found", "邮件 #$mailId 不存在或已清理。")
+        if (!canDiscardAny) {
+            return@transaction MailRecallResult(false, "forbidden", "权限不足：仅 4 级管理员可作废异常派发邮件。")
+        }
+        val curStatus = row[MailMessages.status]
+        if (curStatus != "DISPATCHING") {
+            return@transaction MailRecallResult(false, "invalid_status", "邮件 #$mailId 当前状态($curStatus)不是「派发中」，无需作废。")
+        }
+        val safeMinAge = minAgeMinutes.coerceAtLeast(0L)
+        if (safeMinAge > 0L) {
+            val minCutoff = reference.minusSeconds(safeMinAge * 60L)
+            if (row[MailMessages.sentAt].isAfter(minCutoff)) {
+                return@transaction MailRecallResult(
+                    false,
+                    "dispatching_too_recent",
+                    "邮件 #$mailId 发起不足 $safeMinAge 分钟，可能仍在跨批写入收件人，请稍候刷新后再试。",
+                )
+            }
+        }
+        val updated = MailMessages.update({
+            (MailMessages.id eq mailId) and
+                (MailMessages.status eq "DISPATCHING") and
+                (MailMessages.deleted eq false)
+        }) {
+            it[status] = "FAILED"
+            it[deleted] = true
+        }
+        if (updated <= 0) {
+            return@transaction MailRecallResult(false, "busy", "邮件状态已变化，请刷新后重试。")
+        }
+        appendMailAuditInTx(
+            action = "SEND_DISCARD",
+            actorUid = operatorUid,
+            actorName = operatorName,
+            mailId = mailId,
+            detail = "manual_discard_stuck_dispatching minAgeMinutes=$safeMinAge",
+        )
+        val rewardsMap = loadMailRewardsMapInTx(listOf(mailId))
+        val updatedMail = MailMessages.selectAll().where { MailMessages.id eq mailId }.first()
+            .toMailMessageRecord(rewardsMap[mailId].orEmpty())
+        MailRecallResult(true, "ok", "邮件 #$mailId 已作废清理，相关当日发信额度已释放。", updatedMail)
+    }
+
+    // Mail system P2 player inbox, claim & login backfill
+    data class MailInboxItemRecord(
+        val recipientId: Int,
+        val mail: MailMessageRecord,
+        val status: String,
+        val isBackfilled: Boolean,
+        val readAt: Instant?,
+        val claimedAt: Instant?,
+    )
+
+    data class MailPlayerStatsRecord(
+        val totalCount: Int = 0,
+        val unclaimedCount: Int = 0,
+        val claimableCount: Int = 0,
+    )
+
+    data class MailClaimResult(
+        val success: Boolean,
+        val code: String,
+        val message: String,
+        val grantedMdc: Int = 0,
+        val newMdcBalance: Int = 0,
+        val grantedTickets: Int = 0,
+    )
+
+    data class MailBackfillResult(
+        val backfilledCount: Int = 0,
+        val claimableCount: Int = 0,
+    )
+
+    private fun countPlayerClaimableInTx(recipientUid: String, reference: Instant): Int =
+        MailRecipients
+            .join(MailMessages, JoinType.INNER, onColumn = MailRecipients.mailId, otherColumn = MailMessages.id)
+            .select(MailRecipients.id)
+            .where {
+                (MailRecipients.recipientUid eq recipientUid) and
+                    (MailRecipients.deleted eq false) and
+                    (MailRecipients.status eq "UNCLAIMED") and
+                    (MailMessages.deleted eq false) and
+                    (MailMessages.status eq "ACTIVE") and
+                    (MailMessages.claimDeadline.isNull() or (MailMessages.claimDeadline greater reference))
+            }
+            .count()
+            .toInt()
+
+    fun getPlayerInboxStats(recipientUid: String): MailPlayerStatsRecord = transaction {
+        if (!isMailEligibleUid(recipientUid)) return@transaction MailPlayerStatsRecord()
+        val ts = now()
+        val total = MailRecipients
+            .join(MailMessages, JoinType.INNER, onColumn = MailRecipients.mailId, otherColumn = MailMessages.id)
+            .select(MailRecipients.id)
+            .where {
+                (MailRecipients.recipientUid eq recipientUid) and
+                    (MailRecipients.deleted eq false) and
+                    (MailMessages.deleted eq false) and
+                    (MailMessages.status neq "DISPATCHING") and
+                    (MailMessages.status neq "FAILED")
+            }
+            .count()
+            .toInt()
+        val claimable = countPlayerClaimableInTx(recipientUid, ts)
+        MailPlayerStatsRecord(totalCount = total, unclaimedCount = claimable, claimableCount = claimable)
+    }
+
+    fun listPlayerInboxPaged(
+        recipientUid: String,
+        filter: String = "ALL",
+        offset: Int = 0,
+        limit: Int = 6,
+    ): Pair<List<MailInboxItemRecord>, Int> = transaction {
+        if (!isMailEligibleUid(recipientUid)) return@transaction emptyList<MailInboxItemRecord>() to 0
+        val ts = now()
+        val joined = MailRecipients.join(MailMessages, JoinType.INNER, onColumn = MailRecipients.mailId, otherColumn = MailMessages.id)
+        var cond = (MailRecipients.recipientUid eq recipientUid) and
+            (MailRecipients.deleted eq false) and
+            (MailMessages.deleted eq false) and
+            (MailMessages.status neq "DISPATCHING") and
+            (MailMessages.status neq "FAILED")
+        when (filter.uppercase()) {
+            "CLAIMABLE" -> {
+                cond = cond and
+                    (MailRecipients.status eq "UNCLAIMED") and
+                    (MailMessages.status eq "ACTIVE") and
+                    (MailMessages.claimDeadline.isNull() or (MailMessages.claimDeadline greater ts))
+            }
+            "CLAIMED" -> {
+                cond = cond and (MailRecipients.status eq "CLAIMED")
+            }
+        }
+        val total = joined.select(MailRecipients.id).where { cond }.count().toInt()
+        if (total == 0) return@transaction emptyList<MailInboxItemRecord>() to 0
+        val rows = joined.selectAll()
+            .where { cond }
+            .orderBy(MailMessages.id to SortOrder.DESC)
+            .limit(limit.coerceAtLeast(1))
+            .offset(offset.coerceAtLeast(0).toLong())
+            .toList()
+        val mailIds = rows.map { it[MailMessages.id].value }
+        val rewardsMap = loadMailRewardsMapInTx(mailIds)
+        val items = rows.map { row ->
+            val mid = row[MailMessages.id].value
+            MailInboxItemRecord(
+                recipientId = row[MailRecipients.id].value,
+                mail = row.toMailMessageRecord(rewardsMap[mid].orEmpty()),
+                status = row[MailRecipients.status],
+                isBackfilled = row[MailRecipients.isBackfilled],
+                readAt = row[MailRecipients.readAt],
+                claimedAt = row[MailRecipients.claimedAt],
+            )
+        }
+        items to total
+    }
+
+    fun getPlayerInboxItem(mailId: Int, recipientUid: String): MailInboxItemRecord? = transaction {
+        if (!isMailEligibleUid(recipientUid)) return@transaction null
+        val row = MailRecipients
+            .join(MailMessages, JoinType.INNER, onColumn = MailRecipients.mailId, otherColumn = MailMessages.id)
+            .selectAll()
+            .where {
+                (MailRecipients.mailId eq mailId) and
+                    (MailRecipients.recipientUid eq recipientUid) and
+                    (MailRecipients.deleted eq false) and
+                    (MailMessages.deleted eq false)
+            }
+            .firstOrNull() ?: return@transaction null
+        val rewardsMap = loadMailRewardsMapInTx(listOf(mailId))
+        MailInboxItemRecord(
+            recipientId = row[MailRecipients.id].value,
+            mail = row.toMailMessageRecord(rewardsMap[mailId].orEmpty()),
+            status = row[MailRecipients.status],
+            isBackfilled = row[MailRecipients.isBackfilled],
+            readAt = row[MailRecipients.readAt],
+            claimedAt = row[MailRecipients.claimedAt],
+        )
+    }
+
+    fun markMailRead(mailId: Int, recipientUid: String): Boolean = transaction {
+        if (!isMailEligibleUid(recipientUid)) return@transaction false
+        MailRecipients.update({
+            (MailRecipients.mailId eq mailId) and
+                (MailRecipients.recipientUid eq recipientUid) and
+                (MailRecipients.deleted eq false) and
+                MailRecipients.readAt.isNull()
+        }) {
+            it[readAt] = now()
+        } > 0
+    }
+
+    fun claimMail(
+        mailId: Int,
+        recipientUid: String,
+        actorName: String,
+        supportedRewardTypes: Set<String> = setOf("MDC", "LOTTERY_TICKET"),
+    ): MailClaimResult = transaction {
+        if (!isMailEligibleUid(recipientUid)) {
+            return@transaction MailClaimResult(false, "guest", "请先注册并登录账号后再领取邮件。")
+        }
+        val ts = now()
+        val mailRow = MailMessages.selectAll()
+            .where { (MailMessages.id eq mailId) and (MailMessages.deleted eq false) }
+            .firstOrNull()
+            ?: return@transaction MailClaimResult(false, "not_found", "邮件不存在或已删除。")
+        val recRow = MailRecipients.selectAll()
+            .where {
+                (MailRecipients.mailId eq mailId) and
+                    (MailRecipients.recipientUid eq recipientUid) and
+                    (MailRecipients.deleted eq false)
+            }
+            .firstOrNull()
+            ?: return@transaction MailClaimResult(false, "not_found", "你的收件箱中没有该邮件。")
+
+        val mailStatus = mailRow[MailMessages.status]
+        if (mailStatus == "RECALLED") {
+            return@transaction MailClaimResult(false, "recalled", "该邮件已被管理员撤回，无法领取。")
+        }
+        if (mailStatus != "ACTIVE") {
+            return@transaction MailClaimResult(false, "invalid_status", "该邮件当前状态不可领取。")
+        }
+        val recId = recRow[MailRecipients.id].value
+        val recStatus = recRow[MailRecipients.status]
+        if (recStatus == "CLAIMED") {
+            return@transaction MailClaimResult(false, "already_claimed", "该邮件已领取过，请勿重复领取。")
+        }
+        val deadline = mailRow[MailMessages.claimDeadline]
+        if (deadline != null && !deadline.isAfter(ts)) {
+            if (recStatus == "UNCLAIMED") {
+                MailRecipients.update({
+                    (MailRecipients.id eq recId) and (MailRecipients.status eq "UNCLAIMED")
+                }) {
+                    it[status] = "EXPIRED"
+                }
+            }
+            return@transaction MailClaimResult(false, "expired", "该邮件已超过领取截止时间，奖励已失效。")
+        }
+        if (recStatus != "UNCLAIMED") {
+            return@transaction MailClaimResult(false, "invalid_status", "该邮件当前状态不可领取。")
+        }
+
+        val rewards = loadMailRewardsMapInTx(listOf(mailId))[mailId].orEmpty()
+        val unsupported = rewards.firstOrNull { it.rewardType.uppercase() !in supportedRewardTypes }
+        if (unsupported != null) {
+            return@transaction MailClaimResult(
+                false,
+                "unsupported_reward",
+                "该邮件包含暂未接入的奖励类型（${unsupported.rewardType}），暂不可领取。",
+            )
+        }
+
+        val updated = MailRecipients.update({
+            (MailRecipients.id eq recId) and
+                (MailRecipients.status eq "UNCLAIMED") and
+                (MailRecipients.deleted eq false)
+        }) {
+            it[status] = "CLAIMED"
+            it[readAt] = recRow[MailRecipients.readAt] ?: ts
+            it[claimedAt] = ts
+        }
+        if (updated <= 0) {
+            return@transaction MailClaimResult(false, "already_claimed", "该邮件已被领取，请勿重复操作。")
+        }
+
+        val mdcTotal = rewards.filter { it.rewardType.equals("MDC", ignoreCase = true) }.sumOf { it.amount.coerceAtLeast(0) }
+        val ticketTotal = rewards.filter { it.rewardType.equals("LOTTERY_TICKET", ignoreCase = true) }.sumOf { it.amount.coerceAtLeast(0) }
+        val newBalance = if (mdcTotal > 0) {
+            addTrustPointsInTx(recipientUid, mdcTotal, allowStaffSubject = true)
+        } else {
+            getTrustPointCountsInternal(recipientUid, allowStaffSubject = true).current
+        }
+        if (ticketTotal > 0) {
+            MailTicketLots.insert {
+                it[ownerUid] = recipientUid
+                it[MailTicketLots.mailId] = mailId
+                it[totalCount] = ticketTotal
+                it[remainingCount] = ticketTotal
+                it[expiresAt] = deadline
+                it[createdAt] = ts
+            }
+        }
+
+        appendMailAuditInTx(
+            action = "CLAIM",
+            actorUid = recipientUid,
+            actorName = actorName,
+            mailId = mailId,
+            detail = "mdc=$mdcTotal,tickets=$ticketTotal",
+        )
+        val parts = buildList {
+            if (mdcTotal > 0) add("$mdcTotal MDC（当前余额：$newBalance MDC）")
+            if (ticketTotal > 0) {
+                val expNote = deadline?.let { "，有效期同邮件截止时间" } ?: ""
+                add("单抽免费券 x$ticketTotal$expNote")
+            }
+        }
+        val msg = if (parts.isEmpty()) "已确认查收。" else "领取成功！获得 ${parts.joinToString("、")}"
+        MailClaimResult(
+            success = true,
+            code = "ok",
+            message = msg,
+            grantedMdc = mdcTotal,
+            newMdcBalance = newBalance,
+            grantedTickets = ticketTotal,
+        )
+    }
+
+    fun hideExpiredOrClaimedRecipientMail(mailId: Int, recipientUid: String): Boolean = transaction {
+        if (!isMailEligibleUid(recipientUid)) return@transaction false
+        val ts = now()
+        val row = MailRecipients
+            .join(MailMessages, JoinType.INNER, onColumn = MailRecipients.mailId, otherColumn = MailMessages.id)
+            .selectAll()
+            .where {
+                (MailRecipients.mailId eq mailId) and
+                    (MailRecipients.recipientUid eq recipientUid) and
+                    (MailRecipients.deleted eq false)
+            }
+            .firstOrNull() ?: return@transaction false
+        val recStatus = row[MailRecipients.status]
+        val mailStatus = row[MailMessages.status]
+        val deadline = row[MailMessages.claimDeadline]
+        val isExpired = deadline != null && !deadline.isAfter(ts)
+        val canHide = recStatus != "UNCLAIMED" || mailStatus != "ACTIVE" || isExpired
+        if (!canHide) return@transaction false
+        MailRecipients.update({ MailRecipients.id eq row[MailRecipients.id].value }) {
+            it[deleted] = true
+        } > 0
+    }
+
+    fun backfillAndCountInboxOnLogin(recipientUid: String, actorName: String): MailBackfillResult = transaction {
+        if (!isMailEligibleUid(recipientUid)) return@transaction MailBackfillResult()
+        val ts = now()
+        var backfilledCount = 0
+        if (isPersistentAccountUid(recipientUid)) {
+            val candidates = MailMessages.select(MailMessages.id)
+                .where {
+                    (MailMessages.deleted eq false) and
+                        (MailMessages.status eq "ACTIVE") and
+                        (MailMessages.backfillPolicy eq "ALLOWED") and
+                        (MailMessages.targetMode eq "ALL") and
+                        not(MailMessages.claimDeadline.isNull()) and
+                        (MailMessages.claimDeadline greater ts)
+                }
+                .map { it[MailMessages.id].value }
+            if (candidates.isNotEmpty()) {
+                // 不限制 deleted，确保曾经收到并主动归档/删除的邮件不会被重复补发。
+                val existingIds = MailRecipients.select(MailRecipients.mailId)
+                    .where {
+                        (MailRecipients.recipientUid eq recipientUid) and
+                            (MailRecipients.mailId inList candidates)
+                    }
+                    .mapTo(hashSetOf()) { it[MailRecipients.mailId] }
+                val missingIds = candidates.filterNot(existingIds::contains)
+                missingIds.forEach { mid ->
+                    val inserted = MailRecipients.insertIgnore {
+                        it[mailId] = mid
+                        it[MailRecipients.recipientUid] = recipientUid
+                        it[status] = "UNCLAIMED"
+                        it[isBackfilled] = true
+                        it[deleted] = false
+                        it[createdAt] = ts
+                    }.insertedCount
+                    if (inserted > 0) {
+                        backfilledCount++
+                        appendMailAuditInTx(
+                            action = "BACKFILL",
+                            actorUid = "system",
+                            actorName = "system",
+                            mailId = mid,
+                            targetUid = recipientUid,
+                            detail = "login_backfill:${actorName.take(32)}",
+                        )
+                    }
+                }
+            }
+        }
+        val claimableCount = countPlayerClaimableInTx(recipientUid, ts)
+        MailBackfillResult(backfilledCount = backfilledCount, claimableCount = claimableCount)
+    }
+
+    // Mail system P3 ticket lots, FEFO consumption & atomic transaction helpers
+    data class MailTicketSummary(
+        val availableCount: Int = 0,
+        val earliestExpiresAt: Instant? = null,
+        val lotCount: Int = 0,
+    )
+
+    data class MailTicketLotDeduction(
+        val lotId: Int,
+        val mailId: Int,
+        val usedCount: Int,
+        val expiresAt: Instant?,
+    )
+
+    fun <T> inTransaction(block: Transaction.() -> T): T = transaction(block)
+
+    fun lockMailSubjectInTx(uid: String, ts: Instant = now()) {
+        if (!isMailEligibleUid(uid)) return
+        ensureTrustProfile(uid)
+        TrustProfiles.update({ TrustProfiles.id eq uid }) {
+            it[updatedAt] = ts
+        }
+    }
+
+    /**
+     * 按 UID 字典序依次锁定多个邮件主体（MdtTrustProfiles 行锁）。
+     * 所有跨双主体的 MDC/抽奖券划转、互换与身份迁移事务均须先通过本方法取齐主体锁，再操作 MdtMailTicketLot 等从表，
+     * 以保持全局锁序一致、消除反向并发死锁。
+     */
+    fun lockMailSubjectsSortedInTx(vararg uids: String, ts: Instant = now()) {
+        uids.asSequence()
+            .map { it.trim() }
+            .filter { isMailEligibleUid(it) }
+            .distinct()
+            .sorted()
+            .forEach { lockMailSubjectInTx(it, ts) }
+    }
+
+    fun getMailMdcCountInTx(uid: String): Int =
+        getTrustPointCountsInternal(uid, allowStaffSubject = true).current
+
+    fun debitMailMdcInTx(uid: String, amount: Int): Boolean =
+        debitCurrentTrustPointsInTx(uid, amount, allowStaffSubject = true)
+
+    fun addCurrentMailMdcInTx(uid: String, amount: Int): Int {
+        if (!isMailEligibleUid(uid)) return 0
+        if (amount == 0) return getTrustPointCountsInternal(uid, allowStaffSubject = true).current
+        return addCurrentTrustPointsInTx(uid, amount, allowStaffSubject = true)
+    }
+
+    fun getMailTicketSummaryInTx(ownerUid: String, reference: Instant = now()): MailTicketSummary {
+        if (!isMailEligibleUid(ownerUid)) return MailTicketSummary()
+        val rows = MailTicketLots.select(
+            MailTicketLots.remainingCount,
+            MailTicketLots.expiresAt,
+        ).where {
+            (MailTicketLots.ownerUid eq ownerUid) and
+                (MailTicketLots.remainingCount greater 0) and
+                (MailTicketLots.expiresAt.isNull() or (MailTicketLots.expiresAt greater reference))
+        }.toList()
+        if (rows.isEmpty()) return MailTicketSummary()
+        var total = 0
+        var earliest: Instant? = null
+        rows.forEach { row ->
+            total += row[MailTicketLots.remainingCount].coerceAtLeast(0)
+            val exp = row[MailTicketLots.expiresAt]
+            if (exp != null && (earliest == null || exp.isBefore(earliest))) {
+                earliest = exp
+            }
+        }
+        return MailTicketSummary(
+            availableCount = total,
+            earliestExpiresAt = earliest,
+            lotCount = rows.size,
+        )
+    }
+
+    fun getMailTicketSummary(ownerUid: String, reference: Instant = now()): MailTicketSummary = transaction {
+        getMailTicketSummaryInTx(ownerUid, reference)
+    }
+
+    /**
+     * 按 FEFO 顺序扣减指定主体的有效邮件抽奖券批次。
+     * 调用方须在当前事务中提前调用 [lockMailSubjectInTx] 或 [lockMailSubjectsSortedInTx] 持有所有涉及主体的行锁。
+     */
+    fun consumeMailTicketLotsFefoInTx(
+        ownerUid: String,
+        maxCount: Int,
+        actorName: String,
+        reference: Instant = now(),
+        recordAudit: Boolean = true,
+        auditDetailNote: String = "lottery_draw",
+    ): List<MailTicketLotDeduction> {
+        if (maxCount <= 0 || !isMailEligibleUid(ownerUid)) return emptyList()
+        val activeLots = MailTicketLots.selectAll()
+            .where {
+                (MailTicketLots.ownerUid eq ownerUid) and
+                    (MailTicketLots.remainingCount greater 0) and
+                    (MailTicketLots.expiresAt.isNull() or (MailTicketLots.expiresAt greater reference))
+            }
+            .toList()
+            .sortedWith(
+                compareBy<ResultRow>(
+                    { it[MailTicketLots.expiresAt] == null },
+                    { it[MailTicketLots.expiresAt] },
+                    { it[MailTicketLots.id].value },
+                )
+            )
+        if (activeLots.isEmpty()) return emptyList()
+        var need = maxCount
+        val deductions = mutableListOf<MailTicketLotDeduction>()
+        for (row in activeLots) {
+            if (need <= 0) break
+            val lotId = row[MailTicketLots.id].value
+            val rem = row[MailTicketLots.remainingCount]
+            val take = minOf(need, rem)
+            if (take <= 0) continue
+            val updated = MailTicketLots.update({
+                (MailTicketLots.id eq lotId) and (MailTicketLots.remainingCount greaterEq take)
+            }) {
+                with(SqlExpressionBuilder) {
+                    it.update(remainingCount, remainingCount - take)
+                }
+            }
+            if (updated != 1) {
+                error("Concurrent MailTicketLot modification for lotId=$lotId")
+            }
+            deductions += MailTicketLotDeduction(
+                lotId = lotId,
+                mailId = row[MailTicketLots.mailId],
+                usedCount = take,
+                expiresAt = row[MailTicketLots.expiresAt],
+            )
+            need -= take
+        }
+        if (recordAudit && deductions.isNotEmpty()) {
+            val totalUsed = deductions.sumOf { it.usedCount }
+            appendMailAuditInTx(
+                action = "LOTTERY_TICKET_USE",
+                actorUid = ownerUid,
+                actorName = actorName,
+                mailId = deductions.singleOrNull()?.mailId,
+                detail = "used=$totalUsed,note=$auditDetailNote,lots=${deductions.joinToString(";") { "${it.lotId}:${it.mailId}:${it.usedCount}" }}",
+            )
+        }
+        return deductions
+    }
+
+    fun restoreMailTicketLotsInTx(
+        ownerUid: String,
+        deductions: List<MailTicketLotDeduction>,
+        actorName: String,
+        reason: String = "lottery_rollback",
+    ): Int {
+        if (deductions.isEmpty() || !isMailEligibleUid(ownerUid)) return 0
+        var restoredTotal = 0
+        deductions.forEach { d ->
+            if (d.usedCount <= 0) return@forEach
+            val curRow = MailTicketLots.select(MailTicketLots.remainingCount, MailTicketLots.totalCount)
+                .where { (MailTicketLots.id eq d.lotId) and (MailTicketLots.ownerUid eq ownerUid) }
+                .firstOrNull()
+                ?: return@forEach
+            val curRem = curRow[MailTicketLots.remainingCount]
+            val maxCap = curRow[MailTicketLots.totalCount]
+            val nextRem = (curRem + d.usedCount).coerceAtMost(maxCap)
+            val added = (nextRem - curRem).coerceAtLeast(0)
+            if (added > 0) {
+                MailTicketLots.update({ (MailTicketLots.id eq d.lotId) and (MailTicketLots.ownerUid eq ownerUid) }) {
+                    it[remainingCount] = nextRem
+                }
+                restoredTotal += added
+            }
+        }
+        if (restoredTotal > 0) {
+            appendMailAuditInTx(
+                action = "LOTTERY_TICKET_ROLLBACK",
+                actorUid = ownerUid,
+                actorName = actorName,
+                mailId = deductions.singleOrNull()?.mailId,
+                detail = "restored=$restoredTotal,reason=$reason,lots=${deductions.joinToString(";") { "${it.lotId}:${it.mailId}:${it.usedCount}" }}",
+            )
+        }
+        return restoredTotal
+    }
+
+    // Mail system P4 countable asset exchange (single-tx transfer / swap & EXCHANGE audit)
+    data class MailAssetExchangeResult(
+        val success: Boolean,
+        val code: String,
+        val message: String,
+        val assetType: String = "",
+        val amount: Int = 0,
+        val fromUid: String = "",
+        val toUid: String = "",
+        val auditId: Int? = null,
+        val fromBalanceAfter: Int = 0,
+        val toBalanceAfter: Int = 0,
+        val transferredLots: Int = 0,
+    )
+
+    data class MailAssetSwapResult(
+        val success: Boolean,
+        val code: String,
+        val message: String,
+        val auditId: Int? = null,
+        val sideAFromAfter: Int = 0,
+        val sideAToAfter: Int = 0,
+        val sideBFromAfter: Int = 0,
+        val sideBToAfter: Int = 0,
+        val transferredLotsA: Int = 0,
+        val transferredLotsB: Int = 0,
+    )
+
+    private data class AssetTransferStepOutcome(
+        val fromBalanceAfter: Int,
+        val toBalanceAfter: Int,
+        val transferredLots: Int,
+        val firstMailId: Int? = null,
+        val lotAuditSummary: String = "",
+    )
+
+    private fun isSupportedExchangeAssetType(assetType: String): Boolean =
+        assetType in setOf("MDC", "LOTTERY_TICKET")
+
+    private fun getCountableAssetBalanceInTx(uid: String, normalizedType: String, ts: Instant): Int = when (normalizedType) {
+        "MDC" -> getMailMdcCountInTx(uid)
+        "LOTTERY_TICKET" -> getMailTicketSummaryInTx(uid, ts).availableCount
+        else -> 0
+    }
+
+    fun getCountableAssetBalance(uid: String, assetType: String): Int {
+        val norm = assetType.trim().uppercase()
+        if (!isMailEligibleUid(uid) || !isSupportedExchangeAssetType(norm)) return 0
+        return transaction {
+            getCountableAssetBalanceInTx(uid, norm, now())
+        }
+    }
+
+    /**
+     * 在已按字典序锁定双主体（[lockMailSubjectsSortedInTx]）的前提下执行单向计数型资产划转。
+     * 不可绕过外层排序主体锁直接暴露给并发双边交易。
+     */
+    private fun transferCountableAssetInTx(
+        fromUid: String,
+        toUid: String,
+        normalizedType: String,
+        amount: Int,
+        actorName: String,
+        ts: Instant,
+    ): AssetTransferStepOutcome = when (normalizedType) {
+        "MDC" -> {
+            if (!debitMailMdcInTx(fromUid, amount)) {
+                error("Insufficient MDC during atomic exchange from=$fromUid amount=$amount")
+            }
+            val toAfter = addCurrentMailMdcInTx(toUid, amount)
+            val fromAfter = getMailMdcCountInTx(fromUid)
+            AssetTransferStepOutcome(fromAfter, toAfter, transferredLots = 0)
+        }
+        "LOTTERY_TICKET" -> {
+            val deductions = consumeMailTicketLotsFefoInTx(
+                ownerUid = fromUid,
+                maxCount = amount,
+                actorName = actorName,
+                reference = ts,
+                recordAudit = false,
+            )
+            val consumed = deductions.sumOf { it.usedCount }
+            if (consumed != amount) {
+                error("Insufficient active mail tickets during atomic exchange from=$fromUid need=$amount got=$consumed")
+            }
+            deductions.forEach { d ->
+                MailTicketLots.insert {
+                    it[ownerUid] = toUid
+                    it[MailTicketLots.mailId] = d.mailId
+                    it[totalCount] = d.usedCount
+                    it[remainingCount] = d.usedCount
+                    it[expiresAt] = d.expiresAt
+                    it[createdAt] = ts
+                }
+            }
+            val fromAfter = getMailTicketSummaryInTx(fromUid, ts).availableCount
+            val toAfter = getMailTicketSummaryInTx(toUid, ts).availableCount
+            val lotSummary = deductions.joinToString(";") { "${it.lotId}:${it.mailId}:${it.usedCount}" }
+            AssetTransferStepOutcome(
+                fromBalanceAfter = fromAfter,
+                toBalanceAfter = toAfter,
+                transferredLots = deductions.size,
+                firstMailId = deductions.singleOrNull()?.mailId,
+                lotAuditSummary = lotSummary,
+            )
+        }
+        else -> error("Unsupported countable asset type: $normalizedType")
+    }
+
+    fun exchangeCountableAsset(
+        actorUid: String,
+        actorName: String,
+        fromUid: String,
+        toUid: String,
+        assetType: String,
+        amount: Int,
+        reason: String = "",
+    ): MailAssetExchangeResult {
+        val normType = assetType.trim().uppercase()
+        if (!isSupportedExchangeAssetType(normType)) {
+            return MailAssetExchangeResult(false, "unsupported_asset", "不支持的计数型资产类型：$assetType")
+        }
+        if (amount <= 0) {
+            return MailAssetExchangeResult(false, "invalid_amount", "资产划转数量必须大于 0。", normType, amount, fromUid, toUid)
+        }
+        if (actorUid.isBlank()) {
+            return MailAssetExchangeResult(false, "invalid_actor", "操作者身份标识不能为空。", normType, amount, fromUid, toUid)
+        }
+        if (!isMailEligibleUid(fromUid) || !isMailEligibleUid(toUid)) {
+            return MailAssetExchangeResult(false, "invalid_uid", "源主体与目标主体均须为有效账号或受控管理主体。", normType, amount, fromUid, toUid)
+        }
+        if (fromUid == toUid) {
+            return MailAssetExchangeResult(false, "same_uid", "转出主体与接收主体不能相同。", normType, amount, fromUid, toUid)
+        }
+
+        val cleanActorName = actorName.trim().take(64).ifBlank { "未知管理" }
+        val cleanReason = reason.trim().take(120)
+        return transactionWithDeadlockRetry {
+            val ts = now()
+            lockMailSubjectsSortedInTx(fromUid, toUid, ts = ts)
+            val available = getCountableAssetBalanceInTx(fromUid, normType, ts)
+            if (available < amount) {
+                val targetBal = getCountableAssetBalanceInTx(toUid, normType, ts)
+                return@transactionWithDeadlockRetry MailAssetExchangeResult(
+                    success = false,
+                    code = "insufficient_balance",
+                    message = "转出主体 $normType 可用余量不足（当前 $available，需要 $amount）。",
+                    assetType = normType,
+                    amount = amount,
+                    fromUid = fromUid,
+                    toUid = toUid,
+                    fromBalanceAfter = available,
+                    toBalanceAfter = targetBal,
+                )
+            }
+            val xfer = transferCountableAssetInTx(fromUid, toUid, normType, amount, cleanActorName, ts)
+            val auditDetail = buildString {
+                append("mode=TRANSFER,type=").append(normType)
+                append(",from=").append(fromUid)
+                append(",to=").append(toUid)
+                append(",amount=").append(amount)
+                append(",fromAfter=").append(xfer.fromBalanceAfter)
+                append(",toAfter=").append(xfer.toBalanceAfter)
+                if (xfer.lotAuditSummary.isNotEmpty()) append(",lots=").append(xfer.lotAuditSummary)
+                if (cleanReason.isNotEmpty()) append(",reason=").append(cleanReason)
+            }
+            val auditId = appendMailAuditInTx(
+                action = "EXCHANGE",
+                actorUid = actorUid,
+                actorName = cleanActorName,
+                mailId = xfer.firstMailId,
+                targetUid = toUid,
+                detail = auditDetail,
+            )
+            MailAssetExchangeResult(
+                success = true,
+                code = "ok",
+                message = "资产划转成功：$normType x$amount ($fromUid -> $toUid)",
+                assetType = normType,
+                amount = amount,
+                fromUid = fromUid,
+                toUid = toUid,
+                auditId = auditId,
+                fromBalanceAfter = xfer.fromBalanceAfter,
+                toBalanceAfter = xfer.toBalanceAfter,
+                transferredLots = xfer.transferredLots,
+            )
+        }
+    }
+
+    fun swapCountableAssets(
+        actorUid: String,
+        actorName: String,
+        sideAUid: String,
+        assetTypeA: String,
+        amountA: Int,
+        sideBUid: String,
+        assetTypeB: String,
+        amountB: Int,
+        reason: String = "",
+    ): MailAssetSwapResult {
+        val normA = assetTypeA.trim().uppercase()
+        val normB = assetTypeB.trim().uppercase()
+        if (!isSupportedExchangeAssetType(normA) || !isSupportedExchangeAssetType(normB)) {
+            return MailAssetSwapResult(false, "unsupported_asset", "包含不支持的计数型资产类型：$assetTypeA / $assetTypeB")
+        }
+        if (amountA <= 0 || amountB <= 0) {
+            return MailAssetSwapResult(false, "invalid_amount", "互换双方的资产数量均须大于 0。")
+        }
+        if (actorUid.isBlank()) {
+            return MailAssetSwapResult(false, "invalid_actor", "操作者身份标识不能为空。")
+        }
+        if (!isMailEligibleUid(sideAUid) || !isMailEligibleUid(sideBUid)) {
+            return MailAssetSwapResult(false, "invalid_uid", "交换双方均须为有效账号或受控管理主体。")
+        }
+        if (sideAUid == sideBUid) {
+            return MailAssetSwapResult(false, "same_uid", "交换双方主体不能相同。")
+        }
+
+        val cleanActorName = actorName.trim().take(64).ifBlank { "未知管理" }
+        val cleanReason = reason.trim().take(120)
+        return transactionWithDeadlockRetry {
+            val ts = now()
+            lockMailSubjectsSortedInTx(sideAUid, sideBUid, ts = ts)
+            val availA = getCountableAssetBalanceInTx(sideAUid, normA, ts)
+            if (availA < amountA) {
+                return@transactionWithDeadlockRetry MailAssetSwapResult(
+                    success = false,
+                    code = "insufficient_balance",
+                    message = "主体 A($sideAUid) $normA 可用余量不足（当前 $availA，需要 $amountA）。",
+                    sideAFromAfter = availA,
+                )
+            }
+            val availB = getCountableAssetBalanceInTx(sideBUid, normB, ts)
+            if (availB < amountB) {
+                return@transactionWithDeadlockRetry MailAssetSwapResult(
+                    success = false,
+                    code = "insufficient_balance",
+                    message = "主体 B($sideBUid) $normB 可用余量不足（当前 $availB，需要 $amountB）。",
+                    sideAFromAfter = availA,
+                    sideBFromAfter = availB,
+                )
+            }
+
+            val stepA = transferCountableAssetInTx(sideAUid, sideBUid, normA, amountA, cleanActorName, ts)
+            val stepB = transferCountableAssetInTx(sideBUid, sideAUid, normB, amountB, cleanActorName, ts)
+            val sideAFromAfter = getCountableAssetBalanceInTx(sideAUid, normA, ts)
+            val sideAToAfter = getCountableAssetBalanceInTx(sideBUid, normA, ts)
+            val sideBFromAfter = getCountableAssetBalanceInTx(sideBUid, normB, ts)
+            val sideBToAfter = getCountableAssetBalanceInTx(sideAUid, normB, ts)
+
+            val auditDetail = buildString {
+                append("mode=SWAP")
+                append(",sideA=").append(sideAUid).append('(').append(normA).append(':').append(amountA).append(')')
+                append(",sideB=").append(sideBUid).append('(').append(normB).append(':').append(amountB).append(')')
+                if (stepA.lotAuditSummary.isNotEmpty()) append(",lotsA=").append(stepA.lotAuditSummary)
+                if (stepB.lotAuditSummary.isNotEmpty()) append(",lotsB=").append(stepB.lotAuditSummary)
+                if (cleanReason.isNotEmpty()) append(",reason=").append(cleanReason)
+            }
+            val auditId = appendMailAuditInTx(
+                action = "EXCHANGE",
+                actorUid = actorUid,
+                actorName = cleanActorName,
+                mailId = stepA.firstMailId ?: stepB.firstMailId,
+                targetUid = sideBUid,
+                detail = auditDetail,
+            )
+            MailAssetSwapResult(
+                success = true,
+                code = "ok",
+                message = "双向资产互换成功：$sideAUid($normA x$amountA) <-> $sideBUid($normB x$amountB)",
+                auditId = auditId,
+                sideAFromAfter = sideAFromAfter,
+                sideAToAfter = sideAToAfter,
+                sideBFromAfter = sideBFromAfter,
+                sideBToAfter = sideBToAfter,
+                transferredLotsA = stepA.transferredLots,
+                transferredLotsB = stepB.transferredLots,
+            )
+        }
     }
 }

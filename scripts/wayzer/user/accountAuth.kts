@@ -23,6 +23,7 @@ import coreMindustry.lib.divider
 import coreMindustry.lib.pillTag
 import coreMindustry.lib.responsiveModal
 import kotlin.time.Duration.Companion.seconds
+import wayzer.lib.AccountSessionAuthedEvent
 import wayzer.lib.MdtStorage
 import wayzer.lib.PlayerData
 import wayzer.lib.ServerFeatureSettings
@@ -480,8 +481,34 @@ private suspend fun finishLogin(
         )
     }
     withContext(Dispatchers.IO) { with(emailBind) { onAccountLogin(account.id, subjectUid) } }
+    migrateVerifiedStaffAssetsIfEligible(player, uuid, subjectUid, plainName)
     clearLoginFailure(player, account.qq)
+    launch { AccountSessionAuthedEvent(player, subjectUid, action).emitAsync() }
     return true
+}
+
+private suspend fun migrateVerifiedStaffAssetsIfEligible(
+    player: Player,
+    uuid: String,
+    targetSubjectUid: String,
+    actorName: String,
+) {
+    if (!with(trustLevel) { canMigrateStaffSubject(player) }) return
+    val result = withContext(Dispatchers.IO) {
+        with(trustPoint) { migrateStaffMdcAndMailToAccount(uuid, targetSubjectUid, actorName) }
+    } ?: return
+    with(trustLevel) { invalidateMailStaffCache(uuid) }
+    if (result.changed && Groups.player.contains(player) && PlayerData[player].id == targetSubjectUid) {
+        val parts = mutableListOf<String>()
+        if (result.mdcMigration.changed) {
+            parts += "MDC +${result.mdcMigration.migratedCurrent}(累计 +${result.mdcMigration.migratedTotal})"
+        }
+        if (result.migratedRecipients > 0) parts += "邮件 ${result.migratedRecipients} 封"
+        if (result.migratedTicketLots > 0) parts += "抽奖券批次 ${result.migratedTicketLots} 批"
+        if (parts.isNotEmpty()) {
+            player.sendMessage("[green]已将未注册管理员资产迁入正式账号：[white]${parts.joinToString("、")}")
+        }
+    }
 }
 
 private suspend fun askPassword(
@@ -1785,6 +1812,10 @@ listen<EventType.PlayerJoin> {
                     "[green]已将旧设备残留 MDC 自动并入账号：当前 +[white]${migrated.migratedCurrent}[green]，累计 +[white]${migrated.migratedTotal}[green]。" +
                             " 当前账号余额：[gold]${migrated.targetCurrent} MDC"
                 )
+            }
+            migrateVerifiedStaffAssetsIfEligible(player, uuid, verifiedSubjectUid, player.plainName())
+            if (Groups.player.contains(player) && PlayerData[player].id == verifiedSubjectUid) {
+                launch { AccountSessionAuthedEvent(player, verifiedSubjectUid, "autoLogin").emitAsync() }
             }
         }
     } else {
