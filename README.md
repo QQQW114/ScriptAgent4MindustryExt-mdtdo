@@ -22,7 +22,7 @@ warning：本仓库包含大量 AI 辅助生成与维护的代码与文档，稳
 ## 运行环境
 
 1. **操作系统**：**仅支持 Windows**（`trafficMonitor.kts` 通过 `netstat -e` 采集网卡上行；门户 Web、邮件服务与更新器均为 PowerShell 脚本）。
-2. **游戏服务端**：当前基线为 Mindustry **v160.7** / MindustryX `prerelease-2026.10.10.B509`（脚本已移除对 MindustryX 包事件的硬依赖，仅 `limitLogicPacket.kts` 可选反射兼容）。
+2. **游戏服务端**：当前基线为 Mindustry **v160.8** / MindustryX `prerelease-2026.11.28.B513`（脚本已移除对 MindustryX 包事件的硬依赖，仅 `limitLogicPacket.kts` 可选反射兼容）。
 3. **脚本引擎**：[ScriptAgent4MindustryExt](https://github.com/way-zer/ScriptAgent4MindustryExt) 3.4.0（放到 `config/mods/`）及对应依赖库（放到服务端 `libs/`）。
 4. **部署与更新**：生产环境推荐使用 `updater/` 自动更新（保护 `scripts/data/`、`scripts/external-cp/`、`scripts/cache/` 与各服务配置），详见 [docs/deployment.md](docs/deployment.md)。
 

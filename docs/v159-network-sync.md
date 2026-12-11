@@ -1,6 +1,6 @@
 # v159 网络同步与完整重同步
 
-> 当前基线：**Mindustry v160.7 / MindustryX `prerelease-2026.10.10.B509`**（参见 [architecture.md](architecture.md)）。
+> 当前基线：**Mindustry v160.8 / MindustryX `prerelease-2026.11.28.B513`**（参见 [architecture.md](architecture.md)）。
 > v160 起实体随世界流传输，其余同步不变量沿用。
 
 ## 故障模型

@@ -84,7 +84,7 @@ socketInputAddress=localhost
 
 `config/mods/`、`libs/` 与 `server-*.jar` 均在 `.gitignore` 内，Git 提交本身不会体现它们的变化。日常同步仅涉及例程集（`scripts/`、`stats-web/`、`email-service/`）；若改动波及以下任一项，必须在 PR 与 `CHANGELOG.md` 中**显式注明生产需同步**：
 
-- **游戏服务端 JAR**：当前基线 `server-2026.10.10.B509.jar`（MindustryX `prerelease-2026.10.10.B509` / Mindustry `v160.7`），切换时修改 `server.properties` 的 `jar=`；
+- **游戏服务端 JAR**：当前基线 `server-2026.11.28.B513.jar`（MindustryX `prerelease-2026.11.28.B513` / Mindustry `v160.8`），切换时修改 `server.properties` 的 `jar=`；
 - **ScriptAgent 插件本体**：当前运行 `config/mods/ScriptAgent4MindustryExt-3.4.0-allInOne.jar`（维护者竞态修复构建 `ScriptAgent c2823c1`）；
 - **依赖库 `libs/`**：随 SA 3.4.0 配套的 Kotlin 编译器、Exposed、H2 等依赖（同步策略为补齐更新，不删生产多余 jar）；
 - **启动器**：`mdtserver/start-server.ps1`（最新包含控制台原始字节转发、彩色显示、Socket 竞态修复与 `-Once`/`-Headless`）。

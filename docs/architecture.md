@@ -24,12 +24,12 @@ MDT DO 是一套完整的 Mindustry 专服产品，统一维护游戏服务端�
 
 ## 2. 运行环境与当前基线
 
-- **游戏服务端**：Mindustry **v160.7** / MindustryX `prerelease-2026.10.10.B509`（`server-2026.10.10.B509.jar`）。
+- **游戏服务端**：Mindustry **v160.8** / MindustryX `prerelease-2026.11.28.B513`（`server-2026.11.28.B513.jar`）。
 - **脚本引擎**：ScriptAgent4MindustryExt 3.4.0 维护者竞态修复构建（运行时标识 `ScriptAgent c2823c1`，位于 `mdtserver/config/mods/ScriptAgent4MindustryExt-3.4.0-allInOne.jar`）。
 - **操作系统约束**：**仅支持 Windows**（`wayzer/reGrief/trafficMonitor.kts` 通过 Windows `netstat -e` 采集网卡累计出口字节；Web 门户与更新器均基于 Windows PowerShell 5.1 / 7+）。
 - **数据库**：游戏服支持 PostgreSQL 17 + HikariCP 和 H2 文件库。门户通过独立的 PostgreSQL 只读角色读取公开排行榜视图。
 - **服务端兼容性事实**：当前脚本树**不再硬依赖 MindustryX 专有包事件**（`trafficMonitor.kts` 已改用 `netstat -e`）；全仓仅 `wayzer/reGrief/limitLogicPacket.kts` 一处以可选反射读取 `mindustryX.events.SendPacketEvent`（缺失时安全降级）。生产与开发仍统一采用 MindustryX 构建作为当前运行基线。
-- **脚本加载基线**（2026-11-28 `main` 实测）：共 169 脚本、加载 165、启用 160、出错 0；根指令 163。
+- **脚本加载基线**（2026-12-11 `main` + `B513` 实测）：共 179 脚本、加载 174、启用 168、出错 0；根指令 178。
 
 ---
 
