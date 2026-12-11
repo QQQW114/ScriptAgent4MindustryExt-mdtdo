@@ -167,7 +167,7 @@ private val playerHelpEntries = listOf(
     HelpEntryDef("skillshop", "技能商店", "购买特殊/商店技能"),
     HelpEntryDef("lottery", "抽奖大厅", "打开抽奖大厅（单抽/十连/每日免费抽与保底进度）"),
     HelpEntryDef("signin", "每日签到", "按信任等级领取每日MDC（稳妥/赌狗/[pink]久留美[]）与3++/4级每周工资"),
-    HelpEntryDef("randomform", "随机变换形态", "随机形态与每日MDC"),
+    HelpEntryDef("randomform", "随机变换形态", "打开形态选择面板：自选形态、随机抽取或恢复原状"),
     HelpEntryDef("recognize", "认可玩家", "2级后认可其他玩家"),
     HelpEntryDef("points", "MDC", "查看当前/累计MDC"),
     HelpEntryDef("seniority", "资历等级", "查看资历等级与累计在线时长"),

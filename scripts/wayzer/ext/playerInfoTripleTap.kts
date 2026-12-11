@@ -658,12 +658,14 @@ private fun UiContainerScope.renderCompactTwoColTiles(
     items: List<PlayerPanelAction>,
     rowHeight: Float = 39f,
     cellPad: Float = 2f,
+    spanLastOdd: Boolean = false,
 ) {
     if (items.isEmpty()) return
     table(cell = { growX() }) {
         defaults { height(rowHeight); pad(cellPad); uniformX(); growX() }
         items.forEachIndexed { idx, item ->
             if (idx > 0 && idx % 2 == 0) row()
+            val isOddLast = spanLastOdd && idx == items.lastIndex && items.size % 2 != 0
             compactNavTile(
                 id = item.id,
                 title = item.title,
@@ -673,9 +675,10 @@ private fun UiContainerScope.renderCompactTwoColTiles(
                 height = rowHeight,
                 disabled = item.disabled,
                 action = item.action,
+                cell = { if (isOddLast) colspan(2) },
             )
         }
-        if (items.size % 2 != 0) {
+        if (!spanLastOdd && items.size % 2 != 0) {
             space(growX = true)
         }
     }
@@ -1338,6 +1341,7 @@ private suspend fun showPlayerInfo(viewer: Player, target: Player) {
 
             val achievementEnabled = isDatabaseFeatureEnabled(DatabaseFeature.Achievement)
             val signInEnabled = isDatabaseFeatureEnabled(DatabaseFeature.SignIn)
+            val mailEnabled = isDatabaseFeatureEnabled(DatabaseFeature.Mail)
             val shopSubtitle = profile?.let { "余额 ${it.points} MDC" } ?: "技能与限定称号"
             val hasEquippedTitle = profile?.title?.let {
                 val c = MenuV4Theme.stripColorMarkup(it).trim()
@@ -1398,7 +1402,7 @@ private suspend fun showPlayerInfo(viewer: Player, target: Player) {
             val formTrailing = if (!activeFormName.isNullOrBlank()) {
                 MenuV4Theme.tint("#d7bcff", escapeMarkup(activeFormName))
             } else {
-                MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, "抽换")
+                MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, "选择")
             }
             val accountGroup = if (isSelf) listOf(
                 if (signInEnabled) {
@@ -1408,12 +1412,13 @@ private suspend fun showPlayerInfo(viewer: Player, target: Player) {
                 },
                 PlayerPanelAction("self_seniority", "[#e4e9f2]资历与信任", "info", iconColor = MenuV4Theme.INFO, trailing = MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, "进度"), action = subAction("act_self_seniority", "/seniority")),
                 PlayerPanelAction("self_title", "[#e4e9f2]称号面板", "players", iconColor = MenuV4Theme.ACCENT, trailing = if (hasEquippedTitle) null else MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, "换装"), action = subAction("act_self_title", "/title")),
-                PlayerPanelAction("self_form", "[#e4e9f2]随机形态", "refresh", iconColor = MenuV4Theme.EPIC, trailing = formTrailing, action = action("act_self_form") {
-                    with(playerRandomForm) { toggleRandomForm(viewer) }
-                    invalidateProfileCache(targetUid)
-                    if (Groups.player.contains(viewer) && Groups.player.contains(target)) selfMenu.refresh()
-                }),
+                PlayerPanelAction("self_form", "[#e4e9f2]随机形态", "refresh", iconColor = MenuV4Theme.EPIC, trailing = formTrailing, action = subAction("act_self_form", "/randomform")),
                 PlayerPanelAction("self_account", "[#e4e9f2]账号管理", "settings", iconColor = "#9aa5b6", action = subAction("act_self_account", "/account")),
+                if (mailEnabled) {
+                    PlayerPanelAction("self_mail", "[#e4e9f2]游戏邮件", "box", iconColor = MenuV4Theme.ACCENT, trailing = MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, "邮箱"), action = subAction("act_self_mail", "/mail"))
+                } else {
+                    PlayerPanelAction("self_mail", "游戏邮件", "box", trailing = "已关闭", disabled = true)
+                },
                 PlayerPanelAction("self_help", "[#e4e9f2]帮助中心", "info", iconColor = "#9aa5b6", action = subAction("act_self_help", "/help")),
             ) else emptyList()
 
@@ -1658,17 +1663,17 @@ private suspend fun showPlayerInfo(viewer: Player, target: Player) {
 
                 if (isSelf) {
                     row()
-                    accentGroupHeading("游玩与常用", accentColor = MenuV4Theme.ACCENT, textColor = "#e4e9f2", padTop = 5f, padBottom = 1f)
+                    accentGroupHeading("游玩与常用", accentColor = MenuV4Theme.ACCENT, textColor = "#e4e9f2", padTop = 3f, padBottom = 1f)
                     row()
-                    renderFeaturedTwoColTiles(playGroup, rowHeight = 48f, cellPad = 2f)
+                    renderFeaturedTwoColTiles(playGroup, rowHeight = 44f, cellPad = 1.5f)
                     row()
-                    accentGroupHeading("社区与荣誉", accentColor = MenuV4Theme.INFO, textColor = MenuV4Theme.TEXT_SECONDARY, padTop = 5f, padBottom = 1f)
+                    accentGroupHeading("社区与荣誉", accentColor = MenuV4Theme.INFO, textColor = MenuV4Theme.TEXT_SECONDARY, padTop = 3f, padBottom = 1f)
                     row()
-                    renderCompactTwoColTiles(communityGroup, rowHeight = 37f, cellPad = 1.5f)
+                    renderCompactTwoColTiles(communityGroup, rowHeight = 32f, cellPad = 1.5f)
                     row()
-                    accentGroupHeading("个人与帮助", accentColor = "#6e7787", textColor = "#9aa5b6", padTop = 4f, padBottom = 1f)
+                    accentGroupHeading("个人与帮助", accentColor = "#6e7787", textColor = "#9aa5b6", padTop = 2f, padBottom = 1f)
                     row()
-                    renderCompactTwoColTiles(accountGroup, rowHeight = 35f, cellPad = 1.5f)
+                    renderCompactTwoColTiles(accountGroup, rowHeight = 30f, cellPad = 1.5f, spanLastOdd = true)
                 } else {
                     if (showSocial) {
                         row()
