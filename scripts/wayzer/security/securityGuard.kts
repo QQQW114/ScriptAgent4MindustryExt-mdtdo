@@ -493,6 +493,54 @@ private fun banIp(ipRaw: String?, reason: String, operator: Player? = null): Boo
 
 fun playerIpForAdmin(player: Player): String = playerIp(player)
 
+data class NativeIpBanSnapshot(
+    val ipOrSubnet: String,
+    val isSubnet: Boolean,
+    val targetName: String?,
+    val targetUuid: String?,
+    val reason: String,
+)
+
+data class NativeIpStatus(
+    val ipBanned: Boolean,
+    val matchedSubnets: List<String>,
+    val kickedUntilMillis: Long?,
+    val dosBlacklisted: Boolean,
+    val linkedBannedUuids: List<String>,
+)
+
+data class NativeIpUnbanResult(
+    val ipUnbanned: Boolean,
+    val subnetUnbanned: Boolean,
+    val kickCleared: Boolean,
+    val dosCleared: Boolean,
+    val stillMatchedSubnets: List<String>,
+) {
+    val anyCleared: Boolean
+        get() = ipUnbanned || subnetUnbanned || kickCleared || dosCleared
+}
+
+data class IpUnbanResult(
+    val target: String,
+    val guardUnbanned: Boolean,
+    val nativeResult: NativeIpUnbanResult,
+) {
+    val anyUnbanned: Boolean
+        get() = guardUnbanned || nativeResult.anyCleared
+}
+
+private data class IpBanDisplayEntry(
+    val ip: String,
+    val isSubnet: Boolean,
+    val isNativeOnly: Boolean,
+    val alsoNative: Boolean,
+    val reason: String,
+    val targetUuid: String?,
+    val targetName: String?,
+    val operatorUid: String?,
+    val until: Long?,
+)
+
 private fun unbanIp(ipRaw: String?): Boolean {
     val ip = normalizeIp(ipRaw)
     val (existed, snapshot) = synchronized(lock) {
@@ -529,18 +577,226 @@ fun activeIpBanInfos(): List<IpBanInfo> = activeBans().map { record ->
     )
 }
 
-fun unbanIpForAdmin(ip: String): Boolean = unbanIp(ip)
+suspend fun snapshotNativeIpBans(): List<NativeIpBanSnapshot> = withContext(Dispatchers.game) {
+    val admins = netServer?.admins ?: return@withContext emptyList()
+    synchronized(admins) {
+        val result = linkedMapOf<String, NativeIpBanSnapshot>()
+        val linkedByIp = linkedMapOf<String, MutableList<Pair<String, String?>>>()
+        for (info in admins.banned) {
+            val cleanName = info.plainLastName().ifBlank { info.lastName }.takeIf { it.isNotBlank() }
+            if (!info.lastIP.isNullOrBlank()) {
+                linkedByIp.getOrPut(info.lastIP) { mutableListOf() }.add(info.id to cleanName)
+            }
+            for (histIp in info.ips) {
+                if (!histIp.isNullOrBlank()) {
+                    linkedByIp.getOrPut(histIp) { mutableListOf() }.add(info.id to cleanName)
+                }
+            }
+        }
+        for (rawIp in admins.bannedIPs) {
+            val ip = normalizeIp(rawIp)
+            if (ip == "unknown") continue
+            val linked = linkedByIp[ip].orEmpty().distinctBy { it.first }
+            result[ip] = NativeIpBanSnapshot(
+                ipOrSubnet = ip,
+                isSubnet = false,
+                targetName = linked.mapNotNull { it.second }.distinct().takeIf { it.isNotEmpty() }?.joinToString(", ")?.take(80),
+                targetUuid = linked.map { it.first }.distinct().takeIf { it.isNotEmpty() }?.joinToString(", ")?.take(120),
+                reason = "原版 settings.bin 永久IP封禁",
+            )
+        }
+        for ((ipRaw, linked) in linkedByIp) {
+            val ip = normalizeIp(ipRaw)
+            if (ip == "unknown" || ip in result) continue
+            if (admins.isIPBanned(ip)) {
+                val distinctLinked = linked.distinctBy { it.first }
+                result[ip] = NativeIpBanSnapshot(
+                    ipOrSubnet = ip,
+                    isSubnet = false,
+                    targetName = distinctLinked.mapNotNull { it.second }.distinct().takeIf { it.isNotEmpty() }?.joinToString(", ")?.take(80),
+                    targetUuid = distinctLinked.map { it.first }.distinct().takeIf { it.isNotEmpty() }?.joinToString(", ")?.take(120),
+                    reason = "原版UUID封禁关联IP（settings.bin）",
+                )
+            }
+        }
+        for (subnetRaw in admins.subnetBans) {
+            val subnet = subnetRaw.trim()
+            if (subnet.isEmpty()) continue
+            result["subnet:$subnet"] = NativeIpBanSnapshot(
+                ipOrSubnet = subnet,
+                isSubnet = true,
+                targetName = null,
+                targetUuid = null,
+                reason = "原版 settings.bin 永久网段封禁",
+            )
+        }
+        result.values.toList()
+    }
+}
 
-private fun canUnbanIpRecord(operator: Player, record: IpBanRecord): Boolean = with(trustLevel) {
-    // 3++协管拥有全部解/ban权限：不再限制只能解除自己施加的IP封禁。
+suspend fun queryNativeIpStatus(ipRaw: String): NativeIpStatus {
+    val ip = normalizeIp(ipRaw)
+    if (ip == "unknown") {
+        return NativeIpStatus(false, emptyList(), null, false, emptyList())
+    }
+    return withContext(Dispatchers.game) {
+        val admins = netServer?.admins ?: return@withContext NativeIpStatus(false, emptyList(), null, false, emptyList())
+        synchronized(admins) {
+            val now = System.currentTimeMillis()
+            val linkedUuids = buildList {
+                for (info in admins.banned) {
+                    if (info.lastIP == ip || info.ips.contains(ip, false)) {
+                        add(info.id)
+                    }
+                }
+            }.distinct()
+            val subnets = buildList {
+                for (prefix in admins.subnetBans) {
+                    if (ip == prefix || ip.startsWith(prefix)) add(prefix)
+                }
+            }.distinct()
+            val kickedUntil = if (admins.kickedIPs.containsKey(ip)) {
+                (admins.kickedIPs.get(ip) as Long?)?.takeIf { it > now }
+            } else null
+            NativeIpStatus(
+                ipBanned = admins.bannedIPs.contains(ip, false) || admins.isIPBanned(ip) || linkedUuids.isNotEmpty(),
+                matchedSubnets = subnets,
+                kickedUntilMillis = kickedUntil,
+                dosBlacklisted = admins.isDosBlacklisted(ip),
+                linkedBannedUuids = linkedUuids,
+            )
+        }
+    }
+}
+
+suspend fun unbanNativeIpIfBanned(ipRaw: String): NativeIpUnbanResult {
+    val target = normalizeIp(ipRaw)
+    if (target.isBlank() || target == "unknown") {
+        return NativeIpUnbanResult(false, false, false, false, emptyList())
+    }
+    return withContext(Dispatchers.game) {
+        val admins = netServer?.admins
+            ?: return@withContext NativeIpUnbanResult(false, false, false, false, emptyList())
+        synchronized(admins) {
+            val now = System.currentTimeMillis()
+            val matchedLastIpInfoIds = buildList {
+                for (info in admins.banned) {
+                    if (info.lastIP == target && !info.ips.contains(target, false)) {
+                        add(info.id)
+                    }
+                }
+            }
+            val hasDirectIpBan = admins.bannedIPs.contains(target, false) ||
+                admins.isIPBanned(target) ||
+                admins.banned.any { info -> info.lastIP == target || info.ips.contains(target, false) }
+            var ipUnbanned = false
+            if (hasDirectIpBan) {
+                if (admins.unbanPlayerIP(target)) ipUnbanned = true
+                for (uuid in matchedLastIpInfoIds) {
+                    if (admins.unbanPlayerID(uuid)) ipUnbanned = true
+                }
+            }
+
+            var subnetUnbanned = false
+            if (admins.subnetBans.contains(target, false)) {
+                admins.removeSubnetBan(target)
+                subnetUnbanned = true
+            }
+
+            val prevKick = if (admins.kickedIPs.containsKey(target)) admins.kickedIPs.remove(target) else null
+            val kickCleared = prevKick != null && prevKick > now
+
+            val dosCleared = if (admins.isDosBlacklisted(target)) {
+                admins.unBlacklistDos(target)
+                true
+            } else {
+                false
+            }
+
+            if (ipUnbanned || subnetUnbanned) {
+                admins.forceSave()
+            }
+
+            val stillSubnets = buildList {
+                for (prefix in admins.subnetBans) {
+                    if (target.startsWith(prefix)) add(prefix)
+                }
+            }.distinct()
+
+            NativeIpUnbanResult(
+                ipUnbanned = ipUnbanned,
+                subnetUnbanned = subnetUnbanned,
+                kickCleared = kickCleared,
+                dosCleared = dosCleared,
+                stillMatchedSubnets = stillSubnets,
+            )
+        }
+    }
+}
+
+private suspend fun unbanIpEverywhere(ipRaw: String): IpUnbanResult {
+    val target = normalizeIp(ipRaw)
+    val guardUnbanned = unbanIp(target)
+    val nativeResult = unbanNativeIpIfBanned(target)
+    if (nativeResult.anyCleared) {
+        logger.info(
+            "[安全风控] 已解除原版IP限制 target=$target ipBan=${nativeResult.ipUnbanned} " +
+                "subnetBan=${nativeResult.subnetUnbanned} kickCleared=${nativeResult.kickCleared} dosCleared=${nativeResult.dosCleared}"
+        )
+    }
+    return IpUnbanResult(target = target, guardUnbanned = guardUnbanned, nativeResult = nativeResult)
+}
+
+private fun formatUnbanLayerSummary(result: IpUnbanResult): String {
+    val layers = buildList {
+        if (result.guardUnbanned) add("安全风控台账")
+        if (result.nativeResult.ipUnbanned) add("原版IP封禁")
+        if (result.nativeResult.subnetUnbanned) add("原版网段封禁")
+        if (result.nativeResult.kickCleared) add("原版踢出冷却")
+        if (result.nativeResult.dosCleared) add("原版DOS黑名单")
+    }
+    return layers.joinToString(" + ").ifEmpty { "无" }
+}
+
+private fun formatStillMatchedSubnetsNote(subnets: List<String>): String =
+    if (subnets.isEmpty()) ""
+    else "\n[yellow]注意：该IP仍命中原版网段封禁(${subnets.joinToString(", ")})，如需解除整个网段请执行 [cyan]/unbanip ${subnets.first()}[]"
+
+private fun formatUnbanIpReply(ip: String, result: IpUnbanResult) = when {
+    result.anyUnbanned -> "[green]已解除IP封禁：[white]{ip} [gray]（来源：{layers}）{note}".with(
+        "ip" to ip,
+        "layers" to formatUnbanLayerSummary(result),
+        "note" to formatStillMatchedSubnetsNote(result.nativeResult.stillMatchedSubnets),
+    )
+    result.nativeResult.stillMatchedSubnets.isNotEmpty() ->
+        "[yellow]未找到针对 [white]{ip} [yellow]的独立IP封禁，但命中原版网段封禁：[white]{subnets} [gray]（如需解除整个网段请执行 [cyan]/unbanip {firstSubnet}[gray]）".with(
+            "ip" to ip,
+            "subnets" to result.nativeResult.stillMatchedSubnets.joinToString(", "),
+            "firstSubnet" to result.nativeResult.stillMatchedSubnets.first(),
+        )
+    else -> "[yellow]未找到该IP封禁：[white]{ip}".with("ip" to ip)
+}
+
+suspend fun unbanIpForAdmin(ip: String): Boolean = unbanIpEverywhere(ip).anyUnbanned
+
+private fun canOperatorManageIpBans(operator: Player): Boolean = with(trustLevel) {
+    // 3++协管与4级/admin均拥有全部解/ban权限（含原版 settings.bin 中的IP/网段封禁）。
     isTrustAdmin(operator) || isPluginAdmin(operator)
 }
 
-fun unbanIpForOperator(ip: String, operator: Player): Boolean {
-    val record = activeBan(ip) ?: return false
-    if (!canUnbanIpRecord(operator, record)) return false
-    return unbanIp(ip)
+private fun canUnbanIpRecord(operator: Player, record: IpBanRecord): Boolean =
+    canOperatorManageIpBans(operator)
+
+private suspend fun unbanIpDetailedForOperator(ip: String, operator: Player): IpUnbanResult? {
+    if (!canOperatorManageIpBans(operator)) return null
+    val target = normalizeIp(ip)
+    // 先清理可能过期的风控记录，避免影响返回结果准确性
+    activeBan(target)
+    return unbanIpEverywhere(target)
 }
+
+suspend fun unbanIpForOperator(ip: String, operator: Player): Boolean =
+    unbanIpDetailedForOperator(ip, operator)?.anyUnbanned == true
 
 private fun ipBanTargetUuid(record: IpBanRecord): String? =
     record.targetUuid
@@ -624,7 +880,7 @@ private suspend fun openPageJumpModal(
     }
 }
 
-private suspend fun openManualBanIpModal(player: Player, onBanned: () -> Unit = {}) {
+private suspend fun openManualBanIpModal(player: Player, onBanned: suspend () -> Unit = {}) {
     val defaultMinutes = (ipBanMillis / 60_000L).coerceAtLeast(1L)
     MenuV4.openModal(player, title = "手动封禁 IP", timeout = 120.seconds, layer = MenuV4Layer.MODAL) {
         ui {
@@ -727,44 +983,98 @@ private suspend fun openManualBanIpModal(player: Player, onBanned: () -> Unit = 
     }
 }
 
+private suspend fun loadIpBanDisplayEntries(): List<IpBanDisplayEntry> {
+    val guardRecords = activeBans()
+    val nativeSnapshots = snapshotNativeIpBans()
+    val nativeExactMap = nativeSnapshots.filter { !it.isSubnet }.associateBy { it.ipOrSubnet }
+    val guardIpSet = guardRecords.map { it.ip }.toSet()
+
+    val guardEntries = guardRecords.map { record ->
+        val nativeMatch = nativeExactMap[record.ip]
+        IpBanDisplayEntry(
+            ip = record.ip,
+            isSubnet = false,
+            isNativeOnly = false,
+            alsoNative = nativeMatch != null,
+            reason = record.reason,
+            targetUuid = ipBanTargetUuid(record) ?: nativeMatch?.targetUuid,
+            targetName = ipBanTargetName(record) ?: nativeMatch?.targetName,
+            operatorUid = record.operatorUid,
+            until = record.until,
+        )
+    }
+    val nativeOnlyEntries = nativeSnapshots
+        .filter { it.isSubnet || it.ipOrSubnet !in guardIpSet }
+        .map { snap ->
+            IpBanDisplayEntry(
+                ip = snap.ipOrSubnet,
+                isSubnet = snap.isSubnet,
+                isNativeOnly = true,
+                alsoNative = true,
+                reason = snap.reason,
+                targetUuid = snap.targetUuid,
+                targetName = snap.targetName,
+                operatorUid = null,
+                until = null,
+            )
+        }
+    return guardEntries + nativeOnlyEntries
+}
+
 private suspend fun openIpBanDetailMenu(
     player: Player,
-    record: IpBanRecord,
-    onChanged: () -> Unit = {},
+    entry: IpBanDisplayEntry,
+    onChanged: suspend () -> Unit = {},
 ) {
-    val uuid = MenuV4Theme.stripColorMarkup(ipBanTargetUuid(record) ?: "未知")
-    val name = ipBanTargetName(record) ?: "未知"
-    val operatorUid = MenuV4Theme.stripColorMarkup(record.operatorUid ?: "未知/系统")
-    val leftText = formatLeftMillis(record.until - System.currentTimeMillis())
-    val canUnban = canUnbanIpRecord(player, record)
-    val unbanCmd = "/unbanip ${record.ip}"
+    val uuid = MenuV4Theme.stripColorMarkup(entry.targetUuid ?: "未知")
+    val name = MenuV4Theme.stripColorMarkup(entry.targetName ?: if (entry.isSubnet) "原版网段封禁" else "未知")
+    val operatorUid = MenuV4Theme.stripColorMarkup(
+        entry.operatorUid ?: if (entry.isNativeOnly) "原版内核 / 控制台" else "未知/系统"
+    )
+    val leftText = when {
+        entry.until != null && entry.alsoNative -> "${formatLeftMillis(entry.until - System.currentTimeMillis())}（同时命中原版 settings.bin）"
+        entry.until != null -> formatLeftMillis(entry.until - System.currentTimeMillis())
+        entry.isSubnet -> "永久（原版网段 settings.bin）"
+        else -> "永久（原版IP settings.bin）"
+    }
+    val canUnban = canOperatorManageIpBans(player)
+    val unbanCmd = "/unbanip ${entry.ip}"
+    val titleText = if (entry.isSubnet) "原版网段封禁详情" else "IP封禁详情"
 
-    MenuV4.openModal(player, title = "IP封禁详情", timeout = 90.seconds, layer = MenuV4Layer.MODAL) {
+    MenuV4.openModal(player, title = titleText, timeout = 90.seconds, layer = MenuV4Layer.MODAL) {
         ui {
             val selfModal = this@openModal
             val copyIpAct = action("sec_ban_detail_copy_ip") {
-                MenuV4Toast.copy(player, record.ip)
-                MenuV4Toast.info(player, "已复制 IP：${record.ip}", 2f)
+                MenuV4Toast.copy(player, entry.ip)
+                MenuV4Toast.info(player, "已复制 IP：${entry.ip}", 2f)
             }
             val copyCmdAct = action("sec_ban_detail_copy_cmd") {
                 MenuV4Toast.copy(player, unbanCmd)
                 MenuV4Toast.info(player, "已复制指令：$unbanCmd", 2f)
             }
             val unbanAct = action("sec_ban_detail_unban") {
+                val targetDesc = if (entry.isSubnet) "网段 [white]${entry.ip}[]" else "IP [white]${entry.ip}[]（玩家：$name）"
                 val ok = MenuV4.confirm(
                     player = player,
                     title = "确认解除 IP 封禁",
-                    message = "确定解除 IP [white]${record.ip}[]（玩家：$name）的临时封禁吗？",
+                    message = "确定解除 $targetDesc 的封禁吗？",
                     confirmText = MenuV4Theme.tint(MenuV4Theme.DANGER, "确认解除"),
                     confirmIcon = "ok",
                 )
                 if (!ok) return@action
-                if (unbanIpForOperator(record.ip, player)) {
-                    player.sendMessage("[green]已解除IP封禁：[white]${record.ip}")
-                    MenuV4Toast.info(player, "已解除封禁：${record.ip}", 2.5f)
+                val result = unbanIpDetailedForOperator(entry.ip, player)
+                if (result != null && result.anyUnbanned) {
+                    val summary = formatUnbanLayerSummary(result)
+                    val subnetNote = formatStillMatchedSubnetsNote(result.nativeResult.stillMatchedSubnets)
+                    player.sendMessage("[green]已解除IP封禁：[white]${entry.ip} [gray]（来源：$summary）$subnetNote")
+                    MenuV4Toast.info(player, "已解除封禁：${entry.ip}", 2.5f)
+                } else if (result == null) {
+                    player.sendMessage("[red]你无权解除该IP封禁：[white]${entry.ip}")
+                    MenuV4Toast.info(player, "[red]你无权解除该IP封禁", 2.5f)
                 } else {
-                    player.sendMessage("[yellow]该IP封禁已不存在或你无权解除：[white]${record.ip}")
-                    MenuV4Toast.info(player, "[yellow]该封禁已不存在或无权解除", 2.5f)
+                    val subnetNote = formatStillMatchedSubnetsNote(result.nativeResult.stillMatchedSubnets)
+                    player.sendMessage("[yellow]该IP封禁已不存在：[white]${entry.ip}$subnetNote")
+                    MenuV4Toast.info(player, "[yellow]该封禁已不存在", 2.5f)
                 }
                 selfModal.close()
                 onChanged()
@@ -772,8 +1082,8 @@ private suspend fun openIpBanDetailMenu(
 
             responsiveModal(desktopWidth = 560f, compactWidth = 424f, margin = 14f) {
                 table(background = MenuV4Theme.SURFACE_INSET, margin = 12f, cell = { growX(); padBottom(8f) }) {
-                    label(MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, "IP 地址"), align = "left", cell = { padRight(10f); padBottom(4f) })
-                    monoLabel(MenuV4Theme.stripColorMarkup(record.ip), color = MenuV4Theme.TEXT_PRIMARY, align = "left", cell = { growX(); padBottom(4f) })
+                    label(MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, if (entry.isSubnet) "网段前缀" else "IP 地址"), align = "left", cell = { padRight(10f); padBottom(4f) })
+                    monoLabel(MenuV4Theme.stripColorMarkup(entry.ip), color = MenuV4Theme.TEXT_PRIMARY, align = "left", cell = { growX(); padBottom(4f) })
                     row()
                     label(MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, "玩家名"), align = "left", cell = { padRight(10f); padBottom(4f) })
                     label(name, align = "left", wrap = true, color = MenuV4Theme.TEXT_PRIMARY, cell = { growX(); padBottom(4f) })
@@ -785,10 +1095,10 @@ private suspend fun openIpBanDetailMenu(
                     monoLabel(operatorUid, color = MenuV4Theme.TEXT_SECONDARY, align = "left", cell = { growX(); padBottom(4f) })
                     row()
                     label(MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, "剩余时长"), align = "left", cell = { padRight(10f); padBottom(4f) })
-                    monoLabel(leftText, color = MenuV4Theme.WARNING, align = "left", cell = { growX(); padBottom(4f) })
+                    monoLabel(leftText, color = MenuV4Theme.WARNING, align = "left", wrap = true, cell = { growX(); padBottom(4f) })
                     row()
                     label(MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, "封禁原因"), align = "left", cell = { padRight(10f); padBottom(4f) })
-                    label(record.reason, align = "left", wrap = true, color = MenuV4Theme.TEXT_PRIMARY, cell = { growX(); padBottom(4f) })
+                    label(entry.reason, align = "left", wrap = true, color = MenuV4Theme.TEXT_PRIMARY, cell = { growX(); padBottom(4f) })
                     row()
                     label(MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, "解除指令"), align = "left", cell = { padRight(10f) })
                     monoLabel(unbanCmd, color = MenuV4Theme.TEXT_MUTED, align = "left", wrap = true, cell = { growX() })
@@ -818,7 +1128,7 @@ private suspend fun openIpBanDetailMenu(
                         )
                     }
                     iconTextButton(
-                        text = MenuV4Theme.tint(MenuV4Theme.TEXT_PRIMARY, "复制 IP"),
+                        text = MenuV4Theme.tint(MenuV4Theme.TEXT_PRIMARY, if (entry.isSubnet) "复制网段" else "复制 IP"),
                         icon = "copy",
                         iconSize = 18f,
                         iconGap = 8f,
@@ -834,9 +1144,17 @@ private suspend fun openIpBanDetailMenu(
 
 private suspend fun openIpBanListMenu(player: Player) {
     val pageSize = 8
+    val initialBans = loadIpBanDisplayEntries()
     MenuV4.open(player, title = "已封禁IP列表", fillScreen = true, timeout = 120.seconds) {
         var page by state(1)
+        var bans by state(initialBans)
         val selfMenu = this@open
+
+        suspend fun reloadBans() {
+            bans = loadIpBanDisplayEntries()
+            if (!selfMenu.isClosed) selfMenu.updateRegion("sec_banlist_body")
+        }
+
         ui {
             val hasBreadcrumb = MenuNav.peek(player) != null
             table(align = "top", cell = { grow(); maxWidth(MenuV4Theme.WIDTH_READ); pad(8f) }) {
@@ -845,25 +1163,18 @@ private suspend fun openIpBanListMenu(player: Player) {
                     row()
                 }
                 region("sec_banlist_body", align = "top", cell = { grow() }) {
-                    val bans = activeBans()
                     val totalPages = ((bans.size + pageSize - 1) / pageSize).coerceAtLeast(1)
                     val curPage = page.coerceIn(1, totalPages)
                     page = curPage
                     val slice = bans.drop((curPage - 1) * pageSize).take(pageSize)
 
-                    val refreshAct = action("sec_banlist_refresh") {
-                        if (!selfMenu.isClosed) selfMenu.updateRegion("sec_banlist_body")
-                    }
+                    val refreshAct = action("sec_banlist_refresh") { reloadBans() }
                     val addBanAct = action("sec_banlist_add") {
-                        openManualBanIpModal(player) {
-                            if (!selfMenu.isClosed) selfMenu.updateRegion("sec_banlist_body")
-                        }
+                        openManualBanIpModal(player) { reloadBans() }
                     }
-                    val itemActions = slice.mapIndexed { idx, record ->
+                    val itemActions = slice.mapIndexed { idx, entry ->
                         action("sec_banlist_item_${curPage}_$idx") {
-                            openIpBanDetailMenu(player, record) {
-                                if (!selfMenu.isClosed) selfMenu.updateRegion("sec_banlist_body")
-                            }
+                            openIpBanDetailMenu(player, entry) { reloadBans() }
                         }
                     }
                     val prevAct = action("sec_banlist_prev") {
@@ -928,7 +1239,7 @@ private suspend fun openIpBanListMenu(player: Player) {
                     row()
                     if (bans.isEmpty()) {
                         emptyState(
-                            message = "当前没有安全风控 IP 封禁记录。",
+                            message = "当前没有安全风控或原版 IP 封禁记录。",
                             icon = "infoCircle",
                             actionText = "刷新列表",
                             onAction = refreshAct,
@@ -941,17 +1252,28 @@ private suspend fun openIpBanListMenu(player: Player) {
                                 compactWidth = 420f,
                                 desktopBp = 820,
                             ) {
-                                slice.forEachIndexed { idx, record ->
+                                slice.forEachIndexed { idx, entry ->
                                     if (idx > 0) row()
-                                    val uuid = ipBanTargetUuid(record) ?: "未知"
-                                    val name = ipBanTargetName(record) ?: "未知"
-                                    val leftText = formatLeftMillis(record.until - System.currentTimeMillis())
+                                    val uuid = entry.targetUuid ?: "未知"
+                                    val name = entry.targetName ?: if (entry.isSubnet) "原版网段前缀" else "未知"
+                                    val trailingText = when {
+                                        entry.isNativeOnly && entry.isSubnet -> MenuV4Theme.tint(MenuV4Theme.DANGER, "原版网段(永久)")
+                                        entry.isNativeOnly -> MenuV4Theme.tint(MenuV4Theme.DANGER, "原版IP(永久)")
+                                        entry.alsoNative -> MenuV4Theme.tint(
+                                            MenuV4Theme.WARNING,
+                                            "剩余 ${formatLeftMillis((entry.until ?: 0L) - System.currentTimeMillis())} · 含原版"
+                                        )
+                                        else -> MenuV4Theme.tint(
+                                            MenuV4Theme.WARNING,
+                                            "剩余 ${formatLeftMillis((entry.until ?: 0L) - System.currentTimeMillis())}"
+                                        )
+                                    }
                                     actionRow(
-                                        title = "${record.ip}  ·  $name",
-                                        subtitle = "UUID: $uuid  ·  原因: ${record.reason}",
+                                        title = "${entry.ip}  ·  $name",
+                                        subtitle = "UUID: $uuid  ·  原因: ${entry.reason}",
                                         icon = "lock",
                                         iconColor = MenuV4Theme.DANGER,
-                                        trailing = MenuV4Theme.tint(MenuV4Theme.WARNING, "剩余 $leftText"),
+                                        trailing = trailingText,
                                         minHeight = MenuV4Theme.ROW_HEIGHT,
                                         action = itemActions[idx],
                                         cell = { growX(); padBottom(4f) },
@@ -975,13 +1297,19 @@ private suspend fun openIpBanListMenu(player: Player) {
     }
 }
 
-private fun ipBanListText(): String {
-    val bans = activeBans()
-    if (bans.isEmpty()) return "[green]当前没有安全风控IP封禁。"
-    return bans.joinToString("\n", prefix = "[cyan]安全风控IP封禁：\n") { record ->
-        val uuid = ipBanTargetUuid(record) ?: "未知"
-        val name = ipBanTargetName(record) ?: "未知"
-        "[white]${record.ip} [gray]剩余 ${formatLeftMillis(record.until - System.currentTimeMillis())}，玩家：$name，UUID：$uuid，原因：${record.reason}"
+private suspend fun ipBanListText(): String {
+    val bans = loadIpBanDisplayEntries()
+    if (bans.isEmpty()) return "[green]当前没有安全风控或原版IP封禁。"
+    return bans.joinToString("\n", prefix = "[cyan]安全风控与原版IP封禁：\n") { entry ->
+        val uuid = entry.targetUuid ?: "未知"
+        val name = entry.targetName ?: if (entry.isSubnet) "网段前缀" else "未知"
+        val remainText = when {
+            entry.until == null && entry.isSubnet -> "原版网段(永久)"
+            entry.until == null -> "原版IP(永久)"
+            entry.alsoNative -> "剩余 ${formatLeftMillis(entry.until - System.currentTimeMillis())}（含原版）"
+            else -> "剩余 ${formatLeftMillis(entry.until - System.currentTimeMillis())}"
+        }
+        "[white]${entry.ip} [gray]$remainText，玩家：$name，UUID：$uuid，原因：${entry.reason}"
     }
 }
 
@@ -2480,28 +2808,48 @@ command("security", "管理指令：MDT安全风控") {
                 reply("[green]已封禁IP：[white]{ip} [gray]原因：{reason}".with("ip" to bannedIp, "reason" to reason))
             }
             "unbanip", "解ip", "解除ip" -> {
-                val ip = normalizeIp(arg.getOrNull(1) ?: returnReply("[red]请输入IP".with()))
-                if (unbanIp(ip)) reply("[green]已解除IP封禁：[white]$ip".with())
-                else reply("[yellow]未找到该IP封禁：[white]$ip".with())
+                val ip = normalizeIp(arg.getOrNull(1) ?: returnReply("[red]请输入IP或原版网段前缀".with()))
+                reply(formatUnbanIpReply(ip, unbanIpEverywhere(ip)))
             }
             "check", "查询" -> {
                 val input = arg.getOrNull(1) ?: returnReply("[red]请输入IP或玩家3位ID".with())
-                val targetPlayer = PlayerData.findByShortId(input)?.player
-                val ip = targetPlayer?.let { playerIp(it) } ?: normalizeIp(input)
+                val targetData = PlayerData.findByShortId(input)
+                val targetPlayer = targetData?.player
+                val ip = targetPlayer?.let { playerIp(it) }
+                    ?: targetData?.let { withContext(Dispatchers.IO) { MdtStorage.getSubjectLastIp(it.id) } }
+                        ?.let(::normalizeIp)
+                        ?.takeIf { it != "unknown" }
+                    ?: normalizeIp(input)
                 val ban = activeBan(ip)
+                val nativeStatus = queryNativeIpStatus(ip)
                 val recent = synchronized(lock) { recentByIp[ip]?.filter { System.currentTimeMillis() - it.at <= connectWindowMillis }.orEmpty() }
                 val strike = synchronized(lock) { strikeStates[ip] }
+                val nativeParts = buildList {
+                    if (nativeStatus.ipBanned) add("原版IP封禁")
+                    if (nativeStatus.matchedSubnets.isNotEmpty()) add("原版网段(${nativeStatus.matchedSubnets.joinToString(",")})")
+                    if (nativeStatus.linkedBannedUuids.isNotEmpty()) add("关联原版封禁UUID(${nativeStatus.linkedBannedUuids.size}个)")
+                    nativeStatus.kickedUntilMillis?.let { add("原版踢出冷却(${formatLeftMillis(it - System.currentTimeMillis())})") }
+                    if (nativeStatus.dosBlacklisted) add("原版DOS黑名单")
+                }
+                val nativeStatusText = if (nativeParts.isEmpty()) "[green]无" else "[red]${nativeParts.joinToString(" / ")}"
+                val targetNameText = targetPlayer?.name ?: targetData?.name?.let { "$it (离线)" } ?: "无/按IP查询"
+                val linkedUuidLine = if (nativeStatus.linkedBannedUuids.isNotEmpty()) {
+                    "\n[white]原版关联封禁UUID：[yellow]${nativeStatus.linkedBannedUuids.joinToString(", ").take(120)}"
+                } else ""
                 reply(
                     """
                     |[cyan]安全风控查询：[white]{ip}
                     |[white]在线玩家：[yellow]{name}
-                    |[white]封禁状态：{banStatus}
+                    |[white]风控IP封禁：{banStatus}
+                    |[white]原版IP/网段限制：{nativeStatus}{linkedUuidLine}
                     |[white]近期连接数：[yellow]{recentSize}[] / 不同身份：[yellow]{identities}
                     |[white]异常次数：[yellow]{strikes}
                     """.trimMargin().with(
                         "ip" to ip,
-                        "name" to (targetPlayer?.name ?: "无/按IP查询"),
+                        "name" to targetNameText,
                         "banStatus" to if (ban == null) "[green]无" else "[red]剩余 ${formatLeftMillis(ban.until - System.currentTimeMillis())}，原因：${ban.reason}",
+                        "nativeStatus" to nativeStatusText,
+                        "linkedUuidLine" to linkedUuidLine,
                         "recentSize" to recent.size,
                         "identities" to recent.map { it.identity }.distinct().size,
                         "strikes" to (strike?.strikes ?: 0),
@@ -2524,17 +2872,21 @@ command("security", "管理指令：MDT安全风控") {
 fun resolveOnlineBanIpTarget(text: String): Player? =
     resolveSingleOnlinePlayer(text, fuzzy = false, allowSelector = false)
 
-command("unbanip", "管理指令：解除IP封禁") {
-    usage = "<ip>"
+command("unbanip", "管理指令：解除IP/原版网段封禁") {
+    usage = "<ip或原版网段前缀>"
     aliases = listOf("解ip", "解除ip", "解除封ip")
     requirePermission("wayzer.admin.banIp")
     body {
         if (arg.isEmpty()) replyUsage()
         val ip = normalizeIp(arg[0])
         val operator = player
-        val success = if (operator == null) unbanIp(ip) else unbanIpForOperator(ip, operator)
-        if (success) reply("[green]已解除IP封禁：[white]$ip".with())
-        else reply("[yellow]未找到该IP封禁：[white]$ip".with())
+        val result = if (operator == null) {
+            unbanIpEverywhere(ip)
+        } else {
+            unbanIpDetailedForOperator(ip, operator)
+                ?: returnReply("[red]权限不足：需要3++协管或4级/admin才能解除IP封禁。".with())
+        }
+        reply(formatUnbanIpReply(ip, result))
     }
 }
 
