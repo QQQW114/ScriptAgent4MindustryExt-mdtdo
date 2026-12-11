@@ -30,7 +30,7 @@ H2 文件模式使用 `com.h2database:h2:2.0.206` 与 `org.h2.Driver`，默认 `
 
 数据库业务总开关控制可选游戏功能。数据库连接、账号登录、信任权限、封禁、禁言、IP 风控和性能保护始终启用。
 
-当前可管理的九项业务：
+当前可管理的十项业务：
 
 - 在线时长自动记录；
 - 成就系统与自动检测；
@@ -40,11 +40,12 @@ H2 文件模式使用 `com.h2database:h2:2.0.206` 与 `org.h2.Driver`，默认 `
 - 信任等级自动晋升/降级检测；
 - 资历等级自动晋升/调整检测；
 - 排行榜；
-- 玩家信息面板中的称号、在线时长、赞踩、认可、MDC 等数据库资料显示。
+- 玩家信息面板中的称号、在线时长、赞踩、认可、MDC 等数据库资料显示；
+- 每日/每周签到系统。
 
 持久化与切换规则
 
-- 总开关 `databaseBusinessFeaturesEnabled` 默认开启，使用 ScriptAgent `config.key` 落盘；它作为覆盖层，不改写九个子开关的原值，重新开启后恢复原先配置。
+- 总开关 `databaseBusinessFeaturesEnabled` 默认开启，使用 ScriptAgent `config.key` 落盘；它作为覆盖层，不改写十个子开关的原值，重新开启后恢复原先配置。
 - 子开关使用现有 `MdtSettings`，键名为 `serverFeatures.database.<feature>.enabled`，缺失时全部按 `true` 补齐。
 - 成就、Wiki、排行榜来源数据、红包和最近玩家记录独立于业务开关保留。
 - 红包过期退款维护即使在“转账/红包”关闭时仍继续，避免已发红包的资金永久冻结。
@@ -65,8 +66,9 @@ H2 文件模式使用 `com.h2database:h2:2.0.206` 与 `org.h2.Driver`，默认 `
 - `/senioritypromotiontoggle [on|off]`
 - `/leaderboardtoggle [on|off]`
 - `/playerprofilestats [on|off]`
+- `/signintoggle [on|off]`
 
-`/serverfeatures` 菜单已增加数据库业务子菜单；上述根指令会被 `/help` 的权限过滤搜索自动索引。总开关与九个子开关默认均为开启。
+`/serverfeatures` 菜单已增加数据库业务子菜单；上述根指令会被 `/help` 的权限过滤搜索自动索引。总开关与十个子开关默认均为开启。
 
 ## 现有表分组
 
@@ -189,6 +191,7 @@ H2 文件模式使用 `com.h2database:h2:2.0.206` 与 `org.h2.Driver`，默认 `
 ### 随机形态与处罚
 
 - `MdtRandomForms` 保存账号当前形态及每日奖励日期。
+- `MdtSignInDaily` 与 `MdtSignInWeekly` 分别按 `(sign_date, subject_uid)` 与 `(week_key, subject_uid)` 唯一约束保存每日签到记录及 `3++`/`4` 级每周固定工资领取记录，并在账号注销时清理。
 - `MdtMutedPlayers` 保存禁言对象、理由及处理人。
 - `PlayerBanV2` 保存封禁记录，按结束时间索引。`PlayerBanIds` 关联封禁记录与目标 ID、短 ID，两种目标均按等值索引查询。
 - `MdtPunishmentReports` 保存被检举对象的累计次数、限制到期与投票发起限制到期。检举冷却存入 `MdtKvExpirable`。

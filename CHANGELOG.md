@@ -5,6 +5,7 @@
 
 ## Unreleased
 
+- **每日/每周签到系统（#46）**：新增 `wayzer/user/signIn.kts`（`/signin`、`/签到`）、`MdtSignInDaily`/`MdtSignInWeekly` 表及 `DatabaseFeature.SignIn`（`/signintoggle`、`/signinadmin`），按信任等级发放基础 MDC 与 `3++`/`4` 级自然周工资，提供稳妥（`×1`）、赌狗（`-2.5x~+2.5x`）与 2 级资历解锁的 `[pink]久留美`（`-100x~+80x`）模式（负倍率最低扣至 `0` 且不扣累计 MDC）、3 秒两段式全服广播及「今日排行榜」Top 10 子菜单，详见 `docs/trust-system.md`。
 - **MenuV4 手机横屏适配（第一阶段）**：手机端默认开启整页一体滚动与非全屏弹窗全屏滚动防裁切，筛选芯片条在滚动容器内降级为响应式显式换行并收紧部分组件纵向间距，主菜单右上角与 `/uimode` 支持实时切换标准/横屏模式（同步 `tools/menu-preview` 横屏预设与 `scroll_pane_starved` 体检）；另合入红包详情卡片 `SURFACE_CARD_BG` 与背景防呆兜底。
 - **数据库与公开榜单**。游戏服支持 PostgreSQL 17 与 HikariCP，持久化读写移出游戏主线程。提供 H2 和 KV 的离线迁移与核验工具，门户可从只读视图展示五类脱敏排行榜。
 - **体验细节与玩法系统批量补强**：移除 `musicJukebox` 点歌带宽预算与队列人数上限拒绝逻辑并升级网易云分享链接解析（`163cn.tv` 短链跳转、`v3/song/detail` 与 `enhance/player/url` 双路兜底、放宽输入框长度）；解除 `fortune`/`gaokao`/`omg`/`imcute`/`lottery`/`proto_fireworks` 等非战局技能限制；新增文言夫子等随机形态并修复文案错字；补齐 `/rank` 全服个人排名/4 项新榜单及全榜单真实账号口径；为 `/redpackets`、`/grab` 与 `/seniority`（同屏展示资历与信任进度）上线 MenuV4 界面并扩充 8 项新系统成就；优化 `/lottery` 界面去重、持久化跳过动画、防换局携带菜单、修复三选一重复兜底并打通图鉴与 `/skill protocol` 跳转。

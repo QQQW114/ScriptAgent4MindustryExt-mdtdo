@@ -1337,6 +1337,7 @@ private suspend fun showPlayerInfo(viewer: Player, target: Player) {
             }
 
             val achievementEnabled = isDatabaseFeatureEnabled(DatabaseFeature.Achievement)
+            val signInEnabled = isDatabaseFeatureEnabled(DatabaseFeature.SignIn)
             val shopSubtitle = profile?.let { "余额 ${it.points} MDC" } ?: "技能与限定称号"
             val hasEquippedTitle = profile?.title?.let {
                 val c = MenuV4Theme.stripColorMarkup(it).trim()
@@ -1400,6 +1401,11 @@ private suspend fun showPlayerInfo(viewer: Player, target: Player) {
                 MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, "抽换")
             }
             val accountGroup = if (isSelf) listOf(
+                if (signInEnabled) {
+                    PlayerPanelAction("self_signin", "[#e4e9f2]每日签到", "ok", iconColor = MenuV4Theme.ACCENT, trailing = MenuV4Theme.tint(MenuV4Theme.ACCENT, "领MDC"), action = subAction("act_self_signin", "/signin"))
+                } else {
+                    PlayerPanelAction("self_signin", "每日签到", "ok", trailing = "已关闭", disabled = true)
+                },
                 PlayerPanelAction("self_seniority", "[#e4e9f2]资历与信任", "info", iconColor = MenuV4Theme.INFO, trailing = MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, "进度"), action = subAction("act_self_seniority", "/seniority")),
                 PlayerPanelAction("self_title", "[#e4e9f2]称号面板", "players", iconColor = MenuV4Theme.ACCENT, trailing = if (hasEquippedTitle) null else MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, "换装"), action = subAction("act_self_title", "/title")),
                 PlayerPanelAction("self_form", "[#e4e9f2]随机形态", "refresh", iconColor = MenuV4Theme.EPIC, trailing = formTrailing, action = action("act_self_form") {
