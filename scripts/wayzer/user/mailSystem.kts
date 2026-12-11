@@ -11,7 +11,6 @@ import arc.struct.ObjectMap
 import coreLibrary.lib.provided
 import coreMindustry.lib.MenuNav
 import coreMindustry.lib.MenuV4
-import coreMindustry.lib.MenuV4Chip
 import coreMindustry.lib.MenuV4Layer
 import coreMindustry.lib.MenuV4Theme
 import coreMindustry.lib.MenuV4Toast
@@ -21,7 +20,6 @@ import coreMindustry.lib.actionRow
 import coreMindustry.lib.breadcrumbBar
 import coreMindustry.lib.divider
 import coreMindustry.lib.emptyState
-import coreMindustry.lib.filterChipBar
 import coreMindustry.lib.kpiTile
 import coreMindustry.lib.pagerBar
 import coreMindustry.lib.pillTag
@@ -79,7 +77,7 @@ private fun resolveMailIdentity(player: Player): TrustLevel.MailActorIdentity? =
     with(trustLevel) { resolveMailActorIdentity(player) }
 
 private fun canManageMail(identity: TrustLevel.MailActorIdentity?): Boolean =
-    identity != null && identity.trustLevelCode in setOf("3++", "4")
+    identity != null && identity.trustLevelCode == "4"
 
 private fun isMailFeatureEnabledOrNotify(player: Player): Boolean {
     if (isDatabaseFeatureEnabled(DatabaseFeature.Mail)) return true
@@ -204,39 +202,22 @@ private data class MailDraft(
 
 private val mailDraftStore = ConcurrentHashMap<String, MailDraft>()
 
-private fun defaultDraftFor(identity: TrustLevel.MailActorIdentity): MailDraft {
-    val is4 = identity.trustLevelCode == "4"
-    val tpl = MAIL_TEMPLATES.first()
-    return MailDraft(
-        templateKey = if (is4) null else tpl.key,
-        title = if (is4) "" else tpl.defaultTitle,
-        slots = linkedMapOf("compensationMode" to "AUTO"),
-        senderMode = "SERVER",
-        targetMode = "ALL",
-        expiryPreset = MailExpiryPreset.DAYS_7,
-        backfillPolicy = "NONE",
-    )
-}
+private fun defaultDraftFor(): MailDraft = MailDraft(
+    templateKey = null,
+    title = "",
+    slots = linkedMapOf("compensationMode" to "AUTO"),
+    senderMode = "SERVER",
+    targetMode = "ALL",
+    expiryPreset = MailExpiryPreset.DAYS_7,
+    backfillPolicy = "NONE",
+)
 
-private fun getOrCreateDraft(identity: TrustLevel.MailActorIdentity): MailDraft {
-    val draft = mailDraftStore.computeIfAbsent(identity.subjectUid) { defaultDraftFor(identity) }
-    if (identity.trustLevelCode != "4") {
-        // 3++ 强制只能走模板模式和服务器署名，防止权限变化后草稿越权。
-        if (draft.templateKey == null || draft.templateKey !in MAIL_TEMPLATE_MAP) {
-            val tpl = MAIL_TEMPLATES.first()
-            draft.templateKey = tpl.key
-            if (draft.title.isBlank()) draft.title = tpl.defaultTitle
-        }
-        draft.senderMode = "SERVER"
-    }
-    return draft
-}
+private fun getOrCreateDraft(identity: TrustLevel.MailActorIdentity): MailDraft =
+    mailDraftStore.computeIfAbsent(identity.subjectUid) { defaultDraftFor() }
 
 private data class MailRewardValidationContext(
     val actor: TrustLevel.MailActorIdentity,
-    val isAdmin4: Boolean,
     val remainingDailyMdc: Int,
-    val remainingDailyTickets: Int,
 )
 
 private data class MailRewardClaimSummary(
@@ -284,16 +265,8 @@ private val MAIL_REWARD_HANDLERS: List<MailRewardHandler> = listOf(
             if (claimDeadline != null) "有效期同截止时间 (${MAIL_SHORT_TIME_FORMATTER.format(claimDeadline)})"
             else "永久有效"
         },
-        validate = { amount, _, ctx ->
-            if (!ctx.isAdmin4) {
-                when {
-                    amount < 0 || amount > MdtStorage.DAILY_3PP_MAIL_TICKET_LIMIT ->
-                        "3++ 协管每人每天单人可领抽奖券上限为 ${MdtStorage.DAILY_3PP_MAIL_TICKET_LIMIT} 张。"
-                    amount > ctx.remainingDailyTickets ->
-                        "今日 3++ 抽奖券单人面额余量不足（剩余 ${ctx.remainingDailyTickets} / ${MdtStorage.DAILY_3PP_MAIL_TICKET_LIMIT} 张）。"
-                    else -> null
-                }
-            } else if (amount < 0 || amount > MAIL_MAX_TICKET_AMOUNT) {
+        validate = { amount, _, _ ->
+            if (amount < 0 || amount > MAIL_MAX_TICKET_AMOUNT) {
                 "单抽免费券数量必须在 0~$MAIL_MAX_TICKET_AMOUNT 之间。"
             } else {
                 null
@@ -527,12 +500,11 @@ private fun validateDraftForSend(
     draft: MailDraft,
     identity: TrustLevel.MailActorIdentity,
     remainingDailyMdc: Int,
-    remainingDailyTickets: Int,
 ): String? {
-    val tpl = draft.templateKey?.let { MAIL_TEMPLATE_MAP[it] }
-    if (identity.trustLevelCode != "4" && tpl == null) {
-        return "3++ 管理员只能使用预设模板发送邮件。"
+    if (!canManageMail(identity)) {
+        return "权限不足：仅 4 级管理员可发送游戏内邮件。"
     }
+    val tpl = draft.templateKey?.let { MAIL_TEMPLATE_MAP[it] }
     if (draft.title.trim().isBlank()) {
         return "请先填写邮件标题。"
     }
@@ -554,9 +526,7 @@ private fun validateDraftForSend(
     }
     val validationCtx = MailRewardValidationContext(
         actor = identity,
-        isAdmin4 = identity.trustLevelCode == "4",
         remainingDailyMdc = remainingDailyMdc,
-        remainingDailyTickets = remainingDailyTickets,
     )
     for (spec in draft.buildRewards()) {
         val handler = MAIL_REWARD_HANDLER_MAP[spec.rewardType.uppercase()]
@@ -575,7 +545,7 @@ private suspend fun openMailRootMenu(player: Player, preferAdmin: Boolean = fals
     }
     if (preferAdmin) {
         if (!canManageMail(identity)) {
-            player.sendMessage("[red]权限不足：仅 3++ 协管、4 级或通过双因子核验的管理员可访问邮件管理。")
+            player.sendMessage("[red]权限不足：仅 4 级管理员或已核验的原生 4 级管理可访问邮件管理。")
             return
         }
         openMailAdminHome(player)
@@ -653,11 +623,18 @@ private suspend fun openPlayerInbox(player: Player, initialFilter: String = "ALL
                 }
             }
 
-            val chips = listOf(
-                MenuV4Chip("ALL", "全部 (${stats.totalCount})", "list"),
-                MenuV4Chip("CLAIMABLE", "可领取 (${stats.claimableCount})", "star"),
-                MenuV4Chip("CLAIMED", "已领取", "ok"),
+            val filterTabs = listOf(
+                Triple("ALL", "全部 (${stats.totalCount})", "list"),
+                Triple("CLAIMABLE", "可领取 (${stats.claimableCount})", "star"),
+                Triple("CLAIMED", "已领取", "ok"),
             )
+            val filterActs = filterTabs.associate { (key, _, _) ->
+                key to action("inbox_filter_click_$key") {
+                    filter = key
+                    page = 1
+                    selfMenu.refresh()
+                }
+            }
 
             pane(style = "smallPane", align = "top", cell = { grow() }) {
                 responsiveListColumn(
@@ -737,16 +714,26 @@ private suspend fun openPlayerInbox(player: Player, initialFilter: String = "ALL
                         label(text = ticketHintText, align = "left", wrap = true, cell = { growX() })
                     }
                     row()
-                    filterChipBar(
-                        chips = chips,
-                        selectedKeys = setOf(filter),
-                        idPrefix = "inbox_filter_",
-                        onSelect = { key, _ ->
-                            filter = key
-                            page = 1
-                            selfMenu.refresh()
-                        },
-                    )
+                    table(cell = { growX(); padBottom(6f) }) {
+                        val compactMob = menu.isMobileLayoutActiveNow
+                        val tabHeight = if (compactMob) MenuV4Theme.CHIP_HEIGHT_LANDSCAPE else MenuV4Theme.CHIP_HEIGHT
+                        defaults { height(tabHeight); pad(2f); growX(); uniformX() }
+                        filterTabs.forEach { (key, label, icon) ->
+                            val isSelected = filter == key
+                            iconTextButton(
+                                id = "inbox_filter_$key",
+                                text = label,
+                                icon = icon,
+                                iconSize = 18f,
+                                iconGap = 6f,
+                                iconColor = if (isSelected) MenuV4Theme.ACCENT else MenuV4Theme.TEXT_SECONDARY,
+                                style = "flatTogglet",
+                                checked = isSelected,
+                                group = "inboxFilterGroup",
+                                action = filterActs[key],
+                            )
+                        }
+                    }
                     row()
                     if (items.isEmpty()) {
                         emptyState(
@@ -936,7 +923,7 @@ private suspend fun openMailAdminHome(player: Player) {
     if (!isMailFeatureEnabledOrNotify(player)) return
     val identity = resolveMailIdentity(player)
     if (!canManageMail(identity)) {
-        player.sendMessage("[red]权限不足：仅 3++ 协管、4 级或通过双因子核验的管理员可访问邮件管理。")
+        player.sendMessage("[red]权限不足：仅 4 级管理员或已核验的原生 4 级管理可访问邮件管理。")
         return
     }
     val actor = identity!!
@@ -945,9 +932,7 @@ private suspend fun openMailAdminHome(player: Player) {
         val selfMenu = this
         val usedToday = db { MdtStorage.getDailyMailMdcUsed(actor.subjectUid) }
         val remainingToday = (MdtStorage.DAILY_MAIL_MDC_LIMIT - usedToday).coerceAtLeast(0)
-        val usedTicketsToday = if (actor.trustLevelCode == "4") 0 else db { MdtStorage.getDailyMailTicketsUsed(actor.subjectUid) }
-        val remainingTicketsToday = (MdtStorage.DAILY_3PP_MAIL_TICKET_LIMIT - usedTicketsToday).coerceAtLeast(0)
-        val sentPreview = db { MdtStorage.listAdminMailsPaged(if (actor.trustLevelCode == "4") null else actor.subjectUid, 0, 1) }
+        val sentPreview = db { MdtStorage.listAdminMailsPaged(null, 0, 1) }
         val draft = getOrCreateDraft(actor)
 
         title = "游戏内邮件管理"
@@ -980,11 +965,7 @@ private suspend fun openMailAdminHome(player: Player) {
                     row()
                     sectionHeader(
                         title = "[gold]游戏内邮件管理中心[]",
-                        subtitle = if (actor.trustLevelCode == "4") {
-                            "4 级全局权限：自由/模板发信与全服撤回 · 单人面额上限 ${MdtStorage.DAILY_MAIL_MDC_LIMIT} MDC/日"
-                        } else {
-                            "3++ 模板发信与本人撤回 · 每人今日上限 500 MDC + 券余 $remainingTicketsToday/${MdtStorage.DAILY_3PP_MAIL_TICKET_LIMIT} 张"
-                        },
+                        subtitle = "4 级专属：支持以服务器或个人名义发信、自由/模板编辑与全服管理 · 单人上限 ${MdtStorage.DAILY_MAIL_MDC_LIMIT} MDC/日",
                         rightContent = {
                             pillTag(
                                 text = if (actor.isStaffTemp) "双因子(${actor.trustLevelCode})" else "等级 ${actor.trustLevelCode}",
@@ -1008,7 +989,7 @@ private suspend fun openMailAdminHome(player: Player) {
                             icon = "ok",
                         )
                         kpiTile(
-                            caption = if (actor.trustLevelCode == "4") "全服已发邮件" else "本人已发邮件",
+                            caption = "全服已发邮件",
                             valueMarkup = "[cyan]${sentPreview.second}[] 封",
                             accentColor = MenuV4Theme.INFO,
                             icon = "list",
@@ -1020,17 +1001,16 @@ private suspend fun openMailAdminHome(player: Player) {
                     actionRow(
                         title = "[gold]新建并发送邮件[]",
                         subtitle = if (draft.title.isNotBlank()) "当前草稿：${compactText(draft.title, 22)}（${draft.expirySummaryText()}）"
-                        else "支持全服/指定发送、模板/自由编辑、MDC 与单抽券奖励配置",
+                        else "支持服务器/个人署名、全服/指定发送、自由与模板正文及 MDC/单抽券奖励",
                         icon = "edit",
                         iconColor = MenuV4Theme.ACCENT,
-                        trailing = if (actor.trustLevelCode == "4") "[cyan]自由/模板[]" else "[gold]模板模式[]",
+                        trailing = "[cyan]自由/模板[]",
                         action = composeAct,
                     )
                     row()
                     actionRow(
                         title = "已发邮件管理与撤回",
-                        subtitle = if (actor.trustLevelCode == "4") "查看全部管理员发信明细、领取进度及管理撤回"
-                        else "查看本人已发邮件的领取人数统计及撤回操作",
+                        subtitle = "查看全部管理员发信明细、领取进度、作废清理及管理撤回",
                         icon = "list",
                         iconColor = MenuV4Theme.INFO,
                         trailing = "[white]${sentPreview.second} 封[]",
@@ -1059,17 +1039,11 @@ private suspend fun openMailComposer(player: Player) {
         return
     }
     val actor = identity!!
-    val isAdmin4 = actor.trustLevelCode == "4"
     val draft = getOrCreateDraft(actor)
 
     MenuV4(player, layer = MenuV4Layer.MAIN) {
         val selfMenu = this
         val remainingDailyMdc = db { MdtStorage.getDailyMailMdcRemaining(actor.subjectUid) }
-        val remainingDailyTickets = if (isAdmin4) {
-            MAIL_MAX_TICKET_AMOUNT
-        } else {
-            db { MdtStorage.getDailyMailTicketsRemaining(actor.subjectUid) }
-        }
         val activeTpl = draft.templateKey?.let { MAIL_TEMPLATE_MAP[it] }
         val senderDisplay = plainPlayerDisplayName(player)
         val rewards = draft.buildRewards()
@@ -1078,7 +1052,7 @@ private suspend fun openMailComposer(player: Player) {
 
         ui {
             val pickModeAct = action("draft_pick_mode") {
-                openTemplateAndModeModal(player, actor, draft)
+                openTemplateAndModeModal(player, draft)
                 selfMenu.refresh()
             }
             val editTitleAct = action("draft_edit_title") {
@@ -1135,7 +1109,6 @@ private suspend fun openMailComposer(player: Player) {
                 selfMenu.refresh()
             }
             val setFreeBodyAct = action("draft_set_free_body") {
-                if (!isAdmin4) return@action
                 val input = askMailText(
                     player,
                     promptTitle = "编写邮件正文（覆盖）",
@@ -1150,7 +1123,6 @@ private suspend fun openMailComposer(player: Player) {
                 selfMenu.refresh()
             }
             val appendFreeBodyAct = action("draft_append_free_body") {
-                if (!isAdmin4) return@action
                 val input = askMailText(
                     player,
                     promptTitle = "分段追加邮件正文",
@@ -1196,23 +1168,18 @@ private suspend fun openMailComposer(player: Player) {
                 selfMenu.refresh()
             }
             val setTicketAct = action("draft_set_tickets") {
-                val maxAllowedTickets = if (isAdmin4) MAIL_MAX_TICKET_AMOUNT else remainingDailyTickets
                 val input = askMailText(
                     player,
                     promptTitle = "设置单抽免费券数量",
-                    message = if (isAdmin4) {
-                        "输入每人可领单抽免费券数量（0~$MAIL_MAX_TICKET_AMOUNT 张，4 级不限每日张数）"
-                    } else {
-                        "输入每人可领单抽免费券数量（0~$maxAllowedTickets 张；3++ 每人今日单人面额上限 ${MdtStorage.DAILY_3PP_MAIL_TICKET_LIMIT} 张）"
-                    },
+                    message = "输入每人可领单抽免费券数量（0~$MAIL_MAX_TICKET_AMOUNT 张，仅 4 级管理员可发信）",
                     default = draft.lotteryTickets.toString(),
                     limit = 4,
                     isNumeric = true,
                 )
                 val parsed = input?.toIntOrNull()
                 if (parsed != null) {
-                    if (parsed !in 0..maxAllowedTickets) {
-                        MenuV4Toast.warn(player, '!', "当前单人抽奖券数量需在 0~$maxAllowedTickets 之间")
+                    if (parsed !in 0..MAIL_MAX_TICKET_AMOUNT) {
+                        MenuV4Toast.warn(player, '!', "单人抽奖券数量必须在 0~$MAIL_MAX_TICKET_AMOUNT 之间")
                     } else {
                         draft.lotteryTickets = parsed
                     }
@@ -1251,7 +1218,6 @@ private suspend fun openMailComposer(player: Player) {
                 selfMenu.refresh()
             }
             val toggleSenderModeAct = action("draft_toggle_sender_mode") {
-                if (!isAdmin4) return@action
                 draft.senderMode = if (draft.senderMode == "SERVER") "ADMIN" else "SERVER"
                 selfMenu.refresh()
             }
@@ -1263,12 +1229,12 @@ private suspend fun openMailComposer(player: Player) {
                     confirmText = MenuV4Theme.tint(MenuV4Theme.WARNING, "确认重置"),
                 )
                 if (ok) {
-                    mailDraftStore[actor.subjectUid] = defaultDraftFor(actor)
+                    mailDraftStore[actor.subjectUid] = defaultDraftFor()
                 }
                 selfMenu.refresh()
             }
             val previewSendAct = action("draft_preview_send") {
-                val error = validateDraftForSend(draft, actor, remainingDailyMdc, remainingDailyTickets)
+                val error = validateDraftForSend(draft, actor, remainingDailyMdc)
                 if (error != null) {
                     MenuV4Toast.warn(player, '!', error)
                     return@action
@@ -1279,7 +1245,6 @@ private suspend fun openMailComposer(player: Player) {
                     draft = draft,
                     senderDisplay = senderDisplay,
                     remainingDailyMdc = remainingDailyMdc,
-                    remainingDailyTickets = remainingDailyTickets,
                 )
                 if (sentMailId != null) {
                     mailDraftStore.remove(actor.subjectUid)
@@ -1301,11 +1266,7 @@ private suspend fun openMailComposer(player: Player) {
                         currentTitle = "编辑邮件",
                         rightContent = {
                             pillTag(
-                                text = if (isAdmin4) {
-                                    "每人今日余: $remainingDailyMdc/${MdtStorage.DAILY_MAIL_MDC_LIMIT} MDC"
-                                } else {
-                                    "每人今日余: $remainingDailyMdc/500 MDC · ${remainingDailyTickets}/${MdtStorage.DAILY_3PP_MAIL_TICKET_LIMIT}券"
-                                },
+                                text = "每人今日余: $remainingDailyMdc/${MdtStorage.DAILY_MAIL_MDC_LIMIT} MDC",
                                 accentBarColor = MenuV4Theme.ACCENT,
                             )
                         },
@@ -1355,7 +1316,7 @@ private suspend fun openMailComposer(player: Player) {
                     accentGroupHeading("1. 模板与正文内容", accentColor = MenuV4Theme.ACCENT)
                     row()
                     actionRow(
-                        title = if (isAdmin4) "切换编写模式 / 模板" else "切换预设模板",
+                        title = "切换编写模式 / 模板",
                         subtitle = activeTpl?.let { "当前模板：${it.name}" } ?: "当前模式：4 级自由正文（支持分段追加）",
                         icon = "book",
                         iconColor = MenuV4Theme.INFO,
@@ -1439,11 +1400,7 @@ private suspend fun openMailComposer(player: Player) {
                             action = setMdcAct,
                         )
                         iconTextButton(
-                            text = if (isAdmin4) {
-                                "单抽券：[cyan]${draft.lotteryTickets} 张[]"
-                            } else {
-                                "单抽券：[cyan]${draft.lotteryTickets}[] (每人余$remainingDailyTickets/${MdtStorage.DAILY_3PP_MAIL_TICKET_LIMIT})"
-                            },
+                            text = "单抽券：[cyan]${draft.lotteryTickets} 张[]",
                             icon = "play",
                             iconSize = 18f,
                             iconColor = MenuV4Theme.INFO,
@@ -1483,16 +1440,14 @@ private suspend fun openMailComposer(player: Player) {
                             action = toggleBackfillAct,
                         )
                     }
-                    if (isAdmin4) {
-                        row()
-                        actionRow(
-                            title = "署名样式：${signatureText(senderDisplay, draft.senderMode)}",
-                            subtitle = "点击在「服务器（管理：xxx）」与「管理员：xxx」之间切换",
-                            icon = "admin",
-                            iconColor = MenuV4Theme.ACCENT,
-                            action = toggleSenderModeAct,
-                        )
-                    }
+                    row()
+                    actionRow(
+                        title = "署名样式：${signatureText(senderDisplay, draft.senderMode)}",
+                        subtitle = "点击在「服务器名义（服务器（管理：xxx））」与「个人名义（管理员：xxx）」之间切换",
+                        icon = "admin",
+                        iconColor = MenuV4Theme.ACCENT,
+                        action = toggleSenderModeAct,
+                    )
                     row()
                     divider()
                     row()
@@ -1516,16 +1471,13 @@ private suspend fun openMailComposer(player: Player) {
 
 private suspend fun openTemplateAndModeModal(
     player: Player,
-    actor: TrustLevel.MailActorIdentity,
     draft: MailDraft,
 ) {
-    val isAdmin4 = actor.trustLevelCode == "4"
     MenuV4.openModal(player, title = "选择编写模式与模板") {
         val selfModal = this
 
         ui {
             val freeAct = action("pick_free") {
-                if (!isAdmin4) return@action
                 draft.templateKey = null
                 selfModal.close()
             }
@@ -1545,19 +1497,17 @@ private suspend fun openTemplateAndModeModal(
                 compactWidth = MenuV4Theme.WIDTH_MODAL_COMPACT,
                 margin = 14f,
             ) {
-                if (isAdmin4) {
-                    actionRow(
-                        title = "[cyan]4 级自由正文模式[]",
-                        subtitle = "自定义标题与多段正文，自动附带附件与署名",
-                        icon = "edit",
-                        iconColor = MenuV4Theme.INFO,
-                        trailing = if (draft.templateKey == null) "[green]✓ 已选[]" else null,
-                        action = freeAct,
-                    )
-                    row()
-                }
+                actionRow(
+                    title = "[cyan]4 级自由正文模式[]",
+                    subtitle = "自定义标题与多段正文，自动附带附件与署名",
+                    icon = "edit",
+                    iconColor = MenuV4Theme.INFO,
+                    trailing = if (draft.templateKey == null) "[green]✓ 已选[]" else null,
+                    action = freeAct,
+                )
+                row()
                 accentGroupHeading(
-                    text = if (isAdmin4) "或选用预设结构化模板" else "请选择预设邮件模板（3++ 协管）",
+                    text = "或选用预设结构化模板",
                     accentColor = MenuV4Theme.ACCENT,
                     padTop = 2f,
                 )
@@ -1774,9 +1724,11 @@ private suspend fun openComposePreviewModal(
     draft: MailDraft,
     senderDisplay: String,
     remainingDailyMdc: Int,
-    remainingDailyTickets: Int,
 ): Int? {
-    val isAdmin4 = actor.trustLevelCode == "4"
+    if (!canManageMail(actor)) {
+        player.sendMessage("[red]权限不足：仅 4 级管理员可发送游戏内邮件。")
+        return null
+    }
     var createdMailId: Int? = null
     val previewNow = Instant.now()
     val deadline = draft.resolveDeadline(previewNow)
@@ -1821,18 +1773,12 @@ private suspend fun openComposePreviewModal(
                     draft.selectedTargets.size
                 }
                 val afterMdc = (remainingDailyMdc - draft.mdcAmount).coerceAtLeast(0)
-                val afterTickets = (remainingDailyTickets - draft.lotteryTickets).coerceAtLeast(0)
                 val totalEstMdc = draft.mdcAmount.toLong() * actualTargetsEst
                 val totalEstTickets = draft.lotteryTickets.toLong() * actualTargetsEst
                 val targetDesc = if (draft.targetMode == "ALL") {
                     "全服所有有效账号（当前约 $actualTargetsEst 人）"
                 } else {
                     "指定 $actualTargetsEst 名玩家"
-                }
-                val ticketQuotaLine = if (!isAdmin4) {
-                    "\n3++ 每人今日券扣减：${draft.lotteryTickets} 张（发后每人今日剩余 $afterTickets / ${MdtStorage.DAILY_3PP_MAIL_TICKET_LIMIT}）"
-                } else {
-                    ""
                 }
                 val totalPayoutParts = mutableListOf<String>()
                 if (totalEstMdc > 0) totalPayoutParts += "约 $totalEstMdc MDC"
@@ -1845,9 +1791,8 @@ private suspend fun openComposePreviewModal(
                 val confirmed = MenuV4.confirm(
                     player = player,
                     title = "确认发送邮件",
-                    message = "标题：${draft.title}\n目标：$targetDesc\n附件：${formatRewardsInline(rewards)}\n" +
+                    message = "标题：${draft.title}\n署名：${signatureText(senderDisplay, draft.senderMode)}\n目标：$targetDesc\n附件：${formatRewardsInline(rewards)}\n" +
                         "每人今日 MDC 扣减：${draft.mdcAmount} MDC（发后每人今日剩余 $afterMdc / ${MdtStorage.DAILY_MAIL_MDC_LIMIT}）" +
-                        ticketQuotaLine +
                         totalPayoutLine +
                         "\n\n确认立即派发？",
                     confirmText = MenuV4Theme.tint(MenuV4Theme.SUCCESS, "立即发送"),
@@ -1904,7 +1849,6 @@ private suspend fun openComposePreviewModal(
                     text = "[gray]目标:[] ${if (draft.targetMode == "ALL") "全服(约$estTargetCount)" else "指定 ${draft.selectedTargets.size} 人"}  " +
                         "[gray]| 补发:[] ${if (draft.backfillPolicy == "ALLOWED") "允许" else "不补发"}  " +
                         "[gray]| 单人面额:[] -${draft.mdcAmount} MDC" +
-                        (if (!isAdmin4 && draft.lotteryTickets > 0) " / -${draft.lotteryTickets}券" else "") +
                         (if (estTotalMdc > 0) " [gray](预计总派发 $estTotalMdc MDC)[]" else ""),
                     align = "left",
                     wrap = true,
@@ -1940,18 +1884,16 @@ private suspend fun openAdminSentList(player: Player, initialPage: Int = 1) {
         return
     }
     val actor = identity!!
-    val isAdmin4 = actor.trustLevelCode == "4"
-    val filterSender = if (isAdmin4) null else actor.subjectUid
 
     MenuV4(player, layer = MenuV4Layer.MAIN) {
         val selfMenu = this
         var page by state(initialPage.coerceAtLeast(1))
-        var listData = db { MdtStorage.listAdminMailsPaged(filterSender, (page - 1) * MAIL_ADMIN_PAGE_SIZE, MAIL_ADMIN_PAGE_SIZE) }
+        var listData = db { MdtStorage.listAdminMailsPaged(null, (page - 1) * MAIL_ADMIN_PAGE_SIZE, MAIL_ADMIN_PAGE_SIZE) }
         val total = listData.second
         val totalPages = ((total + MAIL_ADMIN_PAGE_SIZE - 1) / MAIL_ADMIN_PAGE_SIZE).coerceAtLeast(1)
         if (page > totalPages) {
             page = totalPages
-            listData = db { MdtStorage.listAdminMailsPaged(filterSender, (page - 1) * MAIL_ADMIN_PAGE_SIZE, MAIL_ADMIN_PAGE_SIZE) }
+            listData = db { MdtStorage.listAdminMailsPaged(null, (page - 1) * MAIL_ADMIN_PAGE_SIZE, MAIL_ADMIN_PAGE_SIZE) }
         }
         val items = listData.first
 
@@ -1989,7 +1931,7 @@ private suspend fun openAdminSentList(player: Player, initialPage: Int = 1) {
                     )
                     row()
                     sectionHeader(
-                        title = if (isAdmin4) "[gold]全服已发邮件总览[]" else "[gold]本人已发邮件列表[]",
+                        title = "[gold]全服已发邮件总览[]",
                         subtitle = "点击任意邮件可查看完整渲染内容、领取进度与执行撤回",
                         rightContent = {
                             pillTag("共 $total 封", accentBarColor = MenuV4Theme.INFO)
@@ -2146,8 +2088,8 @@ private suspend fun openAdminMailDetailModal(
             )
             val pages = splitRenderedPages(rendered)
             val safePage = page.coerceIn(1, pages.size)
-            val canRecall = m.status == "ACTIVE" && (isAdmin4 || m.senderUid == actor.subjectUid)
-            val canDiscard = m.status == "DISPATCHING" && (isAdmin4 || m.senderUid == actor.subjectUid)
+            val canRecall = isAdmin4 && m.status == "ACTIVE"
+            val canDiscard = isAdmin4 && m.status == "DISPATCHING"
 
             responsiveModal(desktopWidth = 640f, compactWidth = MenuV4Theme.WIDTH_MODAL_COMPACT, margin = 14f) {
                 table(cell = { growX(); padBottom(4f) }) {
@@ -2264,14 +2206,14 @@ onEnable {
 }
 
 // ---------------------------------------------------------------------------
-// P4: 计数型资产交换后端原子接口（仅限 3++ 及以上权限调用，首版无 UI）
+// P4: 计数型资产交换后端原子接口（仅限 4 级及系统权限调用，首版无 UI）
 // ---------------------------------------------------------------------------
 
-private fun isSystemOrPersistentAdmin3PlusPlus(operatorUid: String): Boolean {
+private fun isSystemOrPersistentAdmin4(operatorUid: String): Boolean {
     if (operatorUid == "console" || operatorUid == "system") return true
     if (!MdtStorage.isPersistentAccountUid(operatorUid)) return false
     return with(trustLevel) {
-        getTrustLevelOrder(operatorUid) >= trustLevelOrder("3++")
+        getTrustLevelOrder(operatorUid) >= trustLevelOrder("4")
     }
 }
 
@@ -2419,7 +2361,7 @@ suspend fun exchangeCountableAsset(
         return MdtStorage.MailAssetExchangeResult(
             false,
             "forbidden",
-            "权限不足：仅 3++ 及以上权限管理员可调用计数型资产交换接口。",
+            "权限不足：仅 4 级管理员可调用计数型资产交换接口。",
         )
     }
     return executeExchangeInternal(
@@ -2442,11 +2384,11 @@ suspend fun exchangeCountableAssetByOperatorUid(
     amount: Int,
     reason: String = "",
 ): MdtStorage.MailAssetExchangeResult {
-    if (!isSystemOrPersistentAdmin3PlusPlus(operatorUid)) {
+    if (!isSystemOrPersistentAdmin4(operatorUid)) {
         return MdtStorage.MailAssetExchangeResult(
             false,
             "forbidden",
-            "权限不足：仅 console/system 或 3++ 及以上正式账号主体可调用计数型资产交换接口。",
+            "权限不足：仅 console/system 或 4 级正式账号主体可调用计数型资产交换接口。",
         )
     }
     return executeExchangeInternal(
@@ -2475,7 +2417,7 @@ suspend fun swapCountableAssets(
         return MdtStorage.MailAssetSwapResult(
             false,
             "forbidden",
-            "权限不足：仅 3++ 及以上权限管理员可调用计数型资产交换接口。",
+            "权限不足：仅 4 级管理员可调用计数型资产交换接口。",
         )
     }
     return executeSwapInternal(
@@ -2502,11 +2444,11 @@ suspend fun swapCountableAssetsByOperatorUid(
     amountB: Int,
     reason: String = "",
 ): MdtStorage.MailAssetSwapResult {
-    if (!isSystemOrPersistentAdmin3PlusPlus(operatorUid)) {
+    if (!isSystemOrPersistentAdmin4(operatorUid)) {
         return MdtStorage.MailAssetSwapResult(
             false,
             "forbidden",
-            "权限不足：仅 console/system 或 3++ 及以上正式账号主体可调用计数型资产交换接口。",
+            "权限不足：仅 console/system 或 4 级正式账号主体可调用计数型资产交换接口。",
         )
     }
     return executeSwapInternal(

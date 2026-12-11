@@ -884,7 +884,6 @@ object MdtStorage {
     val SHANGHAI_ZONE: ZoneId = ZoneId.of("Asia/Shanghai")
     const val STAFF_UID_PREFIX = "staff:"
     const val DAILY_MAIL_MDC_LIMIT = 500
-    const val DAILY_3PP_MAIL_TICKET_LIMIT = 10
     const val STALE_DISPATCHING_MAIL_MINUTES = 5L
 
     private fun now(): Instant = Instant.now()
@@ -4797,32 +4796,6 @@ object MdtStorage {
     fun getDailyMailMdcRemaining(senderUid: String, reference: Instant = now()): Int =
         (DAILY_MAIL_MDC_LIMIT - getDailyMailMdcUsed(senderUid, reference)).coerceAtLeast(0)
 
-    private fun getDailyMailTicketsUsedInTx(senderUid: String, reference: Instant = now()): Int {
-        if (!isMailEligibleUid(senderUid)) return 0
-        val dayStart = shanghaiTodayStartInstant(reference)
-        val sumCol = MailRewards.amount.sum()
-        return MailRewards
-            .join(MailMessages, JoinType.INNER, onColumn = MailRewards.mailId, otherColumn = MailMessages.id)
-            .select(sumCol)
-            .where {
-                (MailMessages.senderUid eq senderUid) and
-                    (MailMessages.sentAt greaterEq dayStart) and
-                    (MailMessages.status neq "FAILED") and
-                    (MailMessages.deleted eq false) and
-                    (MailRewards.rewardType eq "LOTTERY_TICKET") and
-                    (MailRewards.amount greater 0)
-            }
-            .firstOrNull()
-            ?.get(sumCol) ?: 0
-    }
-
-    fun getDailyMailTicketsUsed(senderUid: String, reference: Instant = now()): Int = transaction {
-        getDailyMailTicketsUsedInTx(senderUid, reference)
-    }
-
-    fun getDailyMailTicketsRemaining(senderUid: String, reference: Instant = now()): Int =
-        (DAILY_3PP_MAIL_TICKET_LIMIT - getDailyMailTicketsUsed(senderUid, reference)).coerceAtLeast(0)
-
     private fun appendMailAuditInTx(
         action: String,
         actorUid: String,
@@ -5179,6 +5152,9 @@ object MdtStorage {
         if (!isMailEligibleUid(senderUid)) {
             return MailCreateResult(false, "invalid_sender", "发送者主体无效，未通过账号或双因子核验。")
         }
+        if (!senderLevel.trim().equals("4", ignoreCase = true)) {
+            return MailCreateResult(false, "forbidden", "权限不足：仅 4 级管理员可以发送游戏内邮件。")
+        }
         if (perPersonMdc < 0 || perPersonMdc > DAILY_MAIL_MDC_LIMIT) {
             return MailCreateResult(false, "invalid_mdc", "单人单次 MDC 额度必须在 0~${DAILY_MAIL_MDC_LIMIT} 之间。")
         }
@@ -5208,22 +5184,12 @@ object MdtStorage {
             return MailCreateResult(false, "no_targets", "没有符合条件的有效收件人。")
         }
 
-        val isAdmin4 = senderLevel.trim().equals("4", ignoreCase = true)
-        val ticketPerPerson = cleanRewards
-            .filter { it.rewardType.equals("LOTTERY_TICKET", ignoreCase = true) }
-            .sumOf { it.amount.coerceAtLeast(0) }
-        if (!isAdmin4 && ticketPerPerson > DAILY_3PP_MAIL_TICKET_LIMIT) {
-            return MailCreateResult(
-                false,
-                "ticket_quota_exceeded",
-                "3++ 协管每人每天单人可领抽奖券总限额为 $DAILY_3PP_MAIL_TICKET_LIMIT 张（本次单人请求 $ticketPerPerson 张）。",
-            )
-        }
+        val normSenderMode = if (senderMode.trim().equals("ADMIN", ignoreCase = true)) "ADMIN" else "SERVER"
 
         val createdMailId = try {
             transaction {
                 val ts = now()
-                // PG 行锁同一发送者主体，防止毫秒级并发连发突破每日单人面额上限（500 MDC / 3++ 10 抽奖券）。
+                // PG 行锁同一发送者主体，防止毫秒级并发连发突破每人每日单人面额 500 MDC 上限。
                 ensureTrustProfile(senderUid)
                 TrustProfiles.update({ TrustProfiles.id eq senderUid }) {
                     it[updatedAt] = ts
@@ -5232,12 +5198,6 @@ object MdtStorage {
                 if (perPersonMdc > 0 && usedToday + perPersonMdc > DAILY_MAIL_MDC_LIMIT) {
                     return@transaction -1
                 }
-                if (!isAdmin4 && ticketPerPerson > 0) {
-                    val usedTicketsToday = getDailyMailTicketsUsedInTx(senderUid, ts)
-                    if (usedTicketsToday + ticketPerPerson > DAILY_3PP_MAIL_TICKET_LIMIT) {
-                        return@transaction -2
-                    }
-                }
                 val mailId = MailMessages.insertAndGetId {
                     it[MailMessages.title] = cleanTitle
                     it[MailMessages.body] = cleanBody
@@ -5245,8 +5205,8 @@ object MdtStorage {
                     it[MailMessages.slotsJson] = slotsJson
                     it[MailMessages.senderUid] = senderUid.take(UID_LENGTH)
                     it[MailMessages.senderName] = senderName.trim().take(64).ifBlank { "未知管理" }
-                    it[MailMessages.senderLevel] = senderLevel.trim().take(16)
-                    it[MailMessages.senderMode] = senderMode.trim().take(16).ifBlank { "SERVER" }
+                    it[MailMessages.senderLevel] = "4"
+                    it[MailMessages.senderMode] = normSenderMode
                     it[MailMessages.targetMode] = targetMode
                     it[MailMessages.targetCount] = targets.size
                     it[MailMessages.perPersonMdc] = perPersonMdc
@@ -5278,14 +5238,6 @@ object MdtStorage {
                 false,
                 "quota_exceeded",
                 "每人今日单人发信 MDC 额度不足（剩余 $remaining / $DAILY_MAIL_MDC_LIMIT，本次单人需要 $perPersonMdc）。",
-            )
-        }
-        if (createdMailId == -2) {
-            val remTickets = getDailyMailTicketsRemaining(senderUid)
-            return MailCreateResult(
-                false,
-                "ticket_quota_exceeded",
-                "3++ 协管每人每天单人可领抽奖券总限额为 $DAILY_3PP_MAIL_TICKET_LIMIT 张（今日剩余 $remTickets / $DAILY_3PP_MAIL_TICKET_LIMIT，本次单人需要 $ticketPerPerson）。",
             )
         }
         if (createdMailId <= 0) {
@@ -5425,9 +5377,8 @@ object MdtStorage {
         val row = MailMessages.selectAll()
             .where { (MailMessages.id eq mailId) and (MailMessages.deleted eq false) }
             .firstOrNull() ?: return@transaction MailRecallResult(false, "not_found", "邮件 #$mailId 不存在。")
-        val senderUid = row[MailMessages.senderUid]
-        if (!canRecallAny && senderUid != operatorUid) {
-            return@transaction MailRecallResult(false, "forbidden", "3++ 管理员只能撤回自己发送的邮件。")
+        if (!canRecallAny) {
+            return@transaction MailRecallResult(false, "forbidden", "权限不足：仅 4 级管理员可撤回邮件。")
         }
         val curStatus = row[MailMessages.status]
         if (curStatus == "RECALLED") {
@@ -5523,9 +5474,8 @@ object MdtStorage {
         val row = MailMessages.selectAll()
             .where { (MailMessages.id eq mailId) and (MailMessages.deleted eq false) }
             .firstOrNull() ?: return@transaction MailRecallResult(false, "not_found", "邮件 #$mailId 不存在或已清理。")
-        val senderUid = row[MailMessages.senderUid]
-        if (!canDiscardAny && senderUid != operatorUid) {
-            return@transaction MailRecallResult(false, "forbidden", "3++ 管理员只能作废自己发起的异常派发邮件。")
+        if (!canDiscardAny) {
+            return@transaction MailRecallResult(false, "forbidden", "权限不足：仅 4 级管理员可作废异常派发邮件。")
         }
         val curStatus = row[MailMessages.status]
         if (curStatus != "DISPATCHING") {

@@ -182,8 +182,8 @@ fun canMigrateStaffSubject(player: Player): Boolean {
  * 邮件/领奖/抽奖专用双因子身份解析：
  * - 已登录账号 (account:<id>) 直接使用账号主体与现行信任等级；
  * - 未登录普通游客一律返回 null（绝不降级普通游客拦截）；
- * - 未注册 4 级 (player.admin == true) 与显式登记 UUID+USID 的未注册 3++ 级，
- *   在线验证 UUID + USID 同时匹配后授予受控临时主体 staff:<uuid>。
+ * - 未注册 4 级 (player.admin == true) 与显式登记 UUID+USID 的未注册 3++/4 级，
+ *   在线验证 UUID + USID 同时匹配后授予受控临时主体 staff:<uuid>（其中 3++ 仅限收件/领奖/抽奖，发信与管理仅限 4 级）。
  */
 fun resolveMailActorIdentity(player: Player): MailActorIdentity? {
     val uid = PlayerData[player].id
@@ -561,7 +561,7 @@ onEnable {
     }
 }
 
-command("mailstaffbind", "管理指令：为未注册3++/4级管理员绑定邮件双因子凭证(UUID+USID)") {
+command("mailstaffbind", "管理指令：为未注册3++/4级管理员绑定邮件与抽奖双因子凭证(UUID+USID)") {
     usage = "<在线玩家/3位id/#id> [3++|4]"
     aliases = listOf("邮件协管绑定")
     permission = "wayzer.admin.trustLevel"
@@ -589,7 +589,8 @@ command("mailstaffbind", "管理指令：为未注册3++/4级管理员绑定邮�
             reply("[red]绑定失败：UUID/USID 无效".with())
         } else {
             reply("[green]已为 [white]{name}[green] 绑定未注册邮件双因子凭证（等级：[yellow]{level}[green]）".with("name" to target.name, "level" to saved.levelCode))
-            target.sendMessage("[green]管理员已为你绑定未注册邮件双因子凭证（等级：[yellow]${saved.levelCode}[green]），可使用 /mail 功能。")
+            val capHint = if (saved.levelCode == "4") "可使用 /mail、邮件管理与 /lottery 功能。" else "可使用 /mail 收件/领奖及 /lottery 抽奖功能（发信与邮件管理仅限 4 级）。"
+            target.sendMessage("[green]管理员已为你绑定未注册双因子凭证（等级：[yellow]${saved.levelCode}[green]），$capHint")
         }
     }
 }
