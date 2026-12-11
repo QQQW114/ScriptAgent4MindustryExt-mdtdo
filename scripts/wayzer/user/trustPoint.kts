@@ -196,6 +196,10 @@ private fun mdcChangeReason(desc: String, amount: Int): String {
         fixed.startsWith("RedPacket:send") -> "红包发送"
         fixed.startsWith("RedPacket:grab") -> "红包领取"
         fixed.startsWith("RedPacket:return") -> "红包退回"
+        fixed == "SignIn:weekly" -> "每周工资签到"
+        fixed.startsWith("SignIn:safe") -> "稳妥签到"
+        fixed.startsWith("SignIn:gamble") -> if (amount >= 0) "赌狗签到收获" else "赌狗签到亏损"
+        fixed.startsWith("SignIn:kurumi") -> if (amount >= 0) "久留美签到收获" else "久留美签到亏损"
         fixed.startsWith("Mail:exchange") -> if (amount >= 0) "资产交换转入" else "资产交换转出"
         fixed.startsWith("Mail:") -> if (amount >= 0) "邮件奖励" else "邮件系统消耗"
         else -> fixed.take(24)
@@ -281,6 +285,26 @@ fun addCurrentTrustPoints(uid: String, amount: Int, desc: String = ""): Int {
 
 fun spendTrustPoints(uid: String, amount: Int, desc: String = ""): Boolean =
     spendTrustPointsInternal(uid, amount, desc, allowMailStaff = false)
+
+/** 供签到模块在单事务完成扣加后同步刷新内存 MDC 缓存并广播变更事件。 */
+fun onSignInMdcSettled(
+    uid: String,
+    delta: Int,
+    countTowardTotal: Boolean,
+    newCurrentPoints: Int,
+    desc: String,
+) {
+    if (!isMdcAccountUid(uid)) return
+    setCachedTrustPoints(uid, newCurrentPoints)
+    if (countTowardTotal && delta > 0) {
+        bumpCachedTotalTrustPoints(uid, delta)
+        emitMdcGranted(uid, delta, desc)
+    }
+    if (delta != 0) {
+        notifyMdcChanged(uid, delta, desc, newCurrentPoints)
+        emitTrustPointChanged(uid)
+    }
+}
 
 fun getMailMdcPoints(uid: String): Int =
     if (isMailMdcEligibleUid(uid)) MdtStorage.getMailMdcPointCounts(uid).current else 0

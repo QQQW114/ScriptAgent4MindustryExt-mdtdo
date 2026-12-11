@@ -323,6 +323,58 @@ object MdtStorage {
         val message: String,
     )
 
+    data class SignInDailyRecord(
+        val id: Int,
+        val signDate: String,
+        val uid: String,
+        val playerName: String,
+        val mode: String,
+        val trustLevelCode: String,
+        val baseMdc: Int,
+        val multiplierTenths: Int,
+        val theoreticalDelta: Int,
+        val actualDelta: Int,
+        val wasClamped: Boolean,
+        val settledAt: Instant,
+    )
+
+    data class SignInWeeklyRecord(
+        val id: Int,
+        val weekKey: String,
+        val uid: String,
+        val playerName: String,
+        val trustLevelCode: String,
+        val amount: Int,
+        val claimedAt: Instant,
+    )
+
+    data class SignInTodayStats(
+        val totalCount: Int = 0,
+        val safeCount: Int = 0,
+        val gambleCount: Int = 0,
+        val kurumiCount: Int = 0,
+    )
+
+    data class SignInStatusSnapshot(
+        val todayRecord: SignInDailyRecord? = null,
+        val weeklyRecord: SignInWeeklyRecord? = null,
+        val todayStats: SignInTodayStats = SignInTodayStats(),
+        val points: TrustPointCounts = TrustPointCounts(),
+    )
+
+    data class SignInDailyAttemptResult(
+        val status: String,
+        val record: SignInDailyRecord? = null,
+        val balanceBefore: Int = 0,
+        val balanceAfter: Int = 0,
+    )
+
+    data class SignInWeeklyAttemptResult(
+        val status: String,
+        val record: SignInWeeklyRecord? = null,
+        val balanceAfter: Int = 0,
+    )
+
     object Accounts : IntIdTable("MdtAccounts") {
         val username = varchar("username", 50).uniqueIndex()
         val passwordHash = varchar("password_hash", 255)
@@ -753,6 +805,38 @@ object MdtStorage {
         val updatedAt = timestamp("updated_at").defaultExpression(CurrentTimestamp)
     }
 
+    /** 每日签到记录：同一账号同一天最多一条记录。 */
+    object SignInDailyRecords : IntIdTable("MdtSignInDaily") {
+        val signDate = varchar("sign_date", 10)
+        val uid = varchar("subject_uid", UID_LENGTH)
+        val playerName = varchar("player_name", 64)
+        val mode = varchar("mode", 16)
+        val trustLevelCode = varchar("trust_level_code", 8)
+        val baseMdc = integer("base_mdc")
+        val multiplierTenths = integer("multiplier_tenths")
+        val theoreticalDelta = integer("theoretical_delta")
+        val actualDelta = integer("actual_delta")
+        val wasClamped = bool("was_clamped").default(false)
+        val settledAt = timestamp("settled_at").defaultExpression(CurrentTimestamp)
+        val unique = uniqueIndex(signDate, uid)
+        val dateModeIdx = index(isUnique = false, signDate, mode)
+        val dateDeltaIdx = index(isUnique = false, signDate, actualDelta, id)
+        val dateSettledIdx = index(isUnique = false, signDate, settledAt)
+        val uidIdx = index(isUnique = false, uid)
+    }
+
+    /** 每周工资签到记录：同一账号同一自然周最多一条记录。 */
+    object SignInWeeklyRecords : IntIdTable("MdtSignInWeekly") {
+        val weekKey = varchar("week_key", 16)
+        val uid = varchar("subject_uid", UID_LENGTH)
+        val playerName = varchar("player_name", 64)
+        val trustLevelCode = varchar("trust_level_code", 8)
+        val amount = integer("amount")
+        val claimedAt = timestamp("claimed_at").defaultExpression(CurrentTimestamp)
+        val unique = uniqueIndex(weekKey, uid)
+        val uidIdx = index(isUnique = false, uid)
+    }
+
     /** 游戏内邮件主表（禁用级联删除外键，采用逻辑删除与发送者快照）。 */
     object MailMessages : IntIdTable("MdtMail") {
         val title = varchar("title", 128)
@@ -873,6 +957,8 @@ object MdtStorage {
         KvExpirable,
         WikiPages,
         PunishmentReports,
+        SignInDailyRecords,
+        SignInWeeklyRecords,
         MailMessages,
         MailRecipients,
         MailRewards,
@@ -1165,6 +1251,8 @@ object MdtStorage {
         PlayerUiPrefs.deleteWhere { PlayerUiPrefs.id eq subjectUid }
         PlayerLangs.deleteWhere { PlayerLangs.id eq subjectUid }
         MutedPlayers.deleteWhere { MutedPlayers.id eq subjectUid }
+        SignInDailyRecords.deleteWhere { SignInDailyRecords.uid eq subjectUid }
+        SignInWeeklyRecords.deleteWhere { SignInWeeklyRecords.uid eq subjectUid }
 
         ownedTitleCodes
             .filter { it.startsWith("shop_custom_") }
@@ -4648,6 +4736,361 @@ object MdtStorage {
 
     fun clearMute(uid: String): Boolean = transaction {
         MutedPlayers.deleteWhere { MutedPlayers.id eq uid } > 0
+    }
+
+    // SignIn (仅持久化 account:<id>)
+    private fun ResultRow.toSignInDailyRecord() = SignInDailyRecord(
+        id = get(SignInDailyRecords.id).value,
+        signDate = get(SignInDailyRecords.signDate),
+        uid = get(SignInDailyRecords.uid),
+        playerName = get(SignInDailyRecords.playerName),
+        mode = get(SignInDailyRecords.mode),
+        trustLevelCode = get(SignInDailyRecords.trustLevelCode),
+        baseMdc = get(SignInDailyRecords.baseMdc),
+        multiplierTenths = get(SignInDailyRecords.multiplierTenths),
+        theoreticalDelta = get(SignInDailyRecords.theoreticalDelta),
+        actualDelta = get(SignInDailyRecords.actualDelta),
+        wasClamped = get(SignInDailyRecords.wasClamped),
+        settledAt = get(SignInDailyRecords.settledAt),
+    )
+
+    private fun ResultRow.toSignInWeeklyRecord() = SignInWeeklyRecord(
+        id = get(SignInWeeklyRecords.id).value,
+        weekKey = get(SignInWeeklyRecords.weekKey),
+        uid = get(SignInWeeklyRecords.uid),
+        playerName = get(SignInWeeklyRecords.playerName),
+        trustLevelCode = get(SignInWeeklyRecords.trustLevelCode),
+        amount = get(SignInWeeklyRecords.amount),
+        claimedAt = get(SignInWeeklyRecords.claimedAt),
+    )
+
+    private fun loadSignInTodayStatsInTx(signDate: String): SignInTodayStats {
+        val countExpr = SignInDailyRecords.id.count()
+        var safe = 0
+        var gamble = 0
+        var kurumi = 0
+        SignInDailyRecords.select(SignInDailyRecords.mode, countExpr)
+            .where { SignInDailyRecords.signDate eq signDate }
+            .groupBy(SignInDailyRecords.mode)
+            .forEach { row ->
+                val c = row[countExpr].toInt()
+                when (row[SignInDailyRecords.mode]) {
+                    "safe" -> safe += c
+                    "gamble" -> gamble += c
+                    "kurumi" -> kurumi += c
+                }
+            }
+        return SignInTodayStats(
+            totalCount = safe + gamble + kurumi,
+            safeCount = safe,
+            gambleCount = gamble,
+            kurumiCount = kurumi,
+        )
+    }
+
+    fun getSignInTodayStats(signDate: String): SignInTodayStats = transaction {
+        loadSignInTodayStatsInTx(signDate)
+    }
+
+    fun getSignInWeekClaimCount(weekKey: String): Int = transaction {
+        SignInWeeklyRecords.selectAll().where { SignInWeeklyRecords.weekKey eq weekKey }.count().toInt()
+    }
+
+    fun getSignInStatusSnapshot(uid: String, signDate: String, weekKey: String): SignInStatusSnapshot = transaction {
+        val todayStats = loadSignInTodayStatsInTx(signDate)
+        if (!isPersistentAccountUid(uid)) {
+            return@transaction SignInStatusSnapshot(todayStats = todayStats)
+        }
+        val todayRecord = SignInDailyRecords.selectAll().where {
+            (SignInDailyRecords.signDate eq signDate) and (SignInDailyRecords.uid eq uid)
+        }.firstOrNull()?.toSignInDailyRecord()
+        val weeklyRecord = SignInWeeklyRecords.selectAll().where {
+            (SignInWeeklyRecords.weekKey eq weekKey) and (SignInWeeklyRecords.uid eq uid)
+        }.firstOrNull()?.toSignInWeeklyRecord()
+        val points = TrustProfiles.selectAll().where { TrustProfiles.id eq uid }.firstOrNull()?.toTrustPointCounts()
+            ?: TrustPointCounts()
+        SignInStatusSnapshot(
+            todayRecord = todayRecord,
+            weeklyRecord = weeklyRecord,
+            todayStats = todayStats,
+            points = points,
+        )
+    }
+
+    fun getSignInDailyLeaderboard(signDate: String, sortMode: String, limit: Int = 10): List<SignInDailyRecord> = transaction {
+        val safeLimit = limit.coerceIn(1, 50)
+        val query = SignInDailyRecords.selectAll().where { SignInDailyRecords.signDate eq signDate }
+        val ordered = when (sortMode.lowercase()) {
+            "recent" -> query.orderBy(SignInDailyRecords.settledAt to SortOrder.DESC, SignInDailyRecords.id to SortOrder.DESC)
+            "unlucky" -> query.orderBy(
+                SignInDailyRecords.actualDelta to SortOrder.ASC,
+                SignInDailyRecords.theoreticalDelta to SortOrder.ASC,
+                SignInDailyRecords.id to SortOrder.ASC,
+            )
+            else -> query.orderBy(
+                SignInDailyRecords.actualDelta to SortOrder.DESC,
+                SignInDailyRecords.theoreticalDelta to SortOrder.DESC,
+                SignInDailyRecords.id to SortOrder.ASC,
+            )
+        }
+        ordered.limit(safeLimit).map { it.toSignInDailyRecord() }
+    }
+
+    fun performDailySignIn(
+        signDate: String,
+        uid: String,
+        playerName: String,
+        mode: String,
+        trustLevelCode: String,
+        baseMdc: Int,
+        multiplierTenths: Int,
+        theoreticalDelta: Int,
+        minBalanceRequired: Int,
+    ): SignInDailyAttemptResult = transaction {
+        if (!isPersistentAccountUid(uid)) {
+            return@transaction SignInDailyAttemptResult(status = "guest")
+        }
+        if (baseMdc <= 0 || mode !in setOf("safe", "gamble", "kurumi")) {
+            return@transaction SignInDailyAttemptResult(status = "invalid")
+        }
+        ensureTrustProfile(uid)
+        val existing = SignInDailyRecords.selectAll().where {
+            (SignInDailyRecords.signDate eq signDate) and (SignInDailyRecords.uid eq uid)
+        }.firstOrNull()?.toSignInDailyRecord()
+        val initialBalance = TrustProfiles.select(TrustProfiles.currentPoints)
+            .where { TrustProfiles.id eq uid }.first()[TrustProfiles.currentPoints]
+        if (existing != null) {
+            return@transaction SignInDailyAttemptResult(
+                status = "already_signed",
+                record = existing,
+                balanceBefore = initialBalance,
+                balanceAfter = initialBalance,
+            )
+        }
+        if (minBalanceRequired > 0 && initialBalance < minBalanceRequired) {
+            return@transaction SignInDailyAttemptResult(
+                status = "insufficient_balance",
+                balanceBefore = initialBalance,
+                balanceAfter = initialBalance,
+            )
+        }
+
+        val cleanName = playerName.trim().ifBlank { uid }.take(64)
+        val inserted = SignInDailyRecords.insertIgnore {
+            it[SignInDailyRecords.signDate] = signDate
+            it[SignInDailyRecords.uid] = uid
+            it[SignInDailyRecords.playerName] = cleanName
+            it[SignInDailyRecords.mode] = mode
+            it[SignInDailyRecords.trustLevelCode] = trustLevelCode.take(8)
+            it[SignInDailyRecords.baseMdc] = baseMdc
+            it[SignInDailyRecords.multiplierTenths] = multiplierTenths
+            it[SignInDailyRecords.theoreticalDelta] = theoreticalDelta
+            it[SignInDailyRecords.actualDelta] = 0
+            it[SignInDailyRecords.wasClamped] = false
+            it[SignInDailyRecords.settledAt] = now()
+        }.insertedCount
+        if (inserted <= 0) {
+            val winner = SignInDailyRecords.selectAll().where {
+                (SignInDailyRecords.signDate eq signDate) and (SignInDailyRecords.uid eq uid)
+            }.firstOrNull()?.toSignInDailyRecord()
+            val cur = TrustProfiles.select(TrustProfiles.currentPoints)
+                .where { TrustProfiles.id eq uid }.first()[TrustProfiles.currentPoints]
+            return@transaction SignInDailyAttemptResult(
+                status = "already_signed",
+                record = winner,
+                balanceBefore = cur,
+                balanceAfter = cur,
+            )
+        }
+
+        fun abortInsufficient(curBalance: Int): SignInDailyAttemptResult {
+            SignInDailyRecords.deleteWhere {
+                (SignInDailyRecords.signDate eq signDate) and (SignInDailyRecords.uid eq uid)
+            }
+            return SignInDailyAttemptResult(
+                status = "insufficient_balance",
+                balanceBefore = curBalance,
+                balanceAfter = curBalance,
+            )
+        }
+
+        var balanceBefore = TrustProfiles.select(TrustProfiles.currentPoints)
+            .where { TrustProfiles.id eq uid }.first()[TrustProfiles.currentPoints]
+        if (minBalanceRequired > 0 && balanceBefore < minBalanceRequired) {
+            return@transaction abortInsufficient(balanceBefore)
+        }
+
+        var actualDelta = 0
+        var wasClamped = false
+        var balanceAfter = balanceBefore
+
+        when {
+            theoreticalDelta > 0 -> {
+                val updated = TrustProfiles.update({
+                    if (minBalanceRequired > 0) {
+                        (TrustProfiles.id eq uid) and (TrustProfiles.currentPoints greaterEq minBalanceRequired)
+                    } else {
+                        TrustProfiles.id eq uid
+                    }
+                }) {
+                    with(SqlExpressionBuilder) {
+                        it.update(currentPoints, currentPoints + theoreticalDelta)
+                        it.update(totalPoints, totalPoints + theoreticalDelta)
+                    }
+                    it[updatedAt] = now()
+                }
+                if (updated <= 0) {
+                    val cur = TrustProfiles.select(TrustProfiles.currentPoints)
+                        .where { TrustProfiles.id eq uid }.first()[TrustProfiles.currentPoints]
+                    return@transaction abortInsufficient(cur)
+                }
+                actualDelta = theoreticalDelta
+                balanceAfter = TrustProfiles.select(TrustProfiles.currentPoints)
+                    .where { TrustProfiles.id eq uid }.first()[TrustProfiles.currentPoints]
+            }
+            theoreticalDelta < 0 -> {
+                val wantDeduct = (-theoreticalDelta).coerceAtLeast(1)
+                var settledNegative = false
+                for (attempt in 0 until 4) {
+                    val cur = TrustProfiles.select(TrustProfiles.currentPoints)
+                        .where { TrustProfiles.id eq uid }.first()[TrustProfiles.currentPoints]
+                    if (minBalanceRequired > 0 && cur < minBalanceRequired) {
+                        return@transaction abortInsufficient(cur)
+                    }
+                    balanceBefore = cur
+                    if (cur >= wantDeduct) {
+                        val updatedFull = TrustProfiles.update({
+                            (TrustProfiles.id eq uid) and
+                                (TrustProfiles.currentPoints greaterEq wantDeduct.coerceAtLeast(minBalanceRequired))
+                        }) {
+                            with(SqlExpressionBuilder) {
+                                it.update(currentPoints, currentPoints - wantDeduct)
+                            }
+                            it[updatedAt] = now()
+                        }
+                        if (updatedFull > 0) {
+                            actualDelta = -wantDeduct
+                            wasClamped = false
+                            balanceAfter = TrustProfiles.select(TrustProfiles.currentPoints)
+                                .where { TrustProfiles.id eq uid }.first()[TrustProfiles.currentPoints]
+                            settledNegative = true
+                            break
+                        }
+                    } else {
+                        val updatedClamp = TrustProfiles.update({
+                            (TrustProfiles.id eq uid) and
+                                (TrustProfiles.currentPoints eq cur) and
+                                (TrustProfiles.currentPoints greaterEq minBalanceRequired)
+                        }) {
+                            it[currentPoints] = 0
+                            it[updatedAt] = now()
+                        }
+                        if (updatedClamp > 0) {
+                            actualDelta = -cur
+                            wasClamped = true
+                            balanceAfter = 0
+                            settledNegative = true
+                            break
+                        }
+                    }
+                }
+                if (!settledNegative) {
+                    val cur = TrustProfiles.select(TrustProfiles.currentPoints)
+                        .where { TrustProfiles.id eq uid }.first()[TrustProfiles.currentPoints]
+                    return@transaction abortInsufficient(cur)
+                }
+            }
+        }
+
+        SignInDailyRecords.update({
+            (SignInDailyRecords.signDate eq signDate) and (SignInDailyRecords.uid eq uid)
+        }) {
+            it[SignInDailyRecords.actualDelta] = actualDelta
+            it[SignInDailyRecords.wasClamped] = wasClamped
+        }
+        val saved = SignInDailyRecords.selectAll().where {
+            (SignInDailyRecords.signDate eq signDate) and (SignInDailyRecords.uid eq uid)
+        }.first().toSignInDailyRecord()
+        SignInDailyAttemptResult(
+            status = "ok",
+            record = saved,
+            balanceBefore = balanceBefore,
+            balanceAfter = balanceAfter,
+        )
+    }
+
+    fun claimWeeklySalary(
+        weekKey: String,
+        uid: String,
+        playerName: String,
+        trustLevelCode: String,
+        amount: Int,
+    ): SignInWeeklyAttemptResult = transaction {
+        if (!isPersistentAccountUid(uid)) {
+            return@transaction SignInWeeklyAttemptResult(status = "guest")
+        }
+        if (amount <= 0) {
+            return@transaction SignInWeeklyAttemptResult(status = "invalid")
+        }
+        ensureTrustProfile(uid)
+        val existing = SignInWeeklyRecords.selectAll().where {
+            (SignInWeeklyRecords.weekKey eq weekKey) and (SignInWeeklyRecords.uid eq uid)
+        }.firstOrNull()?.toSignInWeeklyRecord()
+        if (existing != null) {
+            val cur = TrustProfiles.select(TrustProfiles.currentPoints)
+                .where { TrustProfiles.id eq uid }.first()[TrustProfiles.currentPoints]
+            return@transaction SignInWeeklyAttemptResult(
+                status = "already_claimed",
+                record = existing,
+                balanceAfter = cur,
+            )
+        }
+        val cleanName = playerName.trim().ifBlank { uid }.take(64)
+        val inserted = SignInWeeklyRecords.insertIgnore {
+            it[SignInWeeklyRecords.weekKey] = weekKey
+            it[SignInWeeklyRecords.uid] = uid
+            it[SignInWeeklyRecords.playerName] = cleanName
+            it[SignInWeeklyRecords.trustLevelCode] = trustLevelCode.take(8)
+            it[SignInWeeklyRecords.amount] = amount
+            it[SignInWeeklyRecords.claimedAt] = now()
+        }.insertedCount
+        if (inserted <= 0) {
+            val winner = SignInWeeklyRecords.selectAll().where {
+                (SignInWeeklyRecords.weekKey eq weekKey) and (SignInWeeklyRecords.uid eq uid)
+            }.firstOrNull()?.toSignInWeeklyRecord()
+            val cur = TrustProfiles.select(TrustProfiles.currentPoints)
+                .where { TrustProfiles.id eq uid }.first()[TrustProfiles.currentPoints]
+            return@transaction SignInWeeklyAttemptResult(
+                status = "already_claimed",
+                record = winner,
+                balanceAfter = cur,
+            )
+        }
+        val balanceAfter = adjustCurrentTrustPointsInTx(uid, amount, countTowardTotal = true)
+        val saved = SignInWeeklyRecords.selectAll().where {
+            (SignInWeeklyRecords.weekKey eq weekKey) and (SignInWeeklyRecords.uid eq uid)
+        }.first().toSignInWeeklyRecord()
+        SignInWeeklyAttemptResult(
+            status = "ok",
+            record = saved,
+            balanceAfter = balanceAfter,
+        )
+    }
+
+    fun resetSignInRecords(uid: String, signDate: String, weekKey: String, scope: String): Pair<Int, Int> = transaction {
+        if (!isPersistentAccountUid(uid)) return@transaction 0 to 0
+        val norm = scope.lowercase()
+        val delDaily = if (norm == "daily" || norm == "all") {
+            SignInDailyRecords.deleteWhere {
+                (SignInDailyRecords.signDate eq signDate) and (SignInDailyRecords.uid eq uid)
+            }
+        } else 0
+        val delWeekly = if (norm == "weekly" || norm == "all") {
+            SignInWeeklyRecords.deleteWhere {
+                (SignInWeeklyRecords.weekKey eq weekKey) and (SignInWeeklyRecords.uid eq uid)
+            }
+        } else 0
+        delDaily to delWeekly
     }
 
     // Mail system P0 foundation

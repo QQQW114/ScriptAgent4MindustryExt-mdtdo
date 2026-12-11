@@ -20,6 +20,7 @@ enum class DatabaseFeature(val code: String, val displayName: String) {
     Leaderboard("leaderboard", "排行榜"),
     PlayerProfileStats("playerProfileStats", "玩家资料数据显示"),
     Mail("mail", "游戏内邮件"),
+    SignIn("signIn", "每日/每周签到"),
 }
 
 interface DatabaseFeatureSettings {

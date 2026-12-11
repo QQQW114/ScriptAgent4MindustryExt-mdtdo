@@ -5,6 +5,7 @@
 
 ## Unreleased
 
+- **每日/每周签到系统（#46）**：新增 `wayzer/user/signIn.kts`（`/signin`、`/签到`）、`MdtSignInDaily`/`MdtSignInWeekly` 表及 `DatabaseFeature.SignIn`（`/signintoggle`、`/signinadmin`），按信任等级发放基础 MDC 与 `3++`/`4` 级自然周工资，提供稳妥（`×1`）、赌狗（`-2.5x~+2.5x`）与 2 级资历解锁的 `[pink]久留美`（`-100x~+80x`）模式（负倍率最低扣至 `0` 且不扣累计 MDC）、3 秒两段式全服广播及「今日排行榜」Top 10 子菜单，详见 `docs/trust-system.md`。
 - **随机形态菜单扩展与移除每日 MDC 奖励**：`/randomform`（`/随机形态`、`/变换形态`）及个人中心「随机形态」入口统一升级为 MenuV4 形态选择面板（支持直接选择目标形态、随机抽取与恢复原状，并支持附带形态名/`random`/`clear` 参数），同步删除每日变换形态发放 MDC 的设计并更新 `/help` 文案。
 - **上行超限挂机检测豁免 3++ 与 4 级管理**：`wayzer/reGrief/inactivePressureCheck.kts` 新增配置项 `exemptStaffEnabled`（默认开启），静默豁免已登录 3++/4 级及有效 `UUID+USID` 双因子协管凭据玩家，维持全服总人数触发门槛并在等待期间登录/提拔或超时移出前动态复核，详见 `docs/performance-guard.md`。
 - **游戏内邮件系统与抽奖券/资产原子交换（#42）**：新增 `wayzer/user/mailSystem.kts`（`/mail [admin]`、`/mailtoggle`、`/mailstaffbind`、`/mailstaffunbind` 与个人中心「游戏邮件」入口）及 `MdtStorage` 6 张禁用级联外键的邮件/审计/券批次/双因子凭证表；发信与邮件管理（支持以服务器或个人名义、自由分段正文或预设模板编写，每人每日单人面额 `500 MDC` 行锁限额且不乘人数、每封 `0~99` 张单抽券、300 条/批全服派发与「永久有效/截止前登录补发」互斥、超时滞留 `DISPATCHING` 自动清理与手工「作废清理」、已领不追回的撤回）及计数型资产单向划转/双向原子互换后端接口均仅限 `4` 级管理员（`3++` 取消发信/管理/交换权限，仅保留个人收件箱及 `/mailstaffbind` 绑定后收件/领奖与 `/lottery` 资格与转正自动归档）；并接入通用奖励注册表（`MDC` / `LOTTERY_TICKET`）、`/lottery` 同事务 FEFO 优先核销/异常回滚与死锁退避重试，详见 `docs/mail-system.md`。
