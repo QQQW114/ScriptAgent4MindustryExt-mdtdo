@@ -300,6 +300,8 @@ private fun databaseFeatureDescription(feature: DatabaseFeature): String = when 
     DatabaseFeature.SeniorityPromotion -> "按在线与绑定情况自动检测资历等级晋升"
     DatabaseFeature.Leaderboard -> "全服玩家数据排行榜统计与展示"
     DatabaseFeature.PlayerProfileStats -> "玩家信息面板中的数据库战绩与统计展示"
+    DatabaseFeature.Mail -> "游戏内邮件发送、领取与登录补发功能"
+    DatabaseFeature.SignIn -> "每日签到（稳妥/赌狗/久留美）与3++/4级每周工资"
 }
 
 private suspend fun confirmDefaultLevelChange(player: Player, levelCode: String): Boolean {
@@ -747,7 +749,7 @@ private fun buildFeatureRows(): List<FeatureRowItem> {
         id = "db_master",
         category = FeatureCategory.DATABASE,
         title = "数据库业务总开关",
-        subtitle = "关闭时仅暂停下列 9 项业务功能，不影响账号、权限、封禁与风控",
+        subtitle = "关闭时仅暂停下列 ${DatabaseFeature.entries.size} 项业务功能，不影响账号、权限、封禁与风控",
         statusText = if (dbMasterOn) "已开启" else "已关闭",
         tone = if (dbMasterOn) FeatureBadgeTone.SUCCESS else FeatureBadgeTone.DANGER,
         onClick = { menu, p ->
@@ -1414,6 +1416,32 @@ command("playerprofilestats", "管理指令：开关玩家信息菜单的数据�
         val feature = DatabaseFeature.PlayerProfileStats
         if (arg.isEmpty()) returnReply(databaseFeatureStatusReply(feature).with())
         val enabled = parseFeatureToggle(arg[0]) ?: returnReply("[red]用法：/playerprofilestats <on|off>".with())
+        updateDatabaseFeature(feature, enabled, featureOperator(player))
+    }
+}
+
+command("mailtoggle", "管理指令：开关游戏内邮件功能") {
+    aliases = listOf("邮件开关")
+    usage = "[on|off]"
+    permission = "wayzer.admin.serverFeatures"
+    body {
+        if (!canManageServerFeatures(player)) returnReply("[red]仅已登录的4级玩家或控制台可修改。".with())
+        val feature = DatabaseFeature.Mail
+        if (arg.isEmpty()) returnReply(databaseFeatureStatusReply(feature).with())
+        val enabled = parseFeatureToggle(arg[0]) ?: returnReply("[red]用法：/mailtoggle <on|off>".with())
+        updateDatabaseFeature(feature, enabled, featureOperator(player))
+    }
+}
+
+command("signintoggle", "管理指令：开关每日/每周签到系统") {
+    aliases = listOf("qdtoggle", "qdsetting", "签到开关", "每日签到开关")
+    usage = "[on|off]"
+    permission = "wayzer.admin.serverFeatures"
+    body {
+        if (!canManageServerFeatures(player)) returnReply("[red]仅已登录的4级玩家或控制台可修改。".with())
+        val feature = DatabaseFeature.SignIn
+        if (arg.isEmpty()) returnReply(databaseFeatureStatusReply(feature).with())
+        val enabled = parseFeatureToggle(arg[0]) ?: returnReply("[red]用法：/signintoggle <on|off>".with())
         updateDatabaseFeature(feature, enabled, featureOperator(player))
     }
 }

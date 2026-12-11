@@ -1,6 +1,7 @@
 @file:Depends("coreMindustry/menu", "MenuV4 抽奖大厅与跨菜单导航")
 @file:Depends("wayzer/mdtDatabase", "跳过动画偏好持久化")
 @file:Depends("coreLibrary/db", "保底与全服共振进度持久化")
+@file:Depends("wayzer/user/trustLevel", "双因子身份鉴权（支持核验通过的 staff:<uuid> 使用邮件券与 MDC 抽奖）")
 @file:Depends("wayzer/user/trustPoint", "MDC 扣除、奖励发放与全服共振系统红包")
 @file:Depends("wayzer/user/ext/skills", "资历等级校验与技能主菜单入口")
 @file:Depends("wayzer/user/skillShop", "11 项传说/超越协议技能互通解锁")
@@ -43,7 +44,9 @@ import coreMindustry.lib.responsiveListColumn
 import coreMindustry.lib.responsiveModal
 import coreMindustry.lib.broadcast
 import coreMindustry.lib.game
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -69,7 +72,9 @@ import wayzer.lib.MdtStorage
 import wayzer.lib.PlayerData
 import java.io.File
 import java.nio.charset.StandardCharsets
+import java.time.Instant
 import java.time.LocalDate
+import java.time.format.DateTimeFormatter
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -81,9 +86,14 @@ import kotlin.time.Duration.Companion.seconds
 name = "抽奖系统"
 
 private val skillsCore = contextScript<Skills>()
+private val trustLevel = contextScript<wayzer.user.TrustLevel>()
 private val trustPoint = contextScript<wayzer.user.TrustPoint>()
 private val skillShop = contextScript<SkillShop>()
 private val unitEngine = contextScript<SkillsLotteryUnits>()
+
+private val MAIL_TICKET_EXP_FMT: DateTimeFormatter = DateTimeFormatter
+    .ofPattern("MM-dd HH:mm")
+    .withZone(MdtStorage.SHANGHAI_ZONE)
 
 private val singleCost by config.key(50, "单抽消耗 MDC 数量")
 private val tenCost by config.key(450, "十连抽消耗 MDC 数量")
@@ -275,9 +285,12 @@ private data class ResolvedDraw(
 )
 
 private data class DrawBatchSummary(
+    val actorUid: String,
     val count: Int,
     val cost: Int,
     val ticketsUsed: Int,
+    val mailTicketsUsed: Int = 0,
+    val permTicketsUsed: Int = 0,
     val isFreeDraw: Boolean,
     val totalMdcGained: Int,
     val totalTicketsGained: Int,
@@ -369,6 +382,9 @@ private fun isAccountAuthed(player: Player): Boolean {
         data.id.substringAfter("account:").toIntOrNull() != null
 }
 
+private fun resolveLotteryIdentity(player: Player): wayzer.user.TrustLevel.MailActorIdentity? =
+    with(trustLevel) { resolveMailActorIdentity(player) }
+
 private fun isPlayerOnline(player: Player): Boolean {
     val con = player.con ?: return false
     return con.isConnected && Groups.player.contains(player)
@@ -386,10 +402,9 @@ private fun mapRuleDisableReason(): String? {
 
 private fun checkLotteryAccess(player: Player): String? {
     mapRuleDisableReason()?.let { return it }
-    if (!isAccountAuthed(player)) {
-        return "[yellow]未登录游客无法参与抽奖，请先使用 [gold]/login[] 登录或 [gold]/register[] 注册账号。"
-    }
-    if (skillsCore.levelOrder(player) < skillsCore.requiredOrder("2")) {
+    val identity = resolveLotteryIdentity(player)
+        ?: return "[yellow]未登录游客无法参与抽奖，请先使用 [gold]/login[] 登录或 [gold]/register[] 注册账号。"
+    if (!identity.isStaffTemp && skillsCore.levelOrder(player) < skillsCore.requiredOrder("2")) {
         return "[yellow]抽奖大厅需要资历 2 级及以上才可解锁。"
     }
     return null
@@ -404,30 +419,26 @@ private suspend fun <T> lotteryDb(block: () -> T): T = withContext(Dispatchers.I
     exposedTransaction(database) { block() }
 }
 
-private suspend fun loadPlayerState(uid: String): PlayerLotteryState = runCatching {
-    lotteryDb {
-        val pity80 = MdtLotteryPity.selectAll()
-            .where { MdtLotteryPity.uid eq uid }
-            .firstOrNull()
-            ?.get(MdtLotteryPity.pity)
-            ?.coerceAtLeast(0)
-            ?: 0
-        val extraRow = MdtLotteryExtraState.selectAll()
-            .where { MdtLotteryExtraState.uid eq uid }
-            .firstOrNull()
-        PlayerLotteryState(
-            pity80 = pity80,
-            pity300 = extraRow?.get(MdtLotteryExtraState.pity300)?.coerceAtLeast(0) ?: 0,
-            lastFreeDrawDate = extraRow?.get(MdtLotteryExtraState.lastFreeDrawDate).orEmpty(),
-            roundDraws = extraRow?.get(MdtLotteryExtraState.roundDraws)?.coerceAtLeast(0) ?: 0,
-            freeTickets = extraRow?.get(MdtLotteryExtraState.freeTickets)?.coerceAtLeast(0) ?: 0,
-        )
-    }
-}.onFailure {
-    logger.warning("[Lottery] 读取玩家保底状态失败 uid=$uid: ${it.message}")
-}.getOrDefault(PlayerLotteryState(0, 0, "", 0, 0))
+private fun loadPlayerStateInTx(uid: String): PlayerLotteryState {
+    val pity80 = MdtLotteryPity.selectAll()
+        .where { MdtLotteryPity.uid eq uid }
+        .firstOrNull()
+        ?.get(MdtLotteryPity.pity)
+        ?.coerceAtLeast(0)
+        ?: 0
+    val extraRow = MdtLotteryExtraState.selectAll()
+        .where { MdtLotteryExtraState.uid eq uid }
+        .firstOrNull()
+    return PlayerLotteryState(
+        pity80 = pity80,
+        pity300 = extraRow?.get(MdtLotteryExtraState.pity300)?.coerceAtLeast(0) ?: 0,
+        lastFreeDrawDate = extraRow?.get(MdtLotteryExtraState.lastFreeDrawDate).orEmpty(),
+        roundDraws = extraRow?.get(MdtLotteryExtraState.roundDraws)?.coerceAtLeast(0) ?: 0,
+        freeTickets = extraRow?.get(MdtLotteryExtraState.freeTickets)?.coerceAtLeast(0) ?: 0,
+    )
+}
 
-private suspend fun savePlayerState(
+private fun savePlayerStateInTx(
     uid: String,
     playerName: String,
     newPity80: Int,
@@ -440,48 +451,237 @@ private suspend fun savePlayerState(
     val safeTickets = newFreeTickets?.coerceAtLeast(0)
     val now = System.currentTimeMillis()
     val safeName = playerName.take(64)
+    val updatedPity = MdtLotteryPity.update({ MdtLotteryPity.uid eq uid }) {
+        it[pity] = safe80
+        it[updatedAt] = now
+    }
+    if (updatedPity == 0) {
+        MdtLotteryPity.insert {
+            it[MdtLotteryPity.uid] = uid
+            it[pity] = safe80
+            it[updatedAt] = now
+        }
+    }
+    val existingExtra = MdtLotteryExtraState.selectAll()
+        .where { MdtLotteryExtraState.uid eq uid }
+        .firstOrNull()
+    if (existingExtra == null) {
+        MdtLotteryExtraState.insert {
+            it[MdtLotteryExtraState.uid] = uid
+            it[pity300] = safe300
+            it[lastFreeDrawDate] = markFreeDrawDate.orEmpty()
+            it[roundDraws] = 0
+            it[lastPlayerName] = safeName
+            it[freeTickets] = safeTickets ?: 0
+            it[updatedAt] = now
+        }
+    } else {
+        MdtLotteryExtraState.update({ MdtLotteryExtraState.uid eq uid }) {
+            it[pity300] = safe300
+            if (markFreeDrawDate != null) {
+                it[lastFreeDrawDate] = markFreeDrawDate
+            }
+            if (safeTickets != null) {
+                it[freeTickets] = safeTickets
+            }
+            it[lastPlayerName] = safeName
+            it[updatedAt] = now
+        }
+    }
+}
+
+private suspend fun loadPlayerState(uid: String): PlayerLotteryState = runCatching {
+    lotteryDb { loadPlayerStateInTx(uid) }
+}.onFailure {
+    logger.warning("[Lottery] 读取玩家保底状态失败 uid=$uid: ${it.message}")
+}.getOrDefault(PlayerLotteryState(0, 0, "", 0, 0))
+
+private suspend fun savePlayerState(
+    uid: String,
+    playerName: String,
+    newPity80: Int,
+    newPity300: Int,
+    markFreeDrawDate: String? = null,
+    newFreeTickets: Int? = null,
+) {
     runCatching {
         lotteryDb {
-            val updatedPity = MdtLotteryPity.update({ MdtLotteryPity.uid eq uid }) {
-                it[pity] = safe80
-                it[updatedAt] = now
-            }
-            if (updatedPity == 0) {
-                MdtLotteryPity.insert {
-                    it[MdtLotteryPity.uid] = uid
-                    it[pity] = safe80
-                    it[updatedAt] = now
-                }
-            }
-            val existingExtra = MdtLotteryExtraState.selectAll()
-                .where { MdtLotteryExtraState.uid eq uid }
-                .firstOrNull()
-            if (existingExtra == null) {
-                MdtLotteryExtraState.insert {
-                    it[MdtLotteryExtraState.uid] = uid
-                    it[pity300] = safe300
-                    it[lastFreeDrawDate] = markFreeDrawDate.orEmpty()
-                    it[roundDraws] = 0
-                    it[lastPlayerName] = safeName
-                    it[freeTickets] = safeTickets ?: 0
-                    it[updatedAt] = now
-                }
-            } else {
-                MdtLotteryExtraState.update({ MdtLotteryExtraState.uid eq uid }) {
-                    it[pity300] = safe300
-                    if (markFreeDrawDate != null) {
-                        it[lastFreeDrawDate] = markFreeDrawDate
-                    }
-                    if (safeTickets != null) {
-                        it[freeTickets] = safeTickets
-                    }
-                    it[lastPlayerName] = safeName
-                    it[updatedAt] = now
-                }
-            }
+            savePlayerStateInTx(uid, playerName, newPity80, newPity300, markFreeDrawDate, newFreeTickets)
         }
     }.onFailure {
         logger.warning("[Lottery] 保存玩家状态失败 uid=$uid: ${it.message}")
+    }
+}
+
+private sealed class DrawDebitOutcome {
+    data class AlreadyFreeDrawn(val date: String) : DrawDebitOutcome()
+    data class InsufficientMdc(
+        val needed: Int,
+        val currentBalance: Int,
+        val ticketsUsedIfEnough: Int,
+    ) : DrawDebitOutcome()
+    data class Committed(
+        val prevState: PlayerLotteryState,
+        val planned: List<PlannedRoll>,
+        val newPity80: Int,
+        val newPity300: Int,
+        val mailTicketDeductions: List<MdtStorage.MailTicketLotDeduction>,
+        val mailTicketsUsed: Int,
+        val permTicketsUsed: Int,
+        val mdcCost: Int,
+        val balanceAfterDebit: Int,
+    ) : DrawDebitOutcome()
+}
+
+private suspend fun prepareAndDebitDrawAtomically(
+    uid: String,
+    playerName: String,
+    actualCount: Int,
+    isFreeDraw: Boolean,
+    today: String,
+): DrawDebitOutcome = withContext(Dispatchers.IO) {
+    val limit80 = effectivePityLimit80()
+    val limit300 = effectivePityLimit300()
+    MdtStorage.inTransaction {
+        val ts = Instant.now()
+        MdtStorage.lockMailSubjectInTx(uid, ts)
+        val prevState = loadPlayerStateInTx(uid)
+        if (isFreeDraw) {
+            if (prevState.lastFreeDrawDate == today) {
+                return@inTransaction DrawDebitOutcome.AlreadyFreeDrawn(today)
+            }
+            val (planned, newPity80, newPity300) = planDrawBatch(
+                count = 1,
+                startPity80 = prevState.pity80,
+                startPity300 = prevState.pity300,
+                limit80 = limit80,
+                limit300 = limit300,
+                isFreeDraw = true,
+            )
+            savePlayerStateInTx(
+                uid = uid,
+                playerName = playerName,
+                newPity80 = newPity80,
+                newPity300 = newPity300,
+                markFreeDrawDate = today,
+                newFreeTickets = null,
+            )
+            val curBal = MdtStorage.getMailMdcCountInTx(uid)
+            return@inTransaction DrawDebitOutcome.Committed(
+                prevState = prevState,
+                planned = planned,
+                newPity80 = newPity80,
+                newPity300 = newPity300,
+                mailTicketDeductions = emptyList(),
+                mailTicketsUsed = 0,
+                permTicketsUsed = 0,
+                mdcCost = 0,
+                balanceAfterDebit = curBal,
+            )
+        }
+
+        // ① 统计可用邮件单抽券（FEFO）与永久免费券，按 requiredPaidCost 校验 MDC 是否充足后再统一原子扣款
+        val mailSummary = MdtStorage.getMailTicketSummaryInTx(uid, ts)
+        val mailWillUse = mailSummary.availableCount.coerceAtMost(actualCount).coerceAtLeast(0)
+        val needAfterMail = (actualCount - mailWillUse).coerceAtLeast(0)
+        val permWillUse = prevState.freeTickets.coerceAtMost(needAfterMail).coerceAtLeast(0)
+        val totalTicketsUsed = mailWillUse + permWillUse
+        val cost = requiredPaidCost(totalTicketsUsed, actualCount)
+        val currentBal = MdtStorage.getMailMdcCountInTx(uid)
+        if (cost > 0 && currentBal < cost) {
+            return@inTransaction DrawDebitOutcome.InsufficientMdc(
+                needed = cost,
+                currentBalance = currentBal,
+                ticketsUsedIfEnough = totalTicketsUsed,
+            )
+        }
+
+        val deductions = if (mailWillUse > 0) {
+            MdtStorage.consumeMailTicketLotsFefoInTx(
+                ownerUid = uid,
+                maxCount = mailWillUse,
+                actorName = playerName,
+                reference = ts,
+                recordAudit = true,
+                auditDetailNote = if (actualCount >= 10) "lottery_ten" else "lottery_single",
+            )
+        } else {
+            emptyList()
+        }
+        val actualMailUsed = deductions.sumOf { it.usedCount }
+        if (actualMailUsed != mailWillUse) {
+            error("FEFO mail ticket mismatch uid=$uid expected=$mailWillUse actual=$actualMailUsed")
+        }
+        if (cost > 0 && !MdtStorage.debitMailMdcInTx(uid, cost)) {
+            error("Concurrent MDC debit failed uid=$uid cost=$cost")
+        }
+
+        val (planned, newPity80, newPity300) = planDrawBatch(
+            count = actualCount,
+            startPity80 = prevState.pity80,
+            startPity300 = prevState.pity300,
+            limit80 = limit80,
+            limit300 = limit300,
+            isFreeDraw = false,
+        )
+        val remainingPermTickets = (prevState.freeTickets - permWillUse).coerceAtLeast(0)
+        savePlayerStateInTx(
+            uid = uid,
+            playerName = playerName,
+            newPity80 = newPity80,
+            newPity300 = newPity300,
+            markFreeDrawDate = null,
+            newFreeTickets = if (permWillUse > 0) remainingPermTickets else null,
+        )
+        val balanceAfterDebit = MdtStorage.getMailMdcCountInTx(uid)
+        DrawDebitOutcome.Committed(
+            prevState = prevState,
+            planned = planned,
+            newPity80 = newPity80,
+            newPity300 = newPity300,
+            mailTicketDeductions = deductions,
+            mailTicketsUsed = actualMailUsed,
+            permTicketsUsed = permWillUse,
+            mdcCost = cost,
+            balanceAfterDebit = balanceAfterDebit,
+        )
+    }
+}
+
+private suspend fun rollbackCommittedDrawDebit(
+    uid: String,
+    playerName: String,
+    committed: DrawDebitOutcome.Committed,
+    reason: String = "lottery_abort_rollback",
+) {
+    withContext(NonCancellable + Dispatchers.IO) {
+        val restoredBalance = runCatching {
+            MdtStorage.inTransaction {
+                MdtStorage.lockMailSubjectInTx(uid)
+                if (committed.mailTicketDeductions.isNotEmpty()) {
+                    MdtStorage.restoreMailTicketLotsInTx(uid, committed.mailTicketDeductions, playerName, reason)
+                }
+                if (committed.mdcCost > 0) {
+                    MdtStorage.addCurrentMailMdcInTx(uid, committed.mdcCost)
+                }
+                savePlayerStateInTx(
+                    uid = uid,
+                    playerName = playerName,
+                    newPity80 = committed.prevState.pity80,
+                    newPity300 = committed.prevState.pity300,
+                    markFreeDrawDate = committed.prevState.lastFreeDrawDate,
+                    newFreeTickets = committed.prevState.freeTickets,
+                )
+                MdtStorage.getMailMdcCountInTx(uid)
+            }
+        }.onFailure {
+            logger.severe("[Lottery] 回滚抽卡扣费失败 uid=$uid: ${it.message}")
+        }.getOrNull()
+        if (restoredBalance != null && committed.mdcCost > 0) {
+            with(trustPoint) {
+                onMailCurrentMdcSync(uid, committed.mdcCost, restoredBalance, "Lottery:rollback")
+            }
+        }
     }
 }
 
@@ -636,17 +836,19 @@ private suspend fun advanceGlobalResonance(
 }
 
 private suspend fun readMdcBalance(uid: String): Int = withContext(Dispatchers.IO) {
-    runCatching { trustPoint.getTrustPoints(uid) }.getOrDefault(0)
+    runCatching { trustPoint.getMailMdcPoints(uid) }.getOrDefault(0)
 }
 
-private suspend fun spendMdc(uid: String, amount: Int, reason: String): Boolean = withContext(Dispatchers.IO) {
-    runCatching { trustPoint.spendTrustPoints(uid, amount, reason) }.getOrDefault(false)
+private suspend fun readMailTicketSummary(uid: String): MdtStorage.MailTicketSummary = withContext(Dispatchers.IO) {
+    runCatching { MdtStorage.getMailTicketSummary(uid) }
+        .onFailure { logger.warning("[Lottery] 读取邮件抽奖券余量失败 uid=$uid: ${it.message}") }
+        .getOrDefault(MdtStorage.MailTicketSummary())
 }
 
 private suspend fun rewardMdc(uid: String, amount: Int, reason: String): Int = withContext(Dispatchers.IO) {
-    if (amount <= 0) return@withContext runCatching { trustPoint.getTrustPoints(uid) }.getOrDefault(0)
-    // 抽奖获得的 MDC 仅计入当前余额，不增加累计 MDC
-    runCatching { trustPoint.addCurrentTrustPoints(uid, amount, reason) }.getOrDefault(0)
+    if (amount <= 0) return@withContext runCatching { trustPoint.getMailMdcPoints(uid) }.getOrDefault(0)
+    // 抽奖获得的 MDC 仅计入当前余额，不增加累计 MDC（同时支持 account:<id> 与核验通过的 staff:<uuid>）
+    runCatching { trustPoint.addCurrentMailMdcPoints(uid, amount, reason) }.getOrDefault(0)
 }
 
 // ---------------------------------------------------------------------------
@@ -1075,6 +1277,21 @@ private suspend fun resolveProtocolSkillReward(
     chosenFromBox: Boolean = false,
 ): ResolvedDraw {
     val quality = roll.reward.quality
+    if (!MdtStorage.isPersistentAccountUid(uid)) {
+        return ResolvedDraw(
+            roll = roll,
+            quality = quality,
+            title = "临时管理主体折算 +$fullOwnedTickets 次免费抽",
+            floatingTitle = "+$fullOwnedTickets 次免费抽(未绑账号)",
+            detail = "未绑定正式账号前暂不解锁永久协议技能，自动折算为 +$fullOwnedTickets 次免费抽奖",
+            joke = null,
+            mdcGained = 0,
+            ticketsGained = fullOwnedTickets,
+            isFallback = true,
+            broadcastPrizeName = "${quality.label}协议折算 $fullOwnedTickets 次免费抽",
+            chosenFromBox = chosenFromBox,
+        )
+    }
     val chosen = specificProtocol ?: withContext(Dispatchers.IO) {
         skillShop.unownedProtocolSkills(uid, tierCode).randomOrNull()
     }
@@ -1268,8 +1485,12 @@ private suspend fun buildChoiceOptionsForRoll(
         LotteryQuality.LEGENDARY -> {
             val u1 = unitPreviewOption(5, emptySet())
             if (u1 != null) list += u1
-            val unownedLeg = withContext(Dispatchers.IO) {
-                skillShop.unownedProtocolSkills(uid, "legendary").shuffled()
+            val unownedLeg = if (MdtStorage.isPersistentAccountUid(uid)) {
+                withContext(Dispatchers.IO) {
+                    skillShop.unownedProtocolSkills(uid, "legendary").shuffled()
+                }
+            } else {
+                emptyList()
             }
             var addedFreeTickets = false
             unownedLeg.take(2).forEach { p ->
@@ -1318,11 +1539,15 @@ private suspend fun buildChoiceOptionsForRoll(
             }
         }
         LotteryQuality.TRANSCENDENT -> {
-            val unownedTrans = withContext(Dispatchers.IO) {
-                skillShop.unownedProtocolSkills(uid, "transcendent").shuffled()
+            val unownedTrans = if (MdtStorage.isPersistentAccountUid(uid)) {
+                withContext(Dispatchers.IO) {
+                    skillShop.unownedProtocolSkills(uid, "transcendent").shuffled()
+                }
+            } else {
+                emptyList()
             }
             if (unownedTrans.isEmpty()) {
-                // 全部 6 项超越协议均已拥有：跳过冗余三选一，直接折算免费抽奖次数
+                // 全部 6 项超越协议均已拥有或为临时管理主体：跳过冗余三选一，直接折算免费抽奖次数
                 return emptyList()
             }
             unownedTrans.take(3).forEach { p ->
@@ -1808,60 +2033,60 @@ private suspend fun performDraw(player: Player, count: Int, isFreeDraw: Boolean 
         player.sendMessage(err)
         return
     }
+    val identity = resolveLotteryIdentity(player)
+    if (identity == null) {
+        player.sendMessage("[yellow]未登录游客无法参与抽奖，请先使用 [gold]/login[] 登录或 [gold]/register[] 注册账号。")
+        return
+    }
     val drawEpoch = lotteryRoundEpoch.get()
-    val uid = PlayerData[player].id
+    val uid = identity.subjectUid
     val actualCount = if (isFreeDraw) 1 else count
     if (!drawingPlayers.add(uid)) {
         player.sendMessage("[yellow]你当前正在抽奖中，请稍候本轮开奖完成。")
         return
     }
 
+    var committedDebit: DrawDebitOutcome.Committed? = null
+    var anyRewardCommitted = false
+    val playerName = player.plainName()
     try {
-        val pState = loadPlayerState(uid)
         val today = todayDateKey()
-        val ticketsUsed: Int
-        val cost: Int
-        if (isFreeDraw) {
-            if (pState.lastFreeDrawDate == today) {
+        val outcome = prepareAndDebitDrawAtomically(
+            uid = uid,
+            playerName = playerName,
+            actualCount = actualCount,
+            isFreeDraw = isFreeDraw,
+            today = today,
+        )
+        when (outcome) {
+            is DrawDebitOutcome.AlreadyFreeDrawn -> {
                 player.sendMessage("[yellow]你今天的每日免费抽已经使用过了，请明天 00:00 后再来！")
                 return
             }
-            ticketsUsed = 0
-            cost = 0
-        } else {
-            ticketsUsed = pState.freeTickets.coerceAtMost(actualCount).coerceAtLeast(0)
-            cost = requiredPaidCost(pState.freeTickets, actualCount)
-            if (cost > 0) {
-                val paid = spendMdc(uid, cost, "Lottery:draw")
-                if (!paid) {
-                    val currentBal = readMdcBalance(uid)
-                    val ticketNote = if (ticketsUsed > 0) "（已抵扣 $ticketsUsed 次免费抽）" else ""
-                    player.sendMessage("[red]MDC 余额不足：本次仍需 [white]$cost MDC[red]$ticketNote，当前余额 [white]$currentBal MDC[red]。")
-                    return
-                }
+            is DrawDebitOutcome.InsufficientMdc -> {
+                val ticketNote = if (outcome.ticketsUsedIfEnough > 0) "（已抵扣 ${outcome.ticketsUsedIfEnough} 次免费抽）" else ""
+                player.sendMessage(
+                    "[red]MDC 余额不足：本次仍需 [white]${outcome.needed} MDC[red]$ticketNote，当前余额 [white]${outcome.currentBalance} MDC[red]。"
+                )
+                return
+            }
+            is DrawDebitOutcome.Committed -> {
+                committedDebit = outcome
             }
         }
-
-        val limit80 = effectivePityLimit80()
-        val limit300 = effectivePityLimit300()
-        val (planned, newPity80, newPity300) = planDrawBatch(
-            count = actualCount,
-            startPity80 = pState.pity80,
-            startPity300 = pState.pity300,
-            limit80 = limit80,
-            limit300 = limit300,
-            isFreeDraw = isFreeDraw,
-        )
-        val playerName = player.plainName()
-        val remainingTicketsBeforeRewards = (pState.freeTickets - ticketsUsed).coerceAtLeast(0)
-        savePlayerState(
-            uid = uid,
-            playerName = playerName,
-            newPity80 = newPity80,
-            newPity300 = newPity300,
-            markFreeDrawDate = if (isFreeDraw) today else null,
-            newFreeTickets = if (ticketsUsed > 0) remainingTicketsBeforeRewards else null,
-        )
+        val debited = committedDebit!!
+        if (debited.mdcCost > 0) {
+            with(trustPoint) {
+                onMailMdcSpent(uid, debited.mdcCost, debited.balanceAfterDebit, "Lottery:draw")
+            }
+        }
+        val planned = debited.planned
+        val newPity80 = debited.newPity80
+        val newPity300 = debited.newPity300
+        val mailTicketsUsed = debited.mailTicketsUsed
+        val permTicketsUsed = debited.permTicketsUsed
+        val ticketsUsed = mailTicketsUsed + permTicketsUsed
+        val cost = debited.mdcCost
 
         if (isFreeDraw) {
             broadcast(
@@ -1871,9 +2096,15 @@ private suspend fun performDraw(player: Player, count: Int, isFreeDraw: Boolean 
             )
         } else {
             val modeLabel = if (actualCount >= 10) "十连抽" else "单抽"
+            val ticketPart = when {
+                mailTicketsUsed > 0 && permTicketsUsed > 0 -> "${mailTicketsUsed}邮件券+${permTicketsUsed}永久券"
+                mailTicketsUsed > 0 -> "${mailTicketsUsed}张邮件券"
+                permTicketsUsed > 0 -> "${permTicketsUsed}次永久免费抽"
+                else -> ""
+            }
             val spendLabel = when {
-                ticketsUsed > 0 && cost > 0 -> "$ticketsUsed 次免费抽 + $cost MDC"
-                ticketsUsed > 0 -> "$ticketsUsed 次免费抽"
+                ticketPart.isNotEmpty() && cost > 0 -> "$ticketPart + $cost MDC"
+                ticketPart.isNotEmpty() -> ticketPart
                 else -> "$cost MDC"
             }
             broadcast(
@@ -1899,6 +2130,7 @@ private suspend fun performDraw(player: Player, count: Int, isFreeDraw: Boolean 
                 if (roll.triggerChoiceBox) {
                     pendingChoiceRolls += roll
                 } else {
+                    anyRewardCommitted = true
                     val res = executeSingleRoll(player, uid, roll, usedJokes, allowWorld)
                     resolvedList += res
                     totalMdc += res.mdcGained
@@ -2042,6 +2274,7 @@ private suspend fun performDraw(player: Player, count: Int, isFreeDraw: Boolean 
                         }
                         floatLabel = "${q.colorTag}${q.badge} 触发${q.label}三选一!$pityNote[]"
                     } else {
+                        anyRewardCommitted = true
                         val res = executeSingleRoll(player, uid, roll, usedJokes, allowWorld)
                         resolvedList += res
                         if (res.mdcGained > 0) {
@@ -2108,6 +2341,7 @@ private suspend fun performDraw(player: Player, count: Int, isFreeDraw: Boolean 
                 compareByDescending<PlannedRoll> { it.reward.quality.rank }.thenBy { it.index }
             )
             for (choiceRoll in orderedChoices) {
+                anyRewardCommitted = true
                 val allowWorld = isPlayerOnline(player) && lotteryRoundEpoch.get() == drawEpoch && mapRuleDisableReason() == null
                 val chosenRes = resolveChoiceBox(player, uid, choiceRoll, allowWorld, drawEpoch)
                 resolvedList += chosenRes
@@ -2135,8 +2369,16 @@ private suspend fun performDraw(player: Player, count: Int, isFreeDraw: Boolean 
         val bestResolvedRank = resolvedList.maxOfOrNull { it.quality.rank } ?: 0
         launch { LotteryDrawnEvent(uid, actualCount, bestResolvedRank).emitAsync() }
 
-        val balanceAfter = readMdcBalance(uid)
-        val freeTicketsAfter = loadPlayerState(uid).freeTickets
+        val (balanceAfter, freeTicketsAfter, mailTicketsAfter) = withContext(Dispatchers.IO) {
+            MdtStorage.inTransaction {
+                Triple(
+                    MdtStorage.getMailMdcCountInTx(uid),
+                    loadPlayerStateInTx(uid).freeTickets,
+                    MdtStorage.getMailTicketSummaryInTx(uid).availableCount,
+                )
+            }
+        }
+        val combinedTicketsAfter = mailTicketsAfter + freeTicketsAfter
         val globalSnap = loadGlobalResonance()
         val canShowResultModal = isPlayerOnline(player) && lotteryRoundEpoch.get() == drawEpoch && mapRuleDisableReason() == null
         if (canShowResultModal) {
@@ -2146,16 +2388,19 @@ private suspend fun performDraw(player: Player, count: Int, isFreeDraw: Boolean 
             openResultMenu(
                 player,
                 DrawBatchSummary(
+                    actorUid = uid,
                     count = actualCount,
                     cost = cost,
                     ticketsUsed = ticketsUsed,
+                    mailTicketsUsed = mailTicketsUsed,
+                    permTicketsUsed = permTicketsUsed,
                     isFreeDraw = isFreeDraw,
                     totalMdcGained = totalMdc,
                     totalTicketsGained = totalTicketsGained,
                     newPity80 = newPity80,
                     newPity300 = newPity300,
                     balanceAfter = balanceAfter,
-                    freeTicketsAfter = freeTicketsAfter,
+                    freeTicketsAfter = combinedTicketsAfter,
                     globalSnapshot = globalSnap,
                     results = resolvedList,
                 ),
@@ -2169,6 +2414,16 @@ private suspend fun performDraw(player: Player, count: Int, isFreeDraw: Boolean 
                     "（新解锁的协议技能与保底均已自动保存）。"
             )
         }
+    } catch (t: Throwable) {
+        val toRollback = committedDebit
+        if (toRollback != null && !anyRewardCommitted) {
+            rollbackCommittedDrawDebit(uid, playerName, toRollback, reason = "draw_exception_rollback")
+            if (isPlayerOnline(player)) {
+                player.sendMessage("[yellow][抽奖异常] 本轮开奖未结算，已消耗的抽奖券与 MDC 已自动原路退回。")
+            }
+        }
+        if (t is CancellationException) throw t
+        logger.warning("[Lottery] 抽奖执行异常 uid=$uid rolledBack=${toRollback != null && !anyRewardCommitted}: ${t.message}")
     } finally {
         drawingPlayers.remove(uid)
     }
@@ -2191,7 +2446,10 @@ private suspend fun openLotteryLobby(player: Player) {
         player.sendMessage(err)
         return
     }
-    val uid = PlayerData[player].id
+    val uid = resolveLotteryIdentity(player)?.subjectUid ?: run {
+        player.sendMessage("[yellow]未登录游客无法参与抽奖，请先使用 [gold]/login[] 登录或 [gold]/register[] 注册账号。")
+        return
+    }
     val lobbyEpoch = lotteryRoundEpoch.get()
     var lobbyMenuRef: MenuV4? = null
     try {
@@ -2206,6 +2464,7 @@ private suspend fun openLotteryLobby(player: Player) {
             activeLotteryMenus += this
             val balance = readMdcBalance(uid)
             val pState = loadPlayerState(uid)
+            val mailTicketSummary = readMailTicketSummary(uid)
             val globalSnap = loadGlobalResonance()
             val bannerReady = ensureBannerStreamed(player)
             unitEngine.ensureAuraTexturesStreamed(player)
@@ -2221,7 +2480,10 @@ private suspend fun openLotteryLobby(player: Player) {
             val myUnits = unitEngine.playerScriptUnitCount(uid)
             val myUnitLimit = unitEngine.playerScriptUnitLimit()
             val freeAvailable = pState.lastFreeDrawDate != todayDateKey()
-            val freeTickets = pState.freeTickets
+            val mailTickets = mailTicketSummary.availableCount
+            val permTickets = pState.freeTickets
+            val freeTickets = mailTickets + permTickets
+            val earliestMailExp = mailTicketSummary.earliestExpiresAt
 
             ui {
                 suspend fun triggerPaidDraw(drawCount: Int) {
@@ -2235,12 +2497,19 @@ private suspend fun openLotteryLobby(player: Player) {
                         player.sendMessage(accessErr)
                         return
                     }
-                    val (curBalance, curState) = withContext(Dispatchers.IO) {
-                        readMdcBalance(uid) to loadPlayerState(uid)
+                    val (curBalance, curPermTickets, curMailTickets) = withContext(Dispatchers.IO) {
+                        MdtStorage.inTransaction {
+                            Triple(
+                                MdtStorage.getMailMdcCountInTx(uid),
+                                loadPlayerStateInTx(uid).freeTickets,
+                                MdtStorage.getMailTicketSummaryInTx(uid).availableCount,
+                            )
+                        }
                     }
-                    val needCost = requiredPaidCost(curState.freeTickets, drawCount)
+                    val curTotalTickets = curMailTickets + curPermTickets
+                    val needCost = requiredPaidCost(curTotalTickets, drawCount)
                     if (curBalance < needCost) {
-                        val used = curState.freeTickets.coerceAtMost(drawCount).coerceAtLeast(0)
+                        val used = curTotalTickets.coerceAtMost(drawCount).coerceAtLeast(0)
                         val note = if (used > 0) "（已抵扣 $used 张免费券）" else ""
                         MenuV4Toast.info(
                             player,
@@ -2450,10 +2719,23 @@ private suspend fun openLotteryLobby(player: Player) {
                     row()
 
                     // 主推抽奖入口（均匀 2 列）
+                    val supplyHint = when {
+                        mailTickets > 0 && earliestMailExp != null -> {
+                            val expStr = MAIL_TICKET_EXP_FMT.format(earliestMailExp)
+                            if (isDesktop) "优先核销 邮件${mailTickets}张(最早${expStr}) + 永久${permTickets}张"
+                            else "优先用券 共${freeTickets}张(${expStr}前失效)"
+                        }
+                        mailTickets > 0 -> {
+                            if (permTickets > 0) "优先核销 邮件${mailTickets}张 + 永久${permTickets}张"
+                            else "优先核销邮件免费券 ($mailTickets 张)"
+                        }
+                        freeTickets > 0 -> "优先抵扣免费抽奖券 ($freeTickets 张)"
+                        else -> "十连享 9 折优惠"
+                    }
                     accentGroupHeading(
                         text = "开启补给",
                         accentColor = MenuV4Theme.ACCENT,
-                        rightHint = if (freeTickets > 0) "优先抵扣免费抽奖券 ($freeTickets 张)" else "十连享 9 折优惠",
+                        rightHint = supplyHint,
                         padTop = 8f,
                         padBottom = 3f,
                     )
@@ -2595,7 +2877,7 @@ private fun buildGuideRuleCards(): List<GuideRuleCard> {
             badge = "规则",
             accentHex = MenuV4Theme.ACCENT,
             lines = listOf(
-                "[white]• 消耗：[cyan]单抽 $sCost MDC[white] / [gold]十连 $tCost MDC[white]（十连 9 折；持有[green]免费抽奖次数[white]时优先抵扣）",
+                "[white]• 消耗：[cyan]单抽 $sCost MDC[white] / [gold]十连 $tCost MDC[white]（十连 9 折；持有[green]抽奖券[white]时按「最早过期邮件券 → 永久免费券 → 比例 MDC」自动抵扣）",
                 "[white]• [green]每日免费抽[white]：已登录且资历 ≥ 2 级每日免费 1 抽，史诗/传说/超越概率降至正常池 1/3（史诗 3.07% / 传说 1.00% / 超越 0.27%）；计入个人 80/300 保底，[orange]不计入全服 300 抽共享池[white]。",
                 "[white]• [cyan]MDC 产出规则[white]：仅[cyan]稀有[white]档位产出 MDC，且抽奖获得的 MDC [orange]仅计入当前余额，不增加累计 MDC[white]。",
                 "[white]• 地图限制：PVP、@noSkills、@pure、@pureNoLevel3Skills 禁用；沙盒/编辑正常开放。",
@@ -2713,11 +2995,15 @@ private fun UiContainerScope.codexCard(
 }
 
 private suspend fun openLotteryGuide(player: Player) {
-    val uid = PlayerData[player].id
-    val ownedProtocols = withContext(Dispatchers.IO) {
-        runCatching {
-            skillShop.allProtocolSkills().filter { skillShop.isProtocolSkillOwned(uid, it.code) }.map { it.code }.toSet()
-        }.getOrDefault(emptySet())
+    val uid = resolveLotteryIdentity(player)?.subjectUid ?: PlayerData[player].id
+    val ownedProtocols = if (MdtStorage.isPersistentAccountUid(uid)) {
+        withContext(Dispatchers.IO) {
+            runCatching {
+                skillShop.allProtocolSkills().filter { skillShop.isProtocolSkillOwned(uid, it.code) }.map { it.code }.toSet()
+            }.getOrDefault(emptySet())
+        }
+    } else {
+        emptySet()
     }
     val allProtocols = runCatching { skillShop.allProtocolSkills() }.getOrDefault(emptyList())
     val abilityModules = runCatching { unitEngine.abilityModuleInfos() }.getOrDefault(emptyList())
@@ -3031,7 +3317,7 @@ private fun resultHeadline(best: LotteryQuality): String = when (best) {
 }
 
 private suspend fun openResultMenu(player: Player, summary: DrawBatchSummary, drawEpoch: Long = lotteryRoundEpoch.get()) {
-    val uid = PlayerData[player].id
+    val uid = summary.actorUid
     val best = summary.results.maxOfOrNull { it.quality } ?: LotteryQuality.COMMON
     val limit80 = effectivePityLimit80()
     val limit300 = effectivePityLimit300()
@@ -3087,10 +3373,22 @@ private suspend fun openResultMenu(player: Player, summary: DrawBatchSummary, dr
                         return@action
                     }
                     val targetCount = if (isTenMode) 10 else 1
-                    val (curBal, curState) = withContext(Dispatchers.IO) {
-                        readMdcBalance(uid) to loadPlayerState(uid)
+                    val curIdentity = resolveLotteryIdentity(player)
+                    if (curIdentity == null || curIdentity.subjectUid != uid) {
+                        menu.close()
+                        player.sendMessage("[yellow]账号状态已变更，请重新打开抽奖大厅。")
+                        return@action
                     }
-                    val needCost = requiredPaidCost(curState.freeTickets, targetCount)
+                    val (curBal, curPermTickets, curMailTickets) = withContext(Dispatchers.IO) {
+                        MdtStorage.inTransaction {
+                            Triple(
+                                MdtStorage.getMailMdcCountInTx(uid),
+                                loadPlayerStateInTx(uid).freeTickets,
+                                MdtStorage.getMailTicketSummaryInTx(uid).availableCount,
+                            )
+                        }
+                    }
+                    val needCost = requiredPaidCost(curMailTickets + curPermTickets, targetCount)
                     if (curBal < needCost) {
                         MenuV4Toast.info(
                             player,
@@ -3121,10 +3419,16 @@ private suspend fun openResultMenu(player: Player, summary: DrawBatchSummary, dr
                     }
                 }
 
+                val ticketUsedLabel = when {
+                    summary.mailTicketsUsed > 0 && summary.permTicketsUsed > 0 ->
+                        "${summary.mailTicketsUsed}邮件券+${summary.permTicketsUsed}永久券"
+                    summary.mailTicketsUsed > 0 -> "${summary.mailTicketsUsed}邮件券"
+                    else -> "${summary.permTicketsUsed}免"
+                }
                 val costText = when {
                     summary.isFreeDraw -> "[green]每日免费"
-                    summary.ticketsUsed > 0 && summary.cost > 0 -> "[green]${summary.ticketsUsed}免[white]+${summary.cost}MDC"
-                    summary.ticketsUsed > 0 -> "[green]${summary.ticketsUsed}次免费抽"
+                    summary.ticketsUsed > 0 && summary.cost > 0 -> "[green]${ticketUsedLabel}[white]+${summary.cost}MDC"
+                    summary.ticketsUsed > 0 -> "[green]${ticketUsedLabel}"
                     else -> "[white]${summary.cost} MDC"
                 }
                 val gainParts = buildList {
@@ -3331,7 +3635,10 @@ onEnable {
         SkillMainMenuEntry(
             "lottery_hall",
             "[gold]抽奖[]\n[gray]资历2级解锁：五档抽奖、协议技能与全服300抽红包池",
-            visible = { skillsCore.levelOrder(it) >= skillsCore.requiredOrder("2") },
+            visible = {
+                skillsCore.levelOrder(it) >= skillsCore.requiredOrder("2") ||
+                    resolveLotteryIdentity(it)?.isStaffTemp == true
+            },
             action = { player ->
                 MenuNav.push(player, "返回技能菜单") {
                     launch(Dispatchers.game) { skillsCore.openSkillMainMenu(player) }

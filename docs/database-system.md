@@ -30,7 +30,7 @@ H2 文件模式使用 `com.h2database:h2:2.0.206` 与 `org.h2.Driver`，默认 `
 
 数据库业务总开关控制可选游戏功能。数据库连接、账号登录、信任权限、封禁、禁言、IP 风控和性能保护始终启用。
 
-当前可管理的九项业务：
+当前可管理的十一项业务：
 
 - 在线时长自动记录；
 - 成就系统与自动检测；
@@ -40,13 +40,15 @@ H2 文件模式使用 `com.h2database:h2:2.0.206` 与 `org.h2.Driver`，默认 `
 - 信任等级自动晋升/降级检测；
 - 资历等级自动晋升/调整检测；
 - 排行榜；
-- 玩家信息面板中的称号、在线时长、赞踩、认可、MDC 等数据库资料显示。
+- 玩家信息面板中的称号、在线时长、赞踩、认可、MDC 等数据库资料显示；
+- 每日/每周签到系统；
+- 游戏内邮件系统与后端计数型资产交换接口。
 
 持久化与切换规则
 
-- 总开关 `databaseBusinessFeaturesEnabled` 默认开启，使用 ScriptAgent `config.key` 落盘；它作为覆盖层，不改写九个子开关的原值，重新开启后恢复原先配置。
+- 总开关 `databaseBusinessFeaturesEnabled` 默认开启，使用 ScriptAgent `config.key` 落盘；它作为覆盖层，不改写十一个子开关的原值，重新开启后恢复原先配置。
 - 子开关使用现有 `MdtSettings`，键名为 `serverFeatures.database.<feature>.enabled`，缺失时全部按 `true` 补齐。
-- 成就、Wiki、排行榜来源数据、红包和最近玩家记录独立于业务开关保留。
+- 成就、Wiki、排行榜来源数据、红包、邮件和最近玩家记录独立于业务开关保留；邮件系统 6 张新表均禁用级联外键删除。
 - 红包过期退款维护即使在“转账/红包”关闭时仍继续，避免已发红包的资金永久冻结。
 - 在线时长关闭时会先精确结算到切换时刻；停用期间不记录，也不会在重新开启后补记。管理员手动设置/增加在线时长不受影响。
 - 信任/资历开关只停止自动脏标记、批处理与周期复查；管理员手动检查、设置和锁定仍可使用。
@@ -65,8 +67,10 @@ H2 文件模式使用 `com.h2database:h2:2.0.206` 与 `org.h2.Driver`，默认 `
 - `/senioritypromotiontoggle [on|off]`
 - `/leaderboardtoggle [on|off]`
 - `/playerprofilestats [on|off]`
+- `/signintoggle [on|off]`
+- `/mailtoggle [on|off]`
 
-`/serverfeatures` 菜单已增加数据库业务子菜单；上述根指令会被 `/help` 的权限过滤搜索自动索引。总开关与九个子开关默认均为开启。
+`/serverfeatures` 菜单已增加数据库业务子菜单；上述根指令会被 `/help` 的权限过滤搜索自动索引。总开关与十一个子开关默认均为开启。
 
 ## 现有表分组
 
@@ -89,7 +93,7 @@ H2 文件模式使用 `com.h2database:h2:2.0.206` 与 `org.h2.Driver`，默认 `
 - `MdtSettings`
   - 保存功能开关、邮箱绑定及奖励、小型全局状态和有界快照。风险 IP 仍使用 `account.ipRisk.index`、`account.ipRisk.<ip>` 与 `account.ipKick.<ip>`。`playerInfo.recentPlayers.v1` 至多保留 1,000 条最近玩家记录。
   - 服务器功能键包括 `serverFeatures.mdcSettlementMultiplier`、`serverFeatures.forumEnabled`、`serverFeatures.registrationOnlineRequirementHours`、`serverFeatures.socialActionsEnabled`、`serverFeatures.defaultBoundTrustLevel`。默认值分别为 `1`、`true`、`1`、`true` 和 `1`。默认绑定等级同时作为信任与资历下限。
-  - 数据库业务子开关统一使用 `serverFeatures.database.<feature>.enabled`，缺失时默认开启。多键读取使用批量查询，多键写入在单一事务中批量更新。
+  - 数据库业务子开关统一使用 `serverFeatures.database.<feature>.enabled`（涵盖 `playTimeRecording`、`achievement`、`wiki`、`mdcTransferAndRedPacket`、`recentPlayerRecording`、`trustPromotion`、`seniorityPromotion`、`leaderboard`、`playerProfileStats`、`mail`、`signIn`），缺失时默认开启。多键读取使用批量查询，多键写入在单一事务中批量更新。
 - `MdtKvExpirable`
   - 保存验证码发送限流、邮箱引导关闭记录、Wiki 和帖子删除频控，以及检举冷却。读取仅返回未过期记录，`expires_at` 带索引。存储层提供按到期时间删除的接口，目前没有定时调用。
 
@@ -188,7 +192,8 @@ H2 文件模式使用 `com.h2database:h2:2.0.206` 与 `org.h2.Driver`，默认 `
 
 ### 随机形态与处罚
 
-- `MdtRandomForms` 保存账号当前形态及每日奖励日期。
+- `MdtRandomForms` 保存账号当前形态（`daily_reward_date` 为历史兼容保留字段，已不再写入）。
+- `MdtSignInDaily` 与 `MdtSignInWeekly` 分别按 `(sign_date, subject_uid)` 与 `(week_key, subject_uid)` 唯一约束保存每日签到记录及 `3++`/`4` 级每周固定工资领取记录，并在账号注销时清理。
 - `MdtMutedPlayers` 保存禁言对象、理由及处理人。
 - `PlayerBanV2` 保存封禁记录，按结束时间索引。`PlayerBanIds` 关联封禁记录与目标 ID、短 ID，两种目标均按等值索引查询。
 - `MdtPunishmentReports` 保存被检举对象的累计次数、限制到期与投票发起限制到期。检举冷却存入 `MdtKvExpirable`。
@@ -215,6 +220,17 @@ H2 文件模式使用 `com.h2database:h2:2.0.206` 与 `org.h2.Driver`，默认 `
 - `forum.stats.initialized.v1`：发帖统计初始化标记。
 - `forum.lockedPostIds`：被锁定、不会被自动清理的帖子 ID 列表。
 - `forum.postChangeHistory`：最近 10 条玩家修改/删除帖子记录。
+
+### 游戏内邮件
+
+详见 [mail-system.md](mail-system.md)。全部邮件表均禁用级联外键删除，保留操作快照与审计记录：
+
+- `MdtMail`：邮件主表（标题、正文、模板槽位、发信人快照、目标模式、单人 MDC、补发策略、截止时间、`status`、`deleted`）。
+- `MdtMailRecipient`：收件人与领取/阅读状态，以 `(mail_id, recipient_uid)` 唯一索引保证幂等领取与补发去重。
+- `MdtMailReward`：每封邮件的附加奖励明细（`MDC`、`LOTTERY_TICKET` 等）。
+- `MdtMailTicketLot`：邮件发放抽奖券批次表，继承原邮件截止时间并支持抽奖与资产划转时按 FEFO 顺序拆分核销。
+- `MdtMailAudit`：发送、撤回、领奖、登录补发、抽奖券消耗/回滚、双因子转正归档与计数型资产交换的完整审计表。
+- `MdtMailStaffCredentials`：未注册 `3++`/`4` 级管理员的 UUID+USID 双因子邮件凭据白名单。
 
 ### MDC红包
 
