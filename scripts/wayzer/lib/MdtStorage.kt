@@ -43,6 +43,7 @@ import org.jetbrains.exposed.sql.sum
 import org.jetbrains.exposed.sql.transactions.TransactionManager
 import org.jetbrains.exposed.sql.transactions.transaction as exposedTransaction
 import org.jetbrains.exposed.sql.update
+import java.sql.SQLException
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
@@ -884,6 +885,7 @@ object MdtStorage {
     const val STAFF_UID_PREFIX = "staff:"
     const val DAILY_MAIL_MDC_LIMIT = 500
     const val DAILY_3PP_MAIL_TICKET_LIMIT = 10
+    const val STALE_DISPATCHING_MAIL_MINUTES = 5L
 
     private fun now(): Instant = Instant.now()
 
@@ -953,6 +955,38 @@ object MdtStorage {
                 dbLogger.warning("[数据库] $level: ${slowDbCaller()} cost=${costMs}ms thread=$threadName$failed")
             }
         }
+    }
+
+    private fun isRetryableDeadlockOrSerialization(t: Throwable): Boolean {
+        var cur: Throwable? = t
+        var depth = 0
+        while (cur != null && depth < 12) {
+            if (cur is SQLException && cur.sqlState in setOf("40P01", "40001")) {
+                return true
+            }
+            cur = cur.cause
+            depth++
+        }
+        return false
+    }
+
+    /** 仅用于无副作用重入的安全数据库事务（遇 PostgreSQL 死锁/序列化冲突 40P01/40001 时短退避重试）。 */
+    private fun <T> transactionWithDeadlockRetry(maxAttempts: Int = 3, block: Transaction.() -> T): T {
+        val attempts = maxAttempts.coerceIn(1, 5)
+        var lastError: Throwable? = null
+        for (attempt in 1..attempts) {
+            try {
+                return transaction(block)
+            } catch (t: Throwable) {
+                lastError = t
+                if (attempt >= attempts || !isRetryableDeadlockOrSerialization(t)) throw t
+                dbLogger.warning("[数据库][死锁重试] 第 $attempt 次遇到并发冲突 (${t.message}), 将短暂退避重试")
+                if (Thread.currentThread().name != "HeadlessApplication") {
+                    runCatching { Thread.sleep(15L * attempt) }
+                }
+            }
+        }
+        throw lastError ?: IllegalStateException("Unexpected retry exit")
     }
 
     private fun ResultRow.toAccountRecord() = AccountRecord(
@@ -4839,12 +4873,19 @@ object MdtStorage {
         gameUuid: String,
         targetAccountUid: String,
         actorName: String,
-    ): StaffMigrationResult = transaction {
+    ): StaffMigrationResult = transactionWithDeadlockRetry {
         if (gameUuid.isBlank() || !isPersistentAccountUid(targetAccountUid)) {
-            return@transaction StaffMigrationResult()
+            return@transactionWithDeadlockRetry StaffMigrationResult()
         }
         val staffUid = staffSubjectUid(gameUuid)
-        if (staffUid == targetAccountUid) return@transaction StaffMigrationResult()
+        if (staffUid == targetAccountUid) return@transactionWithDeadlockRetry StaffMigrationResult()
+
+        val ts = now()
+        val hadStaffProfileBeforeLock = TrustProfiles.select(TrustProfiles.id)
+            .where { TrustProfiles.id eq staffUid }
+            .firstOrNull() != null
+        // 统一先按 UID 字典序锁齐双主体，与资产交换/互换事务保持完全一致的加锁顺序，防止并发迁移与资产划转互锁。
+        lockMailSubjectsSortedInTx(staffUid, targetAccountUid, ts = ts)
 
         val mdcMigration = migrateTrustPointsInTx(staffUid, targetAccountUid)
 
@@ -4886,7 +4927,6 @@ object MdtStorage {
         }
 
         // 迁移未过期且仍有余量的抽奖券批次
-        val ts = now()
         val migratedTicketLots = MailTicketLots.update({
             (MailTicketLots.ownerUid eq staffUid) and
                 (MailTicketLots.remainingCount greater 0) and
@@ -4901,6 +4941,18 @@ object MdtStorage {
             it[enabled] = false
             it[updatedAt] = ts
         } > 0
+
+        if (!hadStaffProfileBeforeLock) {
+            val transientRow = TrustProfiles.selectAll().where { TrustProfiles.id eq staffUid }.firstOrNull()
+            if (transientRow != null &&
+                transientRow[TrustProfiles.manualLevelCode] == null &&
+                !transientRow[TrustProfiles.levelLocked] &&
+                transientRow[TrustProfiles.currentPoints] == 0 &&
+                transientRow[TrustProfiles.totalPoints] == 0
+            ) {
+                TrustProfiles.deleteWhere { TrustProfiles.id eq staffUid }
+            }
+        }
 
         val result = StaffMigrationResult(
             mdcMigration = mdcMigration,
@@ -5409,6 +5461,111 @@ object MdtStorage {
         MailRecallResult(true, "ok", "邮件 #$mailId 已撤回；未领取玩家将无法领取，已到账奖励不会追回。", updatedMail)
     }
 
+    /**
+     * 清理超过 [staleMinutes] 仍卡在 DISPATCHING 状态的僵尸邮件，标记为 FAILED + deleted=true 并释放发信人当日额度。
+     * 按时间阈值筛选可避免多服共用数据库时误伤其他节点正在跨批派发的新邮件。
+     */
+    @JvmOverloads
+    fun cleanupStaleDispatchingMails(
+        staleMinutes: Long = STALE_DISPATCHING_MAIL_MINUTES,
+        reference: Instant = now(),
+    ): List<Int> = transaction {
+        val safeMinutes = staleMinutes.coerceAtLeast(1L)
+        val cutoff = reference.minusSeconds(safeMinutes * 60L)
+        val staleIds = MailMessages.select(MailMessages.id)
+            .where {
+                (MailMessages.deleted eq false) and
+                    (MailMessages.status eq "DISPATCHING") and
+                    (MailMessages.sentAt lessEq cutoff)
+            }
+            .map { it[MailMessages.id].value }
+        if (staleIds.isEmpty()) return@transaction emptyList()
+
+        val cleaned = mutableListOf<Int>()
+        staleIds.forEach { mailId ->
+            val updated = MailMessages.update({
+                (MailMessages.id eq mailId) and
+                    (MailMessages.status eq "DISPATCHING") and
+                    (MailMessages.deleted eq false)
+            }) {
+                it[status] = "FAILED"
+                it[deleted] = true
+            }
+            if (updated > 0) {
+                appendMailAuditInTx(
+                    action = "SEND_STALE_FAILED",
+                    actorUid = "system",
+                    actorName = "system",
+                    mailId = mailId,
+                    detail = "stale_dispatching_cleanup cutoffMinutes=$safeMinutes",
+                )
+                cleaned += mailId
+            }
+        }
+        cleaned
+    }
+
+    /**
+     * 由管理员手工将长期滞留于 DISPATCHING 状态的半成品邮件作废清理，避免占列表并释放被占用的当日额度。
+     */
+    @JvmOverloads
+    fun discardStuckDispatchingMail(
+        mailId: Int,
+        operatorUid: String,
+        operatorName: String,
+        canDiscardAny: Boolean,
+        minAgeMinutes: Long = STALE_DISPATCHING_MAIL_MINUTES,
+        reference: Instant = now(),
+    ): MailRecallResult = transaction {
+        if (!isMailEligibleUid(operatorUid)) {
+            return@transaction MailRecallResult(false, "invalid_operator", "操作者身份未通过核验。")
+        }
+        val row = MailMessages.selectAll()
+            .where { (MailMessages.id eq mailId) and (MailMessages.deleted eq false) }
+            .firstOrNull() ?: return@transaction MailRecallResult(false, "not_found", "邮件 #$mailId 不存在或已清理。")
+        val senderUid = row[MailMessages.senderUid]
+        if (!canDiscardAny && senderUid != operatorUid) {
+            return@transaction MailRecallResult(false, "forbidden", "3++ 管理员只能作废自己发起的异常派发邮件。")
+        }
+        val curStatus = row[MailMessages.status]
+        if (curStatus != "DISPATCHING") {
+            return@transaction MailRecallResult(false, "invalid_status", "邮件 #$mailId 当前状态($curStatus)不是「派发中」，无需作废。")
+        }
+        val safeMinAge = minAgeMinutes.coerceAtLeast(0L)
+        if (safeMinAge > 0L) {
+            val minCutoff = reference.minusSeconds(safeMinAge * 60L)
+            if (row[MailMessages.sentAt].isAfter(minCutoff)) {
+                return@transaction MailRecallResult(
+                    false,
+                    "dispatching_too_recent",
+                    "邮件 #$mailId 发起不足 $safeMinAge 分钟，可能仍在跨批写入收件人，请稍候刷新后再试。",
+                )
+            }
+        }
+        val updated = MailMessages.update({
+            (MailMessages.id eq mailId) and
+                (MailMessages.status eq "DISPATCHING") and
+                (MailMessages.deleted eq false)
+        }) {
+            it[status] = "FAILED"
+            it[deleted] = true
+        }
+        if (updated <= 0) {
+            return@transaction MailRecallResult(false, "busy", "邮件状态已变化，请刷新后重试。")
+        }
+        appendMailAuditInTx(
+            action = "SEND_DISCARD",
+            actorUid = operatorUid,
+            actorName = operatorName,
+            mailId = mailId,
+            detail = "manual_discard_stuck_dispatching minAgeMinutes=$safeMinAge",
+        )
+        val rewardsMap = loadMailRewardsMapInTx(listOf(mailId))
+        val updatedMail = MailMessages.selectAll().where { MailMessages.id eq mailId }.first()
+            .toMailMessageRecord(rewardsMap[mailId].orEmpty())
+        MailRecallResult(true, "ok", "邮件 #$mailId 已作废清理，相关当日发信额度已释放。", updatedMail)
+    }
+
     // Mail system P2 player inbox, claim & login backfill
     data class MailInboxItemRecord(
         val recipientId: Int,
@@ -5771,6 +5928,20 @@ object MdtStorage {
         }
     }
 
+    /**
+     * 按 UID 字典序依次锁定多个邮件主体（MdtTrustProfiles 行锁）。
+     * 所有跨双主体的 MDC/抽奖券划转、互换与身份迁移事务均须先通过本方法取齐主体锁，再操作 MdtMailTicketLot 等从表，
+     * 以保持全局锁序一致、消除反向并发死锁。
+     */
+    fun lockMailSubjectsSortedInTx(vararg uids: String, ts: Instant = now()) {
+        uids.asSequence()
+            .map { it.trim() }
+            .filter { isMailEligibleUid(it) }
+            .distinct()
+            .sorted()
+            .forEach { lockMailSubjectInTx(it, ts) }
+    }
+
     fun getMailMdcCountInTx(uid: String): Int =
         getTrustPointCountsInternal(uid, allowStaffSubject = true).current
 
@@ -5814,6 +5985,10 @@ object MdtStorage {
         getMailTicketSummaryInTx(ownerUid, reference)
     }
 
+    /**
+     * 按 FEFO 顺序扣减指定主体的有效邮件抽奖券批次。
+     * 调用方须在当前事务中提前调用 [lockMailSubjectInTx] 或 [lockMailSubjectsSortedInTx] 持有所有涉及主体的行锁。
+     */
     fun consumeMailTicketLotsFefoInTx(
         ownerUid: String,
         maxCount: Int,
@@ -5967,6 +6142,10 @@ object MdtStorage {
         }
     }
 
+    /**
+     * 在已按字典序锁定双主体（[lockMailSubjectsSortedInTx]）的前提下执行单向计数型资产划转。
+     * 不可绕过外层排序主体锁直接暴露给并发双边交易。
+     */
     private fun transferCountableAssetInTx(
         fromUid: String,
         toUid: String,
@@ -6047,13 +6226,13 @@ object MdtStorage {
 
         val cleanActorName = actorName.trim().take(64).ifBlank { "未知管理" }
         val cleanReason = reason.trim().take(120)
-        return transaction {
+        return transactionWithDeadlockRetry {
             val ts = now()
-            listOf(fromUid, toUid).sorted().forEach { lockMailSubjectInTx(it, ts) }
+            lockMailSubjectsSortedInTx(fromUid, toUid, ts = ts)
             val available = getCountableAssetBalanceInTx(fromUid, normType, ts)
             if (available < amount) {
                 val targetBal = getCountableAssetBalanceInTx(toUid, normType, ts)
-                return@transaction MailAssetExchangeResult(
+                return@transactionWithDeadlockRetry MailAssetExchangeResult(
                     success = false,
                     code = "insufficient_balance",
                     message = "转出主体 $normType 可用余量不足（当前 $available，需要 $amount）。",
@@ -6131,12 +6310,12 @@ object MdtStorage {
 
         val cleanActorName = actorName.trim().take(64).ifBlank { "未知管理" }
         val cleanReason = reason.trim().take(120)
-        return transaction {
+        return transactionWithDeadlockRetry {
             val ts = now()
-            listOf(sideAUid, sideBUid).sorted().forEach { lockMailSubjectInTx(it, ts) }
+            lockMailSubjectsSortedInTx(sideAUid, sideBUid, ts = ts)
             val availA = getCountableAssetBalanceInTx(sideAUid, normA, ts)
             if (availA < amountA) {
-                return@transaction MailAssetSwapResult(
+                return@transactionWithDeadlockRetry MailAssetSwapResult(
                     success = false,
                     code = "insufficient_balance",
                     message = "主体 A($sideAUid) $normA 可用余量不足（当前 $availA，需要 $amountA）。",
@@ -6145,7 +6324,7 @@ object MdtStorage {
             }
             val availB = getCountableAssetBalanceInTx(sideBUid, normB, ts)
             if (availB < amountB) {
-                return@transaction MailAssetSwapResult(
+                return@transactionWithDeadlockRetry MailAssetSwapResult(
                     success = false,
                     code = "insufficient_balance",
                     message = "主体 B($sideBUid) $normB 可用余量不足（当前 $availB，需要 $amountB）。",

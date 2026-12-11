@@ -8,12 +8,14 @@
 package wayzer.user
 
 import arc.struct.ObjectMap
+import coreLibrary.lib.provided
 import coreMindustry.lib.MenuNav
 import coreMindustry.lib.MenuV4
 import coreMindustry.lib.MenuV4Chip
 import coreMindustry.lib.MenuV4Layer
 import coreMindustry.lib.MenuV4Theme
 import coreMindustry.lib.MenuV4Toast
+import coreMindustry.lib.UiContainerScope
 import coreMindustry.lib.accentGroupHeading
 import coreMindustry.lib.actionRow
 import coreMindustry.lib.breadcrumbBar
@@ -27,6 +29,7 @@ import coreMindustry.lib.responsiveListColumn
 import coreMindustry.lib.responsiveModal
 import coreMindustry.lib.sectionHeader
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import mindustry.game.EventType
@@ -495,9 +498,28 @@ private fun mailStatusBadge(mail: MdtStorage.MailMessageRecord, now: Instant = I
     val deadline = mail.claimDeadline
     return when {
         mail.status == "RECALLED" -> "已撤回" to MenuV4Theme.WARNING
+        mail.status == "DISPATCHING" -> "派发中" to MenuV4Theme.INFO
+        mail.status == "FAILED" -> "已作废" to MenuV4Theme.TEXT_MUTED
         deadline != null && !deadline.isAfter(now) -> "已过期" to MenuV4Theme.TEXT_MUTED
         mail.status == "ACTIVE" -> "生效中" to MenuV4Theme.SUCCESS
         else -> mail.status to MenuV4Theme.TEXT_SECONDARY
+    }
+}
+
+private fun UiContainerScope.responsiveDetailPane(
+    tallHeight: Float = 260f,
+    shortHeight: Float = 140f,
+    content: UiContainerScope.() -> Unit,
+) {
+    condition("height >= 640", cell = { growX() }) {
+        pane(style = "smallPane", align = "top", cell = { growX(); height(tallHeight) }) {
+            content()
+        }
+    }
+    condition("height < 640", cell = { growX() }) {
+        pane(style = "smallPane", align = "top", cell = { growX(); height(shortHeight) }) {
+            content()
+        }
     }
 }
 
@@ -885,7 +907,7 @@ private suspend fun openPlayerMailDetailModal(
                     label("[green]已于 $claimedTime 领取到账[]", align = "left", wrap = true, cell = { growX(); padBottom(4f) })
                 }
                 row()
-                pane(style = "smallPane", align = "top", cell = { growX(); height(260f) }) {
+                responsiveDetailPane {
                     table(align = "top", cell = { growX(); pad(6f) }) {
                         label(pages[safePage - 1], align = "left", wrap = true, cell = { growX() })
                     }
@@ -1889,7 +1911,7 @@ private suspend fun openComposePreviewModal(
                     cell = { growX(); padBottom(6f) },
                 )
                 row()
-                pane(style = "smallPane", align = "top", cell = { growX(); height(280f) }) {
+                responsiveDetailPane(tallHeight = 280f, shortHeight = 140f) {
                     table(align = "top", cell = { growX(); pad(6f) }) {
                         label(pages[safePage - 1], align = "left", wrap = true, cell = { growX() })
                     }
@@ -2073,6 +2095,33 @@ private suspend fun openAdminMailDetailModal(
                 }
                 selfModal.refresh()
             }
+            val discardAct = action("detail_discard") {
+                val cur = summary ?: return@action
+                val ok = MenuV4.confirm(
+                    player = player,
+                    title = "作废异常派发邮件 #${cur.mail.id}",
+                    message = "仅在服务端意外中断导致邮件长期卡在「派发中」时使用。\n" +
+                        "[yellow]作废后该邮件将被隐藏，且当日未生效的发信额度会立即释放。[]\n" +
+                        "[gray]（发起不足 ${MdtStorage.STALE_DISPATCHING_MAIL_MINUTES} 分钟时系统会拦截防误删）[]\n\n确认作废清理？",
+                    confirmText = MenuV4Theme.tint(MenuV4Theme.WARNING, "确认作废"),
+                )
+                if (!ok) return@action
+                val res = db {
+                    MdtStorage.discardStuckDispatchingMail(
+                        mailId = cur.mail.id,
+                        operatorUid = actor.subjectUid,
+                        operatorName = plainPlayerDisplayName(player),
+                        canDiscardAny = isAdmin4,
+                    )
+                }
+                if (res.success) {
+                    MenuV4Toast.info(player, res.message, 4f)
+                    selfModal.close()
+                } else {
+                    MenuV4Toast.warn(player, '!', res.message)
+                    selfModal.refresh()
+                }
+            }
             val closeAct = action("detail_close") { selfModal.close() }
 
             val cur = summary
@@ -2098,6 +2147,7 @@ private suspend fun openAdminMailDetailModal(
             val pages = splitRenderedPages(rendered)
             val safePage = page.coerceIn(1, pages.size)
             val canRecall = m.status == "ACTIVE" && (isAdmin4 || m.senderUid == actor.subjectUid)
+            val canDiscard = m.status == "DISPATCHING" && (isAdmin4 || m.senderUid == actor.subjectUid)
 
             responsiveModal(desktopWidth = 640f, compactWidth = MenuV4Theme.WIDTH_MODAL_COMPACT, margin = 14f) {
                 table(cell = { growX(); padBottom(4f) }) {
@@ -2122,8 +2172,17 @@ private suspend fun openAdminMailDetailModal(
                         cell = { growX(); padBottom(4f) },
                     )
                 }
+                if (m.status == "DISPATCHING") {
+                    row()
+                    label(
+                        text = "[cyan]该邮件处于「派发中」：若超过 ${MdtStorage.STALE_DISPATCHING_MAIL_MINUTES} 分钟仍未转为生效，可点下方「作废清理」（服务启动时也会自动清理超时滞留记录）。[]",
+                        align = "left",
+                        wrap = true,
+                        cell = { growX(); padBottom(4f) },
+                    )
+                }
                 row()
-                pane(style = "smallPane", align = "top", cell = { growX(); height(260f) }) {
+                responsiveDetailPane {
                     table(align = "top", cell = { growX(); pad(6f) }) {
                         label(pages[safePage - 1], align = "left", wrap = true, cell = { growX() })
                     }
@@ -2132,11 +2191,15 @@ private suspend fun openAdminMailDetailModal(
                     row()
                     pagerBar(page = safePage, totalPages = pages.size, onPrev = prevAct, onNext = nextAct, cell = { growX(); padTop(4f) })
                 }
-                if (canRecall) {
+                if (canRecall || canDiscard) {
                     row()
                     table(cell = { growX(); padTop(6f) }) {
                         defaults { height(MenuV4Theme.ROW_HEIGHT_ACTION); pad(3f); growX(); uniformX() }
-                        iconTextButton("[yellow]撤回此邮件[]", icon = "cancel", iconSize = 18f, iconColor = MenuV4Theme.WARNING, style = "flatBordert", action = recallAct)
+                        if (canRecall) {
+                            iconTextButton("[yellow]撤回此邮件[]", icon = "cancel", iconSize = 18f, iconColor = MenuV4Theme.WARNING, style = "flatBordert", action = recallAct)
+                        } else if (canDiscard) {
+                            iconTextButton("[yellow]作废清理[]", icon = "trash", iconSize = 18f, iconColor = MenuV4Theme.WARNING, style = "flatBordert", action = discardAct)
+                        }
                         iconTextButton("收起详情", icon = "left", iconSize = 18f, style = "flatBordert", action = closeAct)
                     }
                 }
@@ -2181,6 +2244,23 @@ listen<EventType.PlayerJoin> {
     if (PlayerData[p].authed) return@listen
     val identity = resolveMailIdentity(p) ?: return@listen
     checkMailOnLoginAsync(p, identity.subjectUid)
+}
+
+onEnable {
+    launch(Dispatchers.IO) {
+        var waited = 0
+        while (!coreLib.db.DBApi.db.provided && waited < 60) {
+            delay(500)
+            waited++
+        }
+        if (!coreLib.db.DBApi.db.provided) return@launch
+        val cleanedIds = runCatching { MdtStorage.cleanupStaleDispatchingMails() }
+            .onFailure { logger.warning("[Mail] 启动清理超时派发中邮件失败: ${it.message}") }
+            .getOrDefault(emptyList())
+        if (cleanedIds.isNotEmpty()) {
+            logger.warning("[Mail] 已自动清理 ${cleanedIds.size} 封超时滞留 DISPATCHING 邮件: ${cleanedIds.joinToString(",")}")
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

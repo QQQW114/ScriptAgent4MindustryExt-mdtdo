@@ -9,7 +9,7 @@
 | 路径 | 职责 |
 |---|---|
 | `scripts/wayzer/user/mailSystem.kts` | `/mail [admin]` 入口与全部 MenuV4 界面、模板系统、通用奖励注册表（`MAIL_REWARD_HANDLERS`）、登录自动补发与提示、计数型资产交换后端服务（`MAIL_EXCHANGE_ASSET_HANDLERS`） |
-| `scripts/wayzer/lib/MdtStorage.kt` | 6 张邮件系统数据表定义、批发送（每批 300 条）、领奖/撤回/补发/转正迁移/FEFO 券核销与回滚、原子资产划转与互换事务 |
+| `scripts/wayzer/lib/MdtStorage.kt` | 6 张邮件系统数据表定义、批发送（每批 300 条）、超时 `DISPATCHING` 清理/手工作废、领奖/撤回/补发/转正迁移/FEFO 券核销与回滚、统一按序加锁的原子资产划转与互换事务 |
 | `scripts/wayzer/lib/TrustSystemEvents.kt` | 定义 `AccountSessionAuthedEvent`，在账号登录或注册成功后异步触发邮箱补发与待领提醒 |
 | `scripts/wayzer/lib/DatabaseFeatureSettings.kt` | 提供 `DatabaseFeature.Mail` 业务开关枚举（对应设置键 `serverFeatures.database.mail.enabled`） |
 | `scripts/wayzer/user/serverFeatureSettings.kts` | 提供 `/mailtoggle [on|off]` 根指令，支持 4 级管理员或控制台运行期启停邮件系统 |
@@ -80,7 +80,9 @@
 
 ### 撤回与通用奖励注册表
 
-- **撤回语义（`RECALLED`）**：撤回仅阻止尚未领取的玩家继续领取，并在管理详情与玩家信箱中展示「已撤回」状态；已领取入账的 `MDC` 与抽奖券**不追回**。撤回操作强制记入 `MdtMailAudit(action="RECALL")`。
+- **撤回与僵尸邮件兜底**：
+  - **撤回语义（`RECALLED`）**：撤回仅阻止尚未领取的玩家继续领取，并在管理详情与玩家信箱中展示「已撤回」状态；已领取入账的 `MDC` 与抽奖券**不追回**。撤回操作强制记入 `MdtMailAudit(action="RECALL")`。
+  - **异常派发兜底（`DISPATCHING` 清理）**：若服务端在跨批写入 `MdtMailRecipient` 中途意外崩溃导致主表滞留于 `DISPATCHING`，服务启动时自动扫表并将发起超过 `5` 分钟的滞留记录标为 `FAILED` + `deleted = true`（记入 `SEND_STALE_FAILED` 审计，同时释放发送者当日额度，且阈值保护避免误伤多服并行的正常派发）；管理详情页亦为滞留超过 `5` 分钟的 `DISPATCHING` 邮件提供「作废清理」按钮（`SEND_DISCARD`）。
 - **奖励注册表（`MAIL_REWARD_HANDLERS`）**：发信校验、标签展示、截止说明与领后缓存同步统一表驱动。当前已注册：
   - `MDC`：领取时在单事务内同时累加当前 `MDC` 与累计 `MDC`，并刷新 `TrustPoint` 在线缓存与变动提示。
   - `LOTTERY_TICKET`：领取时在同一事务内向 `MdtMailTicketLot` 插入独立批次记录，严格继承邮件本身的 `claimDeadline`（邮件永久有效则批次也永久有效）。
@@ -108,7 +110,7 @@
   - `swapCountableAssets(operator, sideAUid, assetTypeA, amountA, sideBUid, assetTypeB, amountB, reason)` / `swapCountableAssetsByOperatorUid(...)`
 - **权限边界**：仅限 `3++` 及以上权限操作；其中 `*ByOperatorUid` 离线调用仅接受 `console`、`system` 或 `trustLevelOrder >= 3++` 的持久化正式账号 `account:<id>`，拒绝离线 `staff:` 凭证与低权限主体。
 - **并发安全与账务规则**：
-  - 双边主体按 `uid` 字典序固定顺序执行 `MdtStorage.lockMailSubjectInTx`，消除交叉死锁并保证高并发余额扣减不超支；
+  - 双边主体通过 `MdtStorage.lockMailSubjectsSortedInTx` 按 `uid` 字典序固定顺序执行 `MdtStorage.lockMailSubjectInTx`（并与 `migrateStaffSubjectToAccount` 转正迁移保持一致，附 `40P01`/`40001` 死锁冲突短退避重试），消除交叉死锁并保证高并发余额与券批次扣减不超支；
   - `MDC`：单次上限 `100,000`，仅划转 `current_points`，**不增加 `total_points`**（防止刷累计 MDC / 资历等级），同步刷新双方 `TrustPoint` 缓存与 `Mail:exchange` 短提示；
   - `LOTTERY_TICKET`：单次上限 `999`，按 FEFO 顺序从转出方扣减并向接收方拆分写入新 `MdtMailTicketLot`，**严格继承原批次 `mailId` 与 `expiresAt`**（绝不洗白有效期）；
   - 全程写入 `MdtMailAudit(action="EXCHANGE")`，记录精确方向、批次拆分明细与原因说明。
@@ -121,11 +123,11 @@
 
 | 表名 | 用途 | 关键字段与约束 |
 |---|---|---|
-| `MdtMail` | 邮件主表 | 标题、正文、模板 key、槽位 JSON、发信人快照（`sender_uid`/`sender_name`/`sender_level`/`sender_mode`）、`target_mode`、`per_person_mdc`、`backfill_policy`、`claim_deadline`、`status`（`ACTIVE`/`RECALLED`）、`deleted` |
+| `MdtMail` | 邮件主表 | 标题、正文、模板 key、槽位 JSON、发信人快照（`sender_uid`/`sender_name`/`sender_level`/`sender_mode`）、`target_mode`、`per_person_mdc`、`backfill_policy`、`claim_deadline`、`status`（`DISPATCHING`/`ACTIVE`/`RECALLED`/`FAILED`）、`deleted` |
 | `MdtMailRecipient` | 收件人与状态 | `mail_id`、`recipient_uid`、`status`（`UNCLAIMED`/`CLAIMED`/`EXPIRED`）、`is_backfilled`、`read_at`、`claimed_at`、`deleted`；唯一索引 `(mail_id, recipient_uid)` |
 | `MdtMailReward` | 奖励明细表 | `mail_id`、`reward_type`、`amount`、`meta_json`、`sort_order` |
 | `MdtMailTicketLot` | 抽奖券批次 | `owner_uid`、`mail_id`、`total_count`、`remaining_count`、`expires_at`、`created_at`；索引 `(owner_uid, remaining_count, expires_at)` |
-| `MdtMailAudit` | 审计日志表 | `action`（`DISPATCH`/`RECALL`/`CLAIM`/`BACKFILL`/`LOTTERY_TICKET_USE`/`LOTTERY_TICKET_ROLLBACK`/`STAFF_MIGRATE`/`EXCHANGE`）、`actor_uid`/`actor_name`、`mail_id`、`target_uid`、`detail`、`created_at` |
+| `MdtMailAudit` | 审计日志表 | `action`（`SEND`/`SEND_FAILED`/`SEND_STALE_FAILED`/`SEND_DISCARD`/`RECALL`/`CLAIM`/`BACKFILL`/`LOTTERY_TICKET_USE`/`LOTTERY_TICKET_ROLLBACK`/`STAFF_MIGRATE`/`EXCHANGE`）、`actor_uid`/`actor_name`、`mail_id`、`target_uid`、`detail`、`created_at` |
 | `MdtMailStaffCredentials` | 未注册管理双因子凭证 | 主键 `uuid`、`usid`、`level_code`（`3++`/`4`）、`bound_by_uid`/`bound_by_name`、`enabled`、`created_at`/`updated_at` |
 
 ### MenuV4 界面结构
