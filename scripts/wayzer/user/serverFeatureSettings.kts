@@ -300,6 +300,7 @@ private fun databaseFeatureDescription(feature: DatabaseFeature): String = when 
     DatabaseFeature.SeniorityPromotion -> "按在线与绑定情况自动检测资历等级晋升"
     DatabaseFeature.Leaderboard -> "全服玩家数据排行榜统计与展示"
     DatabaseFeature.PlayerProfileStats -> "玩家信息面板中的数据库战绩与统计展示"
+    DatabaseFeature.Mail -> "游戏内邮件发送、领取与登录补发功能"
 }
 
 private suspend fun confirmDefaultLevelChange(player: Player, levelCode: String): Boolean {
@@ -1414,6 +1415,19 @@ command("playerprofilestats", "管理指令：开关玩家信息菜单的数据�
         val feature = DatabaseFeature.PlayerProfileStats
         if (arg.isEmpty()) returnReply(databaseFeatureStatusReply(feature).with())
         val enabled = parseFeatureToggle(arg[0]) ?: returnReply("[red]用法：/playerprofilestats <on|off>".with())
+        updateDatabaseFeature(feature, enabled, featureOperator(player))
+    }
+}
+
+command("mailtoggle", "管理指令：开关游戏内邮件功能") {
+    aliases = listOf("邮件开关")
+    usage = "[on|off]"
+    permission = "wayzer.admin.serverFeatures"
+    body {
+        if (!canManageServerFeatures(player)) returnReply("[red]仅已登录的4级玩家或控制台可修改。".with())
+        val feature = DatabaseFeature.Mail
+        if (arg.isEmpty()) returnReply(databaseFeatureStatusReply(feature).with())
+        val enabled = parseFeatureToggle(arg[0]) ?: returnReply("[red]用法：/mailtoggle <on|off>".with())
         updateDatabaseFeature(feature, enabled, featureOperator(player))
     }
 }
