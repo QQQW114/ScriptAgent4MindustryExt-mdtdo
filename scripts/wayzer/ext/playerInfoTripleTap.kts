@@ -1397,16 +1397,12 @@ private suspend fun showPlayerInfo(viewer: Player, target: Player) {
             val formTrailing = if (!activeFormName.isNullOrBlank()) {
                 MenuV4Theme.tint("#d7bcff", escapeMarkup(activeFormName))
             } else {
-                MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, "抽换")
+                MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, "选择")
             }
             val accountGroup = if (isSelf) listOf(
                 PlayerPanelAction("self_seniority", "[#e4e9f2]资历与信任", "info", iconColor = MenuV4Theme.INFO, trailing = MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, "进度"), action = subAction("act_self_seniority", "/seniority")),
                 PlayerPanelAction("self_title", "[#e4e9f2]称号面板", "players", iconColor = MenuV4Theme.ACCENT, trailing = if (hasEquippedTitle) null else MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, "换装"), action = subAction("act_self_title", "/title")),
-                PlayerPanelAction("self_form", "[#e4e9f2]随机形态", "refresh", iconColor = MenuV4Theme.EPIC, trailing = formTrailing, action = action("act_self_form") {
-                    with(playerRandomForm) { toggleRandomForm(viewer) }
-                    invalidateProfileCache(targetUid)
-                    if (Groups.player.contains(viewer) && Groups.player.contains(target)) selfMenu.refresh()
-                }),
+                PlayerPanelAction("self_form", "[#e4e9f2]随机形态", "refresh", iconColor = MenuV4Theme.EPIC, trailing = formTrailing, action = subAction("act_self_form", "/randomform")),
                 PlayerPanelAction("self_account", "[#e4e9f2]账号管理", "settings", iconColor = "#9aa5b6", action = subAction("act_self_account", "/account")),
                 PlayerPanelAction("self_help", "[#e4e9f2]帮助中心", "info", iconColor = "#9aa5b6", action = subAction("act_self_help", "/help")),
             ) else emptyList()

@@ -2987,7 +2987,7 @@ command("ultirandom", "商店技能：[purple]终极随机".with(), commands = S
             }
             9 -> {
                 val count = Groups.player.toList().count { target ->
-                    with(randomForm) { setCatgirlForm(target, reward = false, announce = false) }
+                    with(randomForm) { setCatgirlForm(target, announce = false) }
                 }
                 broadcast("[purple]{player.name}[white]激活了[purple]终极随机[white]：将所有人变成猫娘！共影响[accent]{count}[white]名玩家。".with("player" to player, "count" to count), quite = true)
             }
