@@ -8,7 +8,6 @@ import coreLibrary.lib.getOrNull
 import org.jetbrains.exposed.dao.id.EntityID
 import org.jetbrains.exposed.dao.id.IdTable
 import org.jetbrains.exposed.sql.*
-import org.jetbrains.exposed.sql.SchemaUtils.withDataBaseLock
 import org.jetbrains.exposed.sql.javatime.timestamp
 import org.jetbrains.exposed.sql.transactions.TransactionManager
 import org.jetbrains.exposed.sql.transactions.transaction
@@ -16,6 +15,8 @@ import org.jetbrains.exposed.sql.vendors.H2Dialect
 import org.jetbrains.exposed.sql.vendors.PostgreSQLDialect
 import java.time.Instant
 import kotlin.system.measureTimeMillis
+
+private const val PG_SCHEMA_LOCK_ID = 0x4D44544442494E49L // "MDTDBINI"
 
 /**
  * SA 3.4 数据库服务入口。
@@ -85,8 +86,9 @@ object DBApi {
     fun registerTable(vararg tables: Table) {
         script.registeredTable = script.registeredTable.orEmpty() + tables
         db.getOrNull()?.let { database ->
-            transaction(database) {
-                withDataBaseLock { initTable(tables.asIterable()) }
+            withSchemaInitLock(database) {
+                if (!TableVersion.exists()) SchemaUtils.createMissingTablesAndColumns(TableVersion)
+                initTable(tables.asIterable())
             }
         }
     }
@@ -103,10 +105,24 @@ object DBApi {
         val allTables = ScriptRegistry.allScripts { it.inst != null }
             .flatMapTo(mutableSetOf()) { it.inst?.registeredTable.orEmpty() }
 
-        transaction(database) {
-            withDataBaseLock {
-                SchemaUtils.createMissingTablesAndColumns(TableVersion)
-                initTable(allTables)
+        withSchemaInitLock(database) {
+            SchemaUtils.createMissingTablesAndColumns(TableVersion)
+            initTable(allTables)
+        }
+    }
+
+    /**
+     * 在同一 JVM 内与 PostgreSQL 跨进程间串行化建表检查。
+     * 不使用 Exposed 的 SchemaUtils.withDataBaseLock：其依赖持久化 busy 表，若进程曾在建表期间异常中断，
+     * 遗留的 busy=true 行会导致后续所有启动静默跳过建表与升级检查。
+     */
+    private inline fun withSchemaInitLock(database: Database, crossinline block: () -> Unit) {
+        synchronized(this) {
+            transaction(database) {
+                if (isPostgreSql(this)) {
+                    exec("SELECT pg_advisory_xact_lock(CAST($PG_SCHEMA_LOCK_ID AS bigint))")
+                }
+                block()
             }
         }
     }
