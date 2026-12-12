@@ -335,6 +335,9 @@ def check_doc_paths(repo: pathlib.Path) -> int:
             if disabled or re.search(r"<!--\s*doc-lint-ignore\s*-->", line):
                 continue
 
+            if in_fence:
+                continue
+
             line_no_code = re.sub(r"``.*?``|`[^`]+`", "", line)
             for m in link_re.finditer(line_no_code):
                 target = m.group(1).strip()
@@ -346,9 +349,6 @@ def check_doc_paths(repo: pathlib.Path) -> int:
                     cand = (mf.parent / target).resolve()
                 if not cand.exists():
                     errors.append(f"{rel_mf}:{idx} broken link -> {target}")
-
-            if in_fence:
-                continue
 
             for m in script_re.finditer(line):
                 sp = m.group(1)

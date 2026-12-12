@@ -592,6 +592,8 @@ function Invoke-StaticChecks {
                 if ($rawLine -match '<!--\s*doc-lint-enable\s*-->')  { $lintDisPath = $false; continue }
                 if ($lintDisPath -or ($rawLine -match '<!--\s*doc-lint-ignore\s*-->')) { continue }
 
+                if ($inFence) { continue }
+
                 $lineNoCode = [regex]::Replace($rawLine, '``.*?``|`[^`]+`', '')
                 $linkMatches = [regex]::Matches($lineNoCode, '\[[^\]]+\]\(([^)#]+)(?:#[^)]+)?\)')
                 foreach ($lm in $linkMatches) {
@@ -603,8 +605,6 @@ function Invoke-StaticChecks {
                         $docErrors.Add("${rel}:$($ln+1) Markdown 断链 -> $lTarget")
                     }
                 }
-
-                if ($inFence) { continue }
 
                 $scMatches = [regex]::Matches($rawLine, '(?:mdtserver/config/)?(scripts/[a-zA-Z0-9_./-]+\.(?:kts|kt))')
                 foreach ($sm in $scMatches) {

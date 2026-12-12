@@ -25,8 +25,19 @@
 
   var registry = [];
 
+  function cleanupEl(el) {
+    for (var i = registry.length - 1; i >= 0; i--) {
+      if (registry[i].el === el) {
+        if (registry[i].cleanup) {
+          try { registry[i].cleanup(); } catch (_) {}
+        }
+        registry.splice(i, 1);
+      }
+    }
+  }
+
   function findInstance(el) {
-    for (var i = 0; i < registry.length; i++) if (registry[i].el === el) return registry[i];
+    for (var i = registry.length - 1; i >= 0; i--) if (registry[i].el === el) return registry[i];
     return null;
   }
 
@@ -73,8 +84,7 @@
   function line(el, opts) {
     if (!el) return;
     opts = opts || {};
-    var old = findInstance(el);
-    if (old && old.cleanup) old.cleanup();
+    cleanupEl(el);
 
     var width = Math.max(320, Math.min(1000, Math.round(el.clientWidth || el.parentNode && el.parentNode.clientWidth || 1000)));
     var height = opts.height || 260;
@@ -94,7 +104,6 @@
     series.forEach(function (s) { n = Math.max(n, s.values.length); });
     if (!n || !series.length) {
       el.innerHTML = '<div class="chart-empty">' + U.esc(opts.emptyText || '暂无趋势数据') + '</div>';
-      registry.push({ el: el, cleanup: function () {} });
       return;
     }
 
@@ -183,15 +192,17 @@
       tip.style.top = Math.max(8, py - 10) + 'px';
     }
     function onLeave() { tip.hidden = true; }
+    function onTouch(e) {
+      if (e.touches && e.touches.length) { var t = e.touches[0]; onMove({ clientX: t.clientX }); }
+    }
     el.addEventListener('mousemove', onMove);
     el.addEventListener('mouseleave', onLeave);
-    el.addEventListener('touchstart', function (e) {
-      if (e.touches && e.touches.length) { var t = e.touches[0]; onMove({ clientX: t.clientX }); }
-    }, { passive: true });
+    el.addEventListener('touchstart', onTouch, { passive: true });
 
     var cleanup = function () {
       el.removeEventListener('mousemove', onMove);
       el.removeEventListener('mouseleave', onLeave);
+      el.removeEventListener('touchstart', onTouch);
     };
     registry.push({ el: el, cleanup: cleanup, state: state, svg: svg });
   }
@@ -204,6 +215,7 @@
   function sparkline(el, opts) {
     if (!el) return;
     opts = opts || {};
+    cleanupEl(el);
     var values = (Array.isArray(opts.values) ? opts.values : []).map(function (v) {
       var n = Number(v);
       return isFinite(n) && n >= 0 ? n : 0;
@@ -248,8 +260,7 @@
   function candlestick(el, opts) {
     if (!el) return;
     opts = opts || {};
-    var old = findInstance(el);
-    if (old && old.cleanup) old.cleanup();
+    cleanupEl(el);
 
     var bars = (Array.isArray(opts.bars) ? opts.bars : []).map(function (b) {
       return {
@@ -415,9 +426,9 @@
   }
 
   function clear(el) {
-    var inst = findInstance(el);
-    if (inst && inst.cleanup) inst.cleanup();
-    if (el) el.innerHTML = '';
+    if (!el) return;
+    cleanupEl(el);
+    el.innerHTML = '';
   }
 
   global.PortalChart = { line: line, candlestick: candlestick, sparkline: sparkline, clear: clear };
