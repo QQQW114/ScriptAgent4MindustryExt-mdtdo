@@ -1,6 +1,6 @@
 # 抽奖系统（Lottery）
 
-> 本文记录 MDT DO 抽奖系统的现行规则、指令、经济与双重保底、每日免费抽、3 选 1 弹窗、11 项协议技能互通、全服 300 抽共享红包池、能力/武器双槽模块化单位体系、World Markers 视觉演出及 MenuV3 界面呈现；技能总入口见 [skill-system.md](skill-system.md)，商店与协议商品见 [shop-system.md](shop-system.md)，红包领取见 [trust-system.md](trust-system.md)，数据库表结构见 [database-system.md](database-system.md)。
+> 本文记录 MDT DO 抽奖系统的现行规则、指令、经济与双重保底、每日免费抽、3 选 1 弹窗、11 项协议技能互通、全服 300 抽共享红包池、能力/武器双槽模块化单位体系、World Markers 视觉演出及 MenuV4 界面呈现；技能总入口见 [skill-system.md](skill-system.md)，商店与协议商品见 [shop-system.md](shop-system.md)，红包领取见 [trust-system.md](trust-system.md)，数据库表结构见 [database-system.md](database-system.md)。
 
 ---
 
@@ -8,9 +8,9 @@
 
 | 路径 | 职责 |
 |---|---|
-| `scripts/wayzer/user/ext/skillsLottery.kts` | `/lottery`、`/抽奖`、`/lotteryadmin` 指令、`/skill` 主菜单入口注册、五档概率结算、每日免费抽、3 选 1 弹窗与十连队列、个人 80/300 双重保底、全服 300 抽共享红包池、五档召唤法阵开奖演出、MenuV3 大厅与 5 页签图鉴、`MdtLotteryPity` / `MdtLotteryExtraState` / `MdtLotteryGlobalState` 持久化 |
+| `scripts/wayzer/user/ext/skillsLottery.kts` | `/lottery`、`/抽奖`、`/lotteryadmin` 指令、`/skill` 主菜单入口注册、五档概率结算、每日免费抽、3 选 1 弹窗与十连队列、个人 80/300 双重保底、全服 300 抽共享红包池、五档召唤法阵开奖演出、MenuV4 大厅与 5 页签图鉴、`MdtLotteryPity` / `MdtLotteryExtraState` / `MdtLotteryGlobalState` 持久化 |
 | `scripts/wayzer/user/ext/skillsLotteryUnits.kts` | 32 种主力单位池、12 角色细分子池 + 6 底盘共享池、23 能力 + 22 武器双槽模块引擎、14 台招牌单位预设、World Markers 光环/进度环/轨道空降视觉引擎、6 套 PNG 透明法阵贴图流式下发与并发上限管控 |
-| `scripts/wayzer/user/skillShop.kts` | 11 项传说/超越协议技能定义与执行引擎、`/skillshop` MenuV3 双页签商店、与抽奖系统共享 `MdtPlayerSkills` 持久化解锁状态 |
+| `scripts/wayzer/user/skillShop.kts` | 11 项传说/超越协议技能定义与执行引擎、`/skillshop` MenuV4 双页签商店、与抽奖系统共享 `MdtPlayerSkills` 持久化解锁状态 |
 | `scripts/wayzer/user/trustPoint.kts` + `scripts/wayzer/lib/MdtStorage.kt` | 全服共享保底触发的系统抽奖红包发放、有界均值随机分配与 `/grab` 领取 |
 | `config/lottery/jokes.txt`（可选） | 普通档位 MDC 奖励附带的轻幽默扩展文案池（每行一条，缺失时使用内置 30 条文案，支持 `/lotteryadmin reload` 重载） |
 | `lottery-banner.png`、`lottery-aura-{royal,nuke,storm,naval,bio,summon}.png` | 抽奖大厅横幅（480×96）与 6 套单位/法阵透明光环贴图（96×96），按连接世代经 `netServer.sendTexture` 首次下发缓存 |
@@ -62,7 +62,7 @@
 
 - **个人 80 抽传说保底（`MdtLotteryPity`）**：连续 79 抽未出传说及以上时，第 80 抽强制保底为传说（命中传说或超越均重置计数）。
 - **个人 300 抽超越大保底（`MdtLotteryExtraState`）**：累计达到第 300 抽时强制触发一次**超越协议技能 3 选 1**并重置 300 抽计数（期间提前自然命中超越同样重置）。
-- **3 选 1 MenuV3 弹窗**：触发时为玩家生成 3 个同品质候选奖励（单位展示具体机型、招牌名与模块组合，协议技能优先展示未拥有项），限时 **20 秒**选择；超时或主动关闭将自动随机择一发放并落地。十连中若触发多个 3 选 1，统一在十连演出结束后按顺序逐个弹出。
+- **3 选 1 MenuV4 弹窗**：触发时为玩家生成 3 个同品质候选奖励（单位展示具体机型、招牌名与模块组合，协议技能优先展示未拥有项），限时 **20 秒**选择；超时或主动关闭将自动随机择一发放并落地。十连中若触发多个 3 选 1，统一在十连演出结束后按顺序逐个弹出。
 - **协议技能互通与集齐折算**：抽中传说/超越协议技能时，优先从未拥有的同级协议池抽取并永久写入 `MdtPlayerSkills`（与 `/skillshop` 商店直购互通，解锁后在 `/skill shop` 的「协议技能」页签释放）；若该档全部协议均已拥有，自动折算为 **`+8 次免费抽奖`**（传说）或 **`+18 次免费抽奖`**（超越）。
 - **无存活单位与上限折算**：仅稀有档位的 T3 单位与混沌枪膛在无法投放/无存活附身单位时折算 **`+15 MDC`**（仅计入当前 MDC）；普通即时增益与史诗 T4 无法生效时不折算 MDC；传说 T5 满员或无法投放时折算 **`+2 次免费抽奖`**。
 
@@ -105,7 +105,7 @@
 
 ---
 
-## 5. World Markers 视觉引擎与 MenuV3 界面
+## 5. World Markers 视觉引擎与 MenuV4 界面
 
 ### World Markers 单位与开奖视觉体系
 

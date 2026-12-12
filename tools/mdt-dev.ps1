@@ -9,7 +9,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet("help", "check", "start", "stop", "status", "cmd", "reload", "verify", "logs", "smoke-web", "smoke-email", "menu-preview")]
+    [ValidateSet("help", "check", "start", "stop", "status", "cmd", "reload", "verify", "logs", "smoke-web", "smoke-email", "menu-preview", "diff-subserver")]
     [string]$Action = "help",
 
     [Parameter(Position = 1)]
@@ -50,7 +50,10 @@ param(
     [string]$Frame = "all",
     [string]$AssetsDir = "",
     [string]$Title = "",
-    [switch]$FillScreen
+    [switch]$FillScreen,
+    [string]$MainRef = "main",
+    [string]$SubRef = "mdc-do",
+    [switch]$Json
 )
 
 $ErrorActionPreference = "Stop"
@@ -573,6 +576,75 @@ function Invoke-StaticChecks {
             # 5d. 文档体量告警（docs/ 下单文件超过 450 行）
             if ($rel.StartsWith("docs/") -and $lines.Count -gt 450) {
                 $docWarns.Add("${rel} 共 $($lines.Count) 行（超过 450 行推荐上限，建议精简或拆归 Issue/PR）")
+            }
+
+            # 5f. 显式源码/文档路径与 Markdown 相对断链检查
+            $allowDocPaths = @("email-service/config.json", "stats-web/web-config.json", "mdtserver/server.properties", "tools/dev-local.json", "tools/sync-repo.ps1")
+            $inFence = $false
+            $lintDisPath = $false
+            for ($ln = 0; $ln -lt $lines.Count; $ln++) {
+                $rawLine = $lines[$ln]
+                if ($rawLine.Trim().StartsWith('```')) {
+                    $inFence = -not $inFence
+                    continue
+                }
+                if ($rawLine -match '<!--\s*doc-lint-disable\s*-->') { $lintDisPath = $true; continue }
+                if ($rawLine -match '<!--\s*doc-lint-enable\s*-->')  { $lintDisPath = $false; continue }
+                if ($lintDisPath -or ($rawLine -match '<!--\s*doc-lint-ignore\s*-->')) { continue }
+
+                $lineNoCode = [regex]::Replace($rawLine, '``.*?``|`[^`]+`', '')
+                $linkMatches = [regex]::Matches($lineNoCode, '\[[^\]]+\]\(([^)#]+)(?:#[^)]+)?\)')
+                foreach ($lm in $linkMatches) {
+                    $lTarget = $lm.Groups[1].Value.Trim()
+                    if ([string]::IsNullOrWhiteSpace($lTarget) -or $lTarget -match '^(https?://|mailto:)') { continue }
+                    $cleanTarget = $lTarget.TrimEnd('/')
+                    $resolvedTarget = Join-Path $df.DirectoryName ($cleanTarget.Replace('/', [System.IO.Path]::DirectorySeparatorChar))
+                    if (-not (Test-Path -LiteralPath $resolvedTarget)) {
+                        $docErrors.Add("${rel}:$($ln+1) Markdown 断链 -> $lTarget")
+                    }
+                }
+
+                if ($inFence) { continue }
+
+                $scMatches = [regex]::Matches($rawLine, '(?:mdtserver/config/)?(scripts/[a-zA-Z0-9_./-]+\.(?:kts|kt))')
+                foreach ($sm in $scMatches) {
+                    $sp = $sm.Groups[1].Value
+                    if ($sp.Contains('*') -or $sp.Contains('xxx') -or $sp.Contains('<')) { continue }
+                    $spAbs = Join-Path $RepoRoot ($sp.Replace('/', [System.IO.Path]::DirectorySeparatorChar))
+                    if (-not (Test-Path -LiteralPath $spAbs)) {
+                        $docErrors.Add("${rel}:$($ln+1) 失效脚本路径 -> $sp")
+                    }
+                }
+
+                $shortMatches = [regex]::Matches($rawLine, '\b((?:coreMindustry|coreLibrary|wayzer|mapScript|lemon|bootStrap|ext|user|cmds|map|reGrief|security)/[a-zA-Z0-9_.-]+\.(?:kts|kt))\b')
+                foreach ($shm in $shortMatches) {
+                    $sh = $shm.Groups[1].Value
+                    if ($sh.Contains('xxx') -or $sh.Contains('<')) { continue }
+                    $shFs = $sh.Replace('/', [System.IO.Path]::DirectorySeparatorChar)
+                    $ok = $false
+                    if ($sh -match '^(ext|user|cmds|map|reGrief|security)/') {
+                        $c1 = Join-Path (Join-Path $RepoRoot "scripts\wayzer") $shFs
+                        $c2 = Join-Path (Join-Path $RepoRoot "scripts\wayzer\user") $shFs
+                        $ok = (Test-Path -LiteralPath $c1) -or (Test-Path -LiteralPath $c2)
+                    } else {
+                        $c3 = Join-Path (Join-Path $RepoRoot "scripts") $shFs
+                        $ok = Test-Path -LiteralPath $c3
+                    }
+                    if (-not $ok) {
+                        $docErrors.Add("${rel}:$($ln+1) 失效脚本简写路径 -> $sh")
+                    }
+                }
+
+                $rpMatches = [regex]::Matches($rawLine, '`((?:docs|tools|updater|stats-web|email-service)/[a-zA-Z0-9_./-]+)`')
+                foreach ($rm in $rpMatches) {
+                    $rp = $rm.Groups[1].Value
+                    if (($allowDocPaths -contains $rp) -or $rp.Contains('*') -or $rp.Contains('<') -or $rp.Contains('xxx')) { continue }
+                    if ($rp -match '^(scripts/data/|scripts/cache/|scripts/external-cp/|stats-web/web-data/)') { continue }
+                    $rpAbs = Join-Path $RepoRoot ($rp.Replace('/', [System.IO.Path]::DirectorySeparatorChar))
+                    if (-not (Test-Path -LiteralPath $rpAbs)) {
+                        $docErrors.Add("${rel}:$($ln+1) 失效仓库相对路径 -> $rp")
+                    }
+                }
             }
         }
 
@@ -1359,13 +1431,137 @@ function Show-DevStatus {
     }
 }
 
+# ---------- 8. 主服 / 分服只读差异分类（diff-subserver） ----------
+function Invoke-DiffSubserver {
+    $gitExe = Get-Command git -ErrorAction SilentlyContinue
+    if ($null -eq $gitExe) { throw "未找到 git 命令，无法执行 diff-subserver。" }
+
+    $mainSha = ((& git -C $RepoRoot rev-parse --verify "${MainRef}^{commit}" 2>$null) | Select-Object -First 1)
+    $subSha = ((& git -C $RepoRoot rev-parse --verify "${SubRef}^{commit}" 2>$null) | Select-Object -First 1)
+    if ([string]::IsNullOrWhiteSpace($mainSha) -or [string]::IsNullOrWhiteSpace($subSha)) {
+        throw "无法解析对比提交: MainRef=$MainRef SubRef=$SubRef"
+    }
+    $mainSha = $mainSha.Trim()
+    $subSha = $subSha.Trim()
+
+    $mbOut = (& git -C $RepoRoot merge-base $mainSha $subSha 2>$null)
+    $mbSha = if ($LASTEXITCODE -eq 0 -and $null -ne $mbOut) { ($mbOut | Select-Object -First 1).Trim() } else { "" }
+
+    $mainOnlyExact = @(
+        "docs/account-email-binding.md", "docs/email-service.md",
+        "scripts/wayzer/user/accountMigrate.kts", "scripts/wayzer/user/emailBind.kts", "scripts/wayzer/user/emailOnboarding.kts",
+        "updater/update-email-service.bat", "updater/update-email-service.ps1", "updater/update-mainserver-scripts.bat"
+    )
+    $dualCustomExact = @("scripts/coreMindustry/menu.kts", "scripts/wayzer/user/accountAuth.kts")
+
+    function Get-BlobAt([string]$RefSha, [string]$RelPath) {
+        $out = (& git -C $RepoRoot rev-parse --verify "${RefSha}:${RelPath}" 2>$null)
+        if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace(($out | Out-String))) {
+            return ($out | Select-Object -First 1).Trim()
+        }
+        return ""
+    }
+
+    function Get-BlobHistory([string]$RefSha, [string]$RelPath) {
+        $list = New-Object System.Collections.Generic.List[string]
+        $raw = @(& git -c core.quotepath=false -C $RepoRoot log --follow --no-renames --raw --no-abbrev --format= $RefSha -- $RelPath 2>$null)
+        foreach ($ln in $raw) {
+            $t = $ln.Trim()
+            if (-not $t.StartsWith(":")) { continue }
+            $meta = ($t -split "`t", 2)[0] -split "\s+"
+            if ($meta.Count -ge 4) {
+                $oldS = $meta[2]; $newS = $meta[3]
+                if ($newS -ne ("0" * 40) -and (-not $list.Contains($newS))) { $list.Add($newS) }
+                if ($oldS -ne ("0" * 40) -and (-not $list.Contains($oldS))) { $list.Add($oldS) }
+            }
+        }
+        return ,$list
+    }
+
+    $diffLines = @(& git -c core.quotepath=false -C $RepoRoot diff --name-status --no-renames $mainSha $subSha)
+    $mainOnly = New-Object System.Collections.Generic.List[object]
+    $dualCustom = New-Object System.Collections.Generic.List[object]
+    $pendingSync = New-Object System.Collections.Generic.List[object]
+    $unknown = New-Object System.Collections.Generic.List[object]
+
+    foreach ($dl in $diffLines) {
+        if ([string]::IsNullOrWhiteSpace($dl)) { continue }
+        $parts = $dl -split "`t", 2
+        if ($parts.Count -ne 2) { continue }
+        $st = $parts[0].Trim()
+        $path = $parts[1].Trim().Trim('"')
+
+        if (($mainOnlyExact -contains $path) -or $path.StartsWith("email-service/")) {
+            if ($st -eq "D") { $mainOnly.Add([pscustomobject]@{ path = $path; diffStatus = $st; reason = "main-only-excluded" }) }
+            else { $unknown.Add([pscustomobject]@{ path = $path; diffStatus = $st; reason = "excluded-path-present-or-modified-on-subserver" }) }
+            continue
+        }
+        if ($dualCustomExact -contains $path) {
+            $dualCustom.Add([pscustomobject]@{ path = $path; diffStatus = $st; mergeAction = "hunk-by-hunk-required" })
+            continue
+        }
+
+        $mBlob = Get-BlobAt $mainSha $path
+        $sBlob = Get-BlobAt $subSha $path
+        $mHist = Get-BlobHistory $mainSha $path
+        $sHist = Get-BlobHistory $subSha $path
+
+        if (-not [string]::IsNullOrWhiteSpace($mBlob) -and [string]::IsNullOrWhiteSpace($sBlob)) {
+            if ($sHist.Count -eq 0) { $pendingSync.Add([pscustomobject]@{ path = $path; diffStatus = $st; reason = "added-on-main-never-on-sub" }) }
+            else { $unknown.Add([pscustomobject]@{ path = $path; diffStatus = $st; reason = "deleted-on-sub-after-prior-history" }) }
+        } elseif ([string]::IsNullOrWhiteSpace($mBlob) -and -not [string]::IsNullOrWhiteSpace($sBlob)) {
+            if ($mHist.Contains($sBlob)) { $pendingSync.Add([pscustomobject]@{ path = $path; diffStatus = $st; reason = "removed-on-main-after-shared-version" }) }
+            else { $unknown.Add([pscustomobject]@{ path = $path; diffStatus = $st; reason = "subserver-only-or-divergent-file" }) }
+        } elseif (-not [string]::IsNullOrWhiteSpace($mBlob) -and -not [string]::IsNullOrWhiteSpace($sBlob)) {
+            $sInM = $mHist.Contains($sBlob)
+            $mInS = $sHist.Contains($mBlob)
+            if ($sInM -and (-not $mInS)) { $pendingSync.Add([pscustomobject]@{ path = $path; diffStatus = $st; reason = "main-evolved-from-sub-blob" }) }
+            elseif ($mInS -and (-not $sInM)) { $unknown.Add([pscustomobject]@{ path = $path; diffStatus = $st; reason = "subserver-ahead-of-main-blob" }) }
+            else { $unknown.Add([pscustomobject]@{ path = $path; diffStatus = $st; reason = "diverged-branches-need-manual-review" }) }
+        } else {
+            $unknown.Add([pscustomobject]@{ path = $path; diffStatus = $st; reason = "unclassified" })
+        }
+    }
+
+    $resObj = [ordered]@{
+        repo       = $RepoRoot
+        mainRef    = $MainRef
+        mainCommit = $mainSha.Substring(0, [Math]::Min(7, $mainSha.Length))
+        subRef     = $SubRef
+        subCommit  = $subSha.Substring(0, [Math]::Min(7, $subSha.Length))
+        mergeBase  = if ([string]::IsNullOrWhiteSpace($mbSha)) { $null } else { $mbSha.Substring(0, [Math]::Min(7, $mbSha.Length)) }
+        counts     = [ordered]@{
+            totalDiffFiles = $diffLines.Count
+            mainOnly       = $mainOnly.Count
+            dualCustom     = $dualCustom.Count
+            pendingSync    = $pendingSync.Count
+            unknown        = $unknown.Count
+        }
+        mainOnly    = $mainOnly
+        dualCustom  = $dualCustom
+        pendingSync = $pendingSync
+        unknown     = $unknown
+    }
+
+    if ($Json) {
+        $resObj | ConvertTo-Json -Depth 6
+    } else {
+        Write-Host ("Diff {0} ({1}) vs {2} ({3}) [merge-base={4}]:" -f $MainRef, $resObj.mainCommit, $SubRef, $resObj.subCommit, $(if ($resObj.mergeBase) { $resObj.mergeBase } else { "none" })) -ForegroundColor Cyan
+        Write-Host ("  mainOnly={0} | dualCustom={1} | pendingSync={2} | unknown={3}" -f $mainOnly.Count, $dualCustom.Count, $pendingSync.Count, $unknown.Count)
+        if ($dualCustom.Count -gt 0) { Write-Host ("  [DualCustom - 逐处合并]: {0}" -f (($dualCustom | ForEach-Object { $_.path }) -join ", ")) -ForegroundColor Yellow }
+        if ($pendingSync.Count -gt 0) { Write-Host ("  [PendingSync - 待跟进]: {0}" -f (($pendingSync | ForEach-Object { $_.path }) -join ", ")) -ForegroundColor Green }
+        if ($unknown.Count -gt 0) { Write-Host ("  [Unknown - 需复核]: {0}" -f (($unknown | ForEach-Object { "$($_.path)($($_.reason))" }) -join ", ")) -ForegroundColor Red }
+    }
+    return $true
+}
+
 # ---------- 帮助信息 ----------
 function Show-Help {
     @"
 MDT DO 标准化开发调试与验收工具（tools/mdt-dev.ps1）
 
 常用命令：
-  check                             轻量快速静态预检（仅文本/正则检查，不编译 Kotlin，不能替代 verify -Mode cold）
+  check                             轻量快速静态预检（文本/正则/断链扫描，不编译 Kotlin，不能替代 verify -Mode cold）
   start [-ClearCache] [-ForceRestart] [-SyncToServer]
                                     非阻塞冷启动开发服并自动校验 banner、scriptdiag count、sa listFailed
   stop                              精准停止本工作区开发服并等待端口释放
@@ -1382,9 +1578,11 @@ MDT DO 标准化开发调试与验收工具（tools/mdt-dev.ps1）
                [-Suite core|v3|v2] [-InputFile draft.msui|cap.json] [-Viewports ...]
                [-DebugOverlay] [-AutoStart] [-KeepRunning] [-OutDir ...]
                                     抓取真实菜单并渲染多视口 PNG + 拼图 + 自动布局体检报告（输出到 .scratch/menu-preview/）
+  diff-subserver [-MainRef main] [-SubRef mdc-do] [-Json]
+                                    只读比较主/分服提交，按主服独有/两服定制/待同步/无法判断分类输出
 
 协作者独立克隆仓库说明：
-  1) check 可在无服务端环境下直接运行；
+  1) check 与 diff-subserver 可在无服务端环境下直接运行；
   2) 复制 tools/dev-local.example.json 为 tools/dev-local.json 并填写本机 serverDir，
      即可通过 -SyncToServer 自动把仓库 scripts/ 镜像到测试服并执行 start / reload / verify。
 "@ | Write-Host
@@ -1427,6 +1625,9 @@ switch ($Action) {
     }
     "menu-preview" {
         if (Invoke-MenuPreview) { exit 0 } else { exit 1 }
+    }
+    "diff-subserver" {
+        if (Invoke-DiffSubserver) { exit 0 } else { exit 1 }
     }
     "verify" {
         $okCheck = Invoke-StaticChecks

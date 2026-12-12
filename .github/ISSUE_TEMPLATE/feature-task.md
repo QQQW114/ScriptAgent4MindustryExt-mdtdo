@@ -1,6 +1,6 @@
 ---
 name: 功能开发 / 架构调整任务
-about: 中/大型功能、跨模块改动、核心库或数据库变更前必须先建此 Issue 追踪范围与进度
+about: 中/大型功能、跨模块改动、核心库或数据库变更前建议先建此 Issue 明确边界与进度
 title: "[Task] "
 labels: enhancement
 ---
@@ -13,24 +13,25 @@ labels: enhancement
 
 - **本次要做**：
   - 
-- **明确不做**（防止 AI 扩写范围）：
+- **明确不做**（防止任意扩写或局部例外升格）：
   - 
-- **影响分支**：`main`（主服） / 同时同步 `mdc-do`（分服）
+- **影响分支**：`main`（主服） / 按 `docs/mdc-do-sync.md` 跟进 `mdc-do`（分服）
 
-## 3. 涉及模块与风险预判
+## 3. 涉及模块、权责与风险预判
 
 - 涉及脚本 / 目录：
-- 是否修改 `.kt` 核心库（`wayzer/lib/*.kt`、`vote.lib.kt`）：否 / 是（原因：）
+- 是否改变全服方向 / 跨系统经济 / 货币体系 / 权限模型：否 / 是（需负责人把关）
+- 是否修改 `.kt` 核心库（`wayzer/lib/*.kt`、`vote.lib.kt`）：否 / 是（须清缓存冷启动验证）
 - 是否涉及数据库表结构或配置迁移：否 / 是（兼容策略：）
 
-## 4. 模块拆解与进度追踪（每完成一项开独立 PR 与新会话）
+## 4. 模块拆解与进度追踪（部分交付用 Refs 关联，不要提前关闭总单）
 
 - [ ] 子任务 1：
 - [ ] 子任务 2：
-- [ ] 更新对应 `docs/<系统>.md` 与 `CHANGELOG.md`
+- [ ] 同步受影响的 `docs/<系统>.md` 与 `CHANGELOG.md`
 
 ## 5. 验收标准
 
-- [ ] `tools/mdt-dev.ps1 check` 0 报错
-- [ ] `tools/mdt-dev.ps1 verify -Mode cold`（改 `.kt` 库加 `-ClearCache`）通过
-- [ ] 关键功能验收点：
+- [ ] 静态检查与路径断链检查 0 报错（`tools/mdt-dev.ps1 check` / 跨平台检查）
+- [ ] 改动 `.kts`/`.kt` 时完成冷启动验收并贴出启动汇总、`scriptdiag count`、`sa listFailed`（改 `.kt` 库须 `-ClearCache`）
+- [ ] 关键功能 / 菜单 / Web / 双服同步验收点与未测平台说明：

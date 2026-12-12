@@ -34,6 +34,8 @@
 | 原生在线管理员（`player.admin`）或已绑定双因子未注册 `3++` / `4` 管理 | `staff:<uuid>` | `4` 级与原生 `admin`：发信/管理与收件/领奖/抽奖；`3++`：仅收件、领奖与使用邮件券/MDC 抽奖（不可进 `/mail admin` 发信或管理） | 必须同时匹配启用的 `MdtMailStaffCredentials` 中 `uuid + usid`（原生在线 `admin` 直通 `4` 级） |
 | 未登录普通游客 | 返回 `null` | 不可打开邮箱、不可收件或领奖 | 输入 `/mail` 或 `/lottery` 时提示先注册或登录账号 |
 
+- **`staff:<uuid>` 作用域约束（系统局部例外）**：`staff:<uuid>` 仅用于邮件收件/领奖/管理（仅 `4` 级）以及联动的 `/lottery` FEFO 抽奖券核销；**不能直接推广到 `/shop` 商店、`/signin` 签到、`/pay` 转账或 `/stock` 股票交易（这些入口统一要求正式账号 `account:<id>`）**。
+
 - **未注册管理员双因子管理**：4 级管理员或控制台可通过 `/mailstaffbind <在线玩家/3位id/#id> [3++|4]` 绑定当前在线对象的 UUID+USID 凭据（其中 `3++` 仅获授个人收件/领奖与 `/lottery` 资格，不可发信或进入邮件管理），通过 `/mailstaffunbind <玩家/3位id/#id/uuid>` 吊销凭据。
 - **转正自动归档**：当持有 `staff:<uuid>` 资产的管理员后续注册或登录正式账号（经 `canMigrateStaffSubject` 双因子校验）时，`MdtStorage.migrateStaffSubjectToAccount` 在单事务内自动并回历史收件记录、活跃抽奖券批次（去重保护）及 `MDC` 资产，并在 `MdtMailAudit` 记录 `STAFF_MIGRATE`。
 

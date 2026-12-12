@@ -16,8 +16,7 @@
   - `missileStormUnitNames`：`scathe-missile*` 系列导弹单位。
   - 适合复用到导弹/召唤类玩法。
 
-建议后续正式开发时，把下面文档表转成一个共享脚本/库，例如：
-`mdtserver/config/scripts/wayzer/lib/HybridUnitCatalog.kt` 或 `wayzer/user/ext/hybridUnits.lib.kt`，避免每个玩法脚本各自维护一份。
+当前抽奖模块化单位池与杂交单位玩法已在 `scripts/wayzer/user/ext/skillsLotteryUnits.kts` 与 `scripts/mapScript/tags/hybrid.kts` 中各自维护；本表继续作为全仓单位阶级/底盘分类的总览参考，新增玩法脚本时优先复用上述已有实现。
 
 ---
 

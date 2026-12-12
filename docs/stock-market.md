@@ -12,7 +12,7 @@
 
 1. **极简插件架构**：游戏侧仅新增 `scripts/wayzer/user/stockMarket.kts` 单一插件脚本；原子资金与持仓事务统一收敛于 `MdtStorage.kt`。
 2. **整数 MDC 与四舍五入结算**：行情报价、锚定价值与强平判定内部保留千分位毫 MDC 精度（`1 MDC = 1000 mMDC`），**反映到玩家钱包、证券余额、成交清算、手续费、保证金、盈亏与退还的全部 MDC 一律为整数，统一按 `RoundingMode.HALF_UP` 四舍五入落账**；配合 `minOrderNotionalMdc >= 100` 与 `minOrderFeeMdc >= 1`（以及限价单分拆舍入缓冲冻结），杜绝拆单零费或舍入套利。
-3. **保级底仓锁定（爆仓不掉级）**：从主钱包转入证券账户时，依据 `trustPromotion.kts` 的未锁定降级线保留主钱包最低现存 MDC（`3+` 留 `101 MDC`、`3` 留 `51 MDC`，`0/1/2/3++/4` 及锁定账号或原生 `admin` 留 `0`）；转出回主钱包仅增加 `current_points`，**绝不增加 `total_points`**，确保任何证券亏损或杠杆爆仓均不会触发信任等级下滑。
+3. **保级底仓锁定（爆仓不掉级，可归零不可负债）**：遵循全服「MDC 可归零不可负债」刚性底线，从主钱包转入证券账户时，依据 `trustPromotion.kts` 的未锁定降级线保留主钱包最低现存 MDC（`3+` 留 `101 MDC`、`3` 留 `51 MDC`，`0/1/2/3++/4` 及锁定账号或原生 `admin` 留 `0`）；证券亏损/强平最多使证券可用余额归零且不负债、不倒扣主钱包，盈利转出回主钱包仅增加 `current_points`（**绝不增加 `total_points`**）。涉及跨系统货币发行或全服经济规则变动须由负责人把关；分服 `mdc-do` 可通过 `config.key` 调节经济门槛，随 `main` 按 [mdc-do-sync.md](mdc-do-sync.md) 同步。
 4. **PvP 与沙盒休市停盘**：地图满足 `state.rules.pvp || MapManager.current.mode == Gamemode.pvp` 或处于沙盒/编辑器/`@unlimited` 模式时，市场自动进入休市停盘状态，禁止一切买入、卖出、撤单、开平仓、IPO 申购、资金转入、强平扫描与交易日计时（仅允许只读看盘与将已解冻证券现金转出回主钱包）。
 
 ---

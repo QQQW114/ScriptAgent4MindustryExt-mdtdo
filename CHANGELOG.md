@@ -5,6 +5,7 @@
 
 ## Unreleased
 
+- **跨平台协作规范、双服差异检查与旧路径清理（Refs #49）**：精简 `AGENTS.md` / `CONTRIBUTING.md` / `docs/workflow.md` / 模板与更新器说明并去除强制换对话与单一审批限制，集中区分 MDC 经济原则与系统局部例外、修复 `MenuV4`/私聊/地区/介绍旧路径断链，并新增主分服只读差异分类（`tools/mdt-dev.ps1 diff-subserver`、`tools/subserver-diff.py`）及文档断链静态校验。
 - **股票交易市场系统与只读 K 线看板（#48）**：新增单插件 `wayzer/user/stockMarket.kts`（`/stock`、`MenuV4` 8 页签终端、`/stocktoggle`、`/stockadmin`）及 `MdtStorage` 11 张证券/杠杆/IPO/新闻/审计表，支持资历 ≥ 2 级开户、Trust 3/3+ 保级底仓 `1:1` 整数 `HALF_UP` 银证划转（绝不因爆仓掉级、转出不计 `total_points`）、混合撮合与 `±10%` T+1、PvP/沙盒自动休市停盘、有效对局日结、最高 `1000x` 逐仓零穿仓杠杆与 ADL 风险池、平滑新闻、IPO 打新、24h 同 IP 防对敲、`scoreboard.ext.stock` 记分板及 `stats-web/markets.html`（`GET /api/markets`）纯只读 K 线看板，详见 `docs/stock-market.md`。
 - **封禁系统与原版 `settings.bin` 联动及防误封拦截**：拦截游戏内原版玩家列表「封禁」按钮误触发的永久+IP连坐封禁，打通 `/banlist`、`/banips`、`/unbanX`、`/unbanip` 与 `/security check` 对原版 `settings.bin` UUID/IP/网段封禁的展示、校验与同步解除。
 - **服务端运行基线升级至 MindustryX B513（v160.8）**：主服（MDT DO）与分服（MDC DO）服务端 JAR 基线同步跟进至 `server-2026.11.28.B513.jar`（Mindustry v160.8 / `prerelease-2026.11.28.B513`），门户展示标签与兼容/架构/部署文档同步更新。
