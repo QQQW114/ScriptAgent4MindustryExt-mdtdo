@@ -1698,13 +1698,22 @@ private suspend fun adminDeleteAccount(operator: Player?, target: String, confir
         return false
     }
     val account = lookup.account
-    if (operator != null && !confirmAccountDeletion(operator, account.qq, "确认管理删除账号")) {
-        operator.sendMessage("[yellow]已取消删除账号")
-        return false
+    val hasStock = withContext(Dispatchers.IO) {
+        MdtStorage.hasActiveStockCommitments(MdtStorage.accountSubjectUid(account.id))
+    }
+    if (operator != null) {
+        val promptTitle = if (hasStock) "确认管理删除账号（含证券资产回收）" else "确认管理删除账号"
+        if (!confirmAccountDeletion(operator, account.qq, promptTitle)) {
+            operator.sendMessage("[yellow]已取消删除账号")
+            return false
+        }
     }
     if (operator == null && !confirmedByConsole) {
         logger.warning("控制台用法：deleteaccount <QQ账号/玩家UUID/account:id> confirm")
         return false
+    }
+    if (hasStock) {
+        logger.warning("正在删除含活跃证券资产账号 ${account.qq} (account:${account.id})，将按全局锁序回收股本并充公未平保证金至风险池。")
     }
     val deleted = withContext(Dispatchers.IO) { MdtStorage.deleteAccount(account.id) }
     if (!deleted) {

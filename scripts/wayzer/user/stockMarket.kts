@@ -57,6 +57,7 @@ import java.time.format.DateTimeFormatter
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ThreadLocalRandom
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
@@ -78,6 +79,8 @@ private val maxHoldingPctBps by config.key(1500, "单人单股最大持仓占比
 private val makerDailyCapMdc by config.key(50_000L, "系统做市商单日净买出资金上限(MDC)")
 private val makerBaseSpreadBps by config.key(50, "系统做市商基础半价差(万分比，默认50=0.5%)")
 private val marginFeeBps by config.key(2, "杠杆交易开平仓手续费(万分比，默认2=0.02%)")
+private val minMarginHoldSeconds by config.key(120, "杠杆开仓最短手动平仓冷却(秒，0为不限制)")
+private val maxDailyMarginProfitMdc by config.key(1_500L, "单账号每日杠杆风险池净盈利上限(MDC，0为不限)")
 private val maxMarginNotionalMdc by config.key(50_000L, "单人单股最大杠杆名义持仓上限(MDC)")
 private val minMarginMdc by config.key(10L, "单笔杠杆开仓最低保证金(MDC)")
 private val maxOpenOrdersPerSymbol by config.key(10, "单人单股最多同时活跃限价挂单数")
@@ -157,15 +160,15 @@ private enum class MarketStatus(val code: String, val label: String, val colorHe
     CLOSED_ADMIN("CLOSED_ADMIN", "管理停用(仅退场)", MenuV4Theme.TEXT_MUTED),
 }
 
-private enum class StockTab(val code: String, val label: String, val icon: String) {
-    MARKET("market", "大盘", "up"),
-    POSITIONS("positions", "现货", "box"),
-    MARGIN("margin", "杠杆", "layers"),
-    ORDERS("orders", "挂单", "list"),
-    IPO("ipo", "IPO", "star"),
-    NEWS("news", "快讯", "book"),
-    TRANSFER("transfer", "转账", "refresh"),
-    AUDITS("audits", "流水", "info"),
+private enum class StockTab(val code: String, val label: String) {
+    MARKET("market", "大盘"),
+    POSITIONS("positions", "现货"),
+    MARGIN("margin", "杠杆"),
+    ORDERS("orders", "挂单"),
+    IPO("ipo", "IPO"),
+    NEWS("news", "快讯"),
+    TRANSFER("transfer", "转账"),
+    AUDITS("audits", "流水"),
 }
 
 private val marketMutex = Mutex()
@@ -188,9 +191,7 @@ private val alertMutedUids = ConcurrentHashMap.newKeySet<String>()
 private val symbolBroadcastAt = ConcurrentHashMap<String, Long>()
 private val cancelCooldownAt = ConcurrentHashMap<String, Long>()
 private val autoNewsAtBySymbol = ConcurrentHashMap<String, Long>()
-private val newsLottCounter = AtomicInteger(0)
-private val newsMiltCounter = AtomicInteger(0)
-private val newsMediCounter = AtomicInteger(0)
+@Volatile private var lastMacroNewsAtMs = 0L
 
 // 基本面事件周期计数器（仅在 OPEN 状态下采集，内存原子累加、零主线程 IO）
 private val fundLottDraws = AtomicInteger(0)
@@ -288,18 +289,52 @@ private fun checkAccountEligibility(player: Player): Pair<Boolean, String> {
 
 // dead resetFundamentalCounters removed
 
+private data class FundamentalSnapshot(
+    val lottDraws: Int,
+    val lottHits: Int,
+    val miltBuys: Int,
+    val mediPosts: Int,
+    val mediSocials: Int,
+    val mediPackets: Int,
+    val infraBuilds: Int,
+    val activeTicks: Long,
+)
+
+private fun snapshotFundamentalCounters(): FundamentalSnapshot = FundamentalSnapshot(
+    lottDraws = fundLottDraws.get(),
+    lottHits = fundLottHighHits.get(),
+    miltBuys = fundMiltShopBuys.get(),
+    mediPosts = fundMediPosts.get(),
+    mediSocials = fundMediSocials.get(),
+    mediPackets = fundMediRedPackets.get(),
+    infraBuilds = fundInfraBuilds.get(),
+    activeTicks = fundActivePlayerTicks.get(),
+)
+
+private fun consumeFundamentalCounters(used: FundamentalSnapshot) {
+    if (used.lottDraws != 0) fundLottDraws.addAndGet(-used.lottDraws)
+    if (used.lottHits != 0) fundLottHighHits.addAndGet(-used.lottHits)
+    if (used.miltBuys != 0) fundMiltShopBuys.addAndGet(-used.miltBuys)
+    if (used.mediPosts != 0) fundMediPosts.addAndGet(-used.mediPosts)
+    if (used.mediSocials != 0) fundMediSocials.addAndGet(-used.mediSocials)
+    if (used.mediPackets != 0) fundMediRedPackets.addAndGet(-used.mediPackets)
+    if (used.infraBuilds != 0) fundInfraBuilds.addAndGet(-used.infraBuilds)
+    if (used.activeTicks != 0L) fundActivePlayerTicks.addAndGet(-used.activeTicks)
+}
+
 private fun computeAnchorTargetsLocked(
     snapshot: MdtStorage.StockMarketSnapshot,
     todaySignIn: MdtStorage.SignInTodayStats,
+    f: FundamentalSnapshot,
 ): Map<String, Long> {
-    val lottDraws = fundLottDraws.getAndSet(0)
-    val lottHits = fundLottHighHits.getAndSet(0)
-    val miltBuys = fundMiltShopBuys.getAndSet(0)
-    val mediPosts = fundMediPosts.getAndSet(0)
-    val mediSocials = fundMediSocials.getAndSet(0)
-    val mediPackets = fundMediRedPackets.getAndSet(0)
-    val infraBuilds = fundInfraBuilds.getAndSet(0)
-    val activeTicks = fundActivePlayerTicks.getAndSet(0L)
+    val lottDraws = f.lottDraws
+    val lottHits = f.lottHits
+    val miltBuys = f.miltBuys
+    val mediPosts = f.mediPosts
+    val mediSocials = f.mediSocials
+    val mediPackets = f.mediPackets
+    val infraBuilds = f.infraBuilds
+    val activeTicks = f.activeTicks
 
     // 有界基本面偏离模型：结合系统生态活跃与均值回归，单日锚定变动严格控制在 ±4% 内
     fun nextAnchor(sym: MdtStorage.StockSymbolRecord, activityScore: Double): Long {
@@ -371,7 +406,7 @@ private fun buildStockMarketJson(snap: MdtStorage.StockMarketSnapshot, status: M
     sb.append("  \"symbols\": [\n")
     snap.symbols.forEachIndexed { idx, sym ->
         if (idx > 0) sb.append(",\n")
-        val markMilli = if (sym.isIndex) sym.lastPriceMilli else MdtStorage.computeStockMarkPriceMilli(sym.lastPriceMilli, sym.anchorPriceMilli)
+        val markMilli = if (sym.isIndex) sym.lastPriceMilli else MdtStorage.computeStockMarkPriceMilli(sym.anchorPriceMilli)
         sb.append("    {\n")
         sb.append("      \"symbol\": ").append(jsonEsc(sym.symbol)).append(",\n")
         sb.append("      \"name\": ").append(jsonEsc(sym.name)).append(",\n")
@@ -537,7 +572,7 @@ private fun maybeTriggerAutoStockNews(symbol: String, headline: String, impactBp
                 source = "AUTO",
             )
             val liqs = if (rec != null) {
-                MdtStorage.runStockMarginLiquidationSweep(setOf(rec.symbol), marginFeeBps, minOrderFeeMdc)
+                MdtStorage.runStockMarginLiquidationSweep(setOf(rec.symbol), marginFeeBps, minOrderFeeMdc, maxDailyMarginProfitMdc)
             } else {
                 emptyList()
             }
@@ -552,6 +587,31 @@ private fun maybeTriggerAutoStockNews(symbol: String, headline: String, impactBp
     }
 }
 
+private fun maybeEmitRandomMacroNews(snap: MdtStorage.StockMarketSnapshot) {
+    if (currentMarketStatus() != MarketStatus.OPEN) return
+    val nowMs = System.currentTimeMillis()
+    val cooldown = newsCooldownMs.coerceAtLeast(30_000L)
+    if (nowMs - lastMacroNewsAtMs < cooldown) return
+    val candidates = snap.symbols.filter { !it.isIndex && it.status == "ACTIVE" }
+    if (candidates.isEmpty()) return
+    lastMacroNewsAtMs = nowMs
+    val rng = ThreadLocalRandom.current()
+    val sym = candidates[rng.nextInt(candidates.size)]
+    val base = sym.basePriceMilli.coerceAtLeast(10_000L).toDouble()
+    val curAnchor = sym.anchorPriceMilli.coerceAtLeast(10_000L).toDouble()
+    val bias = (((base - curAnchor) / base) * 300.0).roundToLong().toInt().coerceIn(-80, 80)
+    var rawBps = rng.nextInt(-200, 201) + bias
+    if (abs(rawBps) < 35) rawBps = if (rng.nextBoolean()) 65 else -65
+    val impact = rawBps.coerceIn(-250, 250)
+    val headline = when {
+        impact >= 120 -> "${sym.name} 板块基本面热度走强，机构大幅上修预期"
+        impact > 0 -> "${sym.name} 生态交投稳步向好，估值重心小幅上移"
+        impact <= -120 -> "${sym.name} 行业成本与估值承压，市场下修基本面预期"
+        else -> "${sym.name} 盘中宏观情绪趋于谨慎，估值预期微幅下修"
+    }
+    maybeTriggerAutoStockNews(sym.symbol, headline, impact)
+}
+
 private suspend fun flushAndTryRolloverTradingDay(forceAdvance: Boolean, reason: String) {
     val addMs = inRoundActiveMillis
     inRoundActiveMillis = 0L
@@ -563,7 +623,8 @@ private suspend fun flushAndTryRolloverTradingDay(forceAdvance: Boolean, reason:
             val todayKey = MdtStorage.shanghaiDateString()
             val signInStats = MdtStorage.getSignInTodayStats(todayKey)
             val snap = MdtStorage.getStockMarketSnapshot(dailyLimitBps, makerBaseSpreadBps, makerDailyCapMdc)
-            val targets = computeAnchorTargetsLocked(snap, signInStats)
+            val fSnap = snapshotFundamentalCounters()
+            val targets = computeAnchorTargetsLocked(snap, signInStats, fSnap)
             val minMs = minEffectiveRoundMinutes.coerceAtLeast(1) * 60_000L
             val res = MdtStorage.advanceStockTradingDay(
                 anchorTargetMilliBySymbol = targets,
@@ -573,7 +634,11 @@ private suspend fun flushAndTryRolloverTradingDay(forceAdvance: Boolean, reason:
                 ipoLimitBps = ipoDay1LimitBps,
                 marginFeeBps = marginFeeBps,
                 minMarginFeeMdc = minOrderFeeMdc,
+                maxDailyMarginProfitMdc = maxDailyMarginProfitMdc,
             )
+            if (res.advanced) {
+                consumeFundamentalCounters(fSnap)
+            }
             refreshMarketSnapshotLocked()
             res
         }
@@ -696,6 +761,7 @@ private suspend fun openConfirmActionModal(
 
 private suspend fun openStockDetailModal(
     player: Player,
+    expectedUid: String,
     symbolCode: String,
     initialGen: Long,
     onMutated: suspend () -> Unit,
@@ -749,7 +815,7 @@ private suspend fun openStockDetailModal(
             val bars = market.barsBySymbol[symbolCode].orEmpty()
             val chgPct = formatPct(sym.lastPriceMilli, sym.prevCloseMilli)
             val chgCol = changeColor(sym.lastPriceMilli, sym.prevCloseMilli)
-            val markMilli = MdtStorage.computeStockMarkPriceMilli(sym.lastPriceMilli, sym.anchorPriceMilli)
+            val markMilli = MdtStorage.computeStockMarkPriceMilli(sym.anchorPriceMilli)
 
             fun saveInputs(res: coreMindustry.lib.MenuV4Result) {
                 qtyText = res.string("stk_qty") ?: qtyText
@@ -792,6 +858,11 @@ private suspend fun openStockDetailModal(
 
             val submitSpotAct = action("stk_order_submit") { res ->
                 saveInputs(res)
+                if (PlayerData[player].id != expectedUid || !PlayerData[player].authed) {
+                    MenuV4Toast.info(player, "[yellow]检测到账号登录状态已变更，请重新打开 /stock。", 2.5f)
+                    modal.close()
+                    return@action
+                }
                 val rawQty = qtyText.trim().toLongOrNull()
                 if (gameRoundGeneration != initialGen) {
                     MenuV4Toast.info(player, "[yellow]地图已切换，请重新打开市场界面确认最新行情。", 2.5f)
@@ -847,6 +918,11 @@ private suspend fun openStockDetailModal(
                     }
                 }
                 if (!openConfirmActionModal(player, "确认现货委托下单", confirmLines, "确认下单")) return@action
+                if (PlayerData[player].id != expectedUid || !PlayerData[player].authed) {
+                    MenuV4Toast.info(player, "[yellow]账号状态已切换，本次下单确认已失效。", 2.5f)
+                    modal.close()
+                    return@action
+                }
                 if (gameRoundGeneration != initialGen) {
                     player.sendMessage("[yellow]对局已切换，本次下单确认已失效，请重新打开菜单核对盘口后再试。".with())
                     return@action
@@ -880,8 +956,6 @@ private suspend fun openStockDetailModal(
                                 ipoLimitBps = ipoDay1LimitBps,
                                 maxOpenOrdersPerSymbol = maxOpenOrdersPerSymbol,
                                 clientIp = ip,
-                                marginFeeBps = marginFeeBps,
-                                minMarginFeeMdc = minOrderFeeMdc,
                             )
                             refreshMarketSnapshotLocked()
                             r
@@ -902,6 +976,11 @@ private suspend fun openStockDetailModal(
 
             val submitMarginAct = action("stk_m_submit") { res ->
                 saveInputs(res)
+                if (PlayerData[player].id != expectedUid || !PlayerData[player].authed) {
+                    MenuV4Toast.info(player, "[yellow]检测到账号登录状态已变更，请重新打开 /stock。", 2.5f)
+                    modal.close()
+                    return@action
+                }
                 if (gameRoundGeneration != initialGen) {
                     MenuV4Toast.info(player, "[yellow]地图已切换，请重新打开市场界面确认最新行情。", 2.5f)
                     modal.close()
@@ -937,7 +1016,9 @@ private suspend fun openStockDetailModal(
                     modal.refresh()
                     return@action
                 }
-                val liveMark = MdtStorage.computeStockMarkPriceMilli(cachedMarketSnapshot.symbols.firstOrNull { it.symbol == sym.symbol }?.lastPriceMilli ?: sym.lastPriceMilli, cachedMarketSnapshot.symbols.firstOrNull { it.symbol == sym.symbol }?.anchorPriceMilli ?: sym.anchorPriceMilli)
+                val liveMark = MdtStorage.computeStockMarkPriceMilli(
+                    cachedMarketSnapshot.symbols.firstOrNull { it.symbol == sym.symbol }?.anchorPriceMilli ?: sym.anchorPriceMilli,
+                )
                 val notional = runCatching { Math.multiplyExact(marginMdc, lev.toLong()) }.getOrNull()
                 if (notional == null) {
                     player.sendMessage("[red]开仓名义价值超出安全计算上限。".with())
@@ -949,12 +1030,17 @@ private suspend fun openStockDetailModal(
                 val dirLabel = if (marginSide == "LONG") "[green]做多 (LONG)" else "[red]做空 (SHORT)"
                 val confirmLines = buildList {
                     add("标的与方向：[white]${sym.symbol}[] · $dirLabel[] · [gold]${lev}x 逐仓[]")
-                    add("开仓标记价：[white]${formatPrice(liveMark)} MDC[]  · 预估强平价：[red]${formatPrice(estLiq)} MDC[]")
+                    add("开仓基本面标记价：[white]${formatPrice(liveMark)} MDC[]  · 预估强平价：[red]${formatPrice(estLiq)} MDC[]")
                     add("保证金/名义价值：[gold]$marginMdc MDC[] / [white]$notional MDC[] (维持 ${tier.maintPct}%)")
                     add("开仓手续费：[yellow]$estFee MDC[]（合计扣款 ${marginMdc + estFee} MDC）")
-                    add("[cyan]风控：严禁穿仓（最多亏完保证金）；>10x 仓位将在日结时按标记价自动平仓。")
+                    add("[cyan]风控：标记价脱离现货单笔撮合（防插针）；开仓满 ${minMarginHoldSeconds}s 可手动平仓；严禁穿仓，>10x 日结自动平仓。")
                 }
                 if (!openConfirmActionModal(player, "确认开立逐仓杠杆仓位", confirmLines, "确认开仓")) return@action
+                if (PlayerData[player].id != expectedUid || !PlayerData[player].authed) {
+                    MenuV4Toast.info(player, "[yellow]账号状态已切换，本次开仓确认已失效。", 2.5f)
+                    modal.close()
+                    return@action
+                }
                 if (gameRoundGeneration != initialGen) {
                     player.sendMessage("[yellow]对局已切换，本次开仓确认已失效，请重新打开菜单核对盘口后再试。".with())
                     return@action
@@ -1113,7 +1199,7 @@ private suspend fun openStockDetailModal(
                     }
                     row()
                     label(
-                        "[lightgray]当前档位(${previewTier.minLeverage}-${previewTier.maxLeverage}x)限保证金 [gold]${previewTier.maxMarginMdc}[] · 维持 ${previewTier.maintPct}% · 预估强平 [red]${formatPrice(previewEstLiq)}[] · 严禁穿仓(${previewNotionalText}名义)",
+                        "[lightgray]档位(${previewTier.minLeverage}-${previewTier.maxLeverage}x)限保证金 [gold]${previewTier.maxMarginMdc}[] · 维持 ${previewTier.maintPct}% · 标记价=基本面锚 · 强平 [red]${formatPrice(previewEstLiq)}[] · 严禁穿仓(${previewNotionalText}名义，满${minMarginHoldSeconds}s可平)",
                         align = "left",
                         wrap = true,
                         cell = { growX(); padBottom(5f) },
@@ -1168,8 +1254,16 @@ suspend fun openStockMarketMenu(player: Player) {
             openedMenu = selfMenu
             activeMenus.add(selfMenu)
 
+            fun checkSessionUid(notify: Boolean = true): Boolean {
+                if (PlayerData[player].id == uid) return true
+                if (notify) MenuV4Toast.info(player, "[yellow]检测到账号切换或退出登录，请重新打开 /stock。", 2.5f)
+                runCatching { selfMenu.close() }
+                return false
+            }
+
             suspend fun reloadBody(fullRefresh: Boolean = false) {
                 if (!Groups.player.contains(player)) return
+                if (!checkSessionUid()) return
                 pSnap = loadPlayerSnapshotForUi(player)
                 if (!selfMenu.isClosed) {
                     if (fullRefresh) selfMenu.refresh() else selfMenu.updateRegion("stockBody")
@@ -1178,6 +1272,7 @@ suspend fun openStockMarketMenu(player: Player) {
 
             ui {
                 val refreshAct = action("stk_main_refresh") {
+                    if (!checkSessionUid()) return@action
                     withContext(Dispatchers.IO) {
                         marketMutex.withLock { refreshMarketSnapshotLocked() }
                     }
@@ -1186,6 +1281,7 @@ suspend fun openStockMarketMenu(player: Player) {
                 }
                 val tabActions = StockTab.entries.associateWith { tab ->
                     action("stk_tab_${tab.code}") {
+                        if (!checkSessionUid()) return@action
                         currentTab = tab
                         page = 0
                         reloadBody(fullRefresh = true)
@@ -1249,7 +1345,7 @@ suspend fun openStockMarketMenu(player: Player) {
                         .filter { it.status == "OPEN" }
                         .sumOf { mp ->
                             val sym = mSnap.symbols.firstOrNull { it.symbol == mp.symbol }
-                            val mark = sym?.let { MdtStorage.computeStockMarkPriceMilli(it.lastPriceMilli, it.anchorPriceMilli) } ?: mp.entryPriceMilli
+                            val mark = sym?.let { MdtStorage.computeStockMarkPriceMilli(it.anchorPriceMilli) } ?: mp.entryPriceMilli
                             val pnl = MdtStorage.computeStockMarginPnlPreviewMdc(mp.side, mp.notionalMdc, mp.entryPriceMilli, mark)
                             (mp.marginMdc + pnl).coerceAtLeast(0L)
                         }
@@ -1266,7 +1362,8 @@ suspend fun openStockMarketMenu(player: Player) {
                     val mktSlice = tradables.drop(mktSafePage * mktPageSize).take(mktPageSize)
                     val openMarketActions = mktSlice.associate { sym ->
                         sym.symbol to action("stk_open_${sym.symbol}") {
-                            openStockDetailModal(player, sym.symbol, openGen) { reloadBody() }
+                            if (!checkSessionUid()) return@action
+                            openStockDetailModal(player, uid, sym.symbol, openGen) { reloadBody() }
                         }
                     }
                     val mktPrevAct = action("stk_mkt_prev") { page = (mktSafePage - 1).coerceAtLeast(0); reloadBody() }
@@ -1278,7 +1375,8 @@ suspend fun openStockMarketMenu(player: Player) {
                     val posSlice = pSnap.positions.drop(posSafePage * posPageSize).take(posPageSize)
                     val openPosActions = posSlice.associate { pos ->
                         pos.symbol to action("stk_pos_trade_${pos.symbol}") {
-                            openStockDetailModal(player, pos.symbol, openGen) { reloadBody() }
+                            if (!checkSessionUid()) return@action
+                            openStockDetailModal(player, uid, pos.symbol, openGen) { reloadBody() }
                         }
                     }
                     val posPrevAct = action("stk_pos_prev") { page = (posSafePage - 1).coerceAtLeast(0); reloadBody() }
@@ -1290,24 +1388,33 @@ suspend fun openStockMarketMenu(player: Player) {
                     val mgnSlice = pSnap.marginPositions.drop(mgnSafePage * mgnPageSize).take(mgnPageSize)
                     val closeMarginActions = mgnSlice.filter { it.status == "OPEN" }.associate { mp ->
                         mp.id to action("stk_mgn_close_${mp.id}") {
+                            if (!checkSessionUid()) return@action
                             if (curStatus != MarketStatus.OPEN && curStatus != MarketStatus.CLOSED_ADMIN) {
                                 MenuV4Toast.info(player, marketStatusDeniedMessage(curStatus), 2.5f)
                                 return@action
                             }
+                            val minHoldMs = minMarginHoldSeconds.coerceAtLeast(0).toLong() * 1000L
+                            val heldMs = (System.currentTimeMillis() - mp.createdAt.toEpochMilli()).coerceAtLeast(0L)
+                            if (minHoldMs > 0L && heldMs < minHoldMs) {
+                                val remSec = ((minHoldMs - heldMs) + 999L) / 1000L
+                                MenuV4Toast.info(player, "[yellow]杠杆开仓需至少持仓 ${minHoldMs / 1000L}s 才可手动平仓（剩余 ${remSec}s）。", 2.5f)
+                                return@action
+                            }
                             val sym = mSnap.symbols.firstOrNull { it.symbol == mp.symbol }
-                            val mark = sym?.let { MdtStorage.computeStockMarkPriceMilli(it.lastPriceMilli, it.anchorPriceMilli) } ?: mp.entryPriceMilli
+                            val mark = sym?.let { MdtStorage.computeStockMarkPriceMilli(it.anchorPriceMilli) } ?: mp.entryPriceMilli
                             val estPnl = MdtStorage.computeStockMarginPnlPreviewMdc(mp.side, mp.notionalMdc, mp.entryPriceMilli, mark)
                             val ok = openConfirmActionModal(
                                 player,
                                 "确认平仓 #${mp.id}",
                                 listOf(
                                     "标的：[white]${mp.symbol}[] (${if (mp.side == "LONG") "做多" else "做空"} ${mp.leverage}x)",
-                                    "开仓/当前标记价：[white]${formatPrice(mp.entryPriceMilli)}[] -> [white]${formatPrice(mark)} MDC[]",
-                                    "预估净盈亏：[gold]${if (estPnl >= 0) "+$estPnl" else "$estPnl"} MDC[]（扣除平仓费，若触发保险池上限将执行ADL）",
+                                    "开仓/当前基本面标记价：[white]${formatPrice(mp.entryPriceMilli)}[] -> [white]${formatPrice(mark)} MDC[]",
+                                    "预估净盈亏：[gold]${if (estPnl >= 0) "+$estPnl" else "$estPnl"} MDC[]（扣除平仓费，若触及保险池ADL或日上限 ${maxDailyMarginProfitMdc} MDC 将封顶）",
                                 ),
                                 "确认平仓",
                             )
                             if (!ok) return@action
+                            if (!checkSessionUid()) return@action
                             if (gameRoundGeneration != openGen) {
                                 MenuV4Toast.info(player, "[yellow]对局已切换，本次平仓确认已失效。", 2.5f)
                                 return@action
@@ -1318,7 +1425,14 @@ suspend fun openStockMarketMenu(player: Player) {
                                     if (liveSt != MarketStatus.OPEN && liveSt != MarketStatus.CLOSED_ADMIN) {
                                         MdtStorage.StockMarginResult(false, "halted", marketStatusDeniedMessage(liveSt))
                                     } else {
-                                        val r = MdtStorage.closeStockMarginPosition(uid, mp.id, marginFeeBps, minOrderFeeMdc)
+                                        val r = MdtStorage.closeStockMarginPosition(
+                                            uid = uid,
+                                            positionId = mp.id,
+                                            marginFeeBps = marginFeeBps,
+                                            minFeeMdc = minOrderFeeMdc,
+                                            minHoldMillis = minHoldMs,
+                                            maxDailyMarginProfitMdc = maxDailyMarginProfitMdc,
+                                        )
                                         refreshMarketSnapshotLocked()
                                         r
                                     }
@@ -1337,6 +1451,7 @@ suspend fun openStockMarketMenu(player: Player) {
                     val ordSlice = pSnap.openOrders.drop(ordSafePage * ordPageSize).take(ordPageSize)
                     val cancelOrdActions = ordSlice.associate { ord ->
                         ord.id to action("stk_ord_cancel_${ord.id}") {
+                            if (!checkSessionUid()) return@action
                             if (curStatus == MarketStatus.HALTED_PVP || curStatus == MarketStatus.HALTED_SANDBOX) {
                                 MenuV4Toast.info(player, marketStatusDeniedMessage(curStatus), 2.5f)
                                 return@action
@@ -1360,6 +1475,7 @@ suspend fun openStockMarketMenu(player: Player) {
                                 "确认撤单",
                             )
                             if (!ok) return@action
+                            if (!checkSessionUid()) return@action
                             if (gameRoundGeneration != openGen) {
                                 MenuV4Toast.info(player, "[yellow]对局已切换，本次撤单确认已失效。", 2.5f)
                                 return@action
@@ -1389,6 +1505,7 @@ suspend fun openStockMarketMenu(player: Player) {
                     val ipoOfferSlice = mSnap.openIpos.take(4)
                     val ipoSubActions = ipoOfferSlice.filter { it.status == "OPEN" }.associate { offer ->
                         offer.id to action("stk_ipo_sub_${offer.id}") { res ->
+                            if (!checkSessionUid()) return@action
                             val rawAmt = (res.string("stk_ipo_amt") ?: ipoAmtText).trim().toLongOrNull() ?: 0L
                             ipoAmtText = res.string("stk_ipo_amt") ?: ipoAmtText
                             if (!eligible) {
@@ -1414,6 +1531,7 @@ suspend fun openStockMarketMenu(player: Player) {
                                 "确认申购",
                             )
                             if (!ok) return@action
+                            if (!checkSessionUid()) return@action
                             if (gameRoundGeneration != openGen) {
                                 MenuV4Toast.info(player, "[yellow]对局已切换，本次 IPO 申购确认已失效。", 2.5f)
                                 return@action
@@ -1456,6 +1574,7 @@ suspend fun openStockMarketMenu(player: Player) {
                     val audNextAct = action("stk_aud_next") { page = (audSafePage + 1).coerceAtMost(audMaxPage); reloadBody() }
 
                     suspend fun executeTransfer(isIn: Boolean, amount: Int) {
+                        if (!checkSessionUid()) return
                         if (!eligible) {
                             MenuV4Toast.info(player, eligibilityMsg, 3f)
                             return
@@ -1482,6 +1601,7 @@ suspend fun openStockMarketMenu(player: Player) {
                             )
                         }
                         if (!openConfirmActionModal(player, title, lines, "确认划转")) return
+                        if (!checkSessionUid()) return
                         if (gameRoundGeneration != openGen) {
                             MenuV4Toast.info(player, "[yellow]对局已切换，本次划转确认已失效。", 2.5f)
                             return
@@ -1490,7 +1610,7 @@ suspend fun openStockMarketMenu(player: Player) {
                         val dayKey = MdtStorage.shanghaiDateString()
                         val effLevel = with(trustLevel) { getTrustLevelCode(uid, player) }
                         val ip = clientIpOf(player)
-                        val res = withContext(Dispatchers.IO) {
+                        val (res, latestWallet) = withContext(Dispatchers.IO) {
                             marketMutex.withLock {
                                 val stNow = currentMarketStatus()
                                 val r = if (isIn && stNow != MarketStatus.OPEN) {
@@ -1508,8 +1628,13 @@ suspend fun openStockMarketMenu(player: Player) {
                                 } else {
                                     MdtStorage.transferStockCashOut(uid = uid, amountMdc = amount, clientIp = ip)
                                 }
-                                if (r.success) refreshMarketSnapshotLocked()
-                                r
+                                val freshWallet = if (r.success) {
+                                    refreshMarketSnapshotLocked()
+                                    MdtStorage.getTrustPoints(uid)
+                                } else {
+                                    r.walletAfter
+                                }
+                                r to freshWallet
                             }
                         }
                         if (res.success) {
@@ -1518,7 +1643,7 @@ suspend fun openStockMarketMenu(player: Player) {
                                 onStockMdcSettled(
                                     uid = uid,
                                     delta = delta,
-                                    newCurrentPoints = res.walletAfter,
+                                    newCurrentPoints = latestWallet,
                                     desc = if (isIn) "Stock:transferIn" else "Stock:transferOut",
                                 )
                             }
@@ -1697,7 +1822,7 @@ suspend fun openStockMarketMenu(player: Player) {
                                         mgnSlice.forEach { mp ->
                                             val sym = bySym[mp.symbol]
                                             val isOpen = mp.status == "OPEN"
-                                            val mark = sym?.let { MdtStorage.computeStockMarkPriceMilli(it.lastPriceMilli, it.anchorPriceMilli) } ?: mp.entryPriceMilli
+                                            val mark = sym?.let { MdtStorage.computeStockMarkPriceMilli(it.anchorPriceMilli) } ?: mp.entryPriceMilli
                                             val pnlShow = if (isOpen) {
                                                 MdtStorage.computeStockMarginPnlPreviewMdc(mp.side, mp.notionalMdc, mp.entryPriceMilli, mark)
                                             } else {
@@ -1725,8 +1850,13 @@ suspend fun openStockMarketMenu(player: Player) {
                                                     label(infoStr, align = "left", wrap = true, cell = { growX(); minWidth(0f); padTop(2f) })
                                                 }
                                                 if (isOpen) {
-                                                    val canCloseMargin = curStatus == MarketStatus.OPEN || curStatus == MarketStatus.CLOSED_ADMIN
-                                                    button(text = "[gold]平仓", style = "flatBordert", disabled = !canCloseMargin, action = closeMarginActions[mp.id], cell = { width(74f); height(36f); padLeft(6f) })
+                                                    val minHoldMs = minMarginHoldSeconds.coerceAtLeast(0).toLong() * 1000L
+                                                    val heldMs = (System.currentTimeMillis() - mp.createdAt.toEpochMilli()).coerceAtLeast(0L)
+                                                    val inHoldCooldown = minHoldMs > 0L && heldMs < minHoldMs
+                                                    val remHoldSec = if (inHoldCooldown) ((minHoldMs - heldMs) + 999L) / 1000L else 0L
+                                                    val canCloseMargin = (curStatus == MarketStatus.OPEN || curStatus == MarketStatus.CLOSED_ADMIN) && !inHoldCooldown
+                                                    val btnText = if (inHoldCooldown) "[gray]冷静${remHoldSec}s" else "[gold]平仓"
+                                                    button(text = btnText, style = "flatBordert", disabled = !canCloseMargin, action = closeMarginActions[mp.id], cell = { width(74f); height(36f); padLeft(6f) })
                                                 }
                                             }
                                             row()
@@ -1985,11 +2115,13 @@ command("stockadmin", "管理指令：股市状态/切日/IPO/新闻/强平") {
                 }
             }
             "sweep" -> {
-                launch(Dispatchers.IO) {
-                    val liqs = marketMutex.withLock {
-                        val list = MdtStorage.runStockMarginLiquidationSweep(null, marginFeeBps, minOrderFeeMdc)
-                        refreshMarketSnapshotLocked()
-                        list
+                launch(Dispatchers.game) {
+                    val liqs = withContext(Dispatchers.IO) {
+                        marketMutex.withLock {
+                            val list = MdtStorage.runStockMarginLiquidationSweep(null, marginFeeBps, minOrderFeeMdc, maxDailyMarginProfitMdc)
+                            refreshMarketSnapshotLocked()
+                            list
+                        }
                     }
                     maybeBroadcastLiquidations(liqs)
                     reply("[green]已完成强平扫描，触发强平 ${liqs.size} 笔。".with())
@@ -1997,15 +2129,22 @@ command("stockadmin", "管理指令：股市状态/切日/IPO/新闻/强平") {
             }
             "news" -> {
                 val sym = arg.getOrNull(1)?.uppercase()
-                    ?: returnReply("[red]用法：/stockadmin news <代码> <标题> [bps(-500..500)]".with())
-                val impact = arg.getOrNull(3)?.toIntOrNull() ?: 250
-                val headline = arg.getOrNull(2)?.takeIf { it.isNotBlank() } ?: "$sym 突发重大基本面异动"
-                launch(Dispatchers.IO) {
-                    val recPair = marketMutex.withLock {
-                        val rec = MdtStorage.recordStockNews(sym, headline, impact, source = "ADMIN")
-                        val liqs = if (rec != null) MdtStorage.runStockMarginLiquidationSweep(setOf(rec.symbol), marginFeeBps, minOrderFeeMdc) else emptyList()
-                        refreshMarketSnapshotLocked()
-                        rec?.let { it to liqs }
+                    ?: returnReply("[red]用法：/stockadmin news <代码> <标题...> [bps(-500..500)]".with())
+                if (arg.size < 3) {
+                    returnReply("[red]用法：/stockadmin news <代码> <标题...> [bps(-500..500)]".with())
+                }
+                val lastBps = if (arg.size >= 4) arg.lastOrNull()?.toIntOrNull() else null
+                val impact = lastBps ?: 250
+                val titleTokens = if (lastBps != null) arg.subList(2, arg.size - 1) else arg.drop(2)
+                val headline = titleTokens.joinToString(" ").trim().takeIf { it.isNotBlank() } ?: "$sym 突发重大基本面异动"
+                launch(Dispatchers.game) {
+                    val recPair = withContext(Dispatchers.IO) {
+                        marketMutex.withLock {
+                            val rec = MdtStorage.recordStockNews(sym, headline, impact, source = "ADMIN")
+                            val liqs = if (rec != null) MdtStorage.runStockMarginLiquidationSweep(setOf(rec.symbol), marginFeeBps, minOrderFeeMdc, maxDailyMarginProfitMdc) else emptyList()
+                            refreshMarketSnapshotLocked()
+                            rec?.let { it to liqs }
+                        }
                     }
                     if (recPair == null) {
                         reply("[red]未知可交易股票代码：$sym".with())
@@ -2024,30 +2163,52 @@ command("stockadmin", "管理指令：股市状态/切日/IPO/新闻/强平") {
                     "demo" -> {
                         val suffix = (System.currentTimeMillis() % 1000).toInt()
                         val code = "IPO$suffix"
-                        launch(Dispatchers.IO) {
-                            val res = marketMutex.withLock {
-                                val r = MdtStorage.createStockIpoOffer(code, "$code 新星科技", "新股科创", 100_000L, 1_000L, 1)
-                                refreshMarketSnapshotLocked()
-                                r
+                        launch(Dispatchers.game) {
+                            val res = withContext(Dispatchers.IO) {
+                                marketMutex.withLock {
+                                    val r = MdtStorage.createStockIpoOffer(code, "$code 新星科技", "新股科创", 100_000L, 1_000L, 1)
+                                    refreshMarketSnapshotLocked()
+                                    r
+                                }
                             }
                             reply((if (res.success) "[green]${res.message}" else "[red]${res.message}").with())
                         }
                     }
                     "create" -> {
                         val sym = arg.getOrNull(2)?.uppercase()
-                        val name = arg.getOrNull(3)
-                        val sector = arg.getOrNull(4) ?: "新股IPO"
-                        val priceMilli = arg.getOrNull(5)?.let { parsePriceMilli(it) }
-                        val shares = arg.getOrNull(6)?.toLongOrNull()
-                        val days = arg.getOrNull(7)?.toIntOrNull() ?: 1
-                        if (sym == null || name == null || priceMilli == null || shares == null) {
-                            returnReply("[red]用法：/stockadmin ipo create <代码> <名称> <行业> <发行价> <发行股数> [天数]".with())
+                        val trailingDays = if (arg.size >= 8) arg.lastOrNull()?.toIntOrNull() else null
+                        val numTailStart = if (trailingDays != null) arg.size - 4 else arg.size - 3
+                        val canParseMultiWord = sym != null && numTailStart >= 4 &&
+                            parsePriceMilli(arg.getOrNull(numTailStart + 1) ?: "") != null &&
+                            arg.getOrNull(numTailStart + 2)?.toLongOrNull() != null
+                        val name: String?
+                        val sector: String
+                        val priceMilli: Long?
+                        val shares: Long?
+                        val days: Int
+                        if (canParseMultiWord) {
+                            name = arg.subList(3, numTailStart).joinToString(" ").trim().takeIf { it.isNotBlank() }
+                            sector = arg[numTailStart]
+                            priceMilli = parsePriceMilli(arg[numTailStart + 1])
+                            shares = arg[numTailStart + 2].toLongOrNull()
+                            days = trailingDays ?: 1
+                        } else {
+                            name = arg.getOrNull(3)
+                            sector = arg.getOrNull(4) ?: "新股IPO"
+                            priceMilli = arg.getOrNull(5)?.let { parsePriceMilli(it) }
+                            shares = arg.getOrNull(6)?.toLongOrNull()
+                            days = arg.getOrNull(7)?.toIntOrNull() ?: 1
                         }
-                        launch(Dispatchers.IO) {
-                            val res = marketMutex.withLock {
-                                val r = MdtStorage.createStockIpoOffer(sym, name, sector, priceMilli, shares, days)
-                                refreshMarketSnapshotLocked()
-                                r
+                        if (sym == null || name == null || priceMilli == null || shares == null) {
+                            returnReply("[red]用法：/stockadmin ipo create <代码> <名称...> <行业> <发行价> <发行股数> [天数]".with())
+                        }
+                        launch(Dispatchers.game) {
+                            val res = withContext(Dispatchers.IO) {
+                                marketMutex.withLock {
+                                    val r = MdtStorage.createStockIpoOffer(sym, name, sector, priceMilli, shares, days)
+                                    refreshMarketSnapshotLocked()
+                                    r
+                                }
                             }
                             reply((if (res.success) "[green]${res.message}" else "[red]${res.message}").with())
                         }
@@ -2055,11 +2216,13 @@ command("stockadmin", "管理指令：股市状态/切日/IPO/新闻/强平") {
                     "settle" -> {
                         val oid = arg.getOrNull(2)?.toIntOrNull()
                             ?: returnReply("[red]用法：/stockadmin ipo settle <offerId>".with())
-                        launch(Dispatchers.IO) {
-                            val res = marketMutex.withLock {
-                                val r = MdtStorage.settleStockIpoOffer(oid)
-                                refreshMarketSnapshotLocked()
-                                r
+                        launch(Dispatchers.game) {
+                            val res = withContext(Dispatchers.IO) {
+                                marketMutex.withLock {
+                                    val r = MdtStorage.settleStockIpoOffer(oid)
+                                    refreshMarketSnapshotLocked()
+                                    r
+                                }
                             }
                             if (res.success) {
                                 broadcastStockAlert("[gold]【新股上市】[] [lightgray]${res.message}")
@@ -2092,26 +2255,16 @@ registerVar("scoreboard.ext.stock", "股票市场大盘状态显示", DynamicVar
     "{cK}MDT指数(D${cachedMarketSnapshot.tradingDay}): {cV}${formatPrice(idx.lastPriceMilli)} [$col]$pct[]".with()
 })
 
-// ---- SA 自定义事件与对局生命周期采集 ----
+// ---- SA 自定义事件与对局生命周期采集（仅采集生态基本面，杜绝单人固定模数触发正向快讯套利） ----
 listenTo<LotteryDrawnEvent> {
     if (currentMarketStatus() != MarketStatus.OPEN) return@listenTo
     fundLottDraws.addAndGet(drawCount.coerceAtLeast(1))
     if (bestQualityRank >= 2) fundLottHighHits.incrementAndGet()
-    val cnt = newsLottCounter.incrementAndGet()
-    if (bestQualityRank >= 3) {
-        maybeTriggerAutoStockNews("LOTT", "欧皇彩票开出超高稀有度大奖，板块热度骤升！", +240)
-    } else if (cnt % 15 == 0) {
-        maybeTriggerAutoStockNews("LOTT", "彩票奖池连续高频抽奖带动流水走高。", +160)
-    }
 }
 
 listenTo<ShopPurchaseEvent> {
     if (currentMarketStatus() != MarketStatus.OPEN) return@listenTo
     fundMiltShopBuys.incrementAndGet()
-    val cnt = newsMiltCounter.incrementAndGet()
-    if (cnt % 10 == 0) {
-        maybeTriggerAutoStockNews("MILT", "前线军工商店技能与战备采购需求旺盛！", +200)
-    }
 }
 
 listenTo<ForumPostCreatedEvent> {
@@ -2132,10 +2285,6 @@ listenTo<PlayerRecognizedEvent> {
 listenTo<RedPacketSentEvent> {
     if (currentMarketStatus() != MarketStatus.OPEN) return@listenTo
     fundMediRedPackets.incrementAndGet()
-    val cnt = newsMediCounter.incrementAndGet()
-    if (cnt % 5 == 0) {
-        maybeTriggerAutoStockNews("MEDI", "全服社区红包雨活跃，文娱板块关注度大增！", +180)
-    }
 }
 
 listen<EventType.BlockBuildEndEvent> {
@@ -2145,7 +2294,7 @@ listen<EventType.BlockBuildEndEvent> {
 
 listenTo<DatabaseFeatureChangedEvent> {
     if (feature != DatabaseFeature.StockMarket) return@listenTo
-    closeAllStockMenus()
+    launch(Dispatchers.game) { closeAllStockMenus() }
     launch(Dispatchers.IO) {
         marketMutex.withLock { refreshMarketSnapshotLocked() }
     }
@@ -2204,6 +2353,7 @@ onEnable {
         if (!state.gameOver && stNow == MarketStatus.OPEN && Groups.player.size() > 0) {
             inRoundActiveMillis += 10_000L
             fundActivePlayerTicks.addAndGet(Groups.player.size().toLong())
+            maybeEmitRandomMacroNews(cachedMarketSnapshot)
             val autoMs = autoRolloverRoundMinutes.coerceAtLeast(30) * 60_000L
             if (inRoundActiveMillis >= autoMs) {
                 flushAndTryRolloverTradingDay(forceAdvance = true, reason = "长局自动切日")
@@ -2211,7 +2361,7 @@ onEnable {
                 launch(Dispatchers.IO) {
                     val liqs = marketMutex.withLock {
                         if (currentMarketStatus() != MarketStatus.OPEN) return@withLock emptyList()
-                        val list = MdtStorage.runStockMarginLiquidationSweep(null, marginFeeBps, minOrderFeeMdc)
+                        val list = MdtStorage.runStockMarginLiquidationSweep(null, marginFeeBps, minOrderFeeMdc, maxDailyMarginProfitMdc)
                         if (list.isNotEmpty()) refreshMarketSnapshotLocked()
                         else writeStockMarketJsonFile(cachedMarketSnapshot)
                         list

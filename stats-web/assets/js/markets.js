@@ -21,7 +21,7 @@
   function fmtPrice(milli) {
     var n = Number(milli);
     if (!isFinite(n)) return '--';
-    return (n / 1000).toFixed(3).replace(/0$/, '');
+    return (n / 1000).toFixed(3).replace(/(\.\d*?[1-9])0+$/, '$1').replace(/\.0+$/, '');
   }
 
   function fmtPct(curMilli, prevMilli) {

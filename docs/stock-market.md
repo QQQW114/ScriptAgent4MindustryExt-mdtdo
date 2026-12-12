@@ -52,12 +52,12 @@
 
 ### 3.2 最高 `1000x` 逐仓杠杆与零穿仓保护
 - **逐仓与阶梯限额**：`1–10x`（单股保证金上限 `5,000` / 维持率 `20%`）、`11–100x`（上限 `500` / `30%`）、`101–500x`（上限 `100` / `40%`）、`501–1000x`（上限 `50` / `50%`）；单笔最低保证金 `10 MDC`，单股总杠杆名义价值不超过 `50,000 MDC`。
-- **标记价与强平**：标记价 `markPriceMilli` 钳位在 `anchorPrice ±3%` 内，防止单笔插针恶意爆仓。每次影响价格的现货成交、突发新闻与周期巡检均触发 `runStockMarginLiquidationSweepInTx`：触及维持率即按 `0` 返还强平并把保证金全额划入 `insurancePoolMdc`，**绝对零穿仓且不扣除可用余额或主钱包资金**。
-- **保险池与 ADL 封顶**：开平仓手续费（`marginFeeBps = 2`，保底 `1 MDC`、上限 `<= 保证金 20%`）50% 销毁、50% 注入风险保险池；盈利平仓收益由风险保险池兑付，若超出池内余额则触发 ADL 封顶赔付；系统做市商每日受 `makerDailyCapMdc`（默认 `50,000 MDC`）有限净买出额度约束，且所有证券转出仅增加 `current_points`、不计入累计经验/等级（`total_points`）。
-- **日结规则与 IPO 限制**：`>10x` 高倍杠杆仓位在交易日日结时按收盘标记价自动平仓结算；IPO 上市首日与指数 `MDTIDX` 禁止开杠杆与做空。
+- **标记价与强平**：杠杆开仓、平仓与强平的标记价 `markPriceMilli` 统一锚定基本面价值 `anchorPriceMilli`（**彻底与单笔现货成交价 `lastPriceMilli` 脱钩**），杜绝单账号 1 股做市价差或两人对敲操控杠杆强平与套利；并设开仓后最短手动平仓冷静期（`minMarginHoldSeconds = 120s`，风控强平与日结不受此限）。突发新闻与周期强平巡检触发 `runStockMarginLiquidationSweepInTx`：触及维持率即按 `0` 返还强平并把保证金全额划入 `insurancePoolMdc`，**绝对零穿仓且不扣除可用余额或主钱包资金**。
+- **保险池与 ADL/日上限封顶**：开平仓手续费（`marginFeeBps = 2`，保底 `1 MDC`、上限 `<= 保证金 20%`）50% 销毁、50% 注入风险保险池；盈利平仓收益由风险保险池兑付，超出池内余额触发 ADL 封顶赔付，同时单个账号每日从风险池净盈利受 `maxDailyMarginProfitMdc`（默认 `1,500 MDC/日`）上限约束；系统做市商每日受 `makerDailyCapMdc`（默认 `50,000 MDC`）有限净买出额度约束，所有证券转出仅增加 `current_points`、不计入累计经验/等级（`total_points`）。
+- **日结规则与 IPO 限制**：日结先更新当期基本面目标锚定价 `anchorPriceMilli`，再对 `>10x` 高倍杠杆仓位按最新标记价自动平仓结算；IPO 上市首日与指数 `MDTIDX` 禁止开杠杆与做空。
 
 ### 3.3 突发财经新闻与新股 IPO
-- **突发新闻**：对局内抽奖大奖、军工商店采购与红包活跃事件在满足冷却（`newsCooldownMs`，默认 3 分钟）时触发有界锚定冲击（`±1.5%~3.5%` 内），并联动强平巡检与全服快讯播报；管理员也可通过 `/stockadmin news` 手动发布。
+- **突发新闻**：对局内抽奖/商店采购/发帖/点赞/红包/有效基建事件只作有界基本面增量统计（未切日时保留计数，仅在真正日结后扣减）；盘中在 `OPEN` 且有人在线时每隔 `newsCooldownMs`（默认 3 分钟）按随机双向宏观情绪配合均值回归触发有界新闻冲击（`±220 bps` 内，彻底移除可预测正模数刷单触发）并联动强平巡检；管理员也可通过 `/stockadmin news` 手动发布。
 - **新股 IPO**：支持管理员开启 IPO 招股，玩家在 `MenuV4`「IPO」页签冻结整数 MDC 认缴；到期或手动结算时，超募按认缴比例分配加确定性余股抽签，未中签资金原数整额解冻退回可用余额，新股随即按 `ipoListedDay = listingDay` 挂牌上市。
 
 ---
@@ -94,11 +94,11 @@
 |---|---|
 | `MdtStockMarketState` | 全局交易日、有效局累计毫秒、做市单日净投入、风险保险池与累计销毁 |
 | `MdtStockSymbols` | 上市标的/指数、`total_shares` / `maker_shares`、`ipo_listed_day` 与日内开高低收量（`WithUpgrade v2`） |
-| `MdtStockAccounts` | 玩家整数证券可用/冻结余额、单日转入限额、24h 最近交易 IP（`WithUpgrade v2`） |
-| `MdtStockPositions` | 现货持仓股数、挂单冻结数、T+1 锁仓数与解锁交易日 |
+| `MdtStockAccounts` | 玩家整数证券可用/冻结余额、单日转入与杠杆风险池净盈利限额、24h 最近交易 IP（`WithUpgrade v3`） |
+| `MdtStockPositions` | 现货持仓股数、挂单冻结数、T+1 锁仓数与解锁交易日（仅更新含锁仓行） |
 | `MdtStockOrders` | 限价/市价委托、成交统计、手续费、冻结预算与幂等请求号 |
-| `MdtStockBars` | 标的每日 OHLCV 日线 K 线历史 |
+| `MdtStockBars` | 标的每日 OHLCV 日线 K 线历史（含 `trading_day` 索引，`WithUpgrade v2`） |
 | `MdtStockMarginPositions` | `1–1000x` 逐仓杠杆多空持仓、强平维持率与结算盈亏 |
 | `MdtStockNews` | 突发财经新闻、基本面锚定冲击 `bps` 与历史 |
 | `MdtStockIpoOffers` / `MdtStockIpoSubs` | IPO 招股发行配置、玩家整数冻结认缴及配售/退款明细 |
-| `MdtStockAudits` | 银证划转、撮合成交、同 IP 对敲拦截、杠杆强平、IPO 与日结全量审计流水 |
+| `MdtStockAudits` | 银证划转、撮合成交、同 IP 对敲拦截、杠杆强平、IPO 与日结全量审计流水（随日结自动清理 >90 天历史流水） |

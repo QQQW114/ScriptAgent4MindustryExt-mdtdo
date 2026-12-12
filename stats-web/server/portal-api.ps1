@@ -126,6 +126,13 @@ function Handle-PortalApiStatus {
 # GET /api/markets（纯只读股票市场 K 线与行情快照）
 # ---------------------------------------------------------------------------
 
+$script:PortalMarketsCache = @{
+    Path       = ""
+    MtimeTicks = -1L
+    Length     = -1L
+    Data       = $null
+}
+
 function Handle-PortalApiMarkets {
     param($Context, [System.Collections.IDictionary]$Config)
     $available = $false
@@ -133,10 +140,29 @@ function Handle-PortalApiMarkets {
     $stockPath = Get-PortalString $Config.stockJsonPath ""
     if ($stockPath -ne "" -and (Test-Path -LiteralPath $stockPath)) {
         try {
-            $text = Read-PortalTextFile -Path $stockPath
-            if (-not [string]::IsNullOrWhiteSpace($text)) {
-                $stock = ConvertFrom-Json -InputObject $text -ErrorAction Stop
-                if ($null -ne $stock) { $available = $true }
+            $fi = Get-Item -LiteralPath $stockPath -ErrorAction Stop
+            $mtime = $fi.LastWriteTimeUtc.Ticks
+            $len = $fi.Length
+            if ($script:PortalMarketsCache.Path -eq $stockPath -and
+                $script:PortalMarketsCache.MtimeTicks -eq $mtime -and
+                $script:PortalMarketsCache.Length -eq $len -and
+                $null -ne $script:PortalMarketsCache.Data) {
+                $stock = $script:PortalMarketsCache.Data
+                $available = $true
+            } else {
+                $text = Read-PortalTextFile -Path $stockPath
+                if (-not [string]::IsNullOrWhiteSpace($text)) {
+                    $stock = ConvertFrom-Json -InputObject $text -ErrorAction Stop
+                    if ($null -ne $stock) {
+                        $available = $true
+                        $script:PortalMarketsCache = @{
+                            Path       = $stockPath
+                            MtimeTicks = $mtime
+                            Length     = $len
+                            Data       = $stock
+                        }
+                    }
+                }
             }
         } catch {
             Write-PortalLog -Config $Config -Level "WARN" -Message "读取 stock-market.json 失败：$($_.Exception.Message)"

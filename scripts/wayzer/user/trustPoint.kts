@@ -36,6 +36,8 @@ import java.time.Duration
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.time.Duration.Companion.seconds
 
 private val CREDIT_SHORT_NAME = "MDC"
@@ -56,6 +58,14 @@ private val currentPointCache: Cache<String, Int> = CacheBuilder.newBuilder()
 private val totalPointCache: Cache<String, Int> = CacheBuilder.newBuilder()
     .maximumSize(4096)
     .build()
+private val uidCacheEpoch = ConcurrentHashMap<String, AtomicLong>()
+
+private fun currentCacheEpoch(uid: String): Long =
+    uidCacheEpoch.computeIfAbsent(uid) { AtomicLong(0L) }.get()
+
+private fun bumpCacheEpoch(uid: String) {
+    uidCacheEpoch.computeIfAbsent(uid) { AtomicLong(0L) }.incrementAndGet()
+}
 
 private fun mdcTransferEnabled(): Boolean =
     isDatabaseFeatureEnabled(DatabaseFeature.MdcTransferAndRedPacket)
@@ -114,9 +124,13 @@ private fun getCachedPointsInternal(uid: String, allowMailStaff: Boolean): Int {
 }
 
 private fun loadTrustPointCacheSync(uid: String, allowMailStaff: Boolean = false): MdtStorage.TrustPointCounts {
+    val epochBefore = currentCacheEpoch(uid)
     val counts = if (allowMailStaff) MdtStorage.getMailMdcPointCounts(uid) else MdtStorage.getTrustPointCounts(uid)
-    currentPointCache.put(uid, counts.current)
-    totalPointCache.put(uid, counts.total)
+    val epochRef = uidCacheEpoch.computeIfAbsent(uid) { AtomicLong(0L) }
+    if (epochRef.compareAndSet(epochBefore, epochBefore + 1L)) {
+        currentPointCache.put(uid, counts.current)
+        totalPointCache.put(uid, counts.total)
+    }
     return counts
 }
 
@@ -222,6 +236,7 @@ private fun notifyMdcChanged(uid: String, amount: Int, desc: String, newPoints: 
 }
 
 private fun setCachedTrustPoints(uid: String, value: Int) {
+    bumpCacheEpoch(uid)
     currentPointCache.put(uid, value)
 }
 
@@ -288,7 +303,10 @@ fun addCurrentTrustPoints(uid: String, amount: Int, desc: String = ""): Int {
 fun spendTrustPoints(uid: String, amount: Int, desc: String = ""): Boolean =
     spendTrustPointsInternal(uid, amount, desc, allowMailStaff = false)
 
-/** 供股票模块在单事务完成银证划转后同步刷新内存 MDC 缓存并广播变更事件（绝不计入累计 MDC）。 */
+/**
+ * 供股票模块在单事务完成银证划转后同步刷新内存 MDC 缓存并广播变更事件（绝不计入累计 MDC）。
+ * 跳过直接写入可能过期的快照余额，统一通过带 epoch 保护的异步重读或最新 DB 提交值更新缓存，避免乱序覆盖。
+ */
 fun onStockMdcSettled(
     uid: String,
     delta: Int,

@@ -73,6 +73,7 @@ object MdtStorage {
     private const val VERY_SLOW_DB_TRANSACTION_WARN_MS = 1000L
     private const val RECENT_REPUTATION_DAYS = 7L
     private const val KEEP_REPUTATION_DAILY_DAYS = 14L
+    private const val KEEP_STOCK_AUDITS_DAYS = 90L
     const val STATS_ACTIVE_PLAYERS_KEEP_DAYS_DEFAULT = 90L
     const val IP_LAST_IDENTITY_KEEP_DAYS = 30L
     private val dbLogger = Logger.getLogger("wayzer.lib.MdtStorage")
@@ -961,13 +962,15 @@ object MdtStorage {
 
     /** 玩家证券资金账户表（全部资金均为整数 MDC）。 */
     object StockAccounts : IdTable<String>("MdtStockAccounts"), WithUpgrade {
-        override val version: Int = 2
+        override val version: Int = 3
         override val id: Column<EntityID<String>> = varchar("uid", UID_LENGTH).entityId()
         override val primaryKey: PrimaryKey = PrimaryKey(id)
         val availableMdc = long("available_mdc").default(0L)
         val frozenMdc = long("frozen_mdc").default(0L)
         val transferDayKey = varchar("transfer_day_key", 16).default("")
         val dailyTransferInMdc = long("daily_transfer_in_mdc").default(0L)
+        val marginProfitDayKey = varchar("margin_profit_day_key", 16).default("")
+        val dailyMarginNetProfitMdc = long("daily_margin_net_profit_mdc").default(0L)
         val totalFeesPaidMdc = long("total_fees_paid_mdc").default(0L)
         val lastIp = varchar("last_ip", 64).default("")
         val lastIpUpdatedAt = timestamp("last_ip_updated_at").nullable()
@@ -1011,7 +1014,8 @@ object MdtStorage {
     }
 
     /** 股票交易日 K 线归档表。 */
-    object StockBars : IntIdTable("MdtStockBars") {
+    object StockBars : IntIdTable("MdtStockBars"), WithUpgrade {
+        override val version: Int = 2
         val symbol = varchar("symbol", 16)
         val tradingDay = integer("trading_day")
         val openMilli = long("open_milli")
@@ -1022,6 +1026,7 @@ object MdtStorage {
         val turnoverMdc = long("turnover_mdc").default(0L)
         val recordedAt = timestamp("recorded_at").defaultExpression(CurrentTimestamp)
         val uniqueBar = uniqueIndex(symbol, tradingDay)
+        val dayIdx = index(isUnique = false, tradingDay)
     }
 
     /** 股票银证划转、成交与日结审计流水表（禁用级联外键）。 */
@@ -1470,9 +1475,13 @@ object MdtStorage {
         val accountSubjectUid = accountSubjectUid(accountId)
         val boundGameUids = PlayerSubjects.selectAll().where { PlayerSubjects.account eq accountEntity }
             .map { it[PlayerSubjects.id].value }
+        val allSubjectUids = (listOf(accountSubjectUid) + boundGameUids).distinct()
+        val ts = now()
+        // 严格遵循 股票全局锁 -> UID 升序锁 -> 业务子表清理，防止与交易/风控产生锁序反转死锁
+        lockGlobalStockMarketInTx(ts)
+        lockStockSubjectsSortedInTx(*allSubjectUids.toTypedArray(), ts = ts)
 
-        (listOf(accountSubjectUid) + boundGameUids)
-            .distinct()
+        allSubjectUids
             .forEach { deleteSubjectBusinessDataInTx(it) }
 
         val boundEmail = Settings.selectAll().where { Settings.id eq "email.bind.$accountId" }
@@ -1498,17 +1507,17 @@ object MdtStorage {
         IpAccountBindings.deleteWhere { IpAccountBindings.account eq accountEntity }
     }
 
-    fun deleteAccount(accountId: Int): Boolean = transaction {
-        val accountRow = Accounts.selectAll().where { Accounts.id eq accountId }.firstOrNull() ?: return@transaction false
+    fun deleteAccount(accountId: Int): Boolean = transactionWithDeadlockRetry {
+        val accountRow = Accounts.selectAll().where { Accounts.id eq accountId }.firstOrNull() ?: return@transactionWithDeadlockRetry false
         val accountEntity = accountRow[Accounts.id]
         deleteAccountBusinessDataInTx(accountId, accountEntity, accountRow[Accounts.username])
         AccountBindings.deleteWhere { AccountBindings.account eq accountEntity }
         Accounts.deleteWhere { Accounts.id eq accountId } > 0
     }
 
-    fun deleteAccountByQq(qq: String): AccountRecord? = transaction {
+    fun deleteAccountByQq(qq: String): AccountRecord? = transactionWithDeadlockRetry {
         val accountRow = Accounts.selectAll().where { Accounts.username eq qq }.firstOrNull()
-            ?: return@transaction null
+            ?: return@transactionWithDeadlockRetry null
         val account = accountRow.toAccountRecord()
         val accountEntity = accountRow[Accounts.id]
         deleteAccountBusinessDataInTx(account.id, accountEntity, account.qq)
@@ -7022,7 +7031,6 @@ object MdtStorage {
         val maxLeverage: Int,
         val maxMarginMdc: Long,
         val maintPct: Int,
-        val autoRolloverClose: Boolean,
     )
 
     data class StockMarginPositionRecord(
@@ -7187,7 +7195,6 @@ object MdtStorage {
         val totalNotionalMdc: Long = 0L,
         val totalFeeMdc: Long = 0L,
         val avgFillPriceMilli: Long = 0L,
-        val touchedUids: Set<String> = emptySet(),
         val bigTradeSymbol: String? = null,
         val hitLimitState: String? = null,
         val washSkippedCount: Int = 0,
@@ -7204,7 +7211,6 @@ object MdtStorage {
         val autoClosedMarginCount: Int = 0,
         val liquidatedMarginCount: Int = 0,
         val settledIpoSymbols: List<String> = emptyList(),
-        val newsHeadlines: List<String> = emptyList(),
     )
 
     data class StockMarginResult(
@@ -7327,8 +7333,8 @@ object MdtStorage {
 
     /**
      * 股票业务表并发锁序约定：
-     * - 全局序列化路径先锁 `StockMarketState("global")`，再按 `uid` 升序锁定 `TrustProfiles` 与 `StockAccounts`；
-     * - 所有业务脚本写入仍应持有 `marketMutex`，存储层同时通过全局/行级锁保证直接调用时的并发安全。
+     * - 全局多表/交易/新闻/风控/删号清理路径统一先锁 `StockMarketState("global")`，再按 `uid` 升序锁定 `TrustProfiles` 与 `StockAccounts`，最后才读写 `StockSymbols` 与子表；
+     * - 仅影响单用户的银证划转（`transferStockCashIn` / `transferStockCashOut`）锁定对应 `uid` 的 `TrustProfiles` + `StockAccounts` 并配合单行原子 SQL；`accumulateStockRoundMillis` 仅对 `StockMarketState` 做单行原子累加。
      */
     private fun lockGlobalStockMarketInTx(ts: Instant = now()) {
         StockMarketState.insertIgnore {
@@ -7368,10 +7374,10 @@ object MdtStorage {
     }
 
     fun resolveStockMarginTier(leverage: Int): StockMarginTier? = when (leverage) {
-        in 1..10 -> StockMarginTier(1, 10, 5_000L, 20, false)
-        in 11..100 -> StockMarginTier(11, 100, 500L, 30, true)
-        in 101..500 -> StockMarginTier(101, 500, 100L, 40, true)
-        in 501..1000 -> StockMarginTier(501, 1000, 50L, 50, true)
+        in 1..10 -> StockMarginTier(1, 10, 5_000L, 20)
+        in 11..100 -> StockMarginTier(11, 100, 500L, 30)
+        in 101..500 -> StockMarginTier(101, 500, 100L, 40)
+        in 501..1000 -> StockMarginTier(501, 1000, 50L, 50)
         else -> null
     }
 
@@ -7383,12 +7389,12 @@ object MdtStorage {
         ipoDay1LimitBps: Int = 2000,
     ): Int = if (!isIndex && ipoListedDay > 0 && tradingDay == ipoListedDay) ipoDay1LimitBps else normalLimitBps
 
-    fun computeStockMarkPriceMilli(lastPriceMilli: Long, anchorPriceMilli: Long): Long {
-        val anchor = anchorPriceMilli.coerceAtLeast(1_000L)
-        val low = ((anchor * 970L) / 1000L).coerceAtLeast(1_000L)
-        val high = ((anchor * 1030L) / 1000L).coerceAtLeast(low)
-        return lastPriceMilli.coerceIn(low, high)
-    }
+    /**
+     * 杠杆与强平统一采用基本面锚定价 `anchorPriceMilli` 作为标记价，彻底与现货单笔成交价 `lastPriceMilli` 脱钩，
+     * 从根源上阻断单账号 1 股买卖做市点差或双方对敲瞬时拨动标记价套取保险池与定点爆破他人仓位。
+     */
+    fun computeStockMarkPriceMilli(anchorPriceMilli: Long): Long =
+        anchorPriceMilli.coerceAtLeast(10_000L)
 
     fun computeStockMarginEstLiqPriceMilli(
         side: String,
@@ -8230,8 +8236,6 @@ object MdtStorage {
         ipoLimitBps: Int = 2000,
         maxOpenOrdersPerSymbol: Int = 10,
         clientIp: String = "",
-        marginFeeBps: Int = 2,
-        minMarginFeeMdc: Long = 1L,
     ): StockOrderResult {
         if (!isPersistentAccountUid(uid)) {
             return StockOrderResult(false, "guest", "请先注册并登录正式账号。")
@@ -8471,7 +8475,6 @@ object MdtStorage {
             var dayTurnoverMdc = symRow[StockSymbols.dayTurnoverMdc]
             var insurancePoolAdd = 0L
             var burnedFeeAdd = 0L
-            val touchedUids = linkedSetOf(uid)
 
             fun applyFillAccounting(fillQty: Long, execPriceMilli: Long, makerOrder: StockOrderRecord?): Boolean {
                 val fillNotional = roundHalfUpMdc(fillQty, execPriceMilli)
@@ -8511,7 +8514,6 @@ object MdtStorage {
 
                 var makerFeeThis = 0L
                 if (makerOrder != null) {
-                    touchedUids += makerOrder.uid
                     val mNewCumNotional = makerOrder.filledNotionalMdc + fillNotional
                     val mTargetFee = roundHalfUpFeeMdc(mNewCumNotional, feeBps, minFeeMdc)
                     makerFeeThis = (mTargetFee - makerOrder.feeChargedMdc).coerceAtLeast(0L)
@@ -8845,17 +8847,7 @@ object MdtStorage {
                     it[createdAt] = ts
                 }
             }
-            val sweepNotices = if (cumFilledQty > 0L) {
-                runStockMarginLiquidationSweepInTx(
-                    targetSymbols = setOf(normSymbol),
-                    autoCloseAboveLev10 = false,
-                    marginFeeBps = marginFeeBps,
-                    minFeeMdc = minMarginFeeMdc,
-                    ts = ts,
-                ).second
-            } else {
-                emptyList()
-            }
+            val sweepNotices = emptyList<String>()
 
             val hitLimitState = when {
                 cumFilledQty > 0L && lastExecPriceMilli >= limitUpMilli -> "UP"
@@ -8887,7 +8879,6 @@ object MdtStorage {
                 totalNotionalMdc = cumFilledNotionalMdc,
                 totalFeeMdc = cumFeeChargedMdc,
                 avgFillPriceMilli = avgExecMilli,
-                touchedUids = touchedUids,
                 bigTradeSymbol = normSymbol.takeIf { cumFilledNotionalMdc >= bigTradeMdcThreshold },
                 hitLimitState = hitLimitState,
                 washSkippedCount = washSkippedCount,
@@ -8989,6 +8980,7 @@ object MdtStorage {
         closedReason: String,
         marginFeeBps: Int,
         minFeeMdc: Long,
+        maxDailyMarginProfitMdc: Long = 1_500L,
         ts: Instant,
     ): StockMarginResult {
         val posId = row[StockMarginPositions.id].value
@@ -9046,9 +9038,24 @@ object MdtStorage {
             )
         }
 
+        val todayKey = shanghaiDateString(ts)
+        val accRow = StockAccounts.selectAll().where { StockAccounts.id eq uid }.first()
+        val prevProfitDay = accRow[StockAccounts.marginProfitDayKey]
+        val usedProfitToday = if (prevProfitDay == todayKey) {
+            accRow[StockAccounts.dailyMarginNetProfitMdc].coerceAtLeast(0L)
+        } else {
+            0L
+        }
+        val remainingDailyCap = if (maxDailyMarginProfitMdc > 0L) {
+            (maxDailyMarginProfitMdc - usedProfitToday).coerceAtLeast(0L)
+        } else {
+            Long.MAX_VALUE
+        }
         val rawPnlInt = rawPnlBd.setScale(0, RoundingMode.HALF_UP).longValueExact()
-        val effectivePnl = if (rawPnlInt > 0L) minOf(rawPnlInt, poolBefore) else rawPnlInt
-        val adlCapped = rawPnlInt > 0L && rawPnlInt > poolBefore
+        val poolOrDailyCap = minOf(poolBefore, remainingDailyCap)
+        val effectivePnl = if (rawPnlInt > 0L) minOf(rawPnlInt, poolOrDailyCap) else rawPnlInt
+        val adlCapped = rawPnlInt > 0L && rawPnlInt > poolBefore && poolBefore <= remainingDailyCap
+        val dailyProfitCapped = rawPnlInt > 0L && !adlCapped && rawPnlInt > remainingDailyCap
         val grossEquity = (margin + effectivePnl).coerceAtLeast(0L)
         val maxFeeCap = maxOf(minFeeMdc, (margin * 20L) / 100L)
         val rawCloseFee = roundHalfUpFeeMdc(notional, marginFeeBps, minFeeMdc).coerceAtMost(maxFeeCap)
@@ -9057,13 +9064,18 @@ object MdtStorage {
         val feeBurned = actualCloseFee / 2L
         val poolAfter = (poolBefore + margin - payout - feeBurned).coerceAtLeast(0L)
         val netPnl = payout - margin
+        val newUsedProfitToday = if (netPnl > 0L) usedProfitToday + netPnl else usedProfitToday
 
         StockMarginPositions.update({ StockMarginPositions.id eq posId }) {
             it[StockMarginPositions.status] = targetStatus
             it[closePriceMilli] = markPriceMilli
             it[realizedPnlMdc] = netPnl
             it[settlePayoutMdc] = payout
-            it[StockMarginPositions.closedReason] = if (adlCapped) "$closedReason:ADL" else closedReason
+            it[StockMarginPositions.closedReason] = when {
+                adlCapped -> "$closedReason:ADL"
+                dailyProfitCapped -> "$closedReason:DAILY_CAP"
+                else -> closedReason
+            }
             it[closedAt] = ts
         }
         StockAccounts.update({ StockAccounts.id eq uid }) {
@@ -9071,6 +9083,8 @@ object MdtStorage {
                 it.update(availableMdc, availableMdc + payout)
                 it.update(totalFeesPaidMdc, totalFeesPaidMdc + actualCloseFee)
             }
+            it[marginProfitDayKey] = todayKey
+            it[dailyMarginNetProfitMdc] = newUsedProfitToday
             it[updatedAt] = ts
         }
         StockMarketState.update({ StockMarketState.id eq "global" }) {
@@ -9088,21 +9102,25 @@ object MdtStorage {
             it[priceMilli] = markPriceMilli
             it[mdcDelta] = payout
             it[feeMdc] = actualCloseFee
-            it[detail] = "posId=$posId,netPnl=$netPnl,adl=$adlCapped"
+            it[detail] = "posId=$posId,netPnl=$netPnl,adl=$adlCapped,dailyCap=$dailyProfitCapped"
             it[createdAt] = ts
         }
-        val adlTag = if (adlCapped) "（触发保险池ADL封顶赔付）" else ""
+        val capTag = when {
+            adlCapped -> "（触发保险池ADL封顶赔付）"
+            dailyProfitCapped -> "（已触及单日风险池净盈利上限 $maxDailyMarginProfitMdc MDC）"
+            else -> ""
+        }
         return StockMarginResult(
             success = true,
             code = "ok",
-            message = "$sym ${lev}x 已平仓$adlTag：返还 $payout MDC（净盈亏 ${if (netPnl >= 0) "+$netPnl" else "$netPnl"} MDC，平仓费 $actualCloseFee MDC）。",
+            message = "$sym ${lev}x 已平仓$capTag：返还 $payout MDC（净盈亏 ${if (netPnl >= 0) "+$netPnl" else "$netPnl"} MDC，平仓费 $actualCloseFee MDC）。",
             positionId = posId,
             marginMdc = margin,
             notionalMdc = notional,
             feeMdc = actualCloseFee,
             payoutMdc = payout,
             realizedPnlMdc = netPnl,
-            adlCapped = adlCapped,
+            adlCapped = adlCapped || dailyProfitCapped,
         )
     }
 
@@ -9111,6 +9129,7 @@ object MdtStorage {
         autoCloseAboveLev10: Boolean = false,
         marginFeeBps: Int = 2,
         minFeeMdc: Long = 1L,
+        maxDailyMarginProfitMdc: Long = 1_500L,
         ts: Instant = now(),
     ): Pair<Int, List<String>> {
         val openRows = StockMarginPositions.selectAll().where {
@@ -9127,7 +9146,6 @@ object MdtStorage {
         val markMap = StockSymbols.selectAll().where { StockSymbols.id inList symsNeeded }
             .associate {
                 it[StockSymbols.id].value to computeStockMarkPriceMilli(
-                    it[StockSymbols.lastPriceMilli],
                     it[StockSymbols.anchorPriceMilli],
                 )
             }
@@ -9158,6 +9176,7 @@ object MdtStorage {
                     closedReason = "SWEEP_LIQUIDATION",
                     marginFeeBps = marginFeeBps,
                     minFeeMdc = minFeeMdc,
+                    maxDailyMarginProfitMdc = maxDailyMarginProfitMdc,
                     ts = ts,
                 )
                 if (r.code == "liquidated") {
@@ -9171,6 +9190,7 @@ object MdtStorage {
                     closedReason = "DAY_ROLLOVER_AUTO",
                     marginFeeBps = marginFeeBps,
                     minFeeMdc = minFeeMdc,
+                    maxDailyMarginProfitMdc = maxDailyMarginProfitMdc,
                     ts = ts,
                 )
                 autoClosedCount++
@@ -9183,6 +9203,7 @@ object MdtStorage {
         targetSymbols: Set<String>? = null,
         marginFeeBps: Int = 2,
         minFeeMdc: Long = 1L,
+        maxDailyMarginProfitMdc: Long = 1_500L,
     ): List<String> = transactionWithDeadlockRetry {
         val ts = now()
         lockGlobalStockMarketInTx(ts)
@@ -9201,6 +9222,7 @@ object MdtStorage {
             autoCloseAboveLev10 = false,
             marginFeeBps = marginFeeBps,
             minFeeMdc = minFeeMdc,
+            maxDailyMarginProfitMdc = maxDailyMarginProfitMdc,
             ts = ts,
         ).second
     }
@@ -9302,7 +9324,6 @@ object MdtStorage {
             }
 
             val entryMark = computeStockMarkPriceMilli(
-                symRow[StockSymbols.lastPriceMilli],
                 symRow[StockSymbols.anchorPriceMilli],
             )
             val feeBurn = openFee / 2L
@@ -9364,6 +9385,8 @@ object MdtStorage {
         positionId: Int,
         marginFeeBps: Int = 2,
         minFeeMdc: Long = 1L,
+        minHoldMillis: Long = 120_000L,
+        maxDailyMarginProfitMdc: Long = 1_500L,
     ): StockMarginResult {
         if (!isPersistentAccountUid(uid)) {
             return StockMarginResult(false, "guest", "请先注册并登录正式账号。")
@@ -9378,9 +9401,20 @@ object MdtStorage {
             if (row[StockMarginPositions.status] != "OPEN") {
                 return@transactionWithDeadlockRetry StockMarginResult(false, "already_closed", "杠杆仓位 #$positionId 已结算或已强平。")
             }
+            if (minHoldMillis > 0L) {
+                val heldMs = (ts.toEpochMilli() - row[StockMarginPositions.createdAt].toEpochMilli()).coerceAtLeast(0L)
+                if (heldMs < minHoldMillis) {
+                    val remSec = ((minHoldMillis - heldMs) + 999L) / 1000L
+                    return@transactionWithDeadlockRetry StockMarginResult(
+                        false,
+                        "hold_cooldown",
+                        "杠杆开仓需至少持仓 ${minHoldMillis / 1000L} 秒才可手动平仓（还需 ${remSec}s）。",
+                    )
+                }
+            }
             val symRow = StockSymbols.selectAll().where { StockSymbols.id eq row[StockMarginPositions.symbol] }.firstOrNull()
             val mark = if (symRow != null) {
-                computeStockMarkPriceMilli(symRow[StockSymbols.lastPriceMilli], symRow[StockSymbols.anchorPriceMilli])
+                computeStockMarkPriceMilli(symRow[StockSymbols.anchorPriceMilli])
             } else {
                 row[StockMarginPositions.entryPriceMilli]
             }
@@ -9391,6 +9425,7 @@ object MdtStorage {
                 closedReason = "MANUAL_CLOSE",
                 marginFeeBps = marginFeeBps,
                 minFeeMdc = minFeeMdc,
+                maxDailyMarginProfitMdc = maxDailyMarginProfitMdc,
                 ts = ts,
             )
         }
@@ -9461,6 +9496,8 @@ object MdtStorage {
         impactBps: Int,
         source: String = "AUTO",
     ): StockNewsRecord? = transactionWithDeadlockRetry {
+        val ts = now()
+        lockGlobalStockMarketInTx(ts)
         val stateRow = StockMarketState.selectAll().where { StockMarketState.id eq "global" }.firstOrNull()
             ?: return@transactionWithDeadlockRetry null
         recordStockNewsInTx(
@@ -9469,7 +9506,7 @@ object MdtStorage {
             headline = headline,
             impactBps = impactBps,
             source = source,
-            ts = now(),
+            ts = ts,
         )
     }
 
@@ -9855,6 +9892,7 @@ object MdtStorage {
         ipoLimitBps: Int = 2000,
         marginFeeBps: Int = 2,
         minMarginFeeMdc: Long = 1L,
+        maxDailyMarginProfitMdc: Long = 1_500L,
     ): StockDayRolloverResult = transactionWithDeadlockRetry {
         val ts = now()
         lockGlobalStockMarketInTx(ts)
@@ -9890,22 +9928,7 @@ object MdtStorage {
             .map { it[StockOrders.uid] }
         lockStockSubjectsSortedInTx(*(openMarginUids + dueIpoUids + openOrderUids).distinct().toTypedArray(), ts = ts)
 
-        // 按上一交易日收盘标记价格清理强平并自动结算 >10x 高倍杠杆仓位
-        val (autoClosedCount, liqList) = runStockMarginLiquidationSweepInTx(
-            targetSymbols = null,
-            autoCloseAboveLev10 = true,
-            marginFeeBps = marginFeeBps,
-            minFeeMdc = minMarginFeeMdc,
-            ts = ts,
-        )
-
-        // 清理已跨日 T+1 锁仓
-        StockPositions.update({ StockPositions.unlockDay lessEq newDay }) {
-            it[t1LockedShares] = 0L
-            it[updatedAt] = ts
-        }
-
-        // 更新各上市股票收盘价/锚定价与当日开高低收
+        // 先按当期基本面推进各上市股票锚定价，再按新基本面标记价强平与日结 >10x 高倍杠杆仓位
         val stocks = StockSymbols.selectAll().where { StockSymbols.isIndex eq false }.toList()
         stocks.forEach { row ->
             val sym = row[StockSymbols.id].value
@@ -9922,6 +9945,21 @@ object MdtStorage {
                 it[updatedAt] = ts
             }
             upsertStockBarInTx(sym, newDay, prevLast, prevLast, prevLast, prevLast, 0L, 0L, ts)
+        }
+
+        val (autoClosedCount, liqList) = runStockMarginLiquidationSweepInTx(
+            targetSymbols = null,
+            autoCloseAboveLev10 = true,
+            marginFeeBps = marginFeeBps,
+            minFeeMdc = minMarginFeeMdc,
+            maxDailyMarginProfitMdc = maxDailyMarginProfitMdc,
+            ts = ts,
+        )
+
+        // 仅清理仍带 T+1 锁仓数的跨日持仓，避免每日扫描全历史 0 锁仓行
+        StockPositions.update({ (StockPositions.unlockDay lessEq newDay) and (StockPositions.t1LockedShares greater 0L) }) {
+            it[t1LockedShares] = 0L
+            it[updatedAt] = ts
         }
 
         val settledIpoSyms = mutableListOf<String>()
@@ -10027,6 +10065,8 @@ object MdtStorage {
             it[detail] = "day=$curDay->$newDay,elapsedMs=$curAccumulated,autoLev=$autoClosedCount,liq=${liqList.size}"
             it[createdAt] = ts
         }
+        val auditCutoff = ts.minusSeconds(KEEP_STOCK_AUDITS_DAYS * 86_400L)
+        StockAudits.deleteWhere { StockAudits.createdAt less auditCutoff }
         val pct = if (oldIdxPrev > 0L) (newIdx - oldIdxPrev) * 100.0 / oldIdxPrev else 0.0
         StockDayRolloverResult(
             advanced = true,

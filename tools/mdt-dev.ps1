@@ -1544,7 +1544,7 @@ function Invoke-DiffSubserver {
     }
 
     if ($Json) {
-        $resObj | ConvertTo-Json -Depth 6
+        $resObj | ConvertTo-Json -Depth 6 | Write-Output
     } else {
         Write-Host ("Diff {0} ({1}) vs {2} ({3}) [merge-base={4}]:" -f $MainRef, $resObj.mainCommit, $SubRef, $resObj.subCommit, $(if ($resObj.mergeBase) { $resObj.mergeBase } else { "none" })) -ForegroundColor Cyan
         Write-Host ("  mainOnly={0} | dualCustom={1} | pendingSync={2} | unknown={3}" -f $mainOnly.Count, $dualCustom.Count, $pendingSync.Count, $unknown.Count)
@@ -1552,7 +1552,6 @@ function Invoke-DiffSubserver {
         if ($pendingSync.Count -gt 0) { Write-Host ("  [PendingSync - 待跟进]: {0}" -f (($pendingSync | ForEach-Object { $_.path }) -join ", ")) -ForegroundColor Green }
         if ($unknown.Count -gt 0) { Write-Host ("  [Unknown - 需复核]: {0}" -f (($unknown | ForEach-Object { "$($_.path)($($_.reason))" }) -join ", ")) -ForegroundColor Red }
     }
-    return $true
 }
 
 # ---------- 帮助信息 ----------
@@ -1627,7 +1626,8 @@ switch ($Action) {
         if (Invoke-MenuPreview) { exit 0 } else { exit 1 }
     }
     "diff-subserver" {
-        if (Invoke-DiffSubserver) { exit 0 } else { exit 1 }
+        Invoke-DiffSubserver
+        exit 0
     }
     "verify" {
         $okCheck = Invoke-StaticChecks
