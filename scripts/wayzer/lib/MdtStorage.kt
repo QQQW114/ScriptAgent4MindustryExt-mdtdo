@@ -936,7 +936,8 @@ object MdtStorage {
     }
 
     /** 股票上市标的表（价格字段采用千分位毫MDC整型存储以支持小数精确跳动，玩家资金均按整数MDC四舍五入结算）。 */
-    object StockSymbols : IdTable<String>("MdtStockSymbols") {
+    object StockSymbols : IdTable<String>("MdtStockSymbols"), WithUpgrade {
+        override val version: Int = 2
         override val id: Column<EntityID<String>> = varchar("symbol", 16).entityId()
         override val primaryKey: PrimaryKey = PrimaryKey(id)
         val name = varchar("name", 48)
@@ -954,11 +955,13 @@ object MdtStorage {
         val dayVolume = long("day_volume").default(0L)
         val dayTurnoverMdc = long("day_turnover_mdc").default(0L)
         val status = varchar("status", 16).default("ACTIVE")
+        val ipoListedDay = integer("ipo_listed_day").default(0)
         val updatedAt = timestamp("updated_at").defaultExpression(CurrentTimestamp)
     }
 
     /** 玩家证券资金账户表（全部资金均为整数 MDC）。 */
-    object StockAccounts : IdTable<String>("MdtStockAccounts") {
+    object StockAccounts : IdTable<String>("MdtStockAccounts"), WithUpgrade {
+        override val version: Int = 2
         override val id: Column<EntityID<String>> = varchar("uid", UID_LENGTH).entityId()
         override val primaryKey: PrimaryKey = PrimaryKey(id)
         val availableMdc = long("available_mdc").default(0L)
@@ -966,6 +969,8 @@ object MdtStorage {
         val transferDayKey = varchar("transfer_day_key", 16).default("")
         val dailyTransferInMdc = long("daily_transfer_in_mdc").default(0L)
         val totalFeesPaidMdc = long("total_fees_paid_mdc").default(0L)
+        val lastIp = varchar("last_ip", 64).default("")
+        val lastIpUpdatedAt = timestamp("last_ip_updated_at").nullable()
         val updatedAt = timestamp("updated_at").defaultExpression(CurrentTimestamp)
     }
 
@@ -1032,6 +1037,69 @@ object MdtStorage {
         val createdAt = timestamp("created_at").defaultExpression(CurrentTimestamp).index()
     }
 
+    /** 逐仓杠杆多空持仓表（最高 1000x，严禁穿仓）。 */
+    object StockMarginPositions : IntIdTable("MdtStockMarginPositions") {
+        val uid = varchar("uid", UID_LENGTH).index()
+        val symbol = varchar("symbol", 16).index()
+        val side = varchar("side", 8)
+        val leverage = integer("leverage")
+        val marginMdc = long("margin_mdc")
+        val notionalMdc = long("notional_mdc")
+        val entryPriceMilli = long("entry_price_milli")
+        val openedDay = integer("opened_day")
+        val maintPct = integer("maint_pct")
+        val status = varchar("status", 16).default("OPEN").index()
+        val closePriceMilli = long("close_price_milli").default(0L)
+        val realizedPnlMdc = long("realized_pnl_mdc").default(0L)
+        val settlePayoutMdc = long("settle_payout_mdc").default(0L)
+        val closedReason = varchar("closed_reason", 64).default("")
+        val createdAt = timestamp("created_at").defaultExpression(CurrentTimestamp)
+        val closedAt = timestamp("closed_at").nullable()
+    }
+
+    /** 股市突发财经新闻与基本面冲击事件表。 */
+    object StockNews : IntIdTable("MdtStockNews") {
+        val tradingDay = integer("trading_day").index()
+        val symbol = varchar("symbol", 16).index()
+        val headline = varchar("headline", 128)
+        val impactBps = integer("impact_bps")
+        val oldAnchorMilli = long("old_anchor_milli")
+        val newAnchorMilli = long("new_anchor_milli")
+        val origin = varchar("origin", 24).default("AUTO")
+        val createdAt = timestamp("created_at").defaultExpression(CurrentTimestamp).index()
+    }
+
+    /** 新股 IPO 发行标的表。 */
+    object StockIpoOffers : IntIdTable("MdtStockIpoOffers") {
+        val symbol = varchar("symbol", 16).index()
+        val name = varchar("name", 48)
+        val sector = varchar("sector", 32)
+        val issuePriceMilli = long("issue_price_milli")
+        val offerShares = long("offer_shares")
+        val totalShares = long("total_shares")
+        val startDay = integer("start_day")
+        val endDay = integer("end_day")
+        val status = varchar("status", 16).default("OPEN").index()
+        val listedDay = integer("listed_day").default(0)
+        val totalSubscribedMdc = long("total_subscribed_mdc").default(0L)
+        val createdAt = timestamp("created_at").defaultExpression(CurrentTimestamp)
+        val settledAt = timestamp("settled_at").nullable()
+    }
+
+    /** 玩家 IPO 申购认缴记录表（整数 MDC 冻结与配售退还）。 */
+    object StockIpoSubs : IntIdTable("MdtStockIpoSubs") {
+        val offerId = integer("offer_id").index()
+        val uid = varchar("uid", UID_LENGTH).index()
+        val playerName = varchar("player_name", 64).default("")
+        val committedMdc = long("committed_mdc")
+        val allocatedShares = long("allocated_shares").default(0L)
+        val spentMdc = long("spent_mdc").default(0L)
+        val refundedMdc = long("refunded_mdc").default(0L)
+        val status = varchar("status", 16).default("PENDING").index()
+        val createdAt = timestamp("created_at").defaultExpression(CurrentTimestamp)
+        val updatedAt = timestamp("updated_at").defaultExpression(CurrentTimestamp)
+    }
+
     fun tables(): Array<Table> = arrayOf(
         Accounts,
         AccountBindings,
@@ -1086,6 +1154,10 @@ object MdtStorage {
         StockOrders,
         StockBars,
         StockAudits,
+        StockMarginPositions,
+        StockNews,
+        StockIpoOffers,
+        StockIpoSubs,
     )
 
     val SHANGHAI_ZONE: ZoneId = ZoneId.of("Asia/Shanghai")
@@ -1116,6 +1188,11 @@ object MdtStorage {
     }
 
     fun accountSubjectUid(accountId: Int): String = "account:$accountId"
+
+    private fun accountIdFromSubjectUid(uid: String?): Int? {
+        if (!isPersistentAccountUid(uid)) return null
+        return uid!!.substringAfter("account:").toIntOrNull()
+    }
 
     private fun slowDbCaller(): String {
         val self = MdtStorage::class.java.name
@@ -6919,6 +6996,7 @@ object MdtStorage {
         val limitUpMilli: Long,
         val makerBidMilli: Long,
         val makerAskMilli: Long,
+        val ipoListedDay: Int = 0,
     )
 
     data class StockOrderBookLevel(
@@ -6939,6 +7017,78 @@ object MdtStorage {
         val turnoverMdc: Long,
     )
 
+    data class StockMarginTier(
+        val minLeverage: Int,
+        val maxLeverage: Int,
+        val maxMarginMdc: Long,
+        val maintPct: Int,
+        val autoRolloverClose: Boolean,
+    )
+
+    data class StockMarginPositionRecord(
+        val id: Int,
+        val uid: String,
+        val symbol: String,
+        val side: String,
+        val leverage: Int,
+        val marginMdc: Long,
+        val notionalMdc: Long,
+        val entryPriceMilli: Long,
+        val estLiqPriceMilli: Long,
+        val openedDay: Int,
+        val maintPct: Int,
+        val status: String,
+        val closePriceMilli: Long,
+        val realizedPnlMdc: Long,
+        val settlePayoutMdc: Long,
+        val closedReason: String,
+        val createdAt: Instant,
+        val closedAt: Instant?,
+    )
+
+    data class StockNewsRecord(
+        val id: Int,
+        val tradingDay: Int,
+        val symbol: String,
+        val headline: String,
+        val impactBps: Int,
+        val oldAnchorMilli: Long,
+        val newAnchorMilli: Long,
+        val source: String,
+        val createdAt: Instant,
+    )
+
+    data class StockIpoOfferRecord(
+        val id: Int,
+        val symbol: String,
+        val name: String,
+        val sector: String,
+        val issuePriceMilli: Long,
+        val offerShares: Long,
+        val totalShares: Long,
+        val startDay: Int,
+        val endDay: Int,
+        val status: String,
+        val listedDay: Int,
+        val totalSubscribedMdc: Long,
+        val createdAt: Instant,
+        val settledAt: Instant?,
+    )
+
+    data class StockIpoSubRecord(
+        val id: Int,
+        val offerId: Int,
+        val symbol: String,
+        val uid: String,
+        val playerName: String,
+        val committedMdc: Long,
+        val allocatedShares: Long,
+        val spentMdc: Long,
+        val refundedMdc: Long,
+        val status: String,
+        val createdAt: Instant,
+    )
+
     data class StockMarketSnapshot(
         val tradingDay: Int = 1,
         val activeRoundMillis: Long = 0L,
@@ -6949,6 +7099,8 @@ object MdtStorage {
         val bidsBySymbol: Map<String, List<StockOrderBookLevel>> = emptyMap(),
         val asksBySymbol: Map<String, List<StockOrderBookLevel>> = emptyMap(),
         val barsBySymbol: Map<String, List<StockBarRecord>> = emptyMap(),
+        val openIpos: List<StockIpoOfferRecord> = emptyList(),
+        val recentNews: List<StockNewsRecord> = emptyList(),
     )
 
     data class StockPositionRecord(
@@ -7011,6 +7163,8 @@ object MdtStorage {
         val positions: List<StockPositionRecord> = emptyList(),
         val openOrders: List<StockOrderRecord> = emptyList(),
         val recentAudits: List<StockAuditRecord> = emptyList(),
+        val marginPositions: List<StockMarginPositionRecord> = emptyList(),
+        val ipoSubs: List<StockIpoSubRecord> = emptyList(),
     )
 
     data class StockTransferResult(
@@ -7036,6 +7190,9 @@ object MdtStorage {
         val touchedUids: Set<String> = emptySet(),
         val bigTradeSymbol: String? = null,
         val hitLimitState: String? = null,
+        val washSkippedCount: Int = 0,
+        val liquidatedCount: Int = 0,
+        val liquidatedSummaries: List<String> = emptyList(),
     )
 
     data class StockDayRolloverResult(
@@ -7044,6 +7201,35 @@ object MdtStorage {
         val activeRoundMillis: Long,
         val indexMilli: Long,
         val indexChangePct: Double,
+        val autoClosedMarginCount: Int = 0,
+        val liquidatedMarginCount: Int = 0,
+        val settledIpoSymbols: List<String> = emptyList(),
+        val newsHeadlines: List<String> = emptyList(),
+    )
+
+    data class StockMarginResult(
+        val success: Boolean,
+        val code: String,
+        val message: String,
+        val positionId: Int? = null,
+        val marginMdc: Long = 0L,
+        val notionalMdc: Long = 0L,
+        val feeMdc: Long = 0L,
+        val payoutMdc: Long = 0L,
+        val realizedPnlMdc: Long = 0L,
+        val adlCapped: Boolean = false,
+        val liquidatedCount: Int = 0,
+    )
+
+    data class StockIpoResult(
+        val success: Boolean,
+        val code: String,
+        val message: String,
+        val offerId: Int? = null,
+        val symbol: String? = null,
+        val allocatedShares: Long = 0L,
+        val spentMdc: Long = 0L,
+        val refundedMdc: Long = 0L,
     )
 
     fun roundHalfUpMdc(qty: Long, priceMilli: Long): Long {
@@ -7153,6 +7339,142 @@ object MdtStorage {
         }
     }
 
+    fun resolveStockMarginTier(leverage: Int): StockMarginTier? = when (leverage) {
+        in 1..10 -> StockMarginTier(1, 10, 5_000L, 20, false)
+        in 11..100 -> StockMarginTier(11, 100, 500L, 30, true)
+        in 101..500 -> StockMarginTier(101, 500, 100L, 40, true)
+        in 501..1000 -> StockMarginTier(501, 1000, 50L, 50, true)
+        else -> null
+    }
+
+    fun effectiveStockLimitBps(
+        isIndex: Boolean,
+        ipoListedDay: Int,
+        tradingDay: Int,
+        normalLimitBps: Int = 1000,
+        ipoDay1LimitBps: Int = 2000,
+    ): Int = if (!isIndex && ipoListedDay > 0 && tradingDay == ipoListedDay) ipoDay1LimitBps else normalLimitBps
+
+    fun computeStockMarkPriceMilli(lastPriceMilli: Long, anchorPriceMilli: Long): Long {
+        val anchor = anchorPriceMilli.coerceAtLeast(1_000L)
+        val low = ((anchor * 970L) / 1000L).coerceAtLeast(1_000L)
+        val high = ((anchor * 1030L) / 1000L).coerceAtLeast(low)
+        return lastPriceMilli.coerceIn(low, high)
+    }
+
+    fun computeStockMarginEstLiqPriceMilli(
+        side: String,
+        entryPriceMilli: Long,
+        leverage: Int,
+        maintPct: Int,
+    ): Long {
+        val lev = leverage.coerceAtLeast(1).toDouble()
+        val moveRatio = (100.0 - maintPct.coerceIn(1, 95)) / (100.0 * lev)
+        return if (side.equals("LONG", ignoreCase = true)) {
+            (entryPriceMilli * (1.0 - moveRatio)).roundToLong().coerceAtLeast(1L)
+        } else {
+            (entryPriceMilli * (1.0 + moveRatio)).roundToLong().coerceAtLeast(1L)
+        }
+    }
+
+    private fun computeRawMarginPnlBd(
+        side: String,
+        notionalMdc: Long,
+        entryPriceMilli: Long,
+        markPriceMilli: Long,
+    ): BigDecimal {
+        val diff = if (side.equals("LONG", ignoreCase = true)) {
+            markPriceMilli - entryPriceMilli
+        } else {
+            entryPriceMilli - markPriceMilli
+        }
+        return BigDecimal.valueOf(notionalMdc)
+            .multiply(BigDecimal.valueOf(diff))
+            .divide(BigDecimal.valueOf(entryPriceMilli.coerceAtLeast(1L)), 6, RoundingMode.HALF_UP)
+    }
+
+    fun computeStockMarginPnlPreviewMdc(
+        side: String,
+        notionalMdc: Long,
+        entryPriceMilli: Long,
+        markPriceMilli: Long,
+    ): Long {
+        if (notionalMdc <= 0L || entryPriceMilli <= 0L) return 0L
+        return computeRawMarginPnlBd(side, notionalMdc, entryPriceMilli, markPriceMilli)
+            .setScale(0, RoundingMode.HALF_UP)
+            .longValueExact()
+    }
+
+    private fun updateStockAccountIpInTx(uid: String, clientIp: String, ts: Instant = now()) {
+        val cleanIp = clientIp.trim().take(64)
+        if (!isPersistentAccountUid(uid) || cleanIp.isEmpty()) return
+        StockAccounts.update({ StockAccounts.id eq uid }) {
+            it[lastIp] = cleanIp
+            it[lastIpUpdatedAt] = ts
+            it[updatedAt] = ts
+        }
+    }
+
+    private fun findRecentSharedIpUidsInTx(
+        uid: String,
+        clientIp: String,
+        candidates: Collection<String>,
+        cutoff: Instant,
+    ): Set<String> {
+        val distinctCandidates = candidates.asSequence()
+            .filter { isPersistentAccountUid(it) && it != uid }
+            .distinct()
+            .toList()
+        if (distinctCandidates.isEmpty()) return emptySet()
+
+        val takerIps = linkedSetOf<String>()
+        clientIp.trim().take(64).takeIf { it.isNotEmpty() }?.let { takerIps += it }
+        StockAccounts.select(StockAccounts.lastIp, StockAccounts.lastIpUpdatedAt)
+            .where { StockAccounts.id eq uid }
+            .firstOrNull()
+            ?.let { row ->
+                val ip = row[StockAccounts.lastIp].trim()
+                val ipAt = row[StockAccounts.lastIpUpdatedAt]
+                if (ip.isNotEmpty() && ipAt != null && !ipAt.isBefore(cutoff)) takerIps += ip
+            }
+        val takerAccId = accountIdFromSubjectUid(uid)
+        if (takerAccId != null) {
+            IpAccountBindings.select(IpAccountBindings.id, IpAccountBindings.lastSeenAt)
+                .where { (IpAccountBindings.account eq takerAccId) and (IpAccountBindings.lastSeenAt greaterEq cutoff) }
+                .forEach { row ->
+                    row[IpAccountBindings.id].value.trim().takeIf { it.isNotEmpty() }?.let { takerIps += it }
+                }
+        }
+        if (takerIps.isEmpty()) return emptySet()
+
+        val matched = linkedSetOf<String>()
+        StockAccounts.select(StockAccounts.id, StockAccounts.lastIp, StockAccounts.lastIpUpdatedAt)
+            .where { StockAccounts.id inList distinctCandidates }
+            .forEach { row ->
+                val cUid = row[StockAccounts.id].value
+                val ip = row[StockAccounts.lastIp].trim()
+                val ipAt = row[StockAccounts.lastIpUpdatedAt]
+                if (ip in takerIps && ipAt != null && !ipAt.isBefore(cutoff)) {
+                    matched += cUid
+                }
+            }
+        val candAccMap = distinctCandidates.mapNotNull { cUid ->
+            accountIdFromSubjectUid(cUid)?.let { accId -> accId to cUid }
+        }.toMap()
+        if (candAccMap.isNotEmpty()) {
+            IpAccountBindings.select(IpAccountBindings.account, IpAccountBindings.id, IpAccountBindings.lastSeenAt)
+                .where {
+                    (IpAccountBindings.account inList candAccMap.keys.toList()) and
+                        (IpAccountBindings.id inList takerIps.toList()) and
+                        (IpAccountBindings.lastSeenAt greaterEq cutoff)
+                }
+                .forEach { row ->
+                    candAccMap[row[IpAccountBindings.account].value]?.let { matched += it }
+                }
+        }
+        return matched
+    }
+
     fun hasActiveStockCommitments(uid: String): Boolean = transaction {
         if (!isPersistentAccountUid(uid)) return@transaction false
         val acc = StockAccounts.selectAll().where { StockAccounts.id eq uid }.firstOrNull()
@@ -7163,13 +7485,22 @@ object MdtStorage {
             (StockPositions.uid eq uid) and (StockPositions.totalShares greater 0L)
         }.any()
         if (hasPos) return@transaction true
-        StockOrders.selectAll().where {
+        val hasOrder = StockOrders.selectAll().where {
             (StockOrders.uid eq uid) and (StockOrders.status inList listOf("OPEN", "PARTIAL"))
+        }.any()
+        if (hasOrder) return@transaction true
+        val hasMargin = StockMarginPositions.selectAll().where {
+            (StockMarginPositions.uid eq uid) and (StockMarginPositions.status eq "OPEN")
+        }.any()
+        if (hasMargin) return@transaction true
+        StockIpoSubs.selectAll().where {
+            (StockIpoSubs.uid eq uid) and (StockIpoSubs.status eq "PENDING")
         }.any()
     }
 
     private fun cleanupStockSubjectInTx(subjectUid: String) {
         if (!isPersistentAccountUid(subjectUid)) return
+        val ts = now()
         val heldPositions = StockPositions.selectAll().where { StockPositions.uid eq subjectUid }.toList()
         heldPositions.forEach { pos ->
             val shares = pos[StockPositions.totalShares]
@@ -7179,10 +7510,39 @@ object MdtStorage {
                     with(SqlExpressionBuilder) {
                         it.update(makerShares, makerShares + shares)
                     }
-                    it[updatedAt] = now()
+                    it[updatedAt] = ts
                 }
             }
         }
+        val forfeitedMarginMdc = StockMarginPositions.selectAll().where {
+            (StockMarginPositions.uid eq subjectUid) and (StockMarginPositions.status eq "OPEN")
+        }.sumOf { it[StockMarginPositions.marginMdc] }
+        if (forfeitedMarginMdc > 0L) {
+            StockMarketState.update({ StockMarketState.id eq "global" }) {
+                with(SqlExpressionBuilder) {
+                    it.update(insurancePoolMdc, insurancePoolMdc + forfeitedMarginMdc)
+                }
+                it[updatedAt] = ts
+            }
+        }
+        StockMarginPositions.deleteWhere { StockMarginPositions.uid eq subjectUid }
+        val pendingSubs = StockIpoSubs.selectAll().where {
+            (StockIpoSubs.uid eq subjectUid) and (StockIpoSubs.status eq "PENDING")
+        }.toList()
+        pendingSubs.forEach { sub ->
+            val offerId = sub[StockIpoSubs.offerId]
+            val amt = sub[StockIpoSubs.committedMdc].coerceAtLeast(0L)
+            if (amt > 0L) {
+                val offerRow = StockIpoOffers.select(StockIpoOffers.totalSubscribedMdc)
+                    .where { StockIpoOffers.id eq offerId }.firstOrNull()
+                if (offerRow != null) {
+                    StockIpoOffers.update({ StockIpoOffers.id eq offerId }) {
+                        it[totalSubscribedMdc] = (offerRow[totalSubscribedMdc] - amt).coerceAtLeast(0L)
+                    }
+                }
+            }
+        }
+        StockIpoSubs.deleteWhere { StockIpoSubs.uid eq subjectUid }
         StockOrders.deleteWhere { StockOrders.uid eq subjectUid }
         StockPositions.deleteWhere { StockPositions.uid eq subjectUid }
         StockAccounts.deleteWhere { StockAccounts.id eq subjectUid }
@@ -7191,22 +7551,30 @@ object MdtStorage {
         }
     }
 
-    private fun ResultRow.toStockSymbolRecord(limitBps: Int = 1000, baseSpreadBps: Int = 50): StockSymbolRecord {
+    private fun ResultRow.toStockSymbolRecord(
+        tradingDay: Int = 1,
+        limitBps: Int = 1000,
+        ipoLimitBps: Int = 2000,
+        baseSpreadBps: Int = 50,
+    ): StockSymbolRecord {
+        val isIdx = get(StockSymbols.isIndex)
+        val ipoDay = get(StockSymbols.ipoListedDay)
+        val effLimitBps = effectiveStockLimitBps(isIdx, ipoDay, tradingDay, limitBps, ipoLimitBps)
         val prevClose = get(StockSymbols.prevCloseMilli)
         val anchor = get(StockSymbols.anchorPriceMilli)
         val total = get(StockSymbols.totalShares)
         val maker = get(StockSymbols.makerShares)
-        val (limitDown, limitUp) = computeLimitBoundsMilli(prevClose, limitBps)
-        val (makerBid, makerAsk) = if (get(StockSymbols.isIndex)) {
+        val (limitDown, limitUp) = computeLimitBoundsMilli(prevClose, effLimitBps)
+        val (makerBid, makerAsk) = if (isIdx) {
             get(StockSymbols.lastPriceMilli) to get(StockSymbols.lastPriceMilli)
         } else {
-            computeMakerQuotesMilli(anchor, prevClose, maker, total, baseSpreadBps, limitBps)
+            computeMakerQuotesMilli(anchor, prevClose, maker, total, baseSpreadBps, effLimitBps)
         }
         return StockSymbolRecord(
             symbol = get(StockSymbols.id).value,
             name = get(StockSymbols.name),
             sector = get(StockSymbols.sector),
-            isIndex = get(StockSymbols.isIndex),
+            isIndex = isIdx,
             totalShares = total,
             makerShares = maker,
             basePriceMilli = get(StockSymbols.basePriceMilli),
@@ -7223,8 +7591,65 @@ object MdtStorage {
             limitUpMilli = limitUp,
             makerBidMilli = makerBid,
             makerAskMilli = makerAsk,
+            ipoListedDay = ipoDay,
         )
     }
+
+    private fun ResultRow.toStockMarginPositionRecord(): StockMarginPositionRecord {
+        val side = get(StockMarginPositions.side)
+        val entry = get(StockMarginPositions.entryPriceMilli)
+        val lev = get(StockMarginPositions.leverage)
+        val maint = get(StockMarginPositions.maintPct)
+        return StockMarginPositionRecord(
+            id = get(StockMarginPositions.id).value,
+            uid = get(StockMarginPositions.uid),
+            symbol = get(StockMarginPositions.symbol),
+            side = side,
+            leverage = lev,
+            marginMdc = get(StockMarginPositions.marginMdc),
+            notionalMdc = get(StockMarginPositions.notionalMdc),
+            entryPriceMilli = entry,
+            estLiqPriceMilli = computeStockMarginEstLiqPriceMilli(side, entry, lev, maint),
+            openedDay = get(StockMarginPositions.openedDay),
+            maintPct = maint,
+            status = get(StockMarginPositions.status),
+            closePriceMilli = get(StockMarginPositions.closePriceMilli),
+            realizedPnlMdc = get(StockMarginPositions.realizedPnlMdc),
+            settlePayoutMdc = get(StockMarginPositions.settlePayoutMdc),
+            closedReason = get(StockMarginPositions.closedReason),
+            createdAt = get(StockMarginPositions.createdAt),
+            closedAt = get(StockMarginPositions.closedAt),
+        )
+    }
+
+    private fun ResultRow.toStockNewsRecord() = StockNewsRecord(
+        id = get(StockNews.id).value,
+        tradingDay = get(StockNews.tradingDay),
+        symbol = get(StockNews.symbol),
+        headline = get(StockNews.headline),
+        impactBps = get(StockNews.impactBps),
+        oldAnchorMilli = get(StockNews.oldAnchorMilli),
+        newAnchorMilli = get(StockNews.newAnchorMilli),
+        source = get(StockNews.origin),
+        createdAt = get(StockNews.createdAt),
+    )
+
+    private fun ResultRow.toStockIpoOfferRecord() = StockIpoOfferRecord(
+        id = get(StockIpoOffers.id).value,
+        symbol = get(StockIpoOffers.symbol),
+        name = get(StockIpoOffers.name),
+        sector = get(StockIpoOffers.sector),
+        issuePriceMilli = get(StockIpoOffers.issuePriceMilli),
+        offerShares = get(StockIpoOffers.offerShares),
+        totalShares = get(StockIpoOffers.totalShares),
+        startDay = get(StockIpoOffers.startDay),
+        endDay = get(StockIpoOffers.endDay),
+        status = get(StockIpoOffers.status),
+        listedDay = get(StockIpoOffers.listedDay),
+        totalSubscribedMdc = get(StockIpoOffers.totalSubscribedMdc),
+        createdAt = get(StockIpoOffers.createdAt),
+        settledAt = get(StockIpoOffers.settledAt),
+    )
 
     private fun ResultRow.toStockOrderRecord() = StockOrderRecord(
         id = get(StockOrders.id).value,
@@ -7389,7 +7814,7 @@ object MdtStorage {
 
         val symbols = StockSymbols.selectAll()
             .orderBy(StockSymbols.isIndex to SortOrder.DESC, StockSymbols.id to SortOrder.ASC)
-            .map { it.toStockSymbolRecord(limitBps, baseSpreadBps) }
+            .map { it.toStockSymbolRecord(tradingDay = tradingDay, limitBps = limitBps, baseSpreadBps = baseSpreadBps) }
 
         val openOrders = StockOrders.selectAll()
             .where { StockOrders.status inList listOf("OPEN", "PARTIAL") }
@@ -7438,6 +7863,21 @@ object MdtStorage {
             }
             .groupBy { it.symbol }
 
+        val openIpos = StockIpoOffers.selectAll()
+            .where { StockIpoOffers.status eq "OPEN" }
+            .orderBy(StockIpoOffers.id to SortOrder.DESC)
+            .limit(8)
+            .map { it.toStockIpoOfferRecord() }
+        val settledIpos = StockIpoOffers.selectAll()
+            .where { StockIpoOffers.status eq "SETTLED" }
+            .orderBy(StockIpoOffers.id to SortOrder.DESC)
+            .limit(3)
+            .map { it.toStockIpoOfferRecord() }
+        val newsList = StockNews.selectAll()
+            .orderBy(StockNews.id to SortOrder.DESC)
+            .limit(15)
+            .map { it.toStockNewsRecord() }
+
         return StockMarketSnapshot(
             tradingDay = tradingDay,
             activeRoundMillis = activeRoundMillis,
@@ -7448,6 +7888,8 @@ object MdtStorage {
             bidsBySymbol = bidsMap,
             asksBySymbol = asksMap,
             barsBySymbol = barsMap,
+            openIpos = openIpos + settledIpos,
+            recentNews = newsList,
         )
     }
 
@@ -7509,6 +7951,44 @@ object MdtStorage {
                     createdAt = it[StockAudits.createdAt],
                 )
             }
+        val openMargins = StockMarginPositions.selectAll()
+            .where { (StockMarginPositions.uid eq uid) and (StockMarginPositions.status eq "OPEN") }
+            .orderBy(StockMarginPositions.id to SortOrder.DESC)
+            .map { it.toStockMarginPositionRecord() }
+        val recentClosedMargins = StockMarginPositions.selectAll()
+            .where { (StockMarginPositions.uid eq uid) and (StockMarginPositions.status neq "OPEN") }
+            .orderBy(StockMarginPositions.id to SortOrder.DESC)
+            .limit(8)
+            .map { it.toStockMarginPositionRecord() }
+        val subRows = StockIpoSubs.selectAll()
+            .where { StockIpoSubs.uid eq uid }
+            .orderBy(StockIpoSubs.id to SortOrder.DESC)
+            .limit(12)
+            .toList()
+        val subOfferMap = if (subRows.isEmpty()) {
+            emptyMap()
+        } else {
+            val offerIds = subRows.map { it[StockIpoSubs.offerId] }.distinct()
+            StockIpoOffers.select(StockIpoOffers.id, StockIpoOffers.symbol)
+                .where { StockIpoOffers.id inList offerIds }
+                .associate { it[StockIpoOffers.id].value to it[StockIpoOffers.symbol] }
+        }
+        val ipoSubs = subRows.map {
+            val oid = it[StockIpoSubs.offerId]
+            StockIpoSubRecord(
+                id = it[StockIpoSubs.id].value,
+                offerId = oid,
+                symbol = subOfferMap[oid] ?: "#$oid",
+                uid = it[StockIpoSubs.uid],
+                playerName = it[StockIpoSubs.playerName],
+                committedMdc = it[StockIpoSubs.committedMdc],
+                allocatedShares = it[StockIpoSubs.allocatedShares],
+                spentMdc = it[StockIpoSubs.spentMdc],
+                refundedMdc = it[StockIpoSubs.refundedMdc],
+                status = it[StockIpoSubs.status],
+                createdAt = it[StockIpoSubs.createdAt],
+            )
+        }
         PlayerStockSnapshot(
             uid = uid,
             walletMdc = walletMdc,
@@ -7523,6 +8003,8 @@ object MdtStorage {
             positions = positions,
             openOrders = openOrders,
             recentAudits = audits,
+            marginPositions = openMargins + recentClosedMargins,
+            ipoSubs = ipoSubs,
         )
     }
 
@@ -7533,6 +8015,7 @@ object MdtStorage {
         dayKey: String,
         isNativeAdmin: Boolean = false,
         effectiveLevelCode: String? = null,
+        clientIp: String = "",
     ): StockTransferResult {
         if (!isPersistentAccountUid(uid)) {
             return StockTransferResult(false, "guest", "请先注册并登录正式账号。")
@@ -7543,6 +8026,7 @@ object MdtStorage {
         return transactionWithDeadlockRetry {
             val ts = now()
             lockStockSubjectsSortedInTx(uid, ts = ts)
+            updateStockAccountIpInTx(uid, clientIp, ts)
             val walletBefore = TrustProfiles.select(TrustProfiles.currentPoints)
                 .where { TrustProfiles.id eq uid }.first()[TrustProfiles.currentPoints]
             val floorMdc = computeStockWalletFloorInTx(uid, isNativeAdmin, effectiveLevelCode)
@@ -7622,7 +8106,7 @@ object MdtStorage {
         }
     }
 
-    fun transferStockCashOut(uid: String, amountMdc: Int): StockTransferResult {
+    fun transferStockCashOut(uid: String, amountMdc: Int, clientIp: String = ""): StockTransferResult {
         if (!isPersistentAccountUid(uid)) {
             return StockTransferResult(false, "guest", "请先注册并登录正式账号。")
         }
@@ -7632,6 +8116,7 @@ object MdtStorage {
         return transactionWithDeadlockRetry {
             val ts = now()
             lockStockSubjectsSortedInTx(uid, ts = ts)
+            updateStockAccountIpInTx(uid, clientIp, ts)
             val walletBefore = TrustProfiles.select(TrustProfiles.currentPoints)
                 .where { TrustProfiles.id eq uid }.first()[TrustProfiles.currentPoints]
             val acc = StockAccounts.selectAll().where { StockAccounts.id eq uid }.first()
@@ -7691,6 +8176,9 @@ object MdtStorage {
         limitBps: Int = 1000,
         bigTradeMdcThreshold: Long = 5_000L,
         clientReqId: String = "",
+        ipoLimitBps: Int = 2000,
+        maxOpenOrdersPerSymbol: Int = 10,
+        clientIp: String = "",
     ): StockOrderResult {
         if (!isPersistentAccountUid(uid)) {
             return StockOrderResult(false, "guest", "请先注册并登录正式账号。")
@@ -7745,19 +8233,40 @@ object MdtStorage {
             if (symRow[StockSymbols.isIndex] || symRow[StockSymbols.status] != "ACTIVE") {
                 return@transactionWithDeadlockRetry StockOrderResult(false, "not_tradable", "${symRow[StockSymbols.name]} 当前不可交易。")
             }
+            if (normType == "LIMIT") {
+                val activeOrderCount = StockOrders.selectAll().where {
+                    (StockOrders.uid eq uid) and
+                        (StockOrders.symbol eq normSymbol) and
+                        (StockOrders.status inList listOf("OPEN", "PARTIAL"))
+                }.count()
+                if (activeOrderCount >= maxOpenOrdersPerSymbol.coerceAtLeast(1).toLong()) {
+                    return@transactionWithDeadlockRetry StockOrderResult(
+                        false,
+                        "open_order_cap",
+                        "单只股票最多同时保留 $maxOpenOrdersPerSymbol 笔活跃限价挂单，请先撤单后再试。",
+                    )
+                }
+            }
 
             val totalShares = symRow[StockSymbols.totalShares].coerceAtLeast(1L)
             var makerShares = symRow[StockSymbols.makerShares].coerceAtLeast(0L)
             val prevCloseMilli = symRow[StockSymbols.prevCloseMilli]
             val anchorMilli = symRow[StockSymbols.anchorPriceMilli]
-            val (limitDownMilli, limitUpMilli) = computeLimitBoundsMilli(prevCloseMilli, limitBps)
+            val effLimitBps = effectiveStockLimitBps(
+                isIndex = symRow[StockSymbols.isIndex],
+                ipoListedDay = symRow[StockSymbols.ipoListedDay],
+                tradingDay = tradingDay,
+                normalLimitBps = limitBps,
+                ipoDay1LimitBps = ipoLimitBps,
+            )
+            val (limitDownMilli, limitUpMilli) = computeLimitBoundsMilli(prevCloseMilli, effLimitBps)
             val (makerBidMilli, makerAskMilli) = computeMakerQuotesMilli(
                 anchorPriceMilli = anchorMilli,
                 prevCloseMilli = prevCloseMilli,
                 makerShares = makerShares,
                 totalShares = totalShares,
                 baseSpreadBps = makerBaseSpreadBps,
-                limitBps = limitBps,
+                limitBps = effLimitBps,
             )
 
             val effectiveLimitMilli = if (normType == "LIMIT") {
@@ -7773,9 +8282,9 @@ object MdtStorage {
                 if (normSide == "BUY") limitUpMilli else limitDownMilli
             }
 
-            // 先定位可撮合的对手盘并取齐全部相关主体锁，避免交叉死锁。
+            // 先定位可撮合的对手盘，过滤 24 小时同 IP 自成交刷单嫌疑单，再取齐相关主体锁，避免交叉死锁。
             val oppositeSide = if (normSide == "BUY") "SELL" else "BUY"
-            val restingOpposite = StockOrders.selectAll().where {
+            val candidateOpposite = StockOrders.selectAll().where {
                 (StockOrders.symbol eq normSymbol) and
                     (StockOrders.status inList listOf("OPEN", "PARTIAL")) and
                     (StockOrders.side eq oppositeSide) and
@@ -7787,8 +8296,18 @@ object MdtStorage {
                 StockOrders.id to SortOrder.ASC,
             ).map { it.toStockOrderRecord() }
 
+            val blockedWashUids = findRecentSharedIpUidsInTx(
+                uid = uid,
+                clientIp = clientIp,
+                candidates = candidateOpposite.map { it.uid },
+                cutoff = ts.minusSeconds(86_400L),
+            )
+            val restingOpposite = candidateOpposite.filter { it.uid !in blockedWashUids }
+            val washSkippedCount = candidateOpposite.size - restingOpposite.size
+
             val allInvolvedUids = (listOf(uid) + restingOpposite.map { it.uid }).distinct()
             lockStockSubjectsSortedInTx(*allInvolvedUids.toTypedArray(), ts = ts)
+            updateStockAccountIpInTx(uid, clientIp, ts)
 
             val takerAcc = StockAccounts.selectAll().where { StockAccounts.id eq uid }.first()
             var takerAvailMdc = takerAcc[StockAccounts.availableMdc]
@@ -8253,6 +8772,30 @@ object MdtStorage {
                     it[createdAt] = ts
                 }
             }
+            if (washSkippedCount > 0) {
+                StockAudits.insert {
+                    it[action] = "WASH_SKIP"
+                    it[StockAudits.uid] = uid
+                    it[StockAudits.symbol] = normSymbol
+                    it[StockAudits.qty] = washSkippedCount.toLong()
+                    it[priceMilli] = lastExecPriceMilli
+                    it[mdcDelta] = 0L
+                    it[feeMdc] = 0L
+                    it[detail] = "orderId=$insertedOrderId,sameIp24hSkipped=$washSkippedCount"
+                    it[createdAt] = ts
+                }
+            }
+            val sweepNotices = if (cumFilledQty > 0L) {
+                runStockMarginLiquidationSweepInTx(
+                    targetSymbols = setOf(normSymbol),
+                    autoCloseAboveLev10 = false,
+                    marginFeeBps = 2,
+                    minFeeMdc = minFeeMdc,
+                    ts = ts,
+                ).second
+            } else {
+                emptyList()
+            }
 
             val hitLimitState = when {
                 cumFilledQty > 0L && lastExecPriceMilli >= limitUpMilli -> "UP"
@@ -8269,6 +8812,10 @@ object MdtStorage {
                     if (isNotEmpty()) append("；")
                     append("剩余 $remainingQty 股已挂限价单 #$insertedOrderId")
                 }
+                if (washSkippedCount > 0) {
+                    if (isNotEmpty()) append("；")
+                    append("已跳过 $washSkippedCount 笔同IP风控挂单")
+                }
             }
             StockOrderResult(
                 success = true,
@@ -8283,6 +8830,9 @@ object MdtStorage {
                 touchedUids = touchedUids,
                 bigTradeSymbol = normSymbol.takeIf { cumFilledNotionalMdc >= bigTradeMdcThreshold },
                 hitLimitState = hitLimitState,
+                washSkippedCount = washSkippedCount,
+                liquidatedCount = sweepNotices.size,
+                liquidatedSummaries = sweepNotices,
             )
         }
     }
@@ -8371,6 +8921,851 @@ object MdtStorage {
             .first()[StockMarketState.activeRoundMillis]
     }
 
+    private fun settleMarginRowInTx(
+        row: ResultRow,
+        markPriceMilli: Long,
+        targetStatus: String,
+        closedReason: String,
+        marginFeeBps: Int,
+        minFeeMdc: Long,
+        ts: Instant,
+    ): StockMarginResult {
+        val posId = row[StockMarginPositions.id].value
+        val uid = row[StockMarginPositions.uid]
+        val sym = row[StockMarginPositions.symbol]
+        val side = row[StockMarginPositions.side]
+        val lev = row[StockMarginPositions.leverage]
+        val margin = row[StockMarginPositions.marginMdc]
+        val notional = row[StockMarginPositions.notionalMdc]
+        val entryMilli = row[StockMarginPositions.entryPriceMilli]
+        val maintPct = row[StockMarginPositions.maintPct]
+
+        val rawPnlBd = computeRawMarginPnlBd(side, notional, entryMilli, markPriceMilli)
+        val equityBd = BigDecimal.valueOf(margin).add(rawPnlBd)
+        val maintBd = BigDecimal.valueOf(margin)
+            .multiply(BigDecimal.valueOf(maintPct.toLong()))
+            .divide(BigDecimal.valueOf(100L), 6, RoundingMode.HALF_UP)
+
+        val stateRow = StockMarketState.selectAll().where { StockMarketState.id eq "global" }.first()
+        val poolBefore = stateRow[StockMarketState.insurancePoolMdc].coerceAtLeast(0L)
+
+        if (equityBd <= maintBd) {
+            StockMarginPositions.update({ StockMarginPositions.id eq posId }) {
+                it[StockMarginPositions.status] = "LIQUIDATED"
+                it[closePriceMilli] = markPriceMilli
+                it[realizedPnlMdc] = -margin
+                it[settlePayoutMdc] = 0L
+                it[StockMarginPositions.closedReason] = closedReason
+                it[closedAt] = ts
+            }
+            StockMarketState.update({ StockMarketState.id eq "global" }) {
+                it[insurancePoolMdc] = poolBefore + margin
+                it[updatedAt] = ts
+            }
+            StockAudits.insert {
+                it[action] = "MARGIN_LIQ"
+                it[StockAudits.uid] = uid
+                it[StockAudits.symbol] = sym
+                it[qty] = lev.toLong()
+                it[priceMilli] = markPriceMilli
+                it[mdcDelta] = -margin
+                it[feeMdc] = 0L
+                it[detail] = "posId=$posId,$side,${lev}x,margin=$margin,zeroNegBal"
+                it[createdAt] = ts
+            }
+            return StockMarginResult(
+                success = true,
+                code = "liquidated",
+                message = "$sym ${lev}x 仓位已触发强平爆仓，保证金 $margin MDC 已划入风险池（零穿仓）。",
+                positionId = posId,
+                marginMdc = margin,
+                notionalMdc = notional,
+                payoutMdc = 0L,
+                realizedPnlMdc = -margin,
+            )
+        }
+
+        val rawPnlInt = rawPnlBd.setScale(0, RoundingMode.HALF_UP).longValueExact()
+        val effectivePnl = if (rawPnlInt > 0L) minOf(rawPnlInt, poolBefore) else rawPnlInt
+        val adlCapped = rawPnlInt > 0L && rawPnlInt > poolBefore
+        val grossEquity = (margin + effectivePnl).coerceAtLeast(0L)
+        val maxFeeCap = maxOf(minFeeMdc, (margin * 20L) / 100L)
+        val rawCloseFee = roundHalfUpFeeMdc(notional, marginFeeBps, minFeeMdc).coerceAtMost(maxFeeCap)
+        val actualCloseFee = rawCloseFee.coerceAtMost(grossEquity)
+        val payout = (grossEquity - actualCloseFee).coerceAtLeast(0L)
+        val feeBurned = actualCloseFee / 2L
+        val poolAfter = (poolBefore + margin - payout - feeBurned).coerceAtLeast(0L)
+        val netPnl = payout - margin
+
+        StockMarginPositions.update({ StockMarginPositions.id eq posId }) {
+            it[StockMarginPositions.status] = targetStatus
+            it[closePriceMilli] = markPriceMilli
+            it[realizedPnlMdc] = netPnl
+            it[settlePayoutMdc] = payout
+            it[StockMarginPositions.closedReason] = if (adlCapped) "$closedReason:ADL" else closedReason
+            it[closedAt] = ts
+        }
+        StockAccounts.update({ StockAccounts.id eq uid }) {
+            with(SqlExpressionBuilder) {
+                it.update(availableMdc, availableMdc + payout)
+                it.update(totalFeesPaidMdc, totalFeesPaidMdc + actualCloseFee)
+            }
+            it[updatedAt] = ts
+        }
+        StockMarketState.update({ StockMarketState.id eq "global" }) {
+            it[insurancePoolMdc] = poolAfter
+            with(SqlExpressionBuilder) {
+                it.update(burnedFeeMdc, burnedFeeMdc + feeBurned)
+            }
+            it[updatedAt] = ts
+        }
+        StockAudits.insert {
+            it[action] = if (targetStatus == "DAY_SETTLED") "MARGIN_DAY" else "MARGIN_CLOSE"
+            it[StockAudits.uid] = uid
+            it[StockAudits.symbol] = sym
+            it[qty] = lev.toLong()
+            it[priceMilli] = markPriceMilli
+            it[mdcDelta] = payout
+            it[feeMdc] = actualCloseFee
+            it[detail] = "posId=$posId,netPnl=$netPnl,adl=$adlCapped"
+            it[createdAt] = ts
+        }
+        val adlTag = if (adlCapped) "（触发保险池ADL封顶赔付）" else ""
+        return StockMarginResult(
+            success = true,
+            code = "ok",
+            message = "$sym ${lev}x 已平仓$adlTag：返还 $payout MDC（净盈亏 ${if (netPnl >= 0) "+$netPnl" else "$netPnl"} MDC，平仓费 $actualCloseFee MDC）。",
+            positionId = posId,
+            marginMdc = margin,
+            notionalMdc = notional,
+            feeMdc = actualCloseFee,
+            payoutMdc = payout,
+            realizedPnlMdc = netPnl,
+            adlCapped = adlCapped,
+        )
+    }
+
+    private fun runStockMarginLiquidationSweepInTx(
+        targetSymbols: Set<String>? = null,
+        autoCloseAboveLev10: Boolean = false,
+        marginFeeBps: Int = 2,
+        minFeeMdc: Long = 1L,
+        ts: Instant = now(),
+    ): Pair<Int, List<String>> {
+        val openRows = StockMarginPositions.selectAll().where {
+            val base = (StockMarginPositions.status eq "OPEN")
+            if (targetSymbols != null && targetSymbols.isNotEmpty()) {
+                base and (StockMarginPositions.symbol inList targetSymbols.toList())
+            } else {
+                base
+            }
+        }.orderBy(StockMarginPositions.id to SortOrder.ASC).toList()
+        if (openRows.isEmpty()) return 0 to emptyList()
+
+        val symsNeeded = openRows.map { it[StockMarginPositions.symbol] }.distinct()
+        val markMap = StockSymbols.selectAll().where { StockSymbols.id inList symsNeeded }
+            .associate {
+                it[StockSymbols.id].value to computeStockMarkPriceMilli(
+                    it[StockSymbols.lastPriceMilli],
+                    it[StockSymbols.anchorPriceMilli],
+                )
+            }
+
+        var autoClosedCount = 0
+        val liqSummaries = mutableListOf<String>()
+        openRows.forEach { row ->
+            val sym = row[StockMarginPositions.symbol]
+            val mark = markMap[sym] ?: row[StockMarginPositions.entryPriceMilli]
+            val rawPnlBd = computeRawMarginPnlBd(
+                row[StockMarginPositions.side],
+                row[StockMarginPositions.notionalMdc],
+                row[StockMarginPositions.entryPriceMilli],
+                mark,
+            )
+            val margin = row[StockMarginPositions.marginMdc]
+            val equityBd = BigDecimal.valueOf(margin).add(rawPnlBd)
+            val maintBd = BigDecimal.valueOf(margin)
+                .multiply(BigDecimal.valueOf(row[StockMarginPositions.maintPct].toLong()))
+                .divide(BigDecimal.valueOf(100L), 6, RoundingMode.HALF_UP)
+            val shouldLiq = equityBd <= maintBd
+            val lev = row[StockMarginPositions.leverage]
+            if (shouldLiq) {
+                val r = settleMarginRowInTx(
+                    row = row,
+                    markPriceMilli = mark,
+                    targetStatus = "LIQUIDATED",
+                    closedReason = "SWEEP_LIQUIDATION",
+                    marginFeeBps = marginFeeBps,
+                    minFeeMdc = minFeeMdc,
+                    ts = ts,
+                )
+                if (r.code == "liquidated") {
+                    liqSummaries += "$sym ${row[StockMarginPositions.side]} ${lev}x (保证金 ${margin} MDC)"
+                }
+            } else if (autoCloseAboveLev10 && lev > 10) {
+                settleMarginRowInTx(
+                    row = row,
+                    markPriceMilli = mark,
+                    targetStatus = "DAY_SETTLED",
+                    closedReason = "DAY_ROLLOVER_AUTO",
+                    marginFeeBps = marginFeeBps,
+                    minFeeMdc = minFeeMdc,
+                    ts = ts,
+                )
+                autoClosedCount++
+            }
+        }
+        return autoClosedCount to liqSummaries
+    }
+
+    fun runStockMarginLiquidationSweep(
+        targetSymbols: Set<String>? = null,
+        marginFeeBps: Int = 2,
+        minFeeMdc: Long = 1L,
+    ): List<String> = transactionWithDeadlockRetry {
+        runStockMarginLiquidationSweepInTx(
+            targetSymbols = targetSymbols,
+            autoCloseAboveLev10 = false,
+            marginFeeBps = marginFeeBps,
+            minFeeMdc = minFeeMdc,
+            ts = now(),
+        ).second
+    }
+
+    fun openStockMarginPosition(
+        uid: String,
+        symbol: String,
+        side: String,
+        leverage: Int,
+        marginMdc: Long,
+        marginFeeBps: Int = 2,
+        minFeeMdc: Long = 1L,
+        maxSymbolNotionalMdc: Long = 50_000L,
+        minMarginMdc: Long = 10L,
+        maxOpenPositions: Int = 10,
+        clientIp: String = "",
+    ): StockMarginResult {
+        if (!isPersistentAccountUid(uid)) {
+            return StockMarginResult(false, "guest", "请先注册并登录正式账号。")
+        }
+        val normSym = symbol.trim().uppercase()
+        val normSide = side.trim().uppercase()
+        if (normSide !in setOf("LONG", "SHORT")) {
+            return StockMarginResult(false, "invalid_side", "杠杆方向须为 LONG（做多）或 SHORT（做空）。")
+        }
+        val tier = resolveStockMarginTier(leverage)
+            ?: return StockMarginResult(false, "invalid_leverage", "杠杆倍率须处于 1x ~ 1000x 之间。")
+        if (marginMdc < minMarginMdc) {
+            return StockMarginResult(false, "min_margin", "单笔开仓保证金至少为 $minMarginMdc MDC。")
+        }
+        if (marginMdc > tier.maxMarginMdc) {
+            return StockMarginResult(
+                false,
+                "tier_margin_cap",
+                "${tier.minLeverage}-${tier.maxLeverage}x 档位单股最大保证金上限为 ${tier.maxMarginMdc} MDC（含同档位已有仓位）。",
+            )
+        }
+        val notionalMdc = marginMdc * leverage.toLong()
+        if (notionalMdc > maxSymbolNotionalMdc) {
+            return StockMarginResult(false, "notional_cap", "单股开仓名义价值上限为 $maxSymbolNotionalMdc MDC。")
+        }
+
+        return transactionWithDeadlockRetry {
+            val ts = now()
+            val stateRow = StockMarketState.selectAll().where { StockMarketState.id eq "global" }.firstOrNull()
+                ?: return@transactionWithDeadlockRetry StockMarginResult(false, "not_initialized", "股票市场尚未初始化。")
+            val tradingDay = stateRow[StockMarketState.tradingDay]
+            val symRow = StockSymbols.selectAll().where { StockSymbols.id eq normSym }.firstOrNull()
+                ?: return@transactionWithDeadlockRetry StockMarginResult(false, "unknown_symbol", "未知股票代码：$normSym")
+            if (symRow[StockSymbols.isIndex] || symRow[StockSymbols.status] != "ACTIVE") {
+                return@transactionWithDeadlockRetry StockMarginResult(false, "not_tradable", "${symRow[StockSymbols.name]} 不支持杠杆交易。")
+            }
+            if (symRow[StockSymbols.ipoListedDay] > 0 && symRow[StockSymbols.ipoListedDay] == tradingDay) {
+                return@transactionWithDeadlockRetry StockMarginResult(false, "ipo_day1_forbidden", "$normSym 今日为 IPO 上市首日，禁止开杠杆及做空。")
+            }
+
+            lockStockSubjectsSortedInTx(uid, ts = ts)
+            updateStockAccountIpInTx(uid, clientIp, ts)
+
+            val allOpen = StockMarginPositions.selectAll().where {
+                (StockMarginPositions.uid eq uid) and (StockMarginPositions.status eq "OPEN")
+            }.toList()
+            if (allOpen.size >= maxOpenPositions) {
+                return@transactionWithDeadlockRetry StockMarginResult(false, "max_positions", "最多同时持有 $maxOpenPositions 笔杠杆仓位。")
+            }
+            val symOpen = allOpen.filter { it[StockMarginPositions.symbol] == normSym }
+            val sameTierMargin = symOpen.filter { it[StockMarginPositions.leverage] in tier.minLeverage..tier.maxLeverage }
+                .sumOf { it[StockMarginPositions.marginMdc] }
+            if (sameTierMargin + marginMdc > tier.maxMarginMdc) {
+                return@transactionWithDeadlockRetry StockMarginResult(
+                    false,
+                    "tier_margin_cap",
+                    "$normSym 在 ${tier.minLeverage}-${tier.maxLeverage}x 档位累计保证金已达 $sameTierMargin/${tier.maxMarginMdc} MDC。",
+                )
+            }
+            val curSymNotional = symOpen.sumOf { it[StockMarginPositions.notionalMdc] }
+            if (curSymNotional + notionalMdc > maxSymbolNotionalMdc) {
+                return@transactionWithDeadlockRetry StockMarginResult(
+                    false,
+                    "notional_cap",
+                    "$normSym 累计杠杆名义价值（当前 $curSymNotional + $notionalMdc）超出上限 $maxSymbolNotionalMdc MDC。",
+                )
+            }
+
+            val maxFeeCap = maxOf(minFeeMdc, (marginMdc * 20L) / 100L)
+            val openFee = roundHalfUpFeeMdc(notionalMdc, marginFeeBps, minFeeMdc).coerceAtMost(maxFeeCap)
+            val totalDebit = marginMdc + openFee
+
+            val acc = StockAccounts.selectAll().where { StockAccounts.id eq uid }.first()
+            val curAvail = acc[StockAccounts.availableMdc]
+            if (curAvail < totalDebit) {
+                return@transactionWithDeadlockRetry StockMarginResult(
+                    false,
+                    "insufficient_stock_cash",
+                    "证券可用资金不足（需保证金 $marginMdc + 手续费 $openFee = $totalDebit MDC，可用 $curAvail MDC）。",
+                )
+            }
+
+            val entryMark = computeStockMarkPriceMilli(
+                symRow[StockSymbols.lastPriceMilli],
+                symRow[StockSymbols.anchorPriceMilli],
+            )
+            val feeBurn = openFee / 2L
+            val feeToPool = openFee - feeBurn
+
+            StockAccounts.update({ StockAccounts.id eq uid }) {
+                it[availableMdc] = curAvail - totalDebit
+                with(SqlExpressionBuilder) {
+                    it.update(totalFeesPaidMdc, totalFeesPaidMdc + openFee)
+                }
+                it[updatedAt] = ts
+            }
+            StockMarketState.update({ StockMarketState.id eq "global" }) {
+                with(SqlExpressionBuilder) {
+                    it.update(insurancePoolMdc, insurancePoolMdc + feeToPool)
+                    it.update(burnedFeeMdc, burnedFeeMdc + feeBurn)
+                }
+                it[updatedAt] = ts
+            }
+            val posId = StockMarginPositions.insertAndGetId {
+                it[StockMarginPositions.uid] = uid
+                it[StockMarginPositions.symbol] = normSym
+                it[StockMarginPositions.side] = normSide
+                it[StockMarginPositions.leverage] = leverage
+                it[StockMarginPositions.marginMdc] = marginMdc
+                it[StockMarginPositions.notionalMdc] = notionalMdc
+                it[StockMarginPositions.entryPriceMilli] = entryMark
+                it[StockMarginPositions.openedDay] = tradingDay
+                it[StockMarginPositions.maintPct] = tier.maintPct
+                it[StockMarginPositions.status] = "OPEN"
+                it[StockMarginPositions.createdAt] = ts
+            }.value
+            StockAudits.insert {
+                it[action] = "MARGIN_OPEN"
+                it[StockAudits.uid] = uid
+                it[StockAudits.symbol] = normSym
+                it[qty] = leverage.toLong()
+                it[priceMilli] = entryMark
+                it[mdcDelta] = -totalDebit
+                it[feeMdc] = openFee
+                it[detail] = "posId=$posId,$normSide,${leverage}x,margin=$marginMdc,notional=$notionalMdc"
+                it[createdAt] = ts
+            }
+            val sideLabel = if (normSide == "LONG") "做多" else "做空"
+            StockMarginResult(
+                success = true,
+                code = "ok",
+                message = "已开立 #$posId $normSym ${leverage}x $sideLabel 逐仓仓位：保证金 $marginMdc MDC，名义价值 $notionalMdc MDC，手续费 $openFee MDC。",
+                positionId = posId,
+                marginMdc = marginMdc,
+                notionalMdc = notionalMdc,
+                feeMdc = openFee,
+            )
+        }
+    }
+
+    fun closeStockMarginPosition(
+        uid: String,
+        positionId: Int,
+        marginFeeBps: Int = 2,
+        minFeeMdc: Long = 1L,
+    ): StockMarginResult {
+        if (!isPersistentAccountUid(uid)) {
+            return StockMarginResult(false, "guest", "请先注册并登录正式账号。")
+        }
+        return transactionWithDeadlockRetry {
+            val ts = now()
+            lockStockSubjectsSortedInTx(uid, ts = ts)
+            val row = StockMarginPositions.selectAll().where {
+                (StockMarginPositions.id eq positionId) and (StockMarginPositions.uid eq uid)
+            }.firstOrNull() ?: return@transactionWithDeadlockRetry StockMarginResult(false, "not_found", "未找到杠杆仓位 #$positionId。")
+            if (row[StockMarginPositions.status] != "OPEN") {
+                return@transactionWithDeadlockRetry StockMarginResult(false, "already_closed", "杠杆仓位 #$positionId 已结算或已强平。")
+            }
+            val symRow = StockSymbols.selectAll().where { StockSymbols.id eq row[StockMarginPositions.symbol] }.firstOrNull()
+            val mark = if (symRow != null) {
+                computeStockMarkPriceMilli(symRow[StockSymbols.lastPriceMilli], symRow[StockSymbols.anchorPriceMilli])
+            } else {
+                row[StockMarginPositions.entryPriceMilli]
+            }
+            settleMarginRowInTx(
+                row = row,
+                markPriceMilli = mark,
+                targetStatus = "CLOSED",
+                closedReason = "MANUAL_CLOSE",
+                marginFeeBps = marginFeeBps,
+                minFeeMdc = minFeeMdc,
+                ts = ts,
+            )
+        }
+    }
+
+    private fun recordStockNewsInTx(
+        tradingDay: Int,
+        symbol: String,
+        headline: String,
+        impactBps: Int,
+        source: String,
+        ts: Instant,
+    ): StockNewsRecord? {
+        val normSym = symbol.trim().uppercase()
+        val symRow = StockSymbols.selectAll().where {
+            (StockSymbols.id eq normSym) and (StockSymbols.isIndex eq false) and (StockSymbols.status eq "ACTIVE")
+        }.firstOrNull() ?: return null
+        val clampedBps = impactBps.coerceIn(-500, 500)
+        val oldAnchor = symRow[StockSymbols.anchorPriceMilli].coerceAtLeast(10_000L)
+        val basePrice = symRow[StockSymbols.basePriceMilli].coerceAtLeast(10_000L)
+        val minAnchor = (basePrice / 2L).coerceAtLeast(10_000L)
+        val maxAnchor = (basePrice * 3L).coerceAtLeast(minAnchor)
+        val newAnchor = ((oldAnchor * (10_000L + clampedBps)) / 10_000L).coerceIn(minAnchor, maxAnchor)
+        StockSymbols.update({ StockSymbols.id eq normSym }) {
+            it[anchorPriceMilli] = newAnchor
+            it[updatedAt] = ts
+        }
+        recomputeCompositeIndexInTx(tradingDay, ts)
+        val cleanHeadline = headline.trim().take(128)
+        val cleanSource = source.trim().take(24).ifBlank { "AUTO" }
+        val newsId = StockNews.insertAndGetId {
+            it[StockNews.tradingDay] = tradingDay
+            it[StockNews.symbol] = normSym
+            it[StockNews.headline] = cleanHeadline
+            it[StockNews.impactBps] = clampedBps
+            it[StockNews.oldAnchorMilli] = oldAnchor
+            it[StockNews.newAnchorMilli] = newAnchor
+            it[StockNews.origin] = cleanSource
+            it[StockNews.createdAt] = ts
+        }.value
+        StockAudits.insert {
+            it[action] = "STOCK_NEWS"
+            it[uid] = "system:stock"
+            it[StockAudits.symbol] = normSym
+            it[qty] = clampedBps.toLong()
+            it[priceMilli] = newAnchor
+            it[mdcDelta] = 0L
+            it[feeMdc] = 0L
+            it[detail] = cleanHeadline.take(200)
+            it[createdAt] = ts
+        }
+        return StockNewsRecord(
+            id = newsId,
+            tradingDay = tradingDay,
+            symbol = normSym,
+            headline = cleanHeadline,
+            impactBps = clampedBps,
+            oldAnchorMilli = oldAnchor,
+            newAnchorMilli = newAnchor,
+            source = cleanSource,
+            createdAt = ts,
+        )
+    }
+
+    fun recordStockNews(
+        symbol: String,
+        headline: String,
+        impactBps: Int,
+        source: String = "AUTO",
+    ): StockNewsRecord? = transactionWithDeadlockRetry {
+        val stateRow = StockMarketState.selectAll().where { StockMarketState.id eq "global" }.firstOrNull()
+            ?: return@transactionWithDeadlockRetry null
+        recordStockNewsInTx(
+            tradingDay = stateRow[StockMarketState.tradingDay],
+            symbol = symbol,
+            headline = headline,
+            impactBps = impactBps,
+            source = source,
+            ts = now(),
+        )
+    }
+
+    fun createStockIpoOffer(
+        symbol: String,
+        name: String,
+        sector: String,
+        issuePriceMilli: Long,
+        offerShares: Long,
+        durationDays: Int = 1,
+    ): StockIpoResult {
+        val normSym = symbol.trim().uppercase()
+        if (!normSym.matches(Regex("^[A-Z0-9]{2,12}$"))) {
+            return StockIpoResult(false, "invalid_symbol", "IPO 代码需为 2~12 位大写字母或数字。")
+        }
+        if (issuePriceMilli < 10_000L) {
+            return StockIpoResult(false, "invalid_price", "IPO 发行价不能低于 10.000 MDC。")
+        }
+        if (offerShares < 100L) {
+            return StockIpoResult(false, "invalid_shares", "IPO 发行股数至少为 100 股。")
+        }
+        val cleanName = name.trim().take(48).ifBlank { "$normSym 科创" }
+        val cleanSector = sector.trim().take(32).ifBlank { "新股IPO" }
+        val totalSupply = offerShares * 2L
+
+        return transactionWithDeadlockRetry {
+            val ts = now()
+            val stateRow = StockMarketState.selectAll().where { StockMarketState.id eq "global" }.firstOrNull()
+                ?: return@transactionWithDeadlockRetry StockIpoResult(false, "not_initialized", "股票市场尚未初始化。")
+            val curDay = stateRow[StockMarketState.tradingDay]
+            if (StockSymbols.selectAll().where { StockSymbols.id eq normSym }.any()) {
+                return@transactionWithDeadlockRetry StockIpoResult(false, "symbol_exists", "股票代码 $normSym 已上市。")
+            }
+            if (StockIpoOffers.selectAll().where { (StockIpoOffers.symbol eq normSym) and (StockIpoOffers.status eq "OPEN") }.any()) {
+                return@transactionWithDeadlockRetry StockIpoResult(false, "ipo_exists", "股票代码 $normSym 已有正在招股的 IPO。")
+            }
+            val endDay = curDay + durationDays.coerceIn(1, 7)
+            val offerId = StockIpoOffers.insertAndGetId {
+                it[StockIpoOffers.symbol] = normSym
+                it[StockIpoOffers.name] = cleanName
+                it[StockIpoOffers.sector] = cleanSector
+                it[StockIpoOffers.issuePriceMilli] = issuePriceMilli
+                it[StockIpoOffers.offerShares] = offerShares
+                it[StockIpoOffers.totalShares] = totalSupply
+                it[StockIpoOffers.startDay] = curDay
+                it[StockIpoOffers.endDay] = endDay
+                it[StockIpoOffers.status] = "OPEN"
+                it[StockIpoOffers.createdAt] = ts
+            }.value
+            StockNews.insert {
+                it[StockNews.tradingDay] = curDay
+                it[StockNews.symbol] = normSym
+                it[StockNews.headline] = "新股招股：$normSym ($cleanName) 发行价 ${roundMilliToIntMdc(issuePriceMilli)} MDC，第 $endDay 交易日配售上市！"
+                it[StockNews.impactBps] = 0
+                it[StockNews.oldAnchorMilli] = issuePriceMilli
+                it[StockNews.newAnchorMilli] = issuePriceMilli
+                it[StockNews.origin] = "IPO"
+                it[StockNews.createdAt] = ts
+            }
+            StockIpoResult(
+                success = true,
+                code = "ok",
+                message = "已开启 IPO #$offerId：$normSym ($cleanName)，发行 $offerShares 股，第 $endDay 交易日上市。",
+                offerId = offerId,
+                symbol = normSym,
+            )
+        }
+    }
+
+    fun subscribeStockIpo(
+        uid: String,
+        playerName: String,
+        offerId: Int,
+        amountMdc: Long,
+        minSubMdc: Long = 100L,
+        clientIp: String = "",
+    ): StockIpoResult {
+        if (!isPersistentAccountUid(uid)) {
+            return StockIpoResult(false, "guest", "请先注册并登录正式账号。")
+        }
+        if (amountMdc < minSubMdc) {
+            return StockIpoResult(false, "min_sub", "单笔 IPO 申购认缴金额至少 $minSubMdc MDC。")
+        }
+        val cleanName = playerName.trim().take(64).ifBlank { uid }
+        return transactionWithDeadlockRetry {
+            val ts = now()
+            val offerRow = StockIpoOffers.selectAll().where { StockIpoOffers.id eq offerId }.firstOrNull()
+                ?: return@transactionWithDeadlockRetry StockIpoResult(false, "not_found", "未找到 IPO 发行标的 #$offerId。")
+            if (offerRow[StockIpoOffers.status] != "OPEN") {
+                return@transactionWithDeadlockRetry StockIpoResult(false, "offer_closed", "该 IPO 已结束申购。")
+            }
+            val sym = offerRow[StockIpoOffers.symbol]
+            val issueMilli = offerRow[StockIpoOffers.issuePriceMilli]
+            val offerShares = offerRow[StockIpoOffers.offerShares]
+            val maxPlayerCommit = roundHalfUpMdc(offerShares, issueMilli).coerceAtLeast(minSubMdc)
+
+            lockStockSubjectsSortedInTx(uid, ts = ts)
+            updateStockAccountIpInTx(uid, clientIp, ts)
+
+            val existingSub = StockIpoSubs.selectAll().where {
+                (StockIpoSubs.offerId eq offerId) and (StockIpoSubs.uid eq uid) and (StockIpoSubs.status eq "PENDING")
+            }.firstOrNull()
+            val prevCommit = existingSub?.get(StockIpoSubs.committedMdc) ?: 0L
+            if (prevCommit + amountMdc > maxPlayerCommit) {
+                return@transactionWithDeadlockRetry StockIpoResult(
+                    false,
+                    "sub_cap_exceeded",
+                    "个人单只 IPO 认缴总额不得超过当期公开发行市值（上限 $maxPlayerCommit MDC）。",
+                )
+            }
+            val acc = StockAccounts.selectAll().where { StockAccounts.id eq uid }.first()
+            val curAvail = acc[StockAccounts.availableMdc]
+            val curFrozen = acc[StockAccounts.frozenMdc]
+            if (curAvail < amountMdc) {
+                return@transactionWithDeadlockRetry StockIpoResult(
+                    false,
+                    "insufficient_stock_cash",
+                    "证券可用资金不足（需冻结 $amountMdc MDC，当前可用 $curAvail MDC）。",
+                )
+            }
+
+            StockAccounts.update({ StockAccounts.id eq uid }) {
+                it[availableMdc] = curAvail - amountMdc
+                it[frozenMdc] = curFrozen + amountMdc
+                it[updatedAt] = ts
+            }
+            if (existingSub == null) {
+                StockIpoSubs.insert {
+                    it[StockIpoSubs.offerId] = offerId
+                    it[StockIpoSubs.uid] = uid
+                    it[StockIpoSubs.playerName] = cleanName
+                    it[StockIpoSubs.committedMdc] = amountMdc
+                    it[StockIpoSubs.status] = "PENDING"
+                    it[StockIpoSubs.createdAt] = ts
+                    it[StockIpoSubs.updatedAt] = ts
+                }
+            } else {
+                StockIpoSubs.update({ StockIpoSubs.id eq existingSub[StockIpoSubs.id] }) {
+                    it[committedMdc] = prevCommit + amountMdc
+                    it[StockIpoSubs.playerName] = cleanName
+                    it[updatedAt] = ts
+                }
+            }
+            StockIpoOffers.update({ StockIpoOffers.id eq offerId }) {
+                with(SqlExpressionBuilder) {
+                    it.update(totalSubscribedMdc, totalSubscribedMdc + amountMdc)
+                }
+            }
+            StockAudits.insert {
+                it[action] = "IPO_SUB"
+                it[StockAudits.uid] = uid
+                it[StockAudits.symbol] = sym
+                it[qty] = 0L
+                it[priceMilli] = issueMilli
+                it[mdcDelta] = -amountMdc
+                it[feeMdc] = 0L
+                it[detail] = "offerId=$offerId,frozen=$amountMdc"
+                it[createdAt] = ts
+            }
+            StockIpoResult(
+                success = true,
+                code = "ok",
+                message = "已冻结 $amountMdc MDC 参与新股 $sym 申购（待配售结果）。",
+                offerId = offerId,
+                symbol = sym,
+            )
+        }
+    }
+
+    private fun settleStockIpoOfferInTx(offerRow: ResultRow, listingDay: Int, ts: Instant): StockIpoResult {
+        val offerId = offerRow[StockIpoOffers.id].value
+        val sym = offerRow[StockIpoOffers.symbol]
+        val symName = offerRow[StockIpoOffers.name]
+        val sector = offerRow[StockIpoOffers.sector]
+        val issueMilli = offerRow[StockIpoOffers.issuePriceMilli]
+        val offerShares = offerRow[StockIpoOffers.offerShares]
+        val totalSupply = offerRow[StockIpoOffers.totalShares]
+
+        val subs = StockIpoSubs.selectAll().where {
+            (StockIpoSubs.offerId eq offerId) and (StockIpoSubs.status eq "PENDING")
+        }.orderBy(StockIpoSubs.id to SortOrder.ASC).toList()
+
+        data class SubCalc(
+            val subId: Int,
+            val uid: String,
+            val committedMdc: Long,
+            val maxShares: Long,
+            var allocShares: Long,
+            val fracScore: Double,
+        )
+
+        val calcs = subs.map { row ->
+            val committed = row[StockIpoSubs.committedMdc].coerceAtLeast(0L)
+            var maxSh = BigDecimal.valueOf(committed)
+                .multiply(BigDecimal.valueOf(1000L))
+                .divide(BigDecimal.valueOf(issueMilli.coerceAtLeast(1L)), 0, RoundingMode.DOWN)
+                .toLong()
+                .coerceAtLeast(0L)
+            while (maxSh > 0L && roundHalfUpMdc(maxSh, issueMilli) > committed) {
+                maxSh--
+            }
+            SubCalc(row[StockIpoSubs.id].value, row[StockIpoSubs.uid], committed, maxSh, 0L, 0.0)
+        }
+
+        val totalMaxReq = calcs.sumOf { it.maxShares }
+        val totalCommitted = calcs.sumOf { it.committedMdc }.coerceAtLeast(1L)
+        val allocatedCalcs = if (totalMaxReq <= offerShares) {
+            calcs.map { c -> c.copy(allocShares = c.maxShares) }
+        } else {
+            val tmp = calcs.map { c ->
+                val exact = offerShares.toDouble() * c.committedMdc.toDouble() / totalCommitted.toDouble()
+                val baseAlloc = exact.toLong().coerceIn(0L, c.maxShares)
+                c.copy(allocShares = baseAlloc, fracScore = exact - baseAlloc)
+            }
+            var rem = (offerShares - tmp.sumOf { it.allocShares }).coerceAtLeast(0L)
+            val orderedForLottery = tmp.sortedWith(
+                compareByDescending<SubCalc> { it.fracScore }
+                    .thenBy { sha256Hex("$offerId:${it.uid}") },
+            )
+            for (item in orderedForLottery) {
+                if (rem <= 0L) break
+                if (item.allocShares < item.maxShares) {
+                    item.allocShares += 1L
+                    rem--
+                }
+            }
+            tmp
+        }
+
+        var totalAllocatedShares = 0L
+        var totalSpentAllMdc = 0L
+        var totalRefundedAllMdc = 0L
+
+        allocatedCalcs.forEach { calc ->
+            val alloc = calc.allocShares.coerceAtLeast(0L)
+            val spent = if (alloc > 0L) roundHalfUpMdc(alloc, issueMilli).coerceAtMost(calc.committedMdc) else 0L
+            val refund = (calc.committedMdc - spent).coerceAtLeast(0L)
+            totalAllocatedShares += alloc
+            totalSpentAllMdc += spent
+            totalRefundedAllMdc += refund
+
+            val acc = StockAccounts.selectAll().where { StockAccounts.id eq calc.uid }.first()
+            StockAccounts.update({ StockAccounts.id eq calc.uid }) {
+                it[frozenMdc] = (acc[frozenMdc] - calc.committedMdc).coerceAtLeast(0L)
+                it[availableMdc] = acc[availableMdc] + refund
+                it[updatedAt] = ts
+            }
+
+            if (alloc > 0L) {
+                val pos = StockPositions.selectAll().where {
+                    (StockPositions.uid eq calc.uid) and (StockPositions.symbol eq sym)
+                }.firstOrNull()
+                if (pos == null) {
+                    StockPositions.insert {
+                        it[StockPositions.uid] = calc.uid
+                        it[StockPositions.symbol] = sym
+                        it[totalShares] = alloc
+                        it[frozenShares] = 0L
+                        it[t1LockedShares] = 0L
+                        it[unlockDay] = listingDay
+                        it[avgCostMilli] = issueMilli
+                        it[updatedAt] = ts
+                    }
+                } else {
+                    val prevSh = pos[StockPositions.totalShares]
+                    val newSh = prevSh + alloc
+                    val newAvg = ((prevSh * pos[StockPositions.avgCostMilli]) + (alloc * issueMilli)) / newSh.coerceAtLeast(1L)
+                    StockPositions.update({ StockPositions.id eq pos[StockPositions.id] }) {
+                        it[totalShares] = newSh
+                        it[avgCostMilli] = newAvg
+                        it[updatedAt] = ts
+                    }
+                }
+            }
+
+            StockIpoSubs.update({ StockIpoSubs.id eq calc.subId }) {
+                it[allocatedShares] = alloc
+                it[spentMdc] = spent
+                it[refundedMdc] = refund
+                it[status] = if (alloc > 0L) "ALLOCATED" else "REFUNDED"
+                it[updatedAt] = ts
+            }
+            StockAudits.insert {
+                it[action] = "IPO_ALLOC"
+                it[StockAudits.uid] = calc.uid
+                it[StockAudits.symbol] = sym
+                it[qty] = alloc
+                it[priceMilli] = issueMilli
+                it[mdcDelta] = refund - calc.committedMdc
+                it[feeMdc] = 0L
+                it[detail] = "offerId=$offerId,spent=$spent,refund=$refund"
+                it[createdAt] = ts
+            }
+        }
+
+        val poolReserve = (totalSpentAllMdc * 10L) / 100L
+        val issuerSink = totalSpentAllMdc - poolReserve
+        if (totalSpentAllMdc > 0L) {
+            StockMarketState.update({ StockMarketState.id eq "global" }) {
+                with(SqlExpressionBuilder) {
+                    it.update(insurancePoolMdc, insurancePoolMdc + poolReserve)
+                    it.update(burnedFeeMdc, burnedFeeMdc + issuerSink)
+                }
+                it[updatedAt] = ts
+            }
+        }
+
+        val finalMakerShares = (totalSupply - totalAllocatedShares).coerceAtLeast(0L)
+        StockSymbols.insertIgnore {
+            it[StockSymbols.id] = sym
+            it[StockSymbols.name] = symName
+            it[StockSymbols.sector] = sector
+            it[StockSymbols.isIndex] = false
+            it[StockSymbols.totalShares] = totalSupply
+            it[StockSymbols.makerShares] = finalMakerShares
+            it[StockSymbols.basePriceMilli] = issueMilli
+            it[StockSymbols.lastPriceMilli] = issueMilli
+            it[StockSymbols.anchorPriceMilli] = issueMilli
+            it[StockSymbols.prevCloseMilli] = issueMilli
+            it[StockSymbols.dayOpenMilli] = issueMilli
+            it[StockSymbols.dayHighMilli] = issueMilli
+            it[StockSymbols.dayLowMilli] = issueMilli
+            it[StockSymbols.ipoListedDay] = listingDay
+            it[StockSymbols.updatedAt] = ts
+        }
+        upsertStockBarInTx(sym, listingDay, issueMilli, issueMilli, issueMilli, issueMilli, 0L, 0L, ts)
+        StockIpoOffers.update({ StockIpoOffers.id eq offerId }) {
+            it[status] = "SETTLED"
+            it[listedDay] = listingDay
+            it[settledAt] = ts
+        }
+        StockNews.insert {
+            it[StockNews.tradingDay] = listingDay
+            it[StockNews.symbol] = sym
+            it[StockNews.headline] = "新股上市：$sym ($symName) 今日正式上市交易（配售 $totalAllocatedShares 股，首日 ±20% 限幅）！"
+            it[StockNews.impactBps] = 0
+            it[StockNews.oldAnchorMilli] = issueMilli
+            it[StockNews.newAnchorMilli] = issueMilli
+            it[StockNews.origin] = "IPO"
+            it[StockNews.createdAt] = ts
+        }
+        recomputeCompositeIndexInTx(listingDay, ts)
+
+        return StockIpoResult(
+            success = true,
+            code = "ok",
+            message = "IPO #$offerId ($sym) 已于第 $listingDay 交易日挂牌上市：配售 $totalAllocatedShares 股，退款 $totalRefundedAllMdc MDC。",
+            offerId = offerId,
+            symbol = sym,
+            allocatedShares = totalAllocatedShares,
+            spentMdc = totalSpentAllMdc,
+            refundedMdc = totalRefundedAllMdc,
+        )
+    }
+
+    fun settleStockIpoOffer(offerId: Int): StockIpoResult = transactionWithDeadlockRetry {
+        val ts = now()
+        val offerRow = StockIpoOffers.selectAll().where { StockIpoOffers.id eq offerId }.firstOrNull()
+            ?: return@transactionWithDeadlockRetry StockIpoResult(false, "not_found", "未找到 IPO #$offerId。")
+        if (offerRow[StockIpoOffers.status] != "OPEN") {
+            return@transactionWithDeadlockRetry StockIpoResult(false, "already_settled", "IPO #$offerId 已结束或已上市。")
+        }
+        val stateRow = StockMarketState.selectAll().where { StockMarketState.id eq "global" }.firstOrNull()
+            ?: return@transactionWithDeadlockRetry StockIpoResult(false, "not_initialized", "股票市场尚未初始化。")
+        val curDay = stateRow[StockMarketState.tradingDay]
+        val subUids = StockIpoSubs.select(StockIpoSubs.uid)
+            .where { (StockIpoSubs.offerId eq offerId) and (StockIpoSubs.status eq "PENDING") }
+            .map { it[StockIpoSubs.uid] }
+        lockStockSubjectsSortedInTx(*subUids.toTypedArray(), ts = ts)
+        settleStockIpoOfferInTx(offerRow, curDay, ts)
+    }
+
     fun advanceStockTradingDay(
         anchorTargetMilliBySymbol: Map<String, Long>,
         minEffectiveRoundMillis: Long = 15L * 60_000L,
@@ -8390,6 +9785,32 @@ object MdtStorage {
         }
 
         val newDay = curDay + 1
+        // 锁定即将日结强平/自动平仓的杠杆持仓玩家与到期 IPO 申购玩家，杜绝死锁
+        val openMarginUids = StockMarginPositions.select(StockMarginPositions.uid)
+            .where { StockMarginPositions.status eq "OPEN" }
+            .map { it[StockMarginPositions.uid] }
+        val dueIpos = StockIpoOffers.selectAll().where {
+            (StockIpoOffers.status eq "OPEN") and (StockIpoOffers.endDay lessEq newDay)
+        }.toList()
+        val dueIpoIds = dueIpos.map { it[StockIpoOffers.id].value }
+        val dueIpoUids = if (dueIpoIds.isEmpty()) {
+            emptyList()
+        } else {
+            StockIpoSubs.select(StockIpoSubs.uid)
+                .where { (StockIpoSubs.offerId inList dueIpoIds) and (StockIpoSubs.status eq "PENDING") }
+                .map { it[StockIpoSubs.uid] }
+        }
+        lockStockSubjectsSortedInTx(*(openMarginUids + dueIpoUids).distinct().toTypedArray(), ts = ts)
+
+        // 按上一交易日收盘标记价格清理强平并自动结算 >10x 高倍杠杆仓位
+        val (autoClosedCount, liqList) = runStockMarginLiquidationSweepInTx(
+            targetSymbols = null,
+            autoCloseAboveLev10 = true,
+            marginFeeBps = 2,
+            minFeeMdc = 1L,
+            ts = ts,
+        )
+
         // 清理已跨日 T+1 锁仓
         StockPositions.update({ StockPositions.unlockDay lessEq newDay }) {
             it[t1LockedShares] = 0L
@@ -8413,6 +9834,12 @@ object MdtStorage {
                 it[updatedAt] = ts
             }
             upsertStockBarInTx(sym, newDay, prevLast, prevLast, prevLast, prevLast, 0L, 0L, ts)
+        }
+
+        val settledIpoSyms = mutableListOf<String>()
+        dueIpos.forEach { offerRow ->
+            val res = settleStockIpoOfferInTx(offerRow, newDay, ts)
+            if (res.success && res.symbol != null) settledIpoSyms += res.symbol
         }
 
         val idxRow = StockSymbols.selectAll().where { StockSymbols.id eq "MDTIDX" }.firstOrNull()
@@ -8445,11 +9872,20 @@ object MdtStorage {
             it[priceMilli] = newIdx
             it[mdcDelta] = 0L
             it[feeMdc] = 0L
-            it[detail] = "day=$curDay->$newDay,elapsedMs=$curAccumulated"
+            it[detail] = "day=$curDay->$newDay,elapsedMs=$curAccumulated,autoLev=$autoClosedCount,liq=${liqList.size}"
             it[createdAt] = ts
         }
         val pct = if (oldIdxPrev > 0L) (newIdx - oldIdxPrev) * 100.0 / oldIdxPrev else 0.0
-        StockDayRolloverResult(true, newDay, 0L, newIdx, pct)
+        StockDayRolloverResult(
+            advanced = true,
+            newTradingDay = newDay,
+            activeRoundMillis = 0L,
+            indexMilli = newIdx,
+            indexChangePct = pct,
+            autoClosedMarginCount = autoClosedCount,
+            liquidatedMarginCount = liqList.size,
+            settledIpoSymbols = settledIpoSyms,
+        )
     }
 
     fun adminAdjustStockCash(uid: String, deltaMdc: Long, reason: String): StockTransferResult {

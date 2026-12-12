@@ -273,7 +273,7 @@ private val adminHelpEntries = listOf(
     HelpEntryDef("signintoggle", "[yellow]签到系统开关", "开启或关闭每日/每周签到系统"),
     HelpEntryDef("signinadmin", "[yellow]签到管理", "查看今日签到统计或重置指定玩家当日/本周签到状态"),
     HelpEntryDef("stocktoggle", "[yellow]股票市场开关", "开启或关闭游戏内股票交易市场"),
-    HelpEntryDef("stockadmin", "[yellow]股票市场管理", "查看股票市场运行状态或手动推进交易日"),
+    HelpEntryDef("stockadmin", "[yellow]股票市场管理", "查看股市状态、切日结算、发布IPO/新闻或触发强平"),
     HelpEntryDef("lotteryadmin", "[yellow]抽奖管理", "查看抽奖状态、开关系统或重载配置与笑话库"),
     HelpEntryDef("mdcmultiplier", "[yellow]结算MDC倍率", "查看/修改玩家结算MDC倍率"),
     HelpEntryDef("forumtoggle", "[pink]帖子系统开关", "开启或关闭/post帖子功能"),
