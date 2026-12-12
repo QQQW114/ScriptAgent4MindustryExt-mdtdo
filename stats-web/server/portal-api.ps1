@@ -123,6 +123,72 @@ function Handle-PortalApiStatus {
 }
 
 # ---------------------------------------------------------------------------
+# GET /api/markets（纯只读股票市场 K 线与行情快照）
+# ---------------------------------------------------------------------------
+
+function Handle-PortalApiMarkets {
+    param($Context, [System.Collections.IDictionary]$Config)
+    $available = $false
+    $stock = $null
+    $stockPath = Get-PortalString $Config.stockJsonPath ""
+    if ($stockPath -ne "" -and (Test-Path -LiteralPath $stockPath)) {
+        try {
+            $text = Read-PortalTextFile -Path $stockPath
+            if (-not [string]::IsNullOrWhiteSpace($text)) {
+                $stock = ConvertFrom-Json -InputObject $text -ErrorAction Stop
+                if ($null -ne $stock) { $available = $true }
+            }
+        } catch {
+            Write-PortalLog -Config $Config -Level "WARN" -Message "读取 stock-market.json 失败：$($_.Exception.Message)"
+        }
+    }
+    if (-not $available) {
+        Send-PortalApiOk -Context $Context -Data ([ordered]@{
+            available                = $false
+            ok                       = $true
+            marketStatus             = "UNAVAILABLE"
+            marketLabel              = "暂无行情数据"
+            tradingDay               = 0
+            activeRoundMillis        = 0
+            minEffectiveRoundMinutes = 15
+            autoRolloverRoundMinutes = 90
+            insurancePoolMdc         = 0
+            burnedFeeMdc             = 0
+            makerDailyNetSpentMdc    = 0
+            symbols                  = @()
+            openIpos                 = @()
+            recentNews               = @()
+            serverTime               = Get-PortalNowText
+        })
+        return
+    }
+    $symbols = @(Get-PortalProp $stock "symbols" @())
+    $openIpos = @(Get-PortalProp $stock "openIpos" @())
+    $recentNews = @(Get-PortalProp $stock "recentNews" @())
+    $data = [ordered]@{
+        available                = $true
+        ok                       = $true
+        schema                   = Get-PortalProp $stock "schema" 1
+        generatedAt              = Get-PortalProp $stock "generatedAt" $null
+        generatedAtMs            = Get-PortalProp $stock "generatedAtMs" $null
+        marketStatus             = Get-PortalProp $stock "marketStatus" "OPEN"
+        marketLabel              = Get-PortalProp $stock "marketLabel" ""
+        tradingDay               = Get-PortalProp $stock "tradingDay" 1
+        activeRoundMillis        = Get-PortalProp $stock "activeRoundMillis" 0
+        minEffectiveRoundMinutes = Get-PortalProp $stock "minEffectiveRoundMinutes" 15
+        autoRolloverRoundMinutes = Get-PortalProp $stock "autoRolloverRoundMinutes" 90
+        insurancePoolMdc         = Get-PortalProp $stock "insurancePoolMdc" 0
+        burnedFeeMdc             = Get-PortalProp $stock "burnedFeeMdc" 0
+        makerDailyNetSpentMdc    = Get-PortalProp $stock "makerDailyNetSpentMdc" 0
+        symbols                  = $symbols
+        openIpos                 = $openIpos
+        recentNews               = $recentNews
+        serverTime               = Get-PortalNowText
+    }
+    Send-PortalApiOk -Context $Context -Data $data
+}
+
+# ---------------------------------------------------------------------------
 # GET /api/events
 # ---------------------------------------------------------------------------
 
@@ -896,6 +962,11 @@ function Handle-PortalApiRequest {
         "/api/status" {
             if ($Method -ne "GET" -and $Method -ne "HEAD") { Send-PortalApiError -Context $Context -StatusCode 405 -Code "METHOD_NOT_ALLOWED" -Message "只支持 GET"; return }
             Handle-PortalApiStatus -Context $Context -Config $Config
+            return
+        }
+        "/api/markets" {
+            if ($Method -ne "GET") { Send-PortalApiError -Context $Context -StatusCode 405 -Code "METHOD_NOT_ALLOWED" -Message "只支持 GET"; return }
+            Handle-PortalApiMarkets -Context $Context -Config $Config
             return
         }
         "/api/events" {

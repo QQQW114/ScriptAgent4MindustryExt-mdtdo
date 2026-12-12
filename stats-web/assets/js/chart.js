@@ -240,11 +240,185 @@
     el.appendChild(svg);
   }
 
+  /**
+   * 渲染股票日线 K 线蜡烛图 + 下方成交量柱状图（原生 SVG，悬停展示 OHLCV）。
+   * @param {HTMLElement} el 容器
+   * @param {object} opts {bars:[{day,openMilli,highMilli,lowMilli,closeMilli,volume,turnoverMdc}], height, emptyText, ariaLabel}
+   */
+  function candlestick(el, opts) {
+    if (!el) return;
+    opts = opts || {};
+    var old = findInstance(el);
+    if (old && old.cleanup) old.cleanup();
+
+    var bars = (Array.isArray(opts.bars) ? opts.bars : []).map(function (b) {
+      return {
+        day: Number(b.day) || 0,
+        o: Number(b.openMilli) / 1000,
+        h: Number(b.highMilli) / 1000,
+        l: Number(b.lowMilli) / 1000,
+        c: Number(b.closeMilli) / 1000,
+        vol: Math.max(0, Number(b.volume) || 0),
+        turn: Math.max(0, Number(b.turnoverMdc) || 0)
+      };
+    });
+    if (!bars.length) {
+      el.innerHTML = '<div class="chart-empty">' + U.esc(opts.emptyText || '暂无交易日 K 线数据') + '</div>';
+      registry.push({ el: el, cleanup: function () {} });
+      return;
+    }
+
+    var width = Math.max(320, Math.min(1000, Math.round(el.clientWidth || (el.parentNode && el.parentNode.clientWidth) || 960)));
+    var height = opts.height || 320;
+    var pad = { l: 58, r: 18, t: 18, b: 32 };
+    var plotW = width - pad.l - pad.r;
+    var plotH = height - pad.t - pad.b;
+    var volTop = pad.t + plotH * 0.78;
+    var pricePlotH = plotH * 0.72;
+    var volPlotH = Math.max(18, plotH * 0.2);
+
+    var minP = bars[0].l;
+    var maxP = bars[0].h;
+    var maxV = 0;
+    bars.forEach(function (b) {
+      if (b.l < minP) minP = b.l;
+      if (b.h > maxP) maxP = b.h;
+      if (b.vol > maxV) maxV = b.vol;
+    });
+    var span = maxP - minP;
+    if (span < Math.max(0.5, maxP * 0.02)) {
+      var mid = (maxP + minP) / 2;
+      var half = Math.max(1, mid * 0.03);
+      minP = Math.max(0, mid - half);
+      maxP = mid + half;
+    } else {
+      minP = Math.max(0, minP - span * 0.12);
+      maxP = maxP + span * 0.12;
+    }
+    var pRange = Math.max(0.01, maxP - minP);
+    if (maxV <= 0) maxV = 1;
+
+    var n = bars.length;
+    var slotW = plotW / Math.max(1, n);
+    var candleW = Math.max(4, Math.min(28, slotW * 0.56));
+    function xCenter(i) { return pad.l + (i + 0.5) * slotW; }
+    function yPrice(p) { return pad.t + pricePlotH - ((p - minP) / pRange) * pricePlotH; }
+
+    var parts = [];
+    for (var g = 0; g <= 4; g++) {
+      var ratio = g / 4;
+      var pv = minP + ratio * pRange;
+      var gy = (pad.t + pricePlotH - ratio * pricePlotH).toFixed(1);
+      parts.push('<line class="gl" x1="' + pad.l + '" y1="' + gy + '" x2="' + (width - pad.r) + '" y2="' + gy + '"></line>');
+      parts.push('<text class="ax" x="' + (pad.l - 8) + '" y="' + (Number(gy) + 3.5).toFixed(1) + '" text-anchor="end">' + U.esc(pv.toFixed(2)) + '</text>');
+    }
+    parts.push('<line class="gl" x1="' + pad.l + '" y1="' + volTop.toFixed(1) + '" x2="' + (width - pad.r) + '" y2="' + volTop.toFixed(1) + '"></line>');
+
+    var labelEvery = Math.max(1, Math.ceil(n / Math.max(2, Math.floor(plotW / 54))));
+    bars.forEach(function (b, i) {
+      var cx = xCenter(i);
+      var up = b.c >= b.o;
+      var col = up ? '#4ad68d' : '#f26d6d';
+      var yo = yPrice(b.o);
+      var yc = yPrice(b.c);
+      var yh = yPrice(b.h);
+      var yl = yPrice(b.l);
+      var topY = Math.min(yo, yc);
+      var bodyH = Math.max(2, Math.abs(yc - yo));
+
+      parts.push('<line x1="' + cx.toFixed(1) + '" y1="' + yh.toFixed(1) + '" x2="' + cx.toFixed(1) + '" y2="' + yl.toFixed(1) + '" stroke="' + col + '" stroke-width="1.5"></line>');
+      parts.push('<rect x="' + (cx - candleW / 2).toFixed(1) + '" y="' + topY.toFixed(1) + '" width="' + candleW.toFixed(1) + '" height="' + bodyH.toFixed(1) + '" fill="' + col + '" rx="1"></rect>');
+
+      var vh = (b.vol / maxV) * volPlotH;
+      if (vh > 0.5) {
+        var vy = (pad.t + plotH) - vh;
+        parts.push('<rect x="' + (cx - candleW / 2).toFixed(1) + '" y="' + vy.toFixed(1) + '" width="' + candleW.toFixed(1) + '" height="' + vh.toFixed(1) + '" fill="' + col + '" fill-opacity="0.35" rx="1"></rect>');
+      }
+      if (i % labelEvery === 0 || i === n - 1) {
+        parts.push('<text class="ax" x="' + cx.toFixed(1) + '" y="' + (height - 8) + '" text-anchor="middle">D' + U.esc(String(b.day)) + '</text>');
+      }
+      parts.push('<rect class="hover" x="' + (pad.l + i * slotW).toFixed(1) + '" y="' + pad.t + '" width="' + slotW.toFixed(1) + '" height="' + plotH + '" data-index="' + i + '"></rect>');
+    });
+
+    var svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('class', 'chart');
+    svg.setAttribute('viewBox', '0 0 ' + width + ' ' + height);
+    svg.setAttribute('preserveAspectRatio', 'none');
+    svg.setAttribute('role', 'img');
+    svg.setAttribute('aria-label', opts.ariaLabel || '股票K线走势图');
+    svg.style.height = height + 'px';
+    svg.innerHTML = parts.join('');
+    el.innerHTML = '';
+    el.appendChild(svg);
+    var tip = ensureTooltip(el);
+    tip.hidden = true;
+
+    function showBarTip(idx, clientX) {
+      if (idx < 0 || idx >= bars.length) { tip.hidden = true; return; }
+      var b = bars[idx];
+      var pct = b.o > 0 ? ((b.c - b.o) * 100 / b.o) : 0;
+      var sign = pct > 0.0001 ? '+' : '';
+      var up = b.c >= b.o;
+      tip.innerHTML = '';
+      var head = document.createElement('div');
+      head.className = 'chart-tip-head';
+      head.textContent = '第 ' + b.day + ' 交易日 (' + sign + pct.toFixed(2) + '%)';
+      tip.appendChild(head);
+      [
+        ['开盘', b.o.toFixed(3) + ' MDC', '#9aa3b2'],
+        ['最高', b.h.toFixed(3) + ' MDC', '#ffd37f'],
+        ['最低', b.l.toFixed(3) + ' MDC', '#5ccfe6'],
+        ['收盘', b.c.toFixed(3) + ' MDC', up ? '#4ad68d' : '#f26d6d'],
+        ['成交量', U.fmtInt(b.vol) + ' 股', '#e8ecf2'],
+        ['成交额', U.fmtInt(b.turn) + ' MDC', '#ffd37f']
+      ].forEach(function (pair) {
+        var r = document.createElement('div');
+        r.className = 'chart-tip-row';
+        var dot = document.createElement('i');
+        dot.style.background = pair[2];
+        var nm = document.createElement('span');
+        nm.textContent = pair[0];
+        var val = document.createElement('b');
+        val.textContent = pair[1];
+        r.appendChild(dot);
+        r.appendChild(nm);
+        r.appendChild(val);
+        tip.appendChild(r);
+      });
+      tip.hidden = false;
+      var rect = svg.getBoundingClientRect();
+      var px = clientX || (rect.left + (xCenter(idx) / width) * rect.width);
+      var py = rect.top + pad.t;
+      var tw = tip.offsetWidth || 190;
+      tip.style.left = Math.min(global.innerWidth - tw - 10, Math.max(8, px + 14)) + 'px';
+      tip.style.top = Math.max(8, py + 8) + 'px';
+    }
+
+    function onMove(e) {
+      var rect = svg.getBoundingClientRect();
+      if (!rect.width) return;
+      var sx = ((e.clientX - rect.left) / rect.width) * width;
+      if (sx < pad.l || sx > width - pad.r) { tip.hidden = true; return; }
+      var idx = Math.max(0, Math.min(n - 1, Math.floor((sx - pad.l) / slotW)));
+      showBarTip(idx, e.clientX);
+    }
+    function onLeave() { tip.hidden = true; }
+    el.addEventListener('mousemove', onMove);
+    el.addEventListener('mouseleave', onLeave);
+    registry.push({
+      el: el,
+      cleanup: function () {
+        el.removeEventListener('mousemove', onMove);
+        el.removeEventListener('mouseleave', onLeave);
+      }
+    });
+  }
+
   function clear(el) {
     var inst = findInstance(el);
     if (inst && inst.cleanup) inst.cleanup();
     if (el) el.innerHTML = '';
   }
 
-  global.PortalChart = { line: line, sparkline: sparkline, clear: clear };
+  global.PortalChart = { line: line, candlestick: candlestick, sparkline: sparkline, clear: clear };
 })(window);

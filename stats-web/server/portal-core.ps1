@@ -982,6 +982,13 @@ function Initialize-PortalConfig {
     # 路径解析：配置内相对路径统一以 stats-web 目录（WebRoot）为基准。
     $Config["webRoot"] = [System.IO.Path]::GetFullPath($WebRoot)
     $Config["statsJsonPath"] = Resolve-PortalPath -BaseDir $Config.webRoot -Path (Get-PortalString $Config.statsJson "../mdtserver/config/stats/server-status.json")
+    $stockCfg = Get-PortalString $Config.stockJson ""
+    if ($stockCfg -ne "") {
+        $Config["stockJsonPath"] = Resolve-PortalPath -BaseDir $Config.webRoot -Path $stockCfg
+    } else {
+        $statsDir = [System.IO.Path]::GetDirectoryName([string]$Config["statsJsonPath"])
+        $Config["stockJsonPath"] = Join-Path $statsDir "stock-market.json"
+    }
     $Config["eventsJsonlPath"] = Resolve-PortalPath -BaseDir $Config.webRoot -Path (Get-PortalString $Config.eventsJsonl "../mdtserver/config/stats/live-events.jsonl")
     $Config["dataDirPath"] = Resolve-PortalPath -BaseDir $Config.webRoot -Path (Get-PortalString $Config.dataDir "web-data")
     $Config["dpDirPath"] = Resolve-PortalPath -BaseDir $Config.webRoot -Path (Get-PortalString $Config.dirs.dp "../mdtserver/config/scripts/external-cp")

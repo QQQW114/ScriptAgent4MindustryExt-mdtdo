@@ -432,6 +432,31 @@
     isMock: mockEnabled,
     request: request,
 
+    /** 股票市场纯只读行情与 K 线快照。 */
+    markets: function () {
+      return request('GET', '/api/markets', { timeout: 10000 }).then(function (data) {
+        var d = (data && typeof data === 'object') ? data : {};
+        return {
+          available: d.available === true,
+          generatedAt: d.generatedAt ? String(d.generatedAt) : '',
+          generatedAtMs: numOrNull(d.generatedAtMs) || 0,
+          marketStatus: String(d.marketStatus || (d.available ? 'OPEN' : 'UNAVAILABLE')),
+          marketLabel: String(d.marketLabel || ''),
+          tradingDay: numOrNull(d.tradingDay) || 0,
+          activeRoundMillis: numOrNull(d.activeRoundMillis) || 0,
+          minEffectiveRoundMinutes: numOrNull(d.minEffectiveRoundMinutes) || 15,
+          autoRolloverRoundMinutes: numOrNull(d.autoRolloverRoundMinutes) || 90,
+          insurancePoolMdc: numOrNull(d.insurancePoolMdc) || 0,
+          burnedFeeMdc: numOrNull(d.burnedFeeMdc) || 0,
+          makerDailyNetSpentMdc: numOrNull(d.makerDailyNetSpentMdc) || 0,
+          symbols: Array.isArray(d.symbols) ? d.symbols : [],
+          openIpos: Array.isArray(d.openIpos) ? d.openIpos : [],
+          recentNews: Array.isArray(d.recentNews) ? d.recentNews : [],
+          serverTime: d.serverTime ? String(d.serverTime) : ''
+        };
+      });
+    },
+
     leaderboards: function (category, limit) {
       return request('GET', '/api/public/leaderboards', { query: { category: category, limit: limit }, timeout: 8000 });
     },

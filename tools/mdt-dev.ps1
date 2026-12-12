@@ -1025,12 +1025,16 @@ function Invoke-SmokeWeb {
         $health = Invoke-RestMethod -Uri "$baseUrl/api/health" -TimeoutSec 5
         if (-not $health.ok) { throw "/api/health 返回 ok=false" }
         $status = Invoke-RestMethod -Uri "$baseUrl/api/status" -TimeoutSec 5
+        $markets = Invoke-RestMethod -Uri "$baseUrl/api/markets" -TimeoutSec 5
+        if (-not $markets.ok -or $markets.data.available -ne $false) {
+            throw "/api/markets 缺失 stock-market.json 时应返回 ok=true, available=false"
+        }
         $events = Invoke-RestMethod -Uri "$baseUrl/api/events" -TimeoutSec 5
         $leaderboard = Invoke-RestMethod -Uri "$baseUrl/api/public/leaderboards" -TimeoutSec 5
         if ($leaderboard.available -ne $false -or $leaderboard.rows.Count -ne 0) {
             throw "PG 未启用时，公开排行榜应返回 available=false 和空列表。"
         }
-        foreach ($page in @("/", "/upload.html", "/admin.html")) {
+        foreach ($page in @("/", "/markets.html", "/upload.html", "/admin.html")) {
             $r = Invoke-WebRequest -Uri "$baseUrl$page" -UseBasicParsing -TimeoutSec 5
             if ($r.StatusCode -ne 200) { throw "页面 $page 返回 HTTP $($r.StatusCode)" }
         }

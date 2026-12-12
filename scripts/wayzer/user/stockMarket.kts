@@ -33,6 +33,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import mindustry.Vars
 import mindustry.game.Gamemode
 import wayzer.MapManager
 import wayzer.lib.DatabaseFeature
@@ -46,8 +47,11 @@ import wayzer.lib.PlayerRecognizedEvent
 import wayzer.lib.RedPacketSentEvent
 import wayzer.lib.ShopPurchaseEvent
 import wayzer.lib.isDatabaseFeatureEnabled
+import java.io.File
 import java.math.BigDecimal
 import java.math.RoundingMode
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.time.Instant
 import java.time.format.DateTimeFormatter
 import java.util.Locale
@@ -84,6 +88,7 @@ private val autoRolloverRoundMinutes by config.key(90, "单局持续开市自动
 private val bigTradeAlertMdc by config.key(5_000L, "全服大单成交快讯播报门槛(MDC)")
 private val requiredSeniorityLevel by config.key(2, "股票开户与交易最低资历等级")
 private val pvpMarketHalted by config.key(true, "地图为PvP模式时是否休市停盘禁止交易")
+private val stockStatsOutputPath by config.key("stats/stock-market.json", "股市行情K线只读JSON输出路径(相对config目录)")
 
 private val STOCK_DATE_FMT = DateTimeFormatter.ofPattern("MM-dd HH:mm").withZone(MdtStorage.SHANGHAI_ZONE)
 private val BROADCAST_COOLDOWN_MS = 60_000L
@@ -168,6 +173,7 @@ private val marketMutex = Mutex()
 @Volatile private var gameRoundGeneration = 0L
 @Volatile private var settledThisRound = false
 @Volatile private var inRoundActiveMillis = 0L
+@Volatile private var lastExportedStatusCode = ""
 
 private val activeMenus = ConcurrentHashMap<String, MenuV4>()
 private val alertMutedUids = ConcurrentHashMap.newKeySet<String>()
@@ -324,8 +330,161 @@ private fun computeAnchorTargetsLocked(
 private fun clientIpOf(player: Player): String =
     runCatching { player.con?.address ?: "" }.getOrDefault("")
 
+private fun stockStatsOutputFile(): File = File(Vars.dataDirectory.file(), stockStatsOutputPath)
+
+private fun jsonEsc(raw: String?): String {
+    if (raw == null) return "null"
+    val sb = StringBuilder(raw.length + 8)
+    sb.append('"')
+    for (ch in raw) {
+        when (ch) {
+            '"' -> sb.append("\\\"")
+            '\\' -> sb.append("\\\\")
+            '\b' -> sb.append("\\b")
+            '\u000C' -> sb.append("\\f")
+            '\n' -> sb.append("\\n")
+            '\r' -> sb.append("\\r")
+            '\t' -> sb.append("\\t")
+            else -> if (ch.code < 0x20) sb.append("\\u%04x".format(ch.code)) else sb.append(ch)
+        }
+    }
+    sb.append('"')
+    return sb.toString()
+}
+
+private fun buildStockMarketJson(snap: MdtStorage.StockMarketSnapshot, status: MarketStatus, roundMs: Long): String {
+    val nowMs = System.currentTimeMillis()
+    val sb = StringBuilder(8192)
+    sb.append("{\n")
+    sb.append("  \"schema\": 1,\n")
+    sb.append("  \"generatedAt\": ").append(jsonEsc(Instant.ofEpochMilli(nowMs).toString())).append(",\n")
+    sb.append("  \"generatedAtMs\": ").append(nowMs).append(",\n")
+    sb.append("  \"marketStatus\": ").append(jsonEsc(status.code)).append(",\n")
+    sb.append("  \"marketLabel\": ").append(jsonEsc(status.label)).append(",\n")
+    sb.append("  \"tradingDay\": ").append(snap.tradingDay).append(",\n")
+    sb.append("  \"activeRoundMillis\": ").append(snap.activeRoundMillis + roundMs).append(",\n")
+    sb.append("  \"minEffectiveRoundMinutes\": ").append(minEffectiveRoundMinutes).append(",\n")
+    sb.append("  \"autoRolloverRoundMinutes\": ").append(autoRolloverRoundMinutes).append(",\n")
+    sb.append("  \"insurancePoolMdc\": ").append(snap.insurancePoolMdc).append(",\n")
+    sb.append("  \"burnedFeeMdc\": ").append(snap.burnedFeeMdc).append(",\n")
+    sb.append("  \"makerDailyNetSpentMdc\": ").append(snap.makerDailyNetSpentMdc).append(",\n")
+
+    sb.append("  \"symbols\": [\n")
+    snap.symbols.forEachIndexed { idx, sym ->
+        if (idx > 0) sb.append(",\n")
+        val markMilli = if (sym.isIndex) sym.lastPriceMilli else MdtStorage.computeStockMarkPriceMilli(sym.lastPriceMilli, sym.anchorPriceMilli)
+        sb.append("    {\n")
+        sb.append("      \"symbol\": ").append(jsonEsc(sym.symbol)).append(",\n")
+        sb.append("      \"name\": ").append(jsonEsc(sym.name)).append(",\n")
+        sb.append("      \"sector\": ").append(jsonEsc(sym.sector)).append(",\n")
+        sb.append("      \"isIndex\": ").append(sym.isIndex).append(",\n")
+        sb.append("      \"ipoListedDay\": ").append(sym.ipoListedDay).append(",\n")
+        sb.append("      \"totalShares\": ").append(sym.totalShares).append(",\n")
+        sb.append("      \"makerShares\": ").append(sym.makerShares).append(",\n")
+        sb.append("      \"basePriceMilli\": ").append(sym.basePriceMilli).append(",\n")
+        sb.append("      \"lastPriceMilli\": ").append(sym.lastPriceMilli).append(",\n")
+        sb.append("      \"anchorPriceMilli\": ").append(sym.anchorPriceMilli).append(",\n")
+        sb.append("      \"prevCloseMilli\": ").append(sym.prevCloseMilli).append(",\n")
+        sb.append("      \"dayOpenMilli\": ").append(sym.dayOpenMilli).append(",\n")
+        sb.append("      \"dayHighMilli\": ").append(sym.dayHighMilli).append(",\n")
+        sb.append("      \"dayLowMilli\": ").append(sym.dayLowMilli).append(",\n")
+        sb.append("      \"dayVolume\": ").append(sym.dayVolume).append(",\n")
+        sb.append("      \"dayTurnoverMdc\": ").append(sym.dayTurnoverMdc).append(",\n")
+        sb.append("      \"limitDownMilli\": ").append(sym.limitDownMilli).append(",\n")
+        sb.append("      \"limitUpMilli\": ").append(sym.limitUpMilli).append(",\n")
+        sb.append("      \"makerBidMilli\": ").append(sym.makerBidMilli).append(",\n")
+        sb.append("      \"makerAskMilli\": ").append(sym.makerAskMilli).append(",\n")
+        sb.append("      \"markPriceMilli\": ").append(markMilli).append(",\n")
+
+        val bars = snap.barsBySymbol[sym.symbol].orEmpty()
+        sb.append("      \"bars\": [")
+        bars.forEachIndexed { bi, b ->
+            if (bi > 0) sb.append(',')
+            sb.append("{\"day\":").append(b.tradingDay)
+                .append(",\"openMilli\":").append(b.openMilli)
+                .append(",\"highMilli\":").append(b.highMilli)
+                .append(",\"lowMilli\":").append(b.lowMilli)
+                .append(",\"closeMilli\":").append(b.closeMilli)
+                .append(",\"volume\":").append(b.volume)
+                .append(",\"turnoverMdc\":").append(b.turnoverMdc).append('}')
+        }
+        sb.append("],\n")
+
+        val bids = snap.bidsBySymbol[sym.symbol].orEmpty()
+        sb.append("      \"bids\": [")
+        bids.forEachIndexed { bi, lv ->
+            if (bi > 0) sb.append(',')
+            sb.append("{\"priceMilli\":").append(lv.priceMilli)
+                .append(",\"qty\":").append(lv.totalRemainingQty)
+                .append(",\"orders\":").append(lv.orderCount)
+                .append(",\"isMaker\":").append(lv.isMaker).append('}')
+        }
+        sb.append("],\n")
+
+        val asks = snap.asksBySymbol[sym.symbol].orEmpty()
+        sb.append("      \"asks\": [")
+        asks.forEachIndexed { ai, lv ->
+            if (ai > 0) sb.append(',')
+            sb.append("{\"priceMilli\":").append(lv.priceMilli)
+                .append(",\"qty\":").append(lv.totalRemainingQty)
+                .append(",\"orders\":").append(lv.orderCount)
+                .append(",\"isMaker\":").append(lv.isMaker).append('}')
+        }
+        sb.append("]\n    }")
+    }
+    sb.append("\n  ],\n")
+
+    sb.append("  \"openIpos\": [")
+    snap.openIpos.forEachIndexed { idx, ipo ->
+        if (idx > 0) sb.append(',')
+        sb.append("{\"id\":").append(ipo.id)
+            .append(",\"symbol\":").append(jsonEsc(ipo.symbol))
+            .append(",\"name\":").append(jsonEsc(ipo.name))
+            .append(",\"sector\":").append(jsonEsc(ipo.sector))
+            .append(",\"issuePriceMilli\":").append(ipo.issuePriceMilli)
+            .append(",\"offerShares\":").append(ipo.offerShares)
+            .append(",\"totalShares\":").append(ipo.totalShares)
+            .append(",\"startDay\":").append(ipo.startDay)
+            .append(",\"endDay\":").append(ipo.endDay)
+            .append(",\"status\":").append(jsonEsc(ipo.status))
+            .append(",\"listedDay\":").append(ipo.listedDay)
+            .append(",\"totalSubscribedMdc\":").append(ipo.totalSubscribedMdc).append('}')
+    }
+    sb.append("],\n")
+
+    sb.append("  \"recentNews\": [")
+    snap.recentNews.forEachIndexed { idx, n ->
+        if (idx > 0) sb.append(',')
+        sb.append("{\"id\":").append(n.id)
+            .append(",\"tradingDay\":").append(n.tradingDay)
+            .append(",\"symbol\":").append(jsonEsc(n.symbol))
+            .append(",\"headline\":").append(jsonEsc(n.headline))
+            .append(",\"impactBps\":").append(n.impactBps)
+            .append(",\"oldAnchorMilli\":").append(n.oldAnchorMilli)
+            .append(",\"newAnchorMilli\":").append(n.newAnchorMilli)
+            .append(",\"source\":").append(jsonEsc(n.source))
+            .append(",\"createdAtMs\":").append(n.createdAt.toEpochMilli()).append('}')
+    }
+    sb.append("]\n}\n")
+    return sb.toString()
+}
+
+private fun writeStockMarketJsonFile(snap: MdtStorage.StockMarketSnapshot, status: MarketStatus = currentMarketStatus()) {
+    lastExportedStatusCode = status.code
+    val text = buildStockMarketJson(snap, status, inRoundActiveMillis)
+    runCatching {
+        val target = stockStatsOutputFile()
+        target.parentFile?.mkdirs()
+        val tmp = File(target.parentFile, target.name + ".tmp")
+        tmp.writeText(text, Charsets.UTF_8)
+        Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+    }.onFailure { logger.warning("[StockMarket] 导出 stock-market.json 失败: ${it.message}") }
+}
+
 private suspend fun refreshMarketSnapshotLocked() {
-    cachedMarketSnapshot = MdtStorage.getStockMarketSnapshot(dailyLimitBps, makerBaseSpreadBps)
+    val snap = MdtStorage.getStockMarketSnapshot(dailyLimitBps, makerBaseSpreadBps)
+    cachedMarketSnapshot = snap
+    writeStockMarketJsonFile(snap)
 }
 
 private fun broadcastStockAlert(msg: String) {
@@ -1860,7 +2019,7 @@ registerVar("scoreboard.ext.stock", "股票市场大盘状态显示", DynamicVar
     val idx = cachedMarketSnapshot.symbols.firstOrNull { it.isIndex } ?: return@DynamicVar null
     val col = changeColor(idx.lastPriceMilli, idx.prevCloseMilli)
     val pct = formatPct(idx.lastPriceMilli, idx.prevCloseMilli)
-    "{cK}MDT指数: {cV}${formatPrice(idx.lastPriceMilli)} [$col]$pct[]".with()
+    "{cK}MDT指数(D${cachedMarketSnapshot.tradingDay}): {cV}${formatPrice(idx.lastPriceMilli)} [$col]$pct[]".with()
 })
 
 // ---- SA 自定义事件与对局生命周期采集 ----
@@ -1918,10 +2077,9 @@ listenTo<DatabaseFeatureChangedEvent> {
     if (feature != DatabaseFeature.StockMarket) return@listenTo
     if (!newEnabled) {
         closeAllStockMenus()
-    } else {
-        launch(Dispatchers.IO) {
-            marketMutex.withLock { refreshMarketSnapshotLocked() }
-        }
+    }
+    launch(Dispatchers.IO) {
+        marketMutex.withLock { refreshMarketSnapshotLocked() }
     }
 }
 
@@ -1947,21 +2105,34 @@ listen<EventType.ResetEvent> {
     settledThisRound = false
     inRoundActiveMillis = 0L
     closeAllStockMenus()
+    launch(Dispatchers.IO) {
+        marketMutex.withLock { writeStockMarketJsonFile(cachedMarketSnapshot) }
+    }
 }
 
 onEnable {
     launch(Dispatchers.IO) {
         marketMutex.withLock {
-            cachedMarketSnapshot = MdtStorage.ensureStockMarketInitialized(
+            val snap = MdtStorage.ensureStockMarketInitialized(
                 seeds = DEFAULT_STOCK_SEEDS,
                 limitBps = dailyLimitBps,
                 baseSpreadBps = makerBaseSpreadBps,
             )
+            cachedMarketSnapshot = snap
+            writeStockMarketJsonFile(snap)
         }
     }
+    var loopTickCount = 0L
     loop(Dispatchers.game) {
         delay(10_000L)
-        if (!state.gameOver && currentMarketStatus() == MarketStatus.OPEN && Groups.player.size() > 0) {
+        loopTickCount++
+        val stNow = currentMarketStatus()
+        if (stNow.code != lastExportedStatusCode) {
+            launch(Dispatchers.IO) {
+                marketMutex.withLock { writeStockMarketJsonFile(cachedMarketSnapshot, stNow) }
+            }
+        }
+        if (!state.gameOver && stNow == MarketStatus.OPEN && Groups.player.size() > 0) {
             inRoundActiveMillis += 10_000L
             fundActivePlayerTicks.addAndGet(Groups.player.size().toLong())
             val autoMs = autoRolloverRoundMinutes.coerceAtLeast(30) * 60_000L
@@ -1973,10 +2144,15 @@ onEnable {
                         if (currentMarketStatus() != MarketStatus.OPEN) return@withLock emptyList()
                         val list = MdtStorage.runStockMarginLiquidationSweep(null, marginFeeBps, minOrderFeeMdc)
                         if (list.isNotEmpty()) refreshMarketSnapshotLocked()
+                        else writeStockMarketJsonFile(cachedMarketSnapshot)
                         list
                     }
                     maybeBroadcastLiquidations(liqs)
                 }
+            }
+        } else if (loopTickCount % 6L == 0L) {
+            launch(Dispatchers.IO) {
+                marketMutex.withLock { writeStockMarketJsonFile(cachedMarketSnapshot, stNow) }
             }
         }
     }

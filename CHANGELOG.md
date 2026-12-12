@@ -5,6 +5,7 @@
 
 ## Unreleased
 
+- **股票交易市场系统与只读 K 线看板（#48）**：新增单插件 `wayzer/user/stockMarket.kts`（`/stock`、`MenuV4` 8 页签终端、`/stocktoggle`、`/stockadmin`）及 `MdtStorage` 11 张证券/杠杆/IPO/新闻/审计表，支持资历 ≥ 2 级开户、Trust 3/3+ 保级底仓 `1:1` 整数 `HALF_UP` 银证划转（绝不因爆仓掉级、转出不计 `total_points`）、混合撮合与 `±10%` T+1、PvP/沙盒自动休市停盘、有效对局日结、最高 `1000x` 逐仓零穿仓杠杆与 ADL 风险池、平滑新闻、IPO 打新、24h 同 IP 防对敲、`scoreboard.ext.stock` 记分板及 `stats-web/markets.html`（`GET /api/markets`）纯只读 K 线看板，详见 `docs/stock-market.md`。
 - **封禁系统与原版 `settings.bin` 联动及防误封拦截**：拦截游戏内原版玩家列表「封禁」按钮误触发的永久+IP连坐封禁，打通 `/banlist`、`/banips`、`/unbanX`、`/unbanip` 与 `/security check` 对原版 `settings.bin` UUID/IP/网段封禁的展示、校验与同步解除。
 - **服务端运行基线升级至 MindustryX B513（v160.8）**：主服（MDT DO）与分服（MDC DO）服务端 JAR 基线同步跟进至 `server-2026.11.28.B513.jar`（Mindustry v160.8 / `prerelease-2026.11.28.B513`），门户展示标签与兼容/架构/部署文档同步更新。
 - **每日/每周签到系统（#46）**：新增 `wayzer/user/signIn.kts`（`/signin`、`/签到`）、`MdtSignInDaily`/`MdtSignInWeekly` 表及 `DatabaseFeature.SignIn`（`/signintoggle`、`/signinadmin`），按信任等级发放基础 MDC 与 `3++`/`4` 级自然周工资，提供稳妥（`×1`）、赌狗（`-2.5x~+2.5x`）与 2 级资历解锁的 `[pink]久留美`（`-100x~+80x`）模式（负倍率最低扣至 `0` 且不扣累计 MDC）、3 秒两段式全服广播及「今日排行榜」Top 10 子菜单，详见 `docs/trust-system.md`。
