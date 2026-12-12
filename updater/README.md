@@ -12,9 +12,9 @@
 - 清缓存变体：先清空脚本编译缓存，再严格镜像更新插件（必须停服）；
 - **主服快速同步**：`update-mainserver` = 插件 `scripts`（分支 `main`，可运行中热重载）+ `email-service`；
 - **分服快速同步**：`update-subserver` = 只同步插件 `scripts`（默认分支 `mdc-do`，
-  **不部署 `email-service` 与邮箱验证脚本**，保留分服原有账号与玩法配置）。
+  **保留基础账号体系，仅不部署 `email-service` 与邮箱验证脚本**，保留分服原有玩法配置）。
 
-> 两个服的分支约定（分支由维护者统一维护，更新器只按分支名下载 zip，**不会切/改任何 git 分支**）：
+> 两个服的分支约定（分支按主/分服分工协作维护，更新器只按分支名下载 zip，**不会切/改任何 git 分支**）：
 > **主服 MDT DO = `main`**（包含 QQ 邮箱验证与 `email-service`）；**分服 MDC DO = `mdc-do`**（不含邮箱验证与 `email-service`，与 `main` 同步通用功能与修复）。
 > 详见 [§2.1](#21-主服--分服分支策略与快速同步)。
 
@@ -74,7 +74,7 @@ updater/
 |---|---|---|---|
 | **主服 MDT DO** | `update-mainserver.bat` | 插件 `scripts/**`（严格镜像 + 可选热重载）+ `email-service/**`（只增改，保护 `config.json`/`logs`） | `main` |
 | **主服仅插件** | `update-mainserver-scripts.bat` | 只同步 `scripts/**`（严格镜像 + 热重载），完全不检查/不更新 email-service | `main` |
-| **分服 MDC DO** | `update-subserver.bat` | 只同步插件 `scripts/**`（严格镜像 + 可选热重载），不部署 email-service/账号系统 | `mdc-do`（`-Branch` 可覆盖） |
+| **分服 MDC DO** | `update-subserver.bat` | 只同步插件 `scripts/**`（严格镜像 + 可选热重载，保留基础账号，仅不含 `email-service`/邮箱验证） | `mdc-do`（`-Branch` 可覆盖） |
 
 ```bat
 :: 第一次使用先预览（零风险，不改任何文件）
@@ -98,7 +98,7 @@ update-subserver.bat
 |---|---|---|---|---|
 | `update-mainserver.bat` | **主服一键**：`scripts/**`（严格镜像 + 运行中逐个热重载）+ `email-service/**`（只新增/更新） | 插件部分同 `update-plugins`；email-service 不需要停游戏服 | `data\`、`external-cp\`、`cache\`；`email-service` 的 `config.json`、`logs\`、`dist\` | 邮件服务如正在运行需**重启**；游戏服无需重启 |
 | `update-mainserver-scripts.bat` | **主服仅插件**：只同步 `scripts/**`（`main`，严格镜像 + 运行中逐个热重载），不检查/不更新 email-service | 同 `update-plugins`（socket 可用时逐个热重载） | `data\`、`external-cp\`、`cache\` | 无（服务器未运行则手动启动验证） |
-| `update-subserver.bat` | **分服一键**：只严格镜像 `scripts/**`（默认分支 `mdc-do`，不含账号系统） | 同 `update-plugins`（socket 可用时热重载） | `data\`、`external-cp\`、`cache\` | 无（服务器未运行则手动启动验证） |
+| `update-subserver.bat` | **分服一键**：只严格镜像 `scripts/**`（默认分支 `mdc-do`，不含邮箱验证与发信服务） | 同 `update-plugins`（socket 可用时热重载） | `data\`、`external-cp\`、`cache\` | 无（服务器未运行则手动启动验证） |
 | `update-email-service.bat` | 只同步 `email-service/**`（默认只新增/更新、不删除本地文件） | 否 | `config.json`、`logs\`、`dist\` | 更新后自动重启计划任务（`-NoRestartEmailService` 可关闭） |
 | `update-plugins.bat` | 严格镜像 `scripts/**` → `serverScriptsPath`；服务器运行中时通过 console socket **逐个**热重载变更脚本 | **否**（socket 可用时逐个热重载；首次部署 socket 需停服一次） | `data\`、`external-cp\`、`cache\`（不碰不备份不删） | 无（服务器未运行则手动启动验证） |
 | `update-web.bat` | 严格镜像 `stats-web/**` → `statsWebPath` | 否 | `web-data\`、`web-config.json`、`web-config.ps1` | **重启 Web 进程** |
@@ -126,9 +126,9 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\update-plugins.ps1 -Dr
 要点：
 
 - 更新器**只按分支名下载 zip**，**不会**在服务器上 `git checkout`/`merge`/切换任何分支；
-  分支的创建/合并/推送由维护者统一负责（当前约定：主服 `main`、分服 `mdc-do`）。
+  分支按约定协同维护（主服 `main`、分服 `mdc-do`），协作者可合并已验收 PR，但源码分支合入与生产发版授权分开处理。
 - 分服默认分支 `mdc-do` 可通过 `-Branch <分支名>` 覆盖（例如临时演练另一个基线的分支）；
-  主服默认 `main`，同样可覆盖。**分服不要用 `main`**，否则会把账号/邮箱系统带过去。
+  主服默认 `main`，同样可覆盖。**分服不要用 `main`**，否则会把 QQ 邮箱验证脚本与主服专属配置带过去。
 - 两个服的 updater 各自独立部署、各自复制一份 `updater\`，`config.json` 填本机路径；
   分支的默认值在 `.bat`/`.ps1` 里（主服 `main`、分服 `mdc-do`），一般不用改 `config.json` 的 `branch`。
 
@@ -598,12 +598,12 @@ A：`.\update-plugins.bat -Rollback`（或 `-RollbackTo <备份目录名>`）。
 **Q：主服和分服分别用哪个脚本、哪个分支？**
 A：主服 MDT DO 用 `update-mainserver.bat`（默认分支 `main`，同步 plugins + email-service）；
 分服 MDC DO 用 `update-subserver.bat`（默认分支 `mdc-do`，只同步 plugins）。
-分支由维护者统一维护，更新器只下载 zip、不切分支；分服用 `-Branch` 可临时覆盖，但**不要**长期指向 `main`
+分支按主/分服分工协作维护，更新器只下载 zip、不切分支；分服用 `-Branch` 可临时覆盖，但**不要**长期指向 `main`
 （会把邮箱绑定脚本带过去）。详见 §2.1。
 
 **Q：分服会不会被带上邮箱绑定服务？**
 A：不会。分服脚本 `update-subserver.bat` 只部署仓库 `scripts/**`，且默认从 `mdc-do` 分支下载
-（该分支不包含邮箱验证脚本，保留原有验证码体系）；它也不同步 `email-service/`。
+（该分支保留直接 QQ 号+密码账号体系，不含邮箱验证脚本与 `/captcha`）；它也不同步 `email-service/`。
 
 **Q：email-service 更新后要做什么？`config.json` 会被覆盖吗？**
 A：`config.json` 在 `protectedEmailFiles` 里（默认），**永远不会**被仓库内容覆盖/删除，
@@ -632,56 +632,8 @@ A：可以（设置环境变量 `MDT_UPDATER_NO_PAUSE=1` 避免 pause 卡住）�
 
 ---
 
-## 15. 已验证（开发机）
+## 15. 上线与回滚安全清单
 
-- **主服/分服/email-service 快速同步（2026-11-02，开发机临时目录演练 95 项断言全部通过）**：
-  Windows PowerShell 5.1 执行、PowerShell 7 编排；临时伪造仓库 zip + 临时目标目录（不碰生产、不碰开发服
-  `config\scripts`）。覆盖：
-  - 主服 `update-mainserver`：`-DryRun` 零改动；正式更新两个阶段；插件严格镜像（新增/覆盖/删除）；
-    `data/`、`external-cp/`、`cache/` 保护（哈希不变、模板 `scripts\data\config.conf` 不覆盖生产）；
-    email-service 更新 `server.ps1`、新增仓库文件；**生产 `config.json` 哈希不变、`logs`/`dist` 保留**；
-    默认「只增改不删」保留本地额外文件；`emailServicePruneDeleted=true` 时严格镜像删除；两阶段各自
-    备份（`backup\plugins`、`backup\email`）与 `.last-version`；备份不含受保护内容；`-NoEmailService` /
-    `-NoScripts` 只跑单阶段；`-RollbackTo` 恢复被删脚本/文件并删除该次新增文件、受保护内容不动；
-  - 分服 `update-subserver`：`-DryRun` 零改动；默认分支 `mdc-do`（日志核对）、`-Branch main` 可覆盖；
-    严格镜像/保护目录同插件；不同步 email-service；
-  - 合并退出码：配置缺失/目标目录不存在/热重载不可用且服务器运行中 → 退出码 2 且目标零改动；
-    `-NoScripts + -Rollback` → 退出码 2；`-NoHotReload`/热重载参数正确透传给插件阶段；
-  - `.bat` 包装（cmd 调用）三个新入口退出码 0；`.ps1` 全部 UTF-8 BOM、`.bat` 纯 ASCII；
-    现有 `update-plugins.ps1` 回归可用（含 `-NoHotReload`/`-DryRun`/`-SourceZip`）。
-  - **真实 GitHub DryRun（2026-11-02）**：`update-mainserver.ps1 -DryRun` 从 `main` 真实下载成功（远端
-    `b85a07c`，scripts 220 文件/212 个 .kt·.kts、email-service 9 文件），两阶段预览退出码 0；
-    `update-subserver.ps1 -DryRun` 从 `mdc-do` 真实下载成功、日志记录分支 `mdc-do`（当前两分支同一提交）。
-  - **未实测**：真实生产路径 `E:\...` 的正式更新、代理下载、真实邮件服务进程重启（热重载机制本身已通过自动化测试覆盖）。
-- **旧功能回归**（2026-10-18）：`-DryRun` 预览、严格镜像更新（新增/覆盖/删除）、保护目录/文件不被改动、
-  备份生成与保留份数、`-Rollback`/`-RollbackTo`、`-NoBackup`、`-SourceZip` 离线模式、代理下载、
-  非法仓库/分支失败不破坏目标、运行中服务器被正确拒绝执行；
-- **运行中热重载（console socket + 脚本加载日志）自动化测试 125 项断言全部通过**（2026-11-01，Windows 11 +
-  Windows PowerShell 5.1 + PowerShell 7 mock，临时目录 + 假 TCP console socket + 假 `script-load/current.log`，
-  不改开发服文件、不对真实服务器发命令）：
-  - 成功路径（含 v2 回归修复）：`sa unload`（镜像前，removed）→ 严格镜像 → `sa scan` → `sa load`
-    （changed/added）→ `sa listFailed` 的**逐个**顺序与等待间隔（scan 后 1.5s、完成标记后静默
-    `reloadSettleMillis` 才发下一条）、级联依赖日志等待、退出码 0；用 witness 断言了
-    **删除脚本 unload 时文件还在**、**changed/added load 时文件已是新内容**；卸载完成标记兼容真实日志的
-    `卸载脚本 <id>: `（带冒号）；`-Rollback` 也按「先 unload 将删脚本 → 恢复 → 再 load 恢复脚本」逐个热重载；
-  - socket 协议 v2 回归（79 项断言通过）：命令字节严格等于 UTF-8 文本 + `\n`（无 `\r`、无 BOM）；
-    成功/失败/中止/DryRun/removed-only/changed-only 各场景连接 open/close 全部配平（3/3、2/2、1/1，
-    含「无 removed 时单独 say 会话」），无残留连接；say 位置/三种文案/去重截断/开关等既有断言全部回归。
-  - say 服务端广播回归（60 项断言通过，含核心热重载路径）：`say`(开始) 在第一个 unload/scan/load 之前、
-    `say`(成功/失败/中止) 在 listFailed 之后；成功/失败（含失败 id）/中止三种文案；失败 id 去重 +
-    最多列 5 个 + 「等 N 个」截断（≤200 字）；`hotReloadAnnounce=false` 完全不发；DryRun/服务器未运行/
-    含 `.kt` 拒绝/无变更时不发；say 发送失败只 WARN 且不影响退出码；removed-only/changed-only 命令顺序回归。
-  - 删除脚本后的 `sa scan` 回归（18 项断言通过）：removed-only 时镜像后会发且只发一次 `sa scan`、
-    both(removed+added) 时也只发一次、changed-only 时完全不发；命令顺序为 unload → scan → loads → listFailed；
-  - 拒绝路径（退出码 2、目标零改动、零命令）：含 `.kt` 模块库变更、console socket 不可达、
-    `reloadLogPath` 不存在、`hotReloadMode=off`、`-NoHotReload`；
-  - 阶段一失败（退出码 2、目标零改动、未生成备份、只发过 unload）：卸载将被删除脚本失败/超时；
-  - 阶段二失败（退出码 3、文件已更新、停止后续）：日志出现编译失败行、单脚本等待超时、`sa listFailed` 非空；
-  - 其他：`-DryRun` 发命令=0 且打印新顺序计划；无任何 `[ScriptAgent]` 行时 8 秒兜底按 no-op 继续（退出码 0）；
-    `auto` 不可用 + `requireServerStopped=false` 回退旧行为；CLI `-HotReload socket` 覆盖 config；
-    服务器未运行时不连 socket、正常镜像退出码 0；
-- Web 侧：`web-config.json`/`web-config.ps1`/`web-data/` 保护、严格镜像、备份与回滚；
-- 清缓存脚本：显式清空 `cache` 内容后完成严格镜像；普通更新不删缓存（受保护）；缓存不备份、回滚只恢复脚本。
-
-> 生产首次使用前，建议先用 `-DryRun` 对照确认删除清单里没有你手工放进 `config\scripts\` 的自定义文件
-> （严格镜像会删除仓库中没有的文件；如有需要请把它们加入 `protectedServerFiles`）。
+- 生产首次启用前先用 `-DryRun` 对照变更清单，确认严格镜像不会删除手动放进 `config\scripts\` 的自定义脚本（确需保留须提前列入 `protectedServerFiles`）。
+- 涉及 `scripts/wayzer/lib/*.kt` 或 `scripts/wayzer/vote.lib.kt` 核心库修改或跨多版本回滚时，必须在停服状态下执行 `update-plugins-clear-cache` 或先停服清 `cache` 后恢复，严禁运行中仅热重载单个核心库文件。
+- 分服更新仅使用 `update-subserver`（默认 `mdc-do`），并核对目标 `config/scripts/` 未出现 `emailBind.kts`、`emailOnboarding.kts` 或 `accountMigrate.kts`。

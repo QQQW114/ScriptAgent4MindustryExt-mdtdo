@@ -1,10 +1,10 @@
-# MDT DO 服务器插件与运维套件
+# MDT DO / MDC DO 服务器插件与运维套件
 
 本仓库是 **MDT DO（主服 `main`）** 与 **MDC DO（分服 `mdc-do`）** Mindustry 专服的服务端插件、门户 Web、邮件发信服务、生产更新器与开发工具集合，基于 [ScriptAgent4MindustryExt](https://github.com/way-zer/ScriptAgent4MindustryExt)（ScriptAgent 3.4.0）。仓库**只收录源码、工具与文档**，不含数据库、外部内容包、缓存、日志、密钥或服务端 JAR。
 
 ```text
-warning：本仓库包含大量 AI 辅助生成与维护的代码与文档，稳定运行得益于 ScriptAgent 架构与自动化冷启动验收工具链。
-协作前请先阅读 AGENTS.md 与 docs/workflow.md，遵守单模块短会话与机器门禁规范。
+协作前请先阅读 AGENTS.md、docs/architecture.md 与 docs/workflow.md，
+遵守权责边界、核心库冷启与按改动范围实测验收规范。
 ```
 
 ## 仓库目录
@@ -12,25 +12,24 @@ warning：本仓库包含大量 AI 辅助生成与维护的代码与文档，稳
 | 路径 | 内容 |
 | --- | --- |
 | `scripts/` | ScriptAgent 服务端插件树，部署到服务端 `config/scripts/` |
-| `stats-web/` | 独立服务器门户 Web（状态看板、实时事件流、DP/地图投稿审核、日志面板） |
+| `stats-web/` | 独立服务器门户 Web（状态看板、股市行情 K 线、实时事件流、投稿审核、日志面板） |
 | `email-service/` | 主服本地 QQ 邮箱验证码发信服务（`127.0.0.1:40150`，仅 `main` 分支） |
-| `updater/` | 生产自动更新器（主服 `main` / 分服 `mdc-do`、支持运行中热更新与回滚） |
-| `tools/` | 面向协作者与 Agent 的本地静态体检、冷启动/热重载调试工具（`mdt-dev.ps1`）及 AI Agent 菜单可视化预览工具（`tools/menu-preview/`） |
-| `docs/` | 架构路由、开发工作流、调试手册、部署规范与各系统现行文档 |
-| `.scratch/` | 本地临时草稿箱（`.gitignore` 忽略，存放测试计划与排查笔记，不入库） |
+| `updater/` | 生产自动更新器（主服 `main` / 分服 `mdc-do`、运行中热更新与回滚） |
+| `tools/` | 静态体检、冷启动/热重载调试工具（`mdt-dev.ps1`）、双服对比工具（`subserver-diff.py`）及菜单可视化预览（`tools/menu-preview/`） |
+| `docs/` | 架构路由、工作流、设计原则/例外、调试运维手册与各系统现行文档 |
+| `.scratch/` | 本地临时草稿箱（`.gitignore` 忽略，不入库） |
 
-## 运行环境
+## 运行与开发跨平台说明
 
-1. **操作系统**：**仅支持 Windows**（`trafficMonitor.kts` 通过 `netstat -e` 采集网卡上行；门户 Web、邮件服务与更新器均为 PowerShell 脚本）。
-2. **游戏服务端**：当前基线为 Mindustry **v160.8** / MindustryX `prerelease-2026.11.28.B513`（脚本已移除对 MindustryX 包事件的硬依赖，仅 `limitLogicPacket.kts` 可选反射兼容）。
-3. **脚本引擎**：[ScriptAgent4MindustryExt](https://github.com/way-zer/ScriptAgent4MindustryExt) 3.4.0（放到 `config/mods/`）及对应依赖库（放到服务端 `libs/`）。
-4. **部署与更新**：生产环境推荐使用 `updater/` 自动更新（保护 `scripts/data/`、`scripts/external-cp/`、`scripts/cache/` 与各服务配置），详见 [docs/deployment.md](docs/deployment.md)。
+1. **JVM 游戏服务端（支持 Windows / macOS / Linux）**：Mindustry **v160.8** / MindustryX `prerelease-2026.11.28.B513` 与 ScriptAgent 3.4.0 可在多平台本地编译、冷启动、运行 PostgreSQL/H2 持久化自检及 `tools/menu-preview/`（Node.js）视觉预览。
+2. **Windows 专属能力**：`tools/mdt-dev.ps1` 编排脚手架、`stats-web/server/*.ps1` PowerShell `HttpListener` 门户服务、`email-service/`、`updater/` 与 `wayzer/reGrief/trafficMonitor.kts`（依赖 Windows `netstat -e`）为 Windows / PowerShell 实现。跨平台交付时须如实注明受测环境及未覆盖的 Windows 专属项。
+3. **部署与更新**：生产环境推荐使用 `updater/` 自动更新（保护 `scripts/data/`、`scripts/external-cp/`、`scripts/cache/` 与各服务配置），详见 [docs/deployment.md](docs/deployment.md)。
 
 ## 协作与文档入口
 
-- **AI Agent 必读**：[AGENTS.md](AGENTS.md)
-- **人类贡献者指南**：[CONTRIBUTING.md](CONTRIBUTING.md)
-- **系统架构与模块路由**：[docs/architecture.md](docs/architecture.md)
+- **AI Agent 与核心红线**：[AGENTS.md](AGENTS.md)
+- **贡献者指南**：[CONTRIBUTING.md](CONTRIBUTING.md)
+- **系统架构、设计原则与模块路由**：[docs/architecture.md](docs/architecture.md)
 - **统一工作流与文档纪律**：[docs/workflow.md](docs/workflow.md)
 - **本地调试与排障手册**：[docs/dev-and-debug.md](docs/dev-and-debug.md)
 - **生产部署与双服同步**：[docs/deployment.md](docs/deployment.md) · [docs/mdc-do-sync.md](docs/mdc-do-sync.md)
@@ -39,17 +38,18 @@ warning：本仓库包含大量 AI 辅助生成与维护的代码与文档，稳
 ## 快速验证（本地开发 / 提 PR 前）
 
 ```powershell
-# 1. 静态体检（无需本地测试服，秒级完成）
+# 1. 静态体检（含断链与路径检查；Windows）
 pwsh -NoProfile -File tools\mdt-dev.ps1 check
 
-# 2. 如有本地测试服：复制 tools/dev-local.example.json 为 tools/dev-local.json 填 serverDir 后运行冷启动验收
+# 2. 冷启动全量验收（改动 .kts/.kt 后必跑；改 .kt 核心库必须加 -ClearCache）
 pwsh -NoProfile -File tools\mdt-dev.ps1 verify -Mode cold -SyncToServer
 
-# 3. 涉及菜单改动时（专为 AI Agent 视觉自检设计；人类可直接进游戏测试）：
-#    零第三方依赖，克隆即用（内置倒角+SVG 降级；可选运行 node tools\menu-preview\sync-assets.mjs --download 拉取官方字体贴图）
+# 3. 涉及菜单（MenuV4 / MenuBuilder / MenuV2）改动时的视觉与布局自检
 pwsh -NoProfile -File tools\mdt-dev.ps1 menu-preview -Command "/posts" -DebugOverlay -AutoStart -SyncToServer
-#    无本地测试服时亦可离线渲染 .msui 草稿：
 pwsh -NoProfile -File tools\mdt-dev.ps1 menu-preview -InputFile .scratch\draft.msui -Title "草稿预览" -DebugOverlay
+
+# 4. 只读对比主服/分服历史或候选提交（macOS / Linux / Windows 均可直接运行 python3）
+python3 tools/subserver-diff.py --main main --sub mdc-do
 ```
 
 ## 许可与上游

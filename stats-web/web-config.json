@@ -13,6 +13,7 @@
   "port": 8090,
 
   "statsJson": "../mdtserver/config/stats/server-status.json",
+  "stockJson": "../mdtserver/config/stats/stock-market.json",
   "eventsJsonl": "../mdtserver/config/stats/live-events.jsonl",
   "dataDir": "web-data",
 

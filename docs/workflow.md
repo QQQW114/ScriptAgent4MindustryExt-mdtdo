@@ -1,110 +1,89 @@
-# MDT DO 开发、调试与文档协作工作流
+# MDT DO / MDC DO 开发、调试与协作工作流
 
-> 目标：为所有人类协作者与 AI Agent（尤其是**单模块、短会话**的 Vibe Coding 模式）提供一套统一、防呆、可机检的开发与维护流程。
+> 目标：为所有人类协作者（Windows / macOS）与 AI Agent 提供清晰、可跨平台复现、可机检的开发、验收与双服同步流程。
 
 ---
 
 ## 1. 信息与职责分层
 
-维护良好的仓库需要让**文档只干文档该干的事**，过程记录与临时产物放到更合适的载体：
-
 | 载体 | 唯一职责 | 生命周期 | 常见误用（禁止） |
 |---|---|---|---|
-| **`docs/`** | 描述当前生效的系统设计、配置、命令、数据结构与运维规范 | 长期维护，随代码同步更新 | 当成开发日志、贴测试计划、留存一次性审计报告 |
-| **GitHub Issues** | 较大改动的需求拆解、范围边界、模块进度勾选与 Bug 追踪 | 随任务开启与关闭 | 把大改动进度写进 `docs/` 文档里 |
-| **Git Commit / PR** | 记录某次改动“改了什么、为什么、怎么验的、还有哪些未验证项” | 随提交永久留档 | 用手工维护的巨型维护总览文档替代 Git 历史 |
-| **`CHANGELOG.md`** | 给运维与协作者看的精炼变更摘要（每条 1–2 行） | 持续倒序追加 | 写长篇实现细节或排查步骤 |
-| **`.scratch/`** | 开发中临时草稿、测试计划、实机勾选清单、排查笔记 | 仅本机存在（`.gitignore` 忽略，永不入库） | 把 `*-test-plan.md` 提交进 `docs/` |
+| **`docs/`** | 描述当前生效的系统设计、配置、命令、数据结构与设计约束 | 长期维护，随代码同步更新 | 堆砌开发过程、一次性测试报告、过时流水账 |
+| **GitHub Issues** | 较大改动的需求拆解、范围边界、分轮进度与 Bug 追踪 | 随任务开启与关闭 | 把大改动任务台账建在 `docs/` 里 |
+| **Git Commit / PR** | 记录改动内容、受测提交与环境、实测汇总、未覆盖平台与分服状态 | 随提交永久留档 | 用手工维护的巨型总览代替 Git 历史 |
+| **`CHANGELOG.md`** | 给运维与协作者看的精炼变更摘要（每条 1–2 行） | 持续倒序追加 | 写长篇排查步骤 |
+| **`.scratch/`** | 本机临时草稿、测试计划与排查脚本 | 仅本机存在（不入库） | 提交 `*-test-plan.md` 等过程文档到 `docs/` |
 
 ---
 
-## 2. 改动分级：什么时候必须开 Issue
+## 2. 改动分级与决策权
 
-| 级别 | 判定标准 | 流程要求 |
+| 级别 | 判定标准 | 流程与授权要求 |
 |---|---|---|
-| **小改动** | 单脚本 Bug 修复、文案微调、单个配置项或文档纠偏 | 直接从 `main` 切分支 → 修改 → 验收 → 开 PR |
-| **中/大改动** | 新增功能模块、跨多个脚本联动、修改 `wayzer/lib/*.kt` 或 `vote.lib.kt`、变更数据库表结构、Web/更新器架构改动 | **必须先开 GitHub Issue**（使用 `.github/ISSUE_TEMPLATE/feature-task.md`）明确目标与“不做什么” → 按模块拆分子任务 → 每个模块开独立会话与 PR（关联 `Refs #N` / `Closes #N`） |
+| **小改动** | 单脚本 Bug 修复、文案微调、单参数调整、遵循现有规范常规新增内容（如新增商店商品） | 直接从目标分支切出特性/修复分支 → 实现 → 按范围验收 → 协作者按权自审/合并 |
+| **中/大改动** | 新增功能模块、跨多脚本联动、修改 `wayzer/lib/*.kt` / `vote.lib.kt`、新增数据库表、Web/更新器结构调整 | 先建 GitHub Issue 明确目标、边界与不做什么；分批交付用 `Refs #N` 关联、附验收与剩余项，不提前关闭总单 |
+
+- **负责人决策**：全服方向、跨系统经济、改变全服货币体系（如允许负债、修改 `total_points` 口径）及权限体系变更；
+- **需求方拍板**：局部玩法出现实质性数值或体验取舍；
+- **Agent 自查代码解决**：同类菜单入口复用、已有存储/服务接口调用、常规扩展（严格区分系统例外与全服原则，见 [architecture.md](architecture.md#5-设计原则系统例外与实现参考)）。
+- **合并与授权分离**：常规已验收 PR 协作者可自行合并；紧急修复按团队约定处理；Agent 远端推送/建 PR/整合合入须经操作者明确授权，并与生产发布分开处理。
 
 ---
 
-## 3. 单模块新会话 5 步线性闭环（推荐标准流程）
+## 3. 实用协作流程（无强制单篇阅读与强行换对话限制）
 
 ```mermaid
 flowchart LR
-    S1["1. 定向启动\n读 AGENTS + 路由表 + 目标文档"] --> S2["2. 锁定范围\n大改动先开 Issue / 切分支"]
-    S2 --> S3["3. 修改与最小同步\n改代码 + 1篇领域文档 + CHANGELOG"]
-    S3 --> S4["4. 自动化门禁\nmdt-dev check + verify"]
-    S4 --> S5["5. 提交 PR & 结束会话\n贴验收摘要 / 下一模块开新对话"]
+    S1["1. 定向了解\n读 AGENTS 与架构路由表"] --> S2["2. 边界确认\n核对设计原则与双服影响"]
+    S2 --> S3["3. 实现与同步\n改代码与受影响文档/日志"]
+    S3 --> S4["4. 范围验收\n静态检查 / 冷启动 / 专项冒烟"]
+    S4 --> S5["5. 交付或整合\n写明环境与未测项 / 按授权推进"]
 ```
 
-### 第 1 步：定向启动（不乱扫全仓）
-1. 读根目录 [AGENTS.md](../AGENTS.md) 确认红线。
-2. 查 [docs/architecture.md](architecture.md) 模块路由表，定位目标代码路径与唯一对应的领域文档。
-3. 只读取该 1 篇领域文档与目标源码，不在无关文件上消耗上下文。
+### 第 1 步：定向阅读
+1. 读根目录 [AGENTS.md](../AGENTS.md) 确认红线与工具边界。
+2. 查 [architecture.md](architecture.md) 定位涉及的脚本、模块路由、设计原则及系统例外对照。
+3. **按任务实际影响范围阅读相关领域文档与源码**（跨模块改动应连读涉及文档，不硬限只能读 1 篇），避免无目的地全仓乱读。
 
 ### 第 2 步：切分支与确认边界
-- 从最新 `main` 切分支：`feat/<topic>` / `fix/<topic>` / `docs/<topic>` / `chore/<topic>`。
-- 中/大改动确认对应 GitHub Issue 已建立；草稿与测试清单写入 `.scratch/`。
-- 如需修改 `wayzer/lib/*.kt` 或 `vote.lib.kt`，先在 Issue 说明必要性，并准备好执行**清缓存冷启动**。
+- 通用改动从最新 `main` 切分支（`feat/`、`fix/`、`docs/`、`chore/`），分服同步从 `mdc-do` 处理。
+- 若多个并行对话各自有已提交且完成验收的改动，可在任意会话整合本批已完成提交并在最新基线上按影响范围复测（保留未提交工作，不重合并）。
 
-### 第 3 步：修改代码 + 最小文档更新
-- 遵守最小改动原则，不顺手重构或格式化无关文件。
-- 仅在行为、命令、配置或数据结构变化时更新对应 **1 篇领域文档**（只改现行事实，删除过期旧描述）。
-- 涉及玩家可见或运维部署变化时，在根目录 `CHANGELOG.md` 的 `Unreleased` 下追加 **1 行**摘要。
+### 第 3 步：修改代码与事实文档同步
+- 遵守最小改动原则，不顺手重构无关文件。
+- 行为、命令、配置、表结构或长期约束变化时，同步更新所有受影响的 `docs/<系统>.md`（只记现行事实，清理过时过程描述前须先保留仍有效的技术约束）。
+- 影响玩家体验、运维部署或开发工作流的显性变化，在根目录 [CHANGELOG.md](../CHANGELOG.md) 顶部追加 `1–2` 行摘要。
 
-### 第 4 步：强制执行本地门禁脚本
-所有验收统一走 `tools/mdt-dev.ps1`（完整命令见 [docs/dev-and-debug.md](dev-and-debug.md)）。
+### 第 4 步：按实际改动范围执行验收矩阵
+> **作用域硬规则**：`check` 仅作轻量文本、编码与断链预检，**不编译 Kotlin、不启动服务端，不能替代冷启动验收**；无关模块检查不重复执行；非 Windows 环境如实标注未实测的 Windows 专属项。
 
-> **作用域硬规则**：`mdt-dev.ps1 check` 仅是**轻量、快速的静态文本预检小工具**，**不调用 Kotlin / ScriptAgent 编译器、不启动服务端**，只能拦截常见静态违规，**绝对不能替代冷启动验收**。凡改动任何 `.kts` 或 `.kt` 脚本，最终完成改动前**必须**冷启动服务端跑通 `verify -Mode cold`（改 `.kt` 核心库必须加 `-ClearCache`）；仅纯文档、纯 `tools/` 非脚本改动或纯同步已验收代码可豁免冷启动，且须在交付说明中明确写出。
+- **脚本 / 核心库**：冷启动必须获取当前启动汇总（`出错0`）、可解析的 `scriptdiag count`（`失败0`）与实际完成的 `sa listFailed`（空），缺诊断不得判通过；改 `.kt` 核心库必清缓存（`-ClearCache`）重编，禁止热重载。
+- **菜单**：改动 `MenuV4` / `MenuBuilder` / `MenuV2` 须用 `menu-preview` 渲染并读图核对 `lint.json`。
+- **Web / 邮件**：Windows 下运行 `tools/mdt-dev.ps1 smoke-web` / `smoke-email`；非 Windows 环境可先跑同构自检，同时如实写明 Windows 服务端暂未实测。
+- **双服同步**：先跑只读对比工具（`tools/mdt-dev.ps1 diff-subserver` 或 `tools/subserver-diff.py`）确认分类，再生成分服候选，对 `accountAuth.kts`、`coreMindustry/menu.kts` 逐处合并。
 
-```powershell
-# 1) 轻量静态预检（秒级文本/规范检查，不编译 Kotlin，不可替代冷启动）
-pwsh -NoProfile -File tools\mdt-dev.ps1 check
-
-# 2) 脚本改动：开发途中改纯 .kts 可快速热重载（最终交付前仍须冷启动一次）
-pwsh -NoProfile -File tools\mdt-dev.ps1 reload -Scripts wayzer/cmds/xxx
-
-# 3) 脚本改动最终完成必跑：冷启动全量验收（改 .kt 核心库必须加 -ClearCache）
-pwsh -NoProfile -File tools\mdt-dev.ps1 verify -Mode cold
-#    协作者独立克隆仓库请加 -SyncToServer；交付须贴出启动汇总/scriptdiag/listFailed
-
-# 4) Web / 邮件服务改动跑隔离冒烟
-pwsh -NoProfile -File tools\mdt-dev.ps1 smoke-web
-pwsh -NoProfile -File tools\mdt-dev.ps1 smoke-email
-
-# 5) 菜单改动（AI Agent 视觉自检必跑：抓拍多视口 PNG 拼图并直接读图核对）
-pwsh -NoProfile -File tools\mdt-dev.ps1 menu-preview -Command "/posts" -DebugOverlay -AutoStart
-```
-
-### 第 5 步：标准 PR 交付并结束会话
-- 核对 `git status` 只含预期文件；
-- 按 `.github/PULL_REQUEST_TEMPLATE.md` 填写 PR，直接粘贴 `mdt-dev.ps1` 输出的验收摘要，并如实写明**未验证项**（如需要真实玩家/客户端交互的链路）；
-- **本模块完成后结束当前 AI 会话**，下一个模块开启全新对话。
+### 第 5 步：PR / 提交与分服跟进
+- 核对 `git status` 仅包含预期修改，无敏感配置或 `.scratch/` 残留；
+- 交付摘要写明：**分支/提交 SHA、操作系统、数据库（PG/H2）、检查范围、通过证据、未覆盖项以及两服（`main`/`mdc-do`）状态**；
+- 完成后无需强行关闭当前会话或另开对话，可按需继续推进相关整合、分服跟进或下一项任务。
 
 ---
 
 ## 4. 长期文档防退化纪律（人话规则 + 机器门禁）
 
 <!-- doc-lint-disable -->
-为杜绝历史长会话造成的文档腐烂，`tools/mdt-dev.ps1 check` 内置了文档卫生检查器，违反下列规则将直接返回失败退出码：
+`tools/mdt-dev.ps1 check`（及跨平台脚本校验）内置文档卫生与路径检查器，违规将阻断预检（格式检查仅为辅助护栏，不能替代设计判断）：
 
-1. **只写现行事实，不写开发过程**  
-   文档回答“现在是什么规则、怎么配置、代码在哪”。试错经过、方案对比、实机测试步骤属于过程产物，写入 `.scratch/` 或 PR 描述，绝不写进 `docs/`。
-2. **禁止写入会话与 Agent 黑话**  
-   严禁出现子 Agent 角色名、内部批次号或会话代号（例如 `Lead`、`punish-docs`、`punish-system`、`docs-diag`、`ipguard-audit`、`task-N`、`第X批`、`方案 A/B/C`、`Q1/N1/D1`、`已闭环基线`、`待某某回写`、`本轮实测`）。
-3. **禁止随意新增临时/过程文档**  
-   `docs/` 下禁止出现 `scripts-maintenance.md`、`doc-sync-audit.md`、`temp-*.md`、`*-test-plan.md`、`*-audit.md`、`*-report.md`、`*-changelog.md`、`*-draft.md`、`session-*.md`、`upstream-review-*.md`、`issue-*.md`。新增系统级文档必须在 `docs/architecture.md` 的模块路由表中登记。
-4. **禁止硬编码本机路径与泄漏凭据**  
-   统一使用仓库相对路径，禁止出现 `C:\Users\...`、`mdt保留\mdtdo`、`.agents\`、`复制插件用`、`../参考项目` 或任何密钥、玩家 IP、完整 UUID。
-5. **保持单源与精简**  
-   - `docs/backlog.md` 严格只留未完成/待验证项，完成后立刻删除，禁止保留 `✅` 或历史快照；
-   - 单个领域文档建议控制在 400 行以内，超出 450 行时检查器会发出臃肿告警。
+1. **只写现行事实，清理过期过程**：文档只说明现行行为、配置、命令、位置与仍有效约束；删除历史过程日志与过时试错记录。
+2. **禁止写入会话与 Agent 黑话**：严禁出现子 Agent 角色名、内部批次号或会话代号（如 `Lead`、`punish-docs`、`punish-system`、`docs-diag`、`ipguard-audit`、`task-N`、`第X批`、`方案 A/B/C`、`Q1/N1/D1`、`已闭环基线`、`待某某回写`、`本轮实测`）。
+3. **禁止新建临时/过程文档**：`docs/` 下禁止 `scripts-maintenance.md`、`doc-sync-audit.md`、`temp-*.md`、`*-test-plan.md`、`*-audit.md`、`*-report.md`、`*-changelog.md`、`*-draft.md`、`session-*.md`、`upstream-review-*.md`、`issue-*.md`；新系统文档必须在 `docs/architecture.md` 登记。
+4. **禁止硬编码本机路径、泄漏凭据与断链**：使用仓库相对路径，禁止 `C:\Users\...`、`mdt保留\mdtdo`、`.agents\`、`复制插件用`、`../参考项目`；显式书写的源码/文档路径与 Markdown 相对链接必须真实存在（模板示例/历史删除说明除外）。
+5. **保持单源与精简**：`docs/backlog.md` 仅留未完成项，办结即删；单篇文档建议不超过 `400` 行，超过 `450` 行会提示精简告警。
 <!-- doc-lint-enable -->
 
 ---
 
 ## 5. 主服（`main`）与分服（`mdc-do`）同步协作
 
-- **所有通用功能与 Bug 修复均先合入 `main`**，经 review 与验收后再按 [docs/mdc-do-sync.md](mdc-do-sync.md) 同步到 `mdc-do`。
-- **主工作区维护者双仓同步**：在 `server/mdtdo/` 完成调试后，使用 `tools/sync-repo.ps1` 将改动安全同步到开源仓 `ScriptAgent4MindustryExt-mdtdo/`，确认 `git status` 无误后再由维护者提交与推送。
-- **严禁未通过冷启动验收的代码合入主线**：编译失败等于不合格交付，不允许“先合并再修”。
+- 通用功能与修复先入 `main`；分服仅跟进非邮箱通用改动，严格按 [mdc-do-sync.md](mdc-do-sync.md) 排除 `email-service/**` 及邮箱绑定专属脚本/文档，并对 `accountAuth.kts`、`coreMindustry/menu.kts` 逐处合并。
+- 生产发版由各环境授权操作 `updater/` 执行，与源码分支合并及远端推送各自独立，互不混同。

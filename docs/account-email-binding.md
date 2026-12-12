@@ -8,7 +8,7 @@
 ## 1. 行为规则
 
 ### 老玩家（已登录、未绑定邮箱）
-- 入服 **10 秒后**，若当前无其他菜单或输入框（检测 `MenuV3` / `MenuBuilder` / `textInput`），弹出绑定提醒（提供「立即绑定 QQ 邮箱」「不再提示」「关闭」）；弹窗失败时回退聊天提示。
+- 入服 **10 秒后**，若当前无其他菜单或输入框（检测 `MenuV4` / `MenuBuilder` / `textInput`），弹出绑定提醒（提供「立即绑定 QQ 邮箱」「不再提示」「关闭」）；弹窗失败时回退聊天提示。
 - 未绑定期间**仅限制信任等级封顶为 2 级并锁定**（`3++`/`4` 级工作人员豁免；资历等级**不受限制**），不影响正常游玩。
 - 执行 `/bindemail` 输入新 QQ 邮箱并完成 6 位验证码校验时，若原账号 QQ（如旧版随意填写的 QQ 或非 QQ 用户名）与新邮箱前缀不一致且目标 QQ / 邮箱未被其他账号占用，系统会先要求输入并校验当前账号密码，再完成验证码验证并自动迁移登录 QQ 与 QQ 绑定（密码与账号数据不变），无需管理员手动 `/migrateaccount`；`accountMigrate.kts` 文件队列轮询默认关闭（`fileQueueEnabled=false`），非维护期仅开放管理指令 `/migrateaccount`。
 - 绑定成功后自动恢复原信任等级，并发放一次 **1000 MDC** 补绑奖励。
@@ -17,7 +17,7 @@
 - 入服 **10 秒后**无其他弹窗时，显示注册引导菜单（提供「注册/登录账号」「不再提示」「关闭」）。
 - `/register` 流程：输入密码 → 输入 QQ 邮箱（提示直接填 `QQ号@qq.com`）→ 输入 6 位邮箱验证码（主服已移除旧 `/captcha` 4 位验证码）。
 - 管理员可通过 `/registerrequirement <0~72|on|off>` 配置注册前累计在线小时数（默认 1 小时，0=关闭）。
-- 注册并自动登录成功后弹出 `MenuV3` 注册欢迎页（提示加群、`/wiki`、`/post` 与双击核心机面板），并发放默认 **300 MDC** 新账号奖励（`bindRewardNew` 可配）。
+- 注册并自动登录成功后弹出 `MenuV4` 注册欢迎页（提示加群、`/wiki`、`/post` 与双击核心机面板），并发放默认 **300 MDC** 新账号奖励（`bindRewardNew` 可配）。
 
 ---
 
@@ -101,6 +101,6 @@ serverFeatures.registrationOnlineRequirementHours  注册前在线小时数（0~
 
 ## 6. 已知限制
 
-- 入服弹窗检测覆盖 `MenuV3`、`MenuBuilder`、`textInput`，极旧 `MenuV2` 菜单未纳入；
+- 入服弹窗检测覆盖 `MenuV4`、`MenuBuilder`、`textInput`，极旧 `MenuV2` 菜单未纳入；
 - 入服仅在第 10 秒检查一次，若此时已有弹窗则该次进服不再补弹；
 - 已绑定邮箱的账号如需更换 QQ/邮箱，仍需管理员使用 `/emailbind <accountId> reset` 或 `/migrateaccount <accountId> <newQq> --clear-email` 处理。

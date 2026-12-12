@@ -47,6 +47,7 @@
       maxKeywordChars: 100
     },
     links: {
+      markets: 'markets.html',
       upload: 'upload.html',
       admin: 'admin.html',
       home: 'index.html'
