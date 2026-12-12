@@ -1723,6 +1723,13 @@ suspend fun deleteOwnAccountFlow(player: Player) {
         if (!wasAuthed) player.sendMessage("[red]请先登录账号")
         return
     }
+    val hasStockCommitments = withContext(Dispatchers.IO) {
+        MdtStorage.hasActiveStockCommitments(MdtStorage.accountSubjectUid(account.id))
+    }
+    if (hasStockCommitments) {
+        player.sendMessage("[red]检测到你的证券账户仍有未转出资金、持仓或活跃挂单，请先在 [gold]/stock[] 撤单、卖出并提现后再注销账号")
+        return
+    }
     val password = askPassword(player, "注销账号", "请输入当前密码以确认身份。\n此操作会删除账号登录记录并退出登录。") ?: return
     if (!with(passwordTool) { verifyPassword(password, account.passwordHash) }) {
         player.sendMessage("[red]当前密码错误，已取消注销")

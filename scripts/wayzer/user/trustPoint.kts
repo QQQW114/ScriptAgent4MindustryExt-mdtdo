@@ -202,6 +202,8 @@ private fun mdcChangeReason(desc: String, amount: Int): String {
         fixed.startsWith("SignIn:kurumi") -> if (amount >= 0) "久留美签到收获" else "久留美签到亏损"
         fixed.startsWith("Mail:exchange") -> if (amount >= 0) "资产交换转入" else "资产交换转出"
         fixed.startsWith("Mail:") -> if (amount >= 0) "邮件奖励" else "邮件系统消耗"
+        fixed == "Stock:transferIn" -> "银证转入股市"
+        fixed == "Stock:transferOut" -> "证券资金转出"
         else -> fixed.take(24)
     }
 }
@@ -285,6 +287,21 @@ fun addCurrentTrustPoints(uid: String, amount: Int, desc: String = ""): Int {
 
 fun spendTrustPoints(uid: String, amount: Int, desc: String = ""): Boolean =
     spendTrustPointsInternal(uid, amount, desc, allowMailStaff = false)
+
+/** 供股票模块在单事务完成银证划转后同步刷新内存 MDC 缓存并广播变更事件（绝不计入累计 MDC）。 */
+fun onStockMdcSettled(
+    uid: String,
+    delta: Int,
+    newCurrentPoints: Int,
+    desc: String,
+) {
+    if (!isMdcAccountUid(uid)) return
+    setCachedTrustPoints(uid, newCurrentPoints)
+    if (delta != 0) {
+        notifyMdcChanged(uid, delta, desc, newCurrentPoints)
+        emitTrustPointChanged(uid)
+    }
+}
 
 /** 供签到模块在单事务完成扣加后同步刷新内存 MDC 缓存并广播变更事件。 */
 fun onSignInMdcSettled(
