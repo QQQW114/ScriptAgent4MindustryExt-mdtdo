@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="theme-color" content="#0c0e12">
+<meta name="description" content="MDT DO 服务器股票市场纯只读行情看板：综合指数、个股日线 K 线蜡烛图、买卖盘口、IPO 招股与财经快讯。">
+<title>股市行情 K 线 · MDT DO 服务器门户</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%23ffd37f'/%3E%3Cstop offset='1' stop-color='%23e8a838'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='6' fill='%23161a22'/%3E%3Cpath d='M8 23V10l8 8 8-8v13' fill='none' stroke='url(%23g)' stroke-width='2.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="assets/css/portal.css?v=20261212a">
+</head>
+<body data-page="markets">
+
+<div class="fx-aurora" aria-hidden="true"><span class="a1"></span><span class="a2"></span><span class="a3"></span></div>
+<div class="fx-particles" id="particles" aria-hidden="true"></div>
+
+<header class="nav">
+  <a class="brand" href="index.html" aria-label="MDT DO 门户首页">
+    <span class="brand-mark" aria-hidden="true">
+      <svg viewBox="0 0 32 32" fill="none"><defs><linearGradient id="bm" x1="0" y1='0' x2='1' y2='1'><stop offset='0' stop-color='#ffd37f'/><stop offset='1' stop-color='#e8a838'/></linearGradient></defs><path d="M6 25V7l10 10L26 7v18" stroke="url(#bm)" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    </span>
+    <span class="brand-text"><b>MDT DO</b><small>MINDUSTRY SERVER PORTAL</small></span>
+  </a>
+  <nav class="nav-links" aria-label="主导航">
+    <a href="index.html">首页</a>
+    <a href="markets.html" class="active">股市行情</a>
+    <a href="upload.html">投稿 DP / 地图</a>
+    <a href="admin.html">管理后台</a>
+  </nav>
+</header>
+
+<main class="wrap">
+  <div class="section-head rise">
+    <h2 style="font-size:26px">股市行情 K 线大盘</h2>
+    <span class="sub">纯只读行情看板 · 游戏内输入 <code>/stock</code> 参与交易 · 整数 MDC 四舍五入结算</span>
+    <div class="right">
+      <button type="button" class="btn small ghost" id="mktAutoBtn" aria-pressed="true">⏱ 自动刷新：开</button>
+      <button type="button" class="btn small ghost" id="mktRefreshBtn">↻ 刷新行情</button>
+    </div>
+  </div>
+
+  <div class="mkt-toolbar rise">
+    <span id="mktStatusBadge" class="mkt-status-badge">连接中…</span>
+    <span class="dim small" id="mktUpdatedAt">数据时间：--</span>
+    <span class="dim small" id="mktRoundHint">有效交易日推进：--</span>
+  </div>
+
+  <div class="notice notice-info rise" id="mktNotice" hidden style="margin-bottom:16px"></div>
+
+  <!-- 全局 KPI 概览 -->
+  <section class="stat-grid rise" style="margin-bottom:18px" aria-label="市场总览指标">
+    <div class="stat-card">
+      <div class="k">📅 当前交易日</div>
+      <div class="v yellow" id="mktDay">--</div>
+      <div class="s" id="mktDaySub">最低 15 分钟有效局切日</div>
+    </div>
+    <div class="stat-card">
+      <div class="k">📈 MDT 综合指数</div>
+      <div class="v" id="mktIdx">--</div>
+      <div class="s" id="mktIdxChg">--</div>
+    </div>
+    <div class="stat-card">
+      <div class="k">🛡️ 风险保险池</div>
+      <div class="v green" id="mktPool">--</div>
+      <div class="s">强平归池 · 盈利封顶保护（零穿仓）</div>
+    </div>
+    <div class="stat-card">
+      <div class="k">🔥 累计销毁手续费</div>
+      <div class="v purple" id="mktBurned">--</div>
+      <div class="s" id="mktMakerSpent">做市当日净买出 -- MDC</div>
+    </div>
+  </section>
+
+  <!-- 标的切换卡 -->
+  <section class="section" aria-label="上市标的列表">
+    <div class="mkt-tabs" id="mktTabs">
+      <div class="loading-block"><span class="spinner"></span>正在读取行情数据…</div>
+    </div>
+  </section>
+
+  <!-- 主图 + 盘口与基本面参数 -->
+  <section class="mkt-detail-grid rise" aria-label="个股 K 线与盘口详情">
+    <div class="card chart-card">
+      <div class="card-head">
+        <h3 id="mktChartTitle"><span class="dot"></span>日线 K 线蜡烛图</h3>
+        <span class="right muted small" id="mktChartSub">绿涨红跌 · 下方柱体为日成交量</span>
+      </div>
+      <div class="chart-wrap" id="mktCandleChart" style="min-height:320px"></div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <h3><span class="dot yellow"></span>标的参数与五档盘口</h3>
+        <span class="right dim small" id="mktSymSector">--</span>
+      </div>
+      <div class="info-rows mkt-meta-rows" id="mktSymMeta">
+        <div class="row"><span class="k">最新价</span><span class="v" id="dLast">--</span></div>
+        <div class="row"><span class="k">锚定基本面 / 标记价</span><span class="v" id="dAnchor">--</span></div>
+        <div class="row"><span class="k">昨收 / 涨跌停</span><span class="v" id="dLimits">--</span></div>
+        <div class="row"><span class="k">做市买卖报价</span><span class="v" id="dMaker">--</span></div>
+        <div class="row"><span class="k">今日成交量 / 额</span><span class="v" id="dVol">--</span></div>
+      </div>
+      <div class="mkt-book-cols" style="margin-top:14px">
+        <div>
+          <div class="dim small" style="margin-bottom:6px">买盘深度 (Bids)</div>
+          <div id="mktBids"><div class="dim small">暂无买盘</div></div>
+        </div>
+        <div>
+          <div class="dim small" style="margin-bottom:6px">卖盘深度 (Asks)</div>
+          <div id="mktAsks"><div class="dim small">暂无卖盘</div></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- IPO 与财经快讯 -->
+  <section class="grid-2 rise" style="margin-top:18px" aria-label="IPO 与财经快讯">
+    <div class="card">
+      <div class="card-head">
+        <h3><span class="dot green"></span>新股 IPO 动态</h3>
+        <span class="right dim small">上市首日 ±20% 限幅 · 禁开杠杆</span>
+      </div>
+      <div class="mkt-list" id="mktIpos">
+        <div class="dim small">暂无 IPO 招股或近期新股记录</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <h3><span class="dot pink"></span>突发财经快讯</h3>
+        <span class="right dim small">按对局事件平滑触发 · 影响锚定价值</span>
+      </div>
+      <div class="mkt-list" id="mktNews">
+        <div class="dim small">暂无财经快讯</div>
+      </div>
+    </div>
+  </section>
+
+  <footer class="footer">
+    <div class="dim">
+      行情数据源自游戏服定期原子导出的 <code>config/stats/stock-market.json</code>（仅含脱敏公开行情，不含账号与资金隐私）。<br>
+      Web 页面仅供只读查看 K 线与盘口，所有划转、挂单、杠杆与 IPO 申购请在游戏内输入 <code>/stock</code> 操作。
+    </div>
+  </footer>
+</main>
+
+<div id="toastRoot" class="toast-root" aria-live="polite"></div>
+
+<script src="assets/js/util.js?v=20261204a"></script>
+<script src="assets/js/site-config.js?v=20261212a"></script>
+<script src="assets/js/api.js?v=20261212a"></script>
+<script src="assets/js/ui.js?v=20261204a"></script>
+<script src="assets/js/chart.js?v=20261212a"></script>
+<script src="assets/js/markets.js?v=20261212a"></script>
+</body>
+</html>

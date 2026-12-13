@@ -768,6 +768,63 @@
     var method = String(req.method || 'GET').toUpperCase();
     var path = String(req.path || '');
     if (method === 'GET' && path === '/api/status') return ok(statusPayload());
+    if (method === 'GET' && path === '/api/markets') {
+      var rng = seeded(20261212);
+      function mkBars(base, days) {
+        var out = [];
+        var cur = base;
+        for (var d = 1; d <= days; d++) {
+          var o = Math.round(cur);
+          var drift = Math.round((rng() - 0.46) * base * 0.04);
+          var c = Math.max(10000, o + drift);
+          var hi = Math.max(o, c) + Math.round(rng() * base * 0.025);
+          var lo = Math.max(10000, Math.min(o, c) - Math.round(rng() * base * 0.025));
+          var vol = d === 1 ? 0 : Math.round(40 + rng() * 480);
+          out.push({ day: d, openMilli: o, highMilli: hi, lowMilli: lo, closeMilli: c, volume: vol, turnoverMdc: Math.round(vol * (c / 1000)) });
+          cur = c;
+        }
+        return out;
+      }
+      var specs = [
+        { symbol: 'MDTIDX', name: 'MDT 综合指数', sector: '综合大盘', isIndex: true, base: 100000, shares: 0 },
+        { symbol: 'LOTT', name: '欧皇彩票集团', sector: '抽奖生态', isIndex: false, base: 120000, shares: 100000 },
+        { symbol: 'KRMI', name: '久留美博弈银行', sector: '签到金融', isIndex: false, base: 150000, shares: 100000 },
+        { symbol: 'MILT', name: '星际军工重工', sector: '技能战备', isIndex: false, base: 200000, shares: 100000 },
+        { symbol: 'MEDI', name: '社区文娱传媒', sector: '论坛口碑', isIndex: false, base: 100000, shares: 100000 },
+        { symbol: 'INFRA', name: '基建能源资源', sector: '对局建设', isIndex: false, base: 180000, shares: 100000 }
+      ];
+      var symbols = specs.map(function (sp) {
+        var bars = mkBars(sp.base, 14);
+        var prev = bars[bars.length - 2] || bars[0];
+        var last = bars[bars.length - 1];
+        return {
+          symbol: sp.symbol, name: sp.name, sector: sp.sector, isIndex: sp.isIndex, ipoListedDay: 0,
+          totalShares: sp.shares, makerShares: sp.isIndex ? 0 : 58200,
+          basePriceMilli: sp.base, lastPriceMilli: last.closeMilli, anchorPriceMilli: Math.round(last.closeMilli * 0.996),
+          prevCloseMilli: prev.closeMilli, dayOpenMilli: last.openMilli, dayHighMilli: last.highMilli, dayLowMilli: last.lowMilli,
+          dayVolume: last.volume, dayTurnoverMdc: last.turnoverMdc,
+          limitDownMilli: Math.round(prev.closeMilli * 0.9), limitUpMilli: Math.round(prev.closeMilli * 1.1),
+          makerBidMilli: Math.round(last.closeMilli * 0.995), makerAskMilli: Math.round(last.closeMilli * 1.005),
+          markPriceMilli: last.closeMilli,
+          bars: bars,
+          bids: sp.isIndex ? [] : [{ priceMilli: Math.round(last.closeMilli * 0.998), qty: 85, orders: 2, isMaker: false }, { priceMilli: Math.round(last.closeMilli * 0.995), qty: 58200, orders: 1, isMaker: true }],
+          asks: sp.isIndex ? [] : [{ priceMilli: Math.round(last.closeMilli * 1.002), qty: 40, orders: 1, isMaker: false }, { priceMilli: Math.round(last.closeMilli * 1.005), qty: 58200, orders: 1, isMaker: true }]
+        };
+      });
+      return ok({
+        available: true, schema: 1, generatedAt: new Date().toISOString(), generatedAtMs: now(),
+        marketStatus: 'OPEN', marketLabel: '开市交易', tradingDay: 14, activeRoundMillis: 480000,
+        minEffectiveRoundMinutes: 15, autoRolloverRoundMinutes: 90,
+        insurancePoolMdc: 3420, burnedFeeMdc: 1865, makerDailyNetSpentMdc: 2410,
+        symbols: symbols,
+        openIpos: [{ id: 1, symbol: 'AERO', name: '星际航空港务', sector: '航天基建', issuePriceMilli: 120000, offerShares: 2000, totalShares: 4000, startDay: 14, endDay: 15, status: 'OPEN', listedDay: 0, totalSubscribedMdc: 158000 }],
+        recentNews: [
+          { id: 12, tradingDay: 14, symbol: 'LOTT', headline: '欧皇彩票开出超高稀有度大奖，板块热度骤升！', impactBps: 240, oldAnchorMilli: 120000, newAnchorMilli: 122880, source: 'AUTO', createdAtMs: now() - 180000 },
+          { id: 11, tradingDay: 14, symbol: 'MILT', headline: '前线军工商店技能与战备采购需求旺盛！', impactBps: 200, oldAnchorMilli: 200000, newAnchorMilli: 204000, source: 'AUTO', createdAtMs: now() - 720000 }
+        ],
+        serverTime: fmtDateTime(now())
+      });
+    }
     if (method === 'GET' && path === '/api/health') {
       var sh = S();
       var consoleReachable = sh.consoleReachable !== false;

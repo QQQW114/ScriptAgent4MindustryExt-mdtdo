@@ -1137,3 +1137,42 @@ html.drawer-open, html.drawer-open body { overflow: hidden; }
   .history-filter-row .input { min-width: 0; }
   .history-item { grid-template-columns: 92px 18px minmax(0, 1fr); }
 }
+
+/* 股票市场 K 线只读大盘（markets.html） */
+.mkt-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 16px; }
+.mkt-status-badge { display: inline-flex; align-items: center; gap: 7px; font-weight: 600; font-size: 13px; padding: 5px 12px; border-radius: 999px; border: 1px solid var(--line-strong); background: var(--card-2); }
+.mkt-status-badge.is-open { border-color: rgba(74, 214, 141, 0.45); color: var(--green); background: rgba(74, 214, 141, 0.08); }
+.mkt-status-badge.is-pvp { border-color: rgba(242, 109, 109, 0.5); color: var(--red); background: rgba(242, 109, 109, 0.09); }
+.mkt-status-badge.is-sandbox { border-color: rgba(255, 211, 127, 0.45); color: var(--yellow); background: rgba(255, 211, 127, 0.09); }
+.mkt-tabs { display: grid; grid-template-columns: repeat(auto-fill, minmax(175px, 1fr)); gap: 10px; margin-bottom: 18px; }
+.mkt-ticker {
+  text-align: left; cursor: pointer; border: 1px solid var(--line); border-radius: var(--radius-sm);
+  background: var(--card); padding: 11px 13px; transition: border-color .15s, background .15s, transform .12s;
+}
+.mkt-ticker:hover { border-color: var(--line-strong); background: var(--card-2); transform: translateY(-1px); }
+.mkt-ticker.active { border-color: var(--accent-strong); background: linear-gradient(135deg, rgba(255, 211, 127, 0.13), rgba(22, 26, 34, 0.96)); box-shadow: 0 0 0 1px rgba(255, 211, 127, 0.2); }
+.mkt-ticker-top { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+.mkt-sym { font-family: var(--mono); font-weight: 700; color: var(--accent); font-size: 14.5px; }
+.mkt-chg { font-family: var(--mono); font-size: 12.5px; font-weight: 600; }
+.mkt-chg.up { color: var(--green); }
+.mkt-chg.down { color: var(--red); }
+.mkt-chg.flat { color: var(--muted); }
+.mkt-ticker-name { color: var(--text); font-size: 13px; margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.mkt-ticker-price { font-family: var(--mono); font-size: 15px; font-weight: 700; color: var(--text); margin-top: 5px; }
+.mkt-ticker-sub { color: var(--dim); font-size: 11.5px; margin-top: 2px; }
+.mkt-detail-grid { display: grid; grid-template-columns: minmax(0, 1.45fr) minmax(380px, 1fr); gap: 16px; align-items: start; }
+.mkt-meta-rows { grid-template-columns: minmax(0, 1fr); gap: 2px; }
+.mkt-meta-rows .v { word-break: normal; overflow-wrap: anywhere; }
+.mkt-book-cols { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.mkt-book-row { display: flex; justify-content: space-between; align-items: center; gap: 6px; font-family: var(--mono); font-size: 12px; padding: 4px 7px; border-radius: 4px; background: var(--bg-inset); margin-bottom: 4px; white-space: nowrap; }
+.mkt-book-row.bid span:first-child { color: var(--green); }
+.mkt-book-row.ask span:first-child { color: var(--red); }
+.mkt-list { display: flex; flex-direction: column; gap: 9px; }
+.mkt-item { border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--card-2); padding: 10px 12px; }
+.mkt-item-head { display: flex; justify-content: space-between; gap: 8px; font-size: 12.5px; margin-bottom: 4px; }
+@media (max-width: 1020px) {
+  .mkt-detail-grid { grid-template-columns: 1fr; }
+}
+@media (max-width: 600px) {
+  .mkt-book-cols { grid-template-columns: 1fr; }
+}

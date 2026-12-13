@@ -302,6 +302,7 @@ private fun databaseFeatureDescription(feature: DatabaseFeature): String = when 
     DatabaseFeature.PlayerProfileStats -> "玩家信息面板中的数据库战绩与统计展示"
     DatabaseFeature.Mail -> "游戏内邮件发送、领取与登录补发功能"
     DatabaseFeature.SignIn -> "每日签到（稳妥/赌狗/久留美）与3++/4级每周工资"
+    DatabaseFeature.StockMarket -> "游戏内股票交易市场、保级银证转账与现货撮合"
 }
 
 private suspend fun confirmDefaultLevelChange(player: Player, levelCode: String): Boolean {
@@ -1442,6 +1443,19 @@ command("signintoggle", "管理指令：开关每日/每周签到系统") {
         val feature = DatabaseFeature.SignIn
         if (arg.isEmpty()) returnReply(databaseFeatureStatusReply(feature).with())
         val enabled = parseFeatureToggle(arg[0]) ?: returnReply("[red]用法：/signintoggle <on|off>".with())
+        updateDatabaseFeature(feature, enabled, featureOperator(player))
+    }
+}
+
+command("stocktoggle", "管理指令：开关股票交易市场") {
+    aliases = listOf("股市开关", "股票开关", "stockmarkettoggle")
+    usage = "[on|off]"
+    permission = "wayzer.admin.serverFeatures"
+    body {
+        if (!canManageServerFeatures(player)) returnReply("[red]仅已登录的4级玩家或控制台可修改。".with())
+        val feature = DatabaseFeature.StockMarket
+        if (arg.isEmpty()) returnReply(databaseFeatureStatusReply(feature).with())
+        val enabled = parseFeatureToggle(arg[0]) ?: returnReply("[red]用法：/stocktoggle <on|off>".with())
         updateDatabaseFeature(feature, enabled, featureOperator(player))
     }
 }

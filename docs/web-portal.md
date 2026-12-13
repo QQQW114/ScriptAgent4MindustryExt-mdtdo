@@ -1,8 +1,8 @@
 # 服务器门户 Web（`stats-web`）设计与规范
 
 > 后端：`stats-web/server/**` + `stats-web/start-web.ps1`（Windows PowerShell 5.1+ / HttpListener，公开排行榜启用时加载随门户分发的 Npgsql）；
-> 前端：`stats-web/index.html`、`upload.html`、`admin.html`、`assets/**`（纯本地资源，无外网 CDN）；
-> 游戏侧数据源：`wayzer/ext/serverStats.kts`（[server-status-stats.md](server-status-stats.md)）与 `wayzer/ext/liveEventFeed.kts`（[live-events-feed.md](live-events-feed.md)）。
+> 前端：`stats-web/index.html`、`markets.html`、`upload.html`、`admin.html`、`assets/**`（纯本地资源，无外网 CDN）；
+> 游戏侧数据源：`wayzer/ext/serverStats.kts`（[server-status-stats.md](server-status-stats.md)）、`wayzer/ext/liveEventFeed.kts`（[live-events-feed.md](live-events-feed.md)）与 `wayzer/user/stockMarket.kts`（[stock-market.md](stock-market.md)）。
 
 ---
 
@@ -14,6 +14,7 @@
 |---|---|---|
 | 欢迎页 + 服务器状态卡 + 14 天/24h 折线图 + 实时事件流 + 上行带宽 | `/` | `/api/status`、`/api/events` |
 | 全服公开排行榜 | `/` → `GET /api/public/leaderboards` | PostgreSQL 脱敏只读视图 `public.v_public_leaderboards` |
+| 股市行情与日线 K 线看板（纯只读） | `/markets.html` → `GET /api/markets` | 游戏服原子导出的 `config/stats/stock-market.json`（无玩家隐私） |
 | 状态统计旧入口兼容 | `/server-status.json` | `config/stats/server-status.json` 原文 |
 | DP / 地图公开投稿（免登录） | `/upload.html` → `POST /api/upload` | 暂存 `stats-web/web-data/uploads/<id>/` |
 | 管理员登录与审核后台 | `/admin.html` → `/api/login`、`/api/review/*`、`DELETE /api/item` | 审核通过后原子落盘至 `external-cp/` 或 `config/maps/` |
@@ -70,7 +71,7 @@ cd stats-web
 | 配置键 | 默认值 | 说明 |
 |---|---|---|
 | `bind` / `port` | `127.0.0.1` / `8090` | 监听地址与端口（CLI 参数优先级最高） |
-| `statsJson` / `eventsJsonl` | `../mdtserver/config/stats/server-status.json` / `live-events.jsonl` | 游戏侧状态与事件流路径 |
+| `statsJson` / `stockJson` / `eventsJsonl` | `../mdtserver/config/stats/server-status.json` / `stock-market.json` / `live-events.jsonl` | 游戏侧状态、股市 K 线与事件流路径（`stockJson` 缺省时自动取 `statsJson` 同级 `stock-market.json`） |
 | `pg.enabled` / `host` / `port` | `false` / `127.0.0.1` / `5432` | 公开排行榜开关和 PostgreSQL 本机连接地址 |
 | `pg.database` / `username` / `password` | `""` / `web_readonly` / `""` | 已初始化表结构的游戏库、专用只读角色和本地配置密码 |
 | `dirs.dp` / `dirs.maps` / `dataDir` | `../mdtserver/config/scripts/external-cp` / `../mdtserver/config/maps` / `web-data` | DP、地图与运行数据目录 |
@@ -116,6 +117,7 @@ cd stats-web
 | 方法 / 路径 | 说明 |
 |---|---|
 | `GET /api/status` | 规范化状态 + `stats` 原始对象 + `net` 宿主机上行带宽（`unit: "bytes_per_second"`）；文件缺失返回 200 + `available:false` |
+| `GET /api/markets` | 纯只读股市快照（大盘状态、交易日、标的报价/五档盘口/日线 OHLCV、IPO 与财经快讯）；文件缺失返回 200 + `available:false` |
 | `GET /server-status.json` | 直接透传 `server-status.json` 原文 |
 | `GET /api/events?afterTs=<ms>&limit=<1..300>` | 实时增量事件（`afterTs` 严格大于；已过滤含旧 `playerId` 与 `/login` 等指令聊天） |
 | `GET /api/events/history` | 跨轮转历史倒序分页：`fromTs`/`toTs`（闭区间）、`type`、`keyword`（仅查公开字段）、`limit`（最大 200）、`cursor`（`ts < cursor`） |

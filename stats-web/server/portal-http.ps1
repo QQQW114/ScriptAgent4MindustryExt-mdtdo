@@ -696,7 +696,7 @@ function Get-PortalStaticTarget {
     $leafLower = $leaf.ToLowerInvariant()
     # 静态白名单：仅允许顶层前端页面与 assets/ 目录，防止自定义 -Config JSON 或备份文件被下载。
     $firstSegLower = $segments[0].ToLowerInvariant()
-    $allowedRootFiles = @("index.html", "upload.html", "admin.html", "favicon.ico", "robots.txt")
+    $allowedRootFiles = @("index.html", "markets.html", "upload.html", "admin.html", "favicon.ico", "robots.txt")
     if ($segments.Count -eq 1) {
         if ($allowedRootFiles -notcontains $leafLower) {
             return @{ ok = $false; reason = "denied" }

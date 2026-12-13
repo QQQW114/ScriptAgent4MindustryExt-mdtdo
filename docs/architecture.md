@@ -67,6 +67,7 @@ MDT DO 是一套完整的 Mindustry 专服产品，统一维护游戏服务端�
 | 邮箱发信服务（主服） | `email-service/` | [email-service.md](email-service.md) / [../email-service/README.md](../email-service/README.md) |
 | 信任、资历与 MDC 经济 | `scripts/wayzer/user/trust*.kts`、`seniority*.kts`、`playerTitle.kts`、`signIn.kts` | [trust-system.md](trust-system.md) |
 | 游戏内邮件与计数型资产交换 | `scripts/wayzer/user/mailSystem.kts`、`scripts/wayzer/lib/MdtStorage.kt` | [mail-system.md](mail-system.md) |
+| 股票交易市场（现货/1000x杠杆/IPO/K线） | `scripts/wayzer/user/stockMarket.kts`、`scripts/wayzer/lib/MdtStorage.kt`、`DatabaseFeatureSettings.kt` | [stock-market.md](stock-market.md) |
 | 惩罚与检举体系 | `scripts/wayzer/ext/playerMute.kts`、`playerBuildBan.kts`、`cmds/voteOb.kts`、`voteMute.kts`、`user/punishmentReport.kts` | [punishment-system-design.md](punishment-system-design.md) |
 | 数据库与持久化 | `scripts/coreLibrary/db/`、`DBConnector.kts`、`wayzer/lib/MdtStorage.kt`、`tools/db-migration/` | [database-system.md](database-system.md) |
 | 技能系统 | `scripts/wayzer/user/ext/skills*.kts`、`wayzer/user/skillShop.kts` | [skill-system.md](skill-system.md) |
@@ -101,8 +102,8 @@ MDT DO 是一套完整的 Mindustry 专服产品，统一维护游戏服务端�
 | `/help` 分区帮助菜单 | `scripts/coreMindustry/menu.kts` | [help-menu.md](help-menu.md) |
 | MenuV3 服务端菜单与跨菜单导航 | `scripts/coreMindustry/lib/menuV3.kt`、`menuNav.kt` | [custom-menu.md](custom-menu.md) |
 | Agent 菜单可视化预览与布局体检 | `tools/menu-preview/**`、`scripts/wayzer/cmds/menuPreviewCapture.kts` | [../tools/menu-preview/README.md](../tools/menu-preview/README.md) |
-| 门户 Web（实时状态/公开榜单/上传/审核/日志） | `stats-web/**` | [web-portal.md](web-portal.md) / [../stats-web/README.md](../stats-web/README.md) |
-| 服务器状态统计 JSON 契约 | `scripts/wayzer/ext/serverStats.kts` | [server-status-stats.md](server-status-stats.md) |
+| 门户 Web（实时状态/股市K线/公开榜单/上传/审核/日志） | `stats-web/**` | [web-portal.md](web-portal.md) / [../stats-web/README.md](../stats-web/README.md) |
+| 服务器状态与股市行情 JSON 契约 | `scripts/wayzer/ext/serverStats.kts`、`scripts/wayzer/user/stockMarket.kts` | [server-status-stats.md](server-status-stats.md) · [stock-market.md](stock-market.md) |
 | 游戏内实时事件流 JSONL 契约 | `scripts/wayzer/ext/liveEventFeed.kts` | [live-events-feed.md](live-events-feed.md) |
 | 生产自动更新器 | `updater/**` | [../updater/README.md](../updater/README.md) |
 

@@ -1341,6 +1341,7 @@ private suspend fun showPlayerInfo(viewer: Player, target: Player) {
 
             val achievementEnabled = isDatabaseFeatureEnabled(DatabaseFeature.Achievement)
             val signInEnabled = isDatabaseFeatureEnabled(DatabaseFeature.SignIn)
+            val stockEnabled = isDatabaseFeatureEnabled(DatabaseFeature.StockMarket)
             val mailEnabled = isDatabaseFeatureEnabled(DatabaseFeature.Mail)
             val shopSubtitle = profile?.let { "余额 ${it.points} MDC" } ?: "技能与限定称号"
             val hasEquippedTitle = profile?.title?.let {
@@ -1409,6 +1410,11 @@ private suspend fun showPlayerInfo(viewer: Player, target: Player) {
                     PlayerPanelAction("self_signin", "[#e4e9f2]每日签到", "ok", iconColor = MenuV4Theme.ACCENT, trailing = MenuV4Theme.tint(MenuV4Theme.ACCENT, "领MDC"), action = subAction("act_self_signin", "/signin"))
                 } else {
                     PlayerPanelAction("self_signin", "每日签到", "ok", trailing = "已关闭", disabled = true)
+                },
+                if (stockEnabled) {
+                    PlayerPanelAction("self_stock", "[#e4e9f2]股票市场", "up", iconColor = MenuV4Theme.SUCCESS, trailing = MenuV4Theme.tint(MenuV4Theme.SUCCESS, "交易"), action = subAction("act_self_stock", "/stock"))
+                } else {
+                    PlayerPanelAction("self_stock", "股票市场", "up", trailing = "已关闭", disabled = true)
                 },
                 PlayerPanelAction("self_seniority", "[#e4e9f2]资历与信任", "info", iconColor = MenuV4Theme.INFO, trailing = MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, "进度"), action = subAction("act_self_seniority", "/seniority")),
                 PlayerPanelAction("self_title", "[#e4e9f2]称号面板", "players", iconColor = MenuV4Theme.ACCENT, trailing = if (hasEquippedTitle) null else MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, "换装"), action = subAction("act_self_title", "/title")),
