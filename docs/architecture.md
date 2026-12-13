@@ -62,36 +62,36 @@ MDT DO 是一套完整的 Mindustry 专服产品，统一维护游戏服务端�
 
 | 模块 | 主要脚本路径 | 权威领域文档 |
 |---|---|---|
-| 账号与认证 | `scripts/wayzer/user/account*.kts`、`serverFeatureSettings.kts` | [account-system.md](account-system.md) |
-| QQ 邮箱绑定（主服） | `scripts/wayzer/user/emailBind.kts`、`emailOnboarding.kts`、`accountMigrate.kts` | [account-email-binding.md](account-email-binding.md) |
-| 邮箱发信服务（主服） | `email-service/` | [email-service.md](email-service.md) / [../email-service/README.md](../email-service/README.md) |
-| 信任、资历与 MDC 经济 | `scripts/wayzer/user/trust*.kts`、`seniority*.kts`、`playerTitle.kts`、`signIn.kts` | [trust-system.md](trust-system.md) |
+| 账号与认证 | `scripts/wayzer/user/accountAuth.kts`、`scripts/wayzer/user/accountPassword.kts`、`scripts/wayzer/user/accountGuestControl.kts`、`scripts/wayzer/user/accountIpGuard.kts`、`scripts/wayzer/user/serverFeatureSettings.kts` | [account-system.md](account-system.md) |
+| QQ 邮箱绑定（仅主服 `main`） | `scripts/wayzer/user/emailBind.kts`、`scripts/wayzer/user/emailOnboarding.kts`、`scripts/wayzer/user/accountMigrate.kts`（分服不部署） | [main: account-email-binding.md](https://github.com/QQQW114/ScriptAgent4MindustryExt-mdtdo/blob/main/docs/account-email-binding.md) |
+| 邮箱发信服务（仅主服 `main`） | `email-service/`（分服不部署） | [main: email-service.md](https://github.com/QQQW114/ScriptAgent4MindustryExt-mdtdo/blob/main/docs/email-service.md) / [main: email-service/README.md](https://github.com/QQQW114/ScriptAgent4MindustryExt-mdtdo/blob/main/email-service/README.md) |
+| 信任、资历与 MDC 经济 | `scripts/wayzer/user/trust*.kts`、`scripts/wayzer/user/seniorityLevel.kts`、`scripts/wayzer/user/playerTitle.kts`、`scripts/wayzer/user/signIn.kts` | [trust-system.md](trust-system.md) |
 | 游戏内邮件与计数型资产交换 | `scripts/wayzer/user/mailSystem.kts`、`scripts/wayzer/lib/MdtStorage.kt` | [mail-system.md](mail-system.md) |
-| 惩罚与检举体系 | `scripts/wayzer/ext/playerMute.kts`、`playerBuildBan.kts`、`cmds/voteOb.kts`、`voteMute.kts`、`user/punishmentReport.kts` | [punishment-system-design.md](punishment-system-design.md) |
-| 数据库与持久化 | `scripts/coreLibrary/db/`、`DBConnector.kts`、`wayzer/lib/MdtStorage.kt`、`tools/db-migration/` | [database-system.md](database-system.md) |
-| 技能系统 | `scripts/wayzer/user/ext/skills*.kts`、`wayzer/user/skillShop.kts` | [skill-system.md](skill-system.md) |
-| 抽奖系统 | `scripts/wayzer/user/ext/skillsLottery.kts`、`skillsLotteryUnits.kts` | [lottery-system.md](lottery-system.md) |
-| 商店系统 | `scripts/wayzer/user/shopCore.kts`、`titleShop.kts`、`skillShop.kts` | [shop-system.md](shop-system.md) |
+| 惩罚与检举体系 | `scripts/wayzer/ext/playerMute.kts`、`scripts/wayzer/ext/playerBuildBan.kts`、`scripts/wayzer/cmds/voteOb.kts`、`scripts/wayzer/cmds/voteMute.kts`、`scripts/wayzer/user/punishmentReport.kts` | [punishment-system-design.md](punishment-system-design.md) |
+| 数据库与持久化 | `scripts/coreLibrary/db/`、`scripts/coreLibrary/DBConnector.kts`、`scripts/wayzer/lib/MdtStorage.kt`、`tools/db-migration/` | [database-system.md](database-system.md) |
+| 技能系统 | `scripts/wayzer/user/ext/skills*.kts`、`scripts/wayzer/user/skillShop.kts` | [skill-system.md](skill-system.md) |
+| 抽奖系统 | `scripts/wayzer/user/ext/skillsLottery.kts`、`scripts/wayzer/user/ext/skillsLotteryUnits.kts` | [lottery-system.md](lottery-system.md) |
+| 商店系统 | `scripts/wayzer/user/shopCore.kts`、`scripts/wayzer/user/shopList.kts`、`scripts/wayzer/user/titleShop.kts`、`scripts/wayzer/user/skillShop.kts` | [shop-system.md](shop-system.md) |
 | 成就系统 | `scripts/wayzer/user/achievement.kts` | [achievement-system.md](achievement-system.md) |
 | 帖子系统 | `scripts/wayzer/user/forumPosts.kts` | [forum-posts.md](forum-posts.md) |
 | Wiki 系统 | `scripts/wayzer/user/wiki.kts` | [wiki-system.md](wiki-system.md) |
-| 排行榜 / 私聊 / Tips / 介绍 / 地区语言 / 进服长名折叠 | `scripts/wayzer/user/leaderboard.kts`、`scripts/wayzer/user/privateMessage.kts`、`user/tips.kts`、`scripts/wayzer/ext/serverDescription.kts`、`scripts/wayzer/ext/regionAutoLang.kts`、`ext/joinNameDisplay.kts` | [leaderboard-system.md](leaderboard-system.md) · [private-message.md](private-message.md) · [tips-system.md](tips-system.md) · [server-description.md](server-description.md) · [region-welcome-language.md](region-welcome-language.md) · [join-name-display.md](join-name-display.md) |
+| 排行榜 / 私聊 / Tips / 介绍 / 地区语言 / 进服长名折叠 | `scripts/wayzer/user/leaderboard.kts`、`scripts/wayzer/user/privateMessage.kts`、`scripts/wayzer/user/tips.kts`、`scripts/wayzer/ext/serverDescription.kts`、`scripts/wayzer/ext/regionAutoLang.kts`、`scripts/wayzer/ext/joinNameDisplay.kts` | [leaderboard-system.md](leaderboard-system.md) · [private-message.md](private-message.md) · [tips-system.md](tips-system.md) · [server-description.md](server-description.md) · [region-welcome-language.md](region-welcome-language.md) · [join-name-display.md](join-name-display.md) |
 
 ### 安全风控、性能、网络与地图玩法
 
 | 模块 | 主要脚本路径 | 权威领域文档 |
 |---|---|---|
-| 安全风控、一键游客锁定与反刷 | `scripts/wayzer/security/securityGuard.kts`、`security/guestLockdown.kts`、`security/banIpCommands.kts`、`forceObAutoCleaner.kts` | [security-guard.md](security-guard.md) |
+| 安全风控、一键游客锁定与反刷 | `scripts/wayzer/security/securityGuard.kts`、`scripts/wayzer/security/guestLockdown.kts`、`scripts/wayzer/security/banIpCommands.kts`、`scripts/wayzer/security/forceObAutoCleaner.kts` | [security-guard.md](security-guard.md) |
 | IP 准入风控（机房/VPN/Tor） | `scripts/wayzer/security/ipAccessGuard.kts` | [ip-access-guard.md](ip-access-guard.md) |
 | DOS 黑名单 IP 白名单 | `scripts/wayzer/security/dosWhitelist.kts` | [dos-ip-whitelist.md](dos-ip-whitelist.md) |
 | 批量框选拆除监控 | `scripts/wayzer/ext/idleBreakGuard.kts` | [idleBreakGuard.md](idleBreakGuard.md) |
 | 逻辑绘图/显示器管控 | `scripts/wayzer/map/logicDrawGuard.kts` | [logic-draw-guard.md](logic-draw-guard.md) |
-| 统一性能与压力保护 | `scripts/wayzer/map/performanceGuard*.kts`、`serverPressure*.kts`、`reGrief/trafficMonitor.kts` | [performance-guard.md](performance-guard.md) |
-| 网络同步与完整重同步 | `scripts/wayzer/reGrief/worldResyncCoordinator.kts`、`syncThrottle.kts`、`coreUnitRespawnCompat.kts` | [v159-network-sync.md](v159-network-sync.md) |
-| 外部 CP / Data Assets 热重载 | `scripts/wayzer/map/externalCpHotReload.kts`、`coreMindustry/contentsTweaker.kts` | [v159-data-assets-hot-reload.md](v159-data-assets-hot-reload.md) |
+| 统一性能与压力保护 | `scripts/wayzer/map/performanceGuard.kts`、`scripts/wayzer/map/serverPressure.kts`、`scripts/wayzer/map/serverPressureActions.kts`、`scripts/wayzer/reGrief/trafficMonitor.kts` | [performance-guard.md](performance-guard.md) |
+| 网络同步与完整重同步 | `scripts/wayzer/reGrief/worldResyncCoordinator.kts`、`scripts/wayzer/reGrief/syncThrottle.kts`、`scripts/wayzer/reGrief/coreUnitRespawnCompat.kts` | [v159-network-sync.md](v159-network-sync.md) |
+| 外部 CP / Data Assets 热重载 | `scripts/wayzer/map/externalCpHotReload.kts`、`scripts/coreMindustry/contentsTweaker.kts` | [v159-data-assets-hot-reload.md](v159-data-assets-hot-reload.md) |
 | 地图 DP 标签（`@dp`/`@nodp`） | `scripts/wayzer/map/mapDpTags.kts` | [map-dp-tags.md](map-dp-tags.md) |
-| 地图脚本与投票存档 | `scripts/mapScript/**`、`wayzer/cmds/voteSave.kts` | [map-scripts.md](map-scripts.md) · [vote-save.md](vote-save.md) |
-| 杂交单位玩法 | `scripts/mapScript/tags/hybrid.kts`、`wayzer/user/ext/skillsHybrid.kts` | [hybrid-system-design.md](hybrid-system-design.md) · [hybrid-unit-catalog.md](hybrid-unit-catalog.md) · [advanced-hybrid-turrets.md](advanced-hybrid-turrets.md) |
+| 地图脚本与投票存档 | `scripts/mapScript/**`、`scripts/wayzer/cmds/voteSave.kts` | [map-scripts.md](map-scripts.md) · [vote-save.md](vote-save.md) |
+| 杂交单位玩法 | `scripts/mapScript/tags/hybrid.kts`、`scripts/wayzer/user/ext/skillsHybrid.kts` | [hybrid-system-design.md](hybrid-system-design.md) · [hybrid-unit-catalog.md](hybrid-unit-catalog.md) · [advanced-hybrid-turrets.md](advanced-hybrid-turrets.md) |
 | 服务端版本兼容记录 | 跨脚本兼容桥 | [official-v159-compat.md](official-v159-compat.md) |
 
 ### 菜单、门户 Web 与更新器
@@ -99,7 +99,7 @@ MDT DO 是一套完整的 Mindustry 专服产品，统一维护游戏服务端�
 | 模块 | 主要代码路径 | 权威领域文档 |
 |---|---|---|
 | `/help` 分区帮助菜单 | `scripts/coreMindustry/menu.kts` | [help-menu.md](help-menu.md) |
-| MenuV4 服务端菜单与跨菜单导航 | `scripts/coreMindustry/lib/menuV4.kt`、`menuNav.kt` | [custom-menu.md](custom-menu.md) |
+| MenuV4 服务端菜单与跨菜单导航 | `scripts/coreMindustry/lib/menuV4.kt`、`scripts/coreMindustry/lib/menuNav.kt` | [custom-menu.md](custom-menu.md) |
 | Agent 菜单可视化预览与布局体检 | `tools/menu-preview/**`、`scripts/wayzer/cmds/menuPreviewCapture.kts` | [../tools/menu-preview/README.md](../tools/menu-preview/README.md) |
 | 门户 Web（实时状态/公开榜单/上传/审核/日志） | `stats-web/**` | [web-portal.md](web-portal.md) / [../stats-web/README.md](../stats-web/README.md) |
 | 服务器状态统计 JSON 契约 | `scripts/wayzer/ext/serverStats.kts` | [server-status-stats.md](server-status-stats.md) |

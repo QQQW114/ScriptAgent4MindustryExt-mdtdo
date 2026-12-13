@@ -94,4 +94,4 @@ socketInputAddress=localhost
 ## 5. Web 门户与邮件服务部署要点
 
 - **门户 Web（`stats-web/`）**：首次部署必须立即修改默认管理员密码（`.\start-web.ps1 -GenPasswordHash "新密码"` 写入 `admin.passwordHash` 并清空 `admin.password`）；默认仅监听 `127.0.0.1:8090`，公网访问需前置反代 HTTPS 并配置 `security.trustedProxies`（详见 [web-portal.md](web-portal.md) 与 [../stats-web/README.md](../stats-web/README.md)）。
-- **邮件服务（仅主服 `email-service/`）**：通过管理员 PowerShell 运行 `.\install-scheduled-task.ps1` 安装为开机自启 + 崩溃自动重启计划任务 `MDT Email Service`；仅监听 `127.0.0.1:40150`，严禁防火墙放行公网（详见 [email-service.md](email-service.md) 与 [../email-service/README.md](../email-service/README.md)）。
+- **邮件服务（仅主服 `email-service/`）**：通过管理员 PowerShell 运行 `.\install-scheduled-task.ps1` 安装为开机自启 + 崩溃自动重启计划任务 `MDT Email Service`；仅监听 `127.0.0.1:40150`，严禁防火墙放行公网（详见 [main: docs/email-service.md](https://github.com/QQQW114/ScriptAgent4MindustryExt-mdtdo/blob/main/docs/email-service.md) 与 [main: email-service/README.md](https://github.com/QQQW114/ScriptAgent4MindustryExt-mdtdo/blob/main/email-service/README.md)）。
