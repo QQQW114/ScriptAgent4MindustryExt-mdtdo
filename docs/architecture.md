@@ -16,7 +16,7 @@ MDT DO 是一套完整的 Mindustry 专服产品，统一维护游戏服务端�
 | `stats-web/` | `stats-web/` | 独立门户 Web（三页静态前端 + Windows PowerShell HttpListener 后端，默认 `127.0.0.1:8090`） |
 | `email-service/` | `email-service/` | 仅主服本地发信服务（`127.0.0.1:40150`，阿里云 DirectMail，只发 QQ 邮箱验证码） |
 | `updater/` | `updater/` | 生产自动更新器（主服 `main` / 分服 `mdc-do`、运行中热更新、自动备份与回滚） |
-| `tools/` | `tools/` | 本地检查与调试（`mdt-dev.ps1`）、菜单可视化预览（`menu-preview/`）、数据库离线迁移与核验（`db-migration/`） |
+| `tools/` | `tools/` | 跨平台检查与调试（`mdt-dev.ps1` / `mdt-dev.py`）、跨平台启动器模板（`server-launchers/`）、分服差异工具（`subserver-diff.py`）、菜单可视化预览（`menu-preview/`）、数据库离线迁移与核验（`db-migration/`） |
 | `docs/` | `docs/` | 现行架构、工作流、调试运维手册与各系统规范文档 |
 | `.scratch/` | `.scratch/` | 本地临时草稿箱（`.gitignore` 忽略，存放测试计划与排查笔记，永不入库） |
 
@@ -53,7 +53,7 @@ MDT DO 是一套完整的 Mindustry 专服产品，统一维护游戏服务端�
 | 主题 | 文档 | 说明 |
 |---|---|---|
 | 开发与协作规则 | [workflow.md](workflow.md) | 任务分级、决定权、交付与授权、文档维护 |
-| 本地调试与排障 | [dev-and-debug.md](dev-and-debug.md) | `mdt-dev.ps1` / `sync-repo.ps1` 用法、SA 3.4.0 编译陷阱、H2 查库、日志定位 |
+| 本地调试与排障 | [dev-and-debug.md](dev-and-debug.md) | 跨平台 `mdt-dev.ps1` / `mdt-dev.py`、启动器模板、依赖与平台能力清单、SA 3.4.0 编译陷阱、H2 查库与日志定位 |
 | 生产部署与同步 | [deployment.md](deployment.md) | 自动更新器、运行中热更新 vs 停服、运行数据保护清单、回滚路径 |
 | 分服同步规范 | [mdc-do-sync.md](mdc-do-sync.md) | `mdc-do` 客制化定位、同步清单与排除清单 |
 | 当前未决事项 | [backlog.md](backlog.md) | 仅保留尚未完成或待真实客户端验证的事项 |

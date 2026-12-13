@@ -227,6 +227,9 @@ function Get-ServerPropValue {
 
 function Get-ServerJarName {
     param([string]$TargetServerDir, [hashtable]$Props)
+    if ($null -ne $LocalCfg -and -not [string]::IsNullOrWhiteSpace([string]$LocalCfg.serverJar)) {
+        return [System.IO.Path]::GetFileName([string]$LocalCfg.serverJar)
+    }
     if ([string]::IsNullOrWhiteSpace($TargetServerDir) -or -not (Test-Path -LiteralPath $TargetServerDir)) { return "N/A" }
     $cfgJar = Get-ServerPropValue -Props $Props -Names @("jar", "serverJar") -Default ""
     if (-not [string]::IsNullOrWhiteSpace($cfgJar)) {
@@ -236,6 +239,42 @@ function Get-ServerJarName {
         Sort-Object LastWriteTime -Descending | Select-Object -First 1
     if ($null -ne $jar) { return $jar.Name }
     return "N/A"
+}
+
+function Get-ServerScriptAgentJarName {
+    param([string]$TargetServerDir)
+    if ([string]::IsNullOrWhiteSpace($TargetServerDir)) { return "N/A" }
+    $modsDir = Join-Path $TargetServerDir "config\mods"
+    if (-not (Test-Path -LiteralPath $modsDir -PathType Container)) { return "N/A" }
+    $jar = Get-ChildItem -LiteralPath $modsDir -Filter "ScriptAgent*.jar" -File -ErrorAction SilentlyContinue |
+        Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    if ($null -ne $jar) { return $jar.Name }
+    return "N/A"
+}
+
+function Get-OsFamily {
+    if ($IsMacOS) { return "macos" }
+    if ($IsLinux) { return "linux" }
+    return "windows"
+}
+
+function Get-PlatformCapabilities {
+    return [ordered]@{
+        hostOs                    = (Get-OsFamily)
+        productionTargetOs        = "windows"
+        windowsOnlyCapabilities   = @(
+            "smoke-web (stats-web/server/*.ps1 Windows HttpListener)",
+            "smoke-email (email-service/server.ps1 Windows HttpListener)",
+            "updater/*.ps1 (Windows production auto-updater)",
+            "wayzer/reGrief/trafficMonitor.kts (Windows netstat -e bandwidth sampling)"
+        )
+        crossPlatformCapabilities = @(
+            "check (static checks & subserver-diff path verification)",
+            "start/stop/status/cmd/reload/verify (Java + MindustryX + ScriptAgent server)",
+            "diff-subserver / sync-subserver (tools/subserver-diff.py)",
+            "menu-preview (Node.js offline/live menu render)"
+        )
+    }
 }
 
 function Get-ServerDatabaseType {
@@ -296,15 +335,19 @@ function Get-EnvironmentSummary {
     $editionName = if ($PSVersionTable.PSEdition) { [string]$PSVersionTable.PSEdition } else { "Desktop" }
     $psVer = "{0} ({1})" -f $PSVersionTable.PSVersion.ToString(), $editionName
     return [ordered]@{
-        os         = [System.Environment]::OSVersion.VersionString
-        powershell = $psVer
-        java       = Get-JavaVersionSummary -Props $props
-        serverDir  = if ([string]::IsNullOrWhiteSpace($TargetServerDir)) { $null } else { $TargetServerDir }
-        serverJar  = Get-ServerJarName -TargetServerDir $TargetServerDir -Props $props
-        database   = Get-ServerDatabaseType -TargetServerDir $TargetServerDir
-        gamePort   = $GamePort
-        socketHost = $SocketHost
-        socketPort = $SocketPort
+        os             = [System.Environment]::OSVersion.VersionString
+        osFamily       = (Get-OsFamily)
+        runtime        = "powershell $psVer"
+        tool           = "mdt-dev.ps1"
+        powershell     = $psVer
+        java           = Get-JavaVersionSummary -Props $props
+        serverDir      = if ([string]::IsNullOrWhiteSpace($TargetServerDir)) { $null } else { $TargetServerDir }
+        serverJar      = Get-ServerJarName -TargetServerDir $TargetServerDir -Props $props
+        scriptAgentJar = Get-ServerScriptAgentJarName -TargetServerDir $TargetServerDir
+        database       = Get-ServerDatabaseType -TargetServerDir $TargetServerDir
+        gamePort       = $GamePort
+        socketHost     = $SocketHost
+        socketPort     = $SocketPort
     }
 }
 
@@ -456,9 +499,9 @@ function Assert-SafeServerDir {
         throw "拒绝执行 ${Operation}：目标目录包含 .git（疑似 Git 源码仓或工作树），严禁当作测试服目录操作: $fullSrv"
     }
 
-    # 2. 禁止目标目录本身是源码仓特征目录（含 tools/mdt-dev.ps1 或顶层 scripts/*.kt(s)）
-    if (Test-Path -LiteralPath (Join-Path $fullSrv "tools\mdt-dev.ps1")) {
-        throw "拒绝执行 ${Operation}：目标目录包含 tools/mdt-dev.ps1（疑似源码仓根目录），严禁当作测试服目录操作: $fullSrv"
+    # 2. 禁止目标目录本身是源码仓特征目录（含 tools/mdt-dev.ps1 或 tools/mdt-dev.py 或顶层 scripts/*.kt(s)）
+    if ((Test-Path -LiteralPath (Join-Path $fullSrv "tools\mdt-dev.ps1")) -or (Test-Path -LiteralPath (Join-Path $fullSrv "tools\mdt-dev.py"))) {
+        throw "拒绝执行 ${Operation}：目标目录包含 tools/mdt-dev 工具（疑似源码仓根目录），严禁当作测试服目录操作: $fullSrv"
     }
     $topScripts = Join-Path $fullSrv "scripts"
     if (Test-Path -LiteralPath $topScripts -PathType Container) {
@@ -506,10 +549,11 @@ function Assert-SafeServerDir {
 
     # 5. 独立测试服基本特征检查
     $hasStartPs1 = Test-Path -LiteralPath (Join-Path $fullSrv "start-server.ps1") -PathType Leaf
+    $hasStartSh = Test-Path -LiteralPath (Join-Path $fullSrv "start-server.sh") -PathType Leaf
     $hasProps = Test-Path -LiteralPath (Join-Path $fullSrv "server.properties") -PathType Leaf
     $hasJar = $null -ne (Get-ChildItem -LiteralPath $fullSrv -Filter "server-*.jar" -File -ErrorAction SilentlyContinue | Select-Object -First 1)
-    if (-not ($hasStartPs1 -or $hasProps -or $hasJar)) {
-        throw "拒绝执行 ${Operation}：目标目录缺少独立测试服特征（未发现 start-server.ps1、server.properties 或 server-*.jar）: $fullSrv"
+    if (-not ($hasStartPs1 -or $hasStartSh -or $hasProps -or $hasJar)) {
+        throw "拒绝执行 ${Operation}：目标目录缺少独立测试服特征（未发现 start-server.ps1/sh、server.properties 或 server-*.jar）: $fullSrv"
     }
 }
 
@@ -605,11 +649,12 @@ function Format-LockHolderSummary {
     if ($null -eq $l) { return "锁文件存在但无法解析: $($LockStatus.LockPath)" }
     $wt = if ($l.worktreePath) { [string]$l.worktreePath } else { "(未知工作树)" }
     $op = if ($l.action) { [string]$l.action } else { "unknown" }
+    $tool = if ($l.ownerTool) { [string]$l.ownerTool } else { "mdt-dev.ps1" }
     $sha = if ($l.headCommit) { ([string]$l.headCommit).Substring(0, [Math]::Min(7, ([string]$l.headCommit).Length)) } else { "?" }
     $at = if ($l.acquiredAt) { [string]$l.acquiredAt } else { "?" }
     $jPid = if ($l.serverJavaPid) { [int]$l.serverJavaPid } else { 0 }
-    return ("持有工作树={0} | ownerPid={1}(alive={2}) | serverJavaPid={3}(serverAlive={4}) | action={5} | commit={6} | acquiredAt={7}" -f `
-        $wt, $LockStatus.OwnerPid, $LockStatus.OwnerAlive, $jPid, $LockStatus.ServerAlive, $op, $sha, $at)
+    return ("持有工作树={0} | tool={1} | ownerPid={2}(alive={3}) | serverJavaPid={4}(serverAlive={5}) | action={6} | commit={7} | acquiredAt={8}" -f `
+        $wt, $tool, $LockStatus.OwnerPid, $LockStatus.OwnerAlive, $jPid, $LockStatus.ServerAlive, $op, $sha, $at)
 }
 
 function Enter-ServerDirLock {
@@ -676,6 +721,7 @@ function Enter-ServerDirLock {
             lockId           = $lockId
             ownerPid         = $PID
             ownerHost        = $env:COMPUTERNAME
+            ownerTool        = "mdt-dev.ps1"
             worktreePath     = $RepoRoot
             repoLayout       = $RepoLayout
             branch           = $gitCtx.branch
@@ -1071,21 +1117,35 @@ function New-VerificationSummary {
         $pgNote = "PostgreSQL 数据库路径（当前实测环境为 H2）"
         if (-not $untestedList.Contains($pgNote)) { $untestedList.Add($pgNote) }
     }
+    if ($envInfo.serverJar -ne "N/A" -and ($envInfo.serverJar -notmatch 'B513') -and ($Scope -match '^(cold|hot)')) {
+        $b513Note = "MindustryX B513 生产基线版本（当前实测 JAR 为 $($envInfo.serverJar)）"
+        if (-not $untestedList.Contains($b513Note)) { $untestedList.Add($b513Note) }
+    }
+    $osFam = [string]$envInfo.osFamily
+    $osNote = if ($osFam -eq "windows") {
+        "macOS 平台实机验证（当前运行于 Windows）"
+    } elseif ($osFam -eq "macos") {
+        "Windows 生产平台专属能力（smoke-web / smoke-email / updater/*.ps1 / trafficMonitor.kts netstat -e，当前运行于 macOS）"
+    } else {
+        "Windows 生产平台专属能力与 macOS 平台实机验证（当前运行于 Linux）"
+    }
+    if (-not $untestedList.Contains($osNote)) { $untestedList.Add($osNote) }
 
     return [ordered]@{
-        schemaVersion = 1
-        action        = $ActionName
-        scope         = $Scope
-        result        = if ($Passed) { "PASS" } else { "FAIL" }
-        startedAt     = $script:InvocationStartTime.ToString("yyyy-MM-ddTHH:mm:ssK")
-        finishedAt    = $finishedAt.ToString("yyyy-MM-ddTHH:mm:ssK")
-        durationSec   = $durationSec
-        git           = $gitCtx
-        environment   = $envInfo
-        coreLibDiff   = $coreInfo
-        metrics       = if ($null -ne $Metrics) { $Metrics } else { [ordered]@{} }
-        untested      = @($untestedList.ToArray())
-        failure       = $Failure
+        schemaVersion        = 1
+        action               = $ActionName
+        scope                = $Scope
+        result               = if ($Passed) { "PASS" } else { "FAIL" }
+        startedAt            = $script:InvocationStartTime.ToString("yyyy-MM-ddTHH:mm:ssK")
+        finishedAt           = $finishedAt.ToString("yyyy-MM-ddTHH:mm:ssK")
+        durationSec          = $durationSec
+        git                  = $gitCtx
+        environment          = $envInfo
+        platformCapabilities = (Get-PlatformCapabilities)
+        coreLibDiff          = $coreInfo
+        metrics              = if ($null -ne $Metrics) { $Metrics } else { [ordered]@{} }
+        untested             = @($untestedList.ToArray())
+        failure              = $Failure
     }
 }
 
@@ -1108,8 +1168,12 @@ function Write-VerificationSummary {
         $(if ($git.headShort) { $git.headShort } else { "N/A" }), `
         $(if ($treeShort) { $treeShort } else { "N/A" }), `
         $git.dirty)
-    Write-Host ("  运行环境 : OS={0} | PS={1} | Java={2} | JAR={3} | DB={4}" -f `
-        $envInfo.os, $envInfo.powershell, $envInfo.java, $envInfo.serverJar, $envInfo.database)
+    Write-Host ("  运行环境 : OS={0} ({1}) | Runtime={2} ({3}) | Java={4} | JAR={5} | DB={6}" -f `
+        $envInfo.os, $envInfo.osFamily, $envInfo.runtime, $envInfo.tool, $envInfo.java, $envInfo.serverJar, $envInfo.database)
+    if ($null -ne $Summary.platformCapabilities -and $Summary.platformCapabilities.windowsOnlyCapabilities) {
+        Write-Host ("  平台标注 : 生产目标={0} | Windows专属={1}项（smoke-web/smoke-email/updater/*.ps1/trafficMonitor netstat -e）" -f `
+            $Summary.platformCapabilities.productionTargetOs, $Summary.platformCapabilities.windowsOnlyCapabilities.Count)
+    }
 
     if ($null -ne $Summary.coreLibDiff) {
         $cd = $Summary.coreLibDiff
@@ -1986,8 +2050,13 @@ function Start-DevServerInternal {
         if (-not (Test-Path -LiteralPath $logsDir)) { New-Item -ItemType Directory -Force -Path $logsDir | Out-Null }
         $startWallTime = Get-Date
 
+        $launcherArgs = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$startPs1`"", "-Once", "-Headless", "-PidFile", "`"$dirPidPath`"")
+        if ($null -ne $LocalCfg -and (-not [string]::IsNullOrWhiteSpace([string]$LocalCfg.serverJar)) -and ($launcherText -match '\$Jar')) {
+            $launcherArgs += @("-Jar", "`"$([string]$LocalCfg.serverJar)`"")
+        }
+
         $proc = Start-Process -FilePath $psExe `
-            -ArgumentList @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$startPs1`"", "-Once", "-Headless", "-PidFile", "`"$dirPidPath`"") `
+            -ArgumentList $launcherArgs `
             -WorkingDirectory $srvDir -WindowStyle Hidden `
             -RedirectStandardOutput $launcherOut -RedirectStandardError $launcherErr -PassThru
         if ($null -eq $proc) {
