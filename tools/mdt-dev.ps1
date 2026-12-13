@@ -2606,6 +2606,10 @@ function Invoke-SmokeEmail {
 
 # ---------- 6. 菜单可视化渲染与布局体检（menu-preview） ----------
 function Invoke-MenuPreview {
+    param(
+        [hashtable]$BoundParams = @{}
+    )
+
     $previewDir = Join-Path $ToolDir "menu-preview"
     $renderScript = Join-Path $previewDir "render.mjs"
     if (-not (Test-Path -LiteralPath $renderScript)) {
@@ -2649,21 +2653,41 @@ function Invoke-MenuPreview {
         if (-not [string]::IsNullOrWhiteSpace($Title)) { $nodeArgs.Add("--title"); $nodeArgs.Add($Title) }
         if ($FillScreen) { $nodeArgs.Add("--fill-screen"); $nodeArgs.Add("true") }
 
-        & $nodeExe @($nodeArgs.ToArray())
-        if ($LASTEXITCODE -ne 0) {
-            throw "render.mjs 渲染失败（退出码 $LASTEXITCODE）"
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        try {
+            & $nodeExe @($nodeArgs.ToArray()) 2>&1 | ForEach-Object {
+                if ($_ -is [System.Management.Automation.ErrorRecord]) {
+                    Write-Host $_.ToString() -ForegroundColor Red
+                } else {
+                    Write-Host ([string]$_)
+                }
+            }
+            $exitCode = [int]$LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $prevEap
         }
+        return $exitCode
     }
 
     # 模式 A：离线文件直接渲染（.json / .msui，无需启动开发服）
     if (-not [string]::IsNullOrWhiteSpace($InputFile)) {
         $absIn = (Resolve-Path -LiteralPath $InputFile).Path
         Write-Host ("[MenuPreview] 离线渲染: {0} -> {1}" -f $absIn, $targetOutDir) -ForegroundColor Cyan
-        Invoke-NodeRender -InputPath $absIn -RenderOutDir $targetOutDir -VpSpec $Viewports
+        $renderExit = Invoke-NodeRender -InputPath $absIn -RenderOutDir $targetOutDir -VpSpec $Viewports
+        if ($renderExit -ne 0) {
+            Write-Host ("[MenuPreview][FAIL] 离线渲染返回非零退出码 {0}（输入: {1}）" -f $renderExit, $absIn) -ForegroundColor Red
+            return $false
+        }
         return $true
     }
 
     # 模式 B：开发服实时抓包（支持 -Suite 或单条 -Command）
+    $explicitMobile = $BoundParams.ContainsKey("Mobile") -or $Mobile.IsPresent
+    $explicitRole = $BoundParams.ContainsKey("Role")
+    $explicitViewports = $BoundParams.ContainsKey("Viewports")
+    $explicitClicks = $BoundParams.ContainsKey("Clicks")
+
     $items = New-Object System.Collections.Generic.List[object]
     if (-not [string]::IsNullOrWhiteSpace($Suite)) {
         $suitesFile = Join-Path $previewDir "suites.json"
@@ -2709,6 +2733,9 @@ function Invoke-MenuPreview {
         Sync-RepoScriptsToServer -TargetServerDir $srvDir
     }
 
+    $stageRunId = (Get-Date -Format "yyyyMMddHHmmss") + "-" + $PID
+    $stageRunDir = Join-Path $srvDir ("config\menu-preview\stage-" + $stageRunId)
+
     try {
         $statusResp = Get-CleanTextNoAnsi (Invoke-ConsoleSocketCommand -CmdText "menupreview status" -MaxWaitMs 4000 -IdleTimeoutMs 600)
         if ($statusResp -notmatch 'MENUPREVIEW_STATUS ready=true') {
@@ -2719,6 +2746,7 @@ function Invoke-MenuPreview {
         }
 
         $suiteResults = New-Object System.Collections.Generic.List[object]
+        $failedCount = 0
         $idx = 0
         foreach ($item in $items) {
             $idx++
@@ -2727,11 +2755,22 @@ function Invoke-MenuPreview {
             $capJson = Join-Path $itemDir "capture.json"
             if (Test-Path -LiteralPath $capJson) { Remove-Item -LiteralPath $capJson -Force }
 
-            $itemRole = if ($item.role) { [string]$item.role } else { $Role }
-            $itemMobile = if ($null -ne $item.mobile) { ([bool]$item.mobile).ToString().ToLowerInvariant() } else { "false" }
-            $itemClicks = if ($item.clicks) { [string]$item.clicks } else { "" }
+            # 统一在服务端允许目录 config/menu-preview/ 下落盘后取回当前工作树，
+            # 兼容独立克隆/worktree、外部测试服与含空格输出路径，且不放松服务端路径白名单。
+            $stageItemRel = ("config/menu-preview/stage-{0}/item-{1:D2}" -f $stageRunId, $idx)
+            $stageCapRel = "$stageItemRel/capture.json"
+            $stageItemAbs = Join-Path $srvDir ($stageItemRel -replace '/', '\')
+            $stageCapAbs = Join-Path $stageItemAbs "capture.json"
+            if (Test-Path -LiteralPath $stageItemAbs) {
+                Remove-Item -LiteralPath $stageItemAbs -Recurse -Force -ErrorAction SilentlyContinue
+            }
+
+            $itemRole = if ($explicitRole) { $Role } elseif ($item.role) { [string]$item.role } else { $Role }
+            $itemMobileBool = if ($explicitMobile) { [bool]$Mobile } elseif ($null -ne $item.mobile) { [bool]$item.mobile } else { $false }
+            $itemMobile = $itemMobileBool.ToString().ToLowerInvariant()
+            $itemClicks = if ($explicitClicks) { $Clicks } elseif ($item.clicks) { [string]$item.clicks } else { "" }
             $itemCmd = [string]$item.command
-            $capCmd = "menupreview out=$capJson role=$itemRole mobile=$itemMobile wait=$WaitMs"
+            $capCmd = "menupreview out=$stageCapRel role=$itemRole mobile=$itemMobile wait=$WaitMs"
             if (-not [string]::IsNullOrWhiteSpace($itemClicks)) {
                 $capCmd += " clicks=$itemClicks"
             }
@@ -2740,47 +2779,89 @@ function Invoke-MenuPreview {
             Write-Host ("`n[MenuPreview {0}/{1}] 抓包 {2} (role={3}, mobile={4}, clicks='{5}')" -f $idx, $items.Count, $itemCmd, $itemRole, $itemMobile, $itemClicks) -ForegroundColor Cyan
             $resp = Get-CleanTextNoAnsi (Invoke-ConsoleSocketCommand -CmdText $capCmd -MaxWaitMs ([Math]::Max($WaitMs * 4, 10000)) -IdleTimeoutMs 1500)
 
-            # 异步命令体写盘可能需要额外数百毫秒，补充短暂等待
-            $fileDeadline = (Get-Date).AddSeconds(12)
-            while (-not (Test-Path -LiteralPath $capJson) -and (Get-Date) -lt $fileDeadline) {
-                Start-Sleep -Milliseconds 120
-            }
-            if (-not (Test-Path -LiteralPath $capJson)) {
-                throw "抓包未生成快照文件: $capJson（控制台回显: $resp）"
-            }
-            if ($resp -match 'MENUPREVIEW_ERR') {
-                throw "抓包脚本报错: $resp"
-            }
-
-            $vpSpec = $Viewports
-            if ($itemMobile -eq "true" -and $Viewports -eq "desktop-1080p,desktop-720p,mobile-portrait") {
-                $vpSpec = "mobile-portrait,mobile-hi,mobile-landscape,mobile-landscape-720"
-            }
-            Invoke-NodeRender -InputPath $capJson -RenderOutDir $itemDir -VpSpec $vpSpec
-
+            $itemOk = $true
+            $itemFailReasons = New-Object System.Collections.Generic.List[string]
             $lintFile = Join-Path $itemDir "lint.json"
-            $lintObj = if (Test-Path -LiteralPath $lintFile) { Get-Content -LiteralPath $lintFile -Raw -Encoding UTF8 | ConvertFrom-Json } else { $null }
+            $lintObj = $null
+
+            if ($resp -match 'MENUPREVIEW_ERR') {
+                $itemOk = $false
+                $itemFailReasons.Add("capture_error: $resp")
+                Write-Host ("[MenuPreview][FAIL] 抓包脚本报错: {0}" -f $resp) -ForegroundColor Red
+            } else {
+                # 异步命令体写盘可能需要额外数百毫秒，补充短暂等待
+                $fileDeadline = (Get-Date).AddSeconds(12)
+                while (-not (Test-Path -LiteralPath $stageCapAbs) -and (Get-Date) -lt $fileDeadline) {
+                    Start-Sleep -Milliseconds 120
+                }
+                if (-not (Test-Path -LiteralPath $stageCapAbs)) {
+                    $itemOk = $false
+                    $itemFailReasons.Add("missing_capture_file: $stageCapAbs (console=$resp)")
+                    Write-Host ("[MenuPreview][FAIL] 抓包未生成快照文件: {0}（控制台回显: {1}）" -f $stageCapAbs, $resp) -ForegroundColor Red
+                } else {
+                    Copy-Item -LiteralPath $stageCapAbs -Destination $capJson -Force
+                    $stageTexDir = Join-Path $stageItemAbs "textures"
+                    if (Test-Path -LiteralPath $stageTexDir -PathType Container) {
+                        $dstTexDir = Join-Path $itemDir "textures"
+                        if (Test-Path -LiteralPath $dstTexDir) {
+                            Remove-Item -LiteralPath $dstTexDir -Recurse -Force -ErrorAction SilentlyContinue
+                        }
+                        Copy-Item -LiteralPath $stageTexDir -Destination $dstTexDir -Recurse -Force
+                    }
+
+                    $vpSpec = $Viewports
+                    if ($itemMobileBool -and -not $explicitViewports -and $Viewports -eq "desktop-1080p,desktop-720p,mobile-portrait") {
+                        $vpSpec = "mobile-portrait,mobile-hi,mobile-landscape,mobile-landscape-720"
+                    }
+                    $renderExit = Invoke-NodeRender -InputPath $capJson -RenderOutDir $itemDir -VpSpec $vpSpec
+                    if (Test-Path -LiteralPath $lintFile) {
+                        $lintObj = Get-Content -LiteralPath $lintFile -Raw -Encoding UTF8 | ConvertFrom-Json
+                    }
+                    if ($renderExit -ne 0) {
+                        $itemOk = $false
+                        if ($null -ne $lintObj -and $null -ne $lintObj.failureReasons -and $lintObj.failureReasons.Count -gt 0) {
+                            foreach ($fr in $lintObj.failureReasons) { $itemFailReasons.Add([string]$fr) }
+                        } else {
+                            $itemFailReasons.Add("render_exit_$renderExit")
+                        }
+                    } elseif ($null -eq $lintObj -or [int]$lintObj.renderedFrames -le 0) {
+                        $itemOk = $false
+                        $itemFailReasons.Add("zero_renderable_frames")
+                    }
+                }
+            }
+
+            if (-not $itemOk) { $failedCount++ }
             $suiteResults.Add([ordered]@{
-                name      = $item.name
-                desc      = $item.desc
-                command   = $itemCmd
-                role      = $itemRole
-                mobile    = ($itemMobile -eq "true")
-                clicks    = $itemClicks
-                dir       = $itemDir
-                capture   = $capJson
-                lint      = $lintFile
-                frames    = if ($null -ne $lintObj) { [int]$lintObj.renderedFrames } else { 0 }
+                name           = $item.name
+                desc           = $item.desc
+                command        = $itemCmd
+                role           = $itemRole
+                mobile         = $itemMobileBool
+                clicks         = $itemClicks
+                ok             = $itemOk
+                failureReasons = @($itemFailReasons)
+                dir            = $itemDir
+                capture        = $capJson
+                lint           = $lintFile
+                frames         = if ($null -ne $lintObj) { [int]$lintObj.renderedFrames } else { 0 }
             })
         }
 
         if ($items.Count -gt 1) {
             $summaryPath = Join-Path $targetOutDir "suite-summary.json"
             [System.IO.File]::WriteAllText($summaryPath, ($suiteResults | ConvertTo-Json -Depth 6), $Utf8NoBom)
-            Write-Host ("`n[MenuPreview] 套件 '{0}' 全部完成，汇总: {1}" -f $Suite, $summaryPath) -ForegroundColor Green
+            if ($failedCount -gt 0) {
+                Write-Host ("`n[MenuPreview][FAIL] 套件 '{0}' 有 {1}/{2} 项失败，汇总: {3}" -f $Suite, $failedCount, $items.Count, $summaryPath) -ForegroundColor Red
+            } else {
+                Write-Host ("`n[MenuPreview] 套件 '{0}' 全部完成，汇总: {1}" -f $Suite, $summaryPath) -ForegroundColor Green
+            }
         }
-        return $true
+        return ($failedCount -eq 0)
     } finally {
+        if (Test-Path -LiteralPath $stageRunDir) {
+            Remove-Item -LiteralPath $stageRunDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
         if ($startedByUs -and -not $KeepRunning) {
             Write-Host "[MenuPreview] 清理自动启动的开发服..." -ForegroundColor DarkGray
             $null = Stop-DevServerInternal -TargetServerDir $srvDir -WaitSec 20
@@ -2879,7 +2960,7 @@ MDT DO 标准化开发调试与验收工具（tools/mdt-dev.ps1）
   smoke-email [-Port 40159] [-SummaryJson <path>]
                                     隔离端口 mock 冒烟测试 email-service（不真实发信）
   menu-preview [-Command "/posts"] [-Role admin4|level1|guest] [-Mobile] [-Clicks "0,next"]
-               [-Suite core|v3|v2] [-InputFile draft.msui|cap.json] [-Viewports ...]
+               [-Suite core|v4|v3|v2] [-InputFile draft.msui|cap.json] [-Viewports ...]
                [-DebugOverlay] [-AutoStart] [-KeepRunning] [-OutDir ...]
                                     抓取真实菜单并渲染多视口 PNG + 拼图 + 自动布局体检报告（输出到 .scratch/menu-preview/）
   diff-subserver [-MainRef main] [-SubRef mdc-do] [-Json]
@@ -3021,7 +3102,7 @@ switch ($Action) {
         if ($ok) { exit 0 } else { exit 1 }
     }
     "menu-preview" {
-        if (Invoke-MenuPreview) { exit 0 } else { exit 1 }
+        if (Invoke-MenuPreview -BoundParams $PSBoundParameters) { exit 0 } else { exit 1 }
     }
     "diff-subserver" { Invoke-Subserver }
     "sync-subserver" { Invoke-Subserver }

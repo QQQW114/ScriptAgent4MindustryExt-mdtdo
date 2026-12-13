@@ -377,6 +377,98 @@ async function launchBrowserCdp(browserPath) {
   };
 }
 
+function stripMindustryMarkup(raw) {
+  return String(raw == null ? '' : raw)
+    .replace(/\[\[/g, '\u0001')
+    .replace(/\[(?:#[0-9a-fA-F]{3,8}|[a-zA-Z0-9_]*)\]/g, '')
+    .replace(/\u0001/g, '[')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function buildPreviewIdentity(snapshot) {
+  if (snapshot && snapshot.previewIdentity && typeof snapshot.previewIdentity === 'object') {
+    return snapshot.previewIdentity;
+  }
+  const role = (snapshot && snapshot.role) || 'offline';
+  const isOffline = role === 'offline';
+  const isAuthedRole = role === 'level1' || role === 'admin4';
+  return {
+    role,
+    synthetic: true,
+    uid: isOffline ? 'offline' : (isAuthedRole ? 'account:0' : 'preview-guest'),
+    admin: role === 'admin4',
+    playerDataAuthed: isAuthedRole,
+    mdcAccountEligible: false,
+    scope: 'ui_layout_and_navigation_only',
+    note: isOffline
+      ? '离线渲染输入，仅验证静态排版与视觉样式，不代表真实服务端业务或正式账号会话。'
+      : '虚拟预览身份（guest=随机UUID，level1/admin4=account:0）无真实数据库账号记录，不满足 isMdcAccountUid(account:<id>0)；仅验证菜单渲染、布局、入口跳转与权限视图，绝不可替代正式账号签到领奖或写库业务验证。',
+  };
+}
+
+function detectObservedIdentityView(frame) {
+  const parts = [];
+  if (frame.title) parts.push(frame.title);
+  if (frame.message) parts.push(frame.message);
+  if (frame.msui) parts.push(frame.msui);
+  if (Array.isArray(frame.updates)) {
+    for (const u of frame.updates) {
+      if (u && u.msui) parts.push(u.msui);
+    }
+  }
+  const plain = stripMindustryMarkup(parts.join('\n'));
+  const cueDefs = [
+    { label: '未登录游客', re: /未登录游客/ },
+    { label: '需登录账号', re: /需登录(?:正式)?账号/ },
+    { label: '请先使用 /login 登录', re: /请先使用\s*\/login\s*登录/ },
+  ];
+  const matchedCues = [];
+  for (const cue of cueDefs) {
+    if (cue.re.test(plain)) matchedCues.push(cue.label);
+  }
+  return {
+    guestPromptDetected: matchedCues.length > 0,
+    matchedCues,
+  };
+}
+
+function collectCaptureFailureReasons(snapshot, selectedFramesCount, totalRenderableCount, frameArg) {
+  const reasons = [];
+  const clickResults = Array.isArray(snapshot.clickResults) ? snapshot.clickResults : [];
+  const failedFromStructured = new Set();
+  for (const cr of clickResults) {
+    if (cr && cr.status === 'failed') {
+      const key = `click_step_${cr.stepIndex}`;
+      failedFromStructured.add(key);
+      reasons.push(
+        `click_step_${cr.stepIndex}_${cr.reason || 'failed'}: step='${cr.step}' 在 ${cr.menuTitle || '(无活动菜单)'} 执行失败 (${cr.reason || 'failed'})`
+      );
+    }
+  }
+  for (const w of (snapshot.warnings || [])) {
+    const s = String(w || '');
+    const m = s.match(/^(click_step_\d+)_/);
+    if (m) {
+      if (!failedFromStructured.has(m[1])) {
+        reasons.push(s);
+      }
+      continue;
+    }
+    if (/^command_exception:/.test(s)) {
+      reasons.push(s);
+    }
+  }
+  if (selectedFramesCount === 0) {
+    if (totalRenderableCount > 0 && frameArg !== 'all' && frameArg !== 'last') {
+      reasons.push(`frame_index_out_of_range: 指定 --frame ${frameArg} 越界（共 ${totalRenderableCount} 个可渲染帧）`);
+    } else {
+      reasons.push(`zero_renderable_frames: 未捕获到任何可渲染菜单帧（cmd=${snapshot.command || ''}）`);
+    }
+  }
+  return reasons;
+}
+
 function summarizeIssues(m) {
   const issues = [];
   if (m.overflowX > 0) issues.push({ level: 'error', code: 'viewport_overflow_x', msg: `对话框宽度超出视口 +${m.overflowX}px（对话框 ${m.dialogRect.width}px > 视口 ${m.viewport.width}px）` });
@@ -484,6 +576,12 @@ async function renderContactSheet(cdp, sessionId, frameMeta, items, outPath) {
     `;
   }).join('');
 
+  const identityTag = frameMeta.previewIdentity && frameMeta.previewIdentity.synthetic
+    ? `${frameMeta.role} [虚拟/非正式账号]`
+    : frameMeta.role;
+  const guestTag = (frameMeta.observedIdentityView && frameMeta.observedIdentityView.guestPromptDetected && (frameMeta.role === 'level1' || frameMeta.role === 'admin4'))
+    ? ' | 实显: 游客提示页(account:0非正式MDC账号)'
+    : '';
   const html = `<!DOCTYPE html><html><head><meta charset="utf-8"><style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body { background: #0e1218; color: #e6edf3; font-family: 'Microsoft YaHei', Consolas, sans-serif; padding: 18px; }
@@ -502,7 +600,7 @@ async function renderContactSheet(cdp, sessionId, frameMeta, items, outPath) {
   </style></head><body>
     <div class="header">
       <h1>${escapeHtml(frameMeta.title || '(无标题)')} — ${escapeHtml(frameMeta.kind)}</h1>
-      <div class="meta">cmd=${escapeHtml(frameMeta.command)} | role=${escapeHtml(frameMeta.role)} | mobile=${frameMeta.mobile} | frame#${frameMeta.frameIndex}</div>
+      <div class="meta">cmd=${escapeHtml(frameMeta.command)} | role=${escapeHtml(identityTag)} | mobile=${frameMeta.mobile} | frame#${frameMeta.frameIndex}${escapeHtml(guestTag)}</div>
     </div>
     <div class="grid">${cardsHtml}</div>
   </body></html>`;
@@ -576,34 +674,51 @@ async function main() {
   }
 
   let selectedFrames = renderFrames;
-  if (args.frame === 'last' && renderFrames.length > 0) {
-    selectedFrames = [renderFrames[renderFrames.length - 1]];
+  if (args.frame === 'last') {
+    selectedFrames = renderFrames.length > 0 ? [renderFrames[renderFrames.length - 1]] : [];
   } else if (args.frame !== 'all') {
     const idx = parseInt(args.frame, 10);
     if (!Number.isNaN(idx) && idx >= 0 && idx < renderFrames.length) {
       selectedFrames = [renderFrames[idx]];
+    } else {
+      selectedFrames = [];
     }
   }
+
+  const previewIdentity = buildPreviewIdentity(snapshot);
+  const clickResults = Array.isArray(snapshot.clickResults) ? snapshot.clickResults : [];
+  const failureReasons = collectCaptureFailureReasons(snapshot, selectedFrames.length, renderFrames.length, args.frame);
 
   if (selectedFrames.length === 0) {
     const chatMsgs = (snapshot.frames || []).filter(f => f.kind === 'chatMessage').map(f => f.message);
     const report = {
       schema: 'mdtdo.menu-lint.v1',
+      ok: false,
       command: snapshot.command,
       role: snapshot.role,
-      mobile: snapshot.mobile,
+      mobile: !!snapshot.mobile,
+      previewIdentity,
       assetsDir: coreDir,
       renderedFrames: 0,
+      clickResults,
+      failureReasons,
       captureWarnings: snapshot.warnings || [],
       chatMessages: chatMsgs,
       results: [],
     };
-    fs.writeFileSync(path.join(args.outDir, 'lint.json'), JSON.stringify(report, null, 2), 'utf8');
-    console.log(`[MenuPreview] 未捕获到可渲染菜单帧（cmd=${snapshot.command}）。聊天回显: ${chatMsgs.join(' | ') || '(无)'}`);
-    if ((snapshot.warnings || []).length > 0) {
-      console.log(`[MenuPreview] 抓包警告: ${snapshot.warnings.join(' ; ')}`);
+    const lintPath = path.join(args.outDir, 'lint.json');
+    fs.writeFileSync(lintPath, JSON.stringify(report, null, 2), 'utf8');
+    console.error(`[MenuPreview][FAIL] 未渲染出任何菜单帧（cmd=${snapshot.command}，renderedFrames=0）。`);
+    console.error(`[MenuPreview] Identity: role=${previewIdentity.role} (uid=${previewIdentity.uid}, mdcAccountEligible=${previewIdentity.mdcAccountEligible}; ${previewIdentity.note})`);
+    console.error(`[MenuPreview] 聊天回显: ${chatMsgs.join(' | ') || '(无)'}`);
+    for (const r of failureReasons) {
+      console.error(`[MenuPreview][FAIL] ${r}`);
     }
-    process.exit(0);
+    if ((snapshot.warnings || []).length > 0) {
+      console.error(`[MenuPreview] 抓包警告: ${snapshot.warnings.join(' ; ')}`);
+    }
+    console.error(`[MenuPreview] lint=${lintPath}`);
+    process.exit(1);
   }
 
   const captureTexDir = path.join(path.dirname(path.resolve(args.input)), 'textures');
@@ -612,11 +727,15 @@ async function main() {
 
   const report = {
     schema: 'mdtdo.menu-lint.v1',
+    ok: failureReasons.length === 0,
     command: snapshot.command,
     role: snapshot.role,
-    mobile: snapshot.mobile,
+    mobile: !!snapshot.mobile,
+    previewIdentity,
     assetsDir: coreDir,
     renderedFrames: selectedFrames.length,
+    clickResults,
+    failureReasons,
     captureWarnings: snapshot.warnings || [],
     results: [],
   };
@@ -627,12 +746,14 @@ async function main() {
     for (let fIdx = 0; fIdx < selectedFrames.length; fIdx++) {
       const frame = selectedFrames[fIdx];
       const frameNum = String(fIdx + 1).padStart(2, '0');
+      const observedIdentityView = detectObservedIdentityView(frame);
       const frameResult = {
         frameIndex: fIdx + 1,
         seq: frame.seq,
         kind: frame.kind,
         title: frame.title || '',
         fillScreen: frame.fillScreen,
+        observedIdentityView,
         viewports: [],
         contactSheet: null,
       };
@@ -672,6 +793,13 @@ async function main() {
         }
         const metrics = evalRes.result.value;
         const issues = summarizeIssues(metrics);
+        if (observedIdentityView.guestPromptDetected && (snapshot.role === 'level1' || snapshot.role === 'admin4')) {
+          issues.push({
+            level: 'info',
+            code: 'preview_identity_guest_view',
+            msg: `当前帧呈现游客/未登录提示页（命中: ${observedIdentityView.matchedCues.join('、')}）；虚拟预览身份 account:0 不满足正式 MDC 账号校验(id>0)，仅验证排版与入口跳转，绝不等同于正式账号领奖验证。`,
+          });
+        }
 
         const pngName = `frame-${frameNum}-${vp.name}.png`;
         const pngPath = path.join(args.outDir, pngName);
@@ -697,6 +825,8 @@ async function main() {
           role: snapshot.role || '',
           mobile: !!snapshot.mobile,
           frameIndex: fIdx + 1,
+          previewIdentity,
+          observedIdentityView,
         }, sheetItems, sheetPath);
         frameResult.contactSheet = sheetName;
       }
@@ -712,12 +842,21 @@ async function main() {
   fs.writeFileSync(lintPath, JSON.stringify(report, null, 2), 'utf8');
 
   // Concise console summary for Agents & humans
-  console.log(`=== Menu Preview Render Summary (${snapshot.command}, role=${snapshot.role}, mobile=${snapshot.mobile}) ===`);
+  console.log(`=== Menu Preview Render Summary (${snapshot.command}, role=${snapshot.role}, mobile=${!!snapshot.mobile}) ===`);
+  console.log(`Identity: role=${previewIdentity.role} (synthetic=${previewIdentity.synthetic}, uid=${previewIdentity.uid}, playerDataAuthed=${previewIdentity.playerDataAuthed}, mdcAccountEligible=${previewIdentity.mdcAccountEligible})`);
+  console.log(`IdentityScope: ${previewIdentity.note}`);
+  if (clickResults.length > 0) {
+    const clickDesc = clickResults.map(cr => `#${cr.stepIndex} '${cr.step}'=>${cr.status}(${cr.reason}, pkts=${cr.packetsAfterClick})`).join(' | ');
+    console.log(`Clicks: ${clickDesc}`);
+  }
   console.log(`Assets: ${coreDir ? 'OFFICIAL (' + coreDir + ')' : 'FALLBACK CSS'}`);
   console.log(`Output: ${path.resolve(args.outDir)}`);
   let totalErr = 0, totalWarn = 0;
   for (const fr of report.results) {
-    console.log(`\n[Frame #${fr.frameIndex}] kind=${fr.kind} title="${fr.title}"${fr.contactSheet ? ' sheet=' + fr.contactSheet : ''}`);
+    const guestNote = (fr.observedIdentityView && fr.observedIdentityView.guestPromptDetected)
+      ? ` [observed=guest_prompt:${fr.observedIdentityView.matchedCues.join(',')}]`
+      : '';
+    console.log(`\n[Frame #${fr.frameIndex}] kind=${fr.kind} title="${fr.title}"${fr.contactSheet ? ' sheet=' + fr.contactSheet : ''}${guestNote}`);
     for (const vr of fr.viewports) {
       const errs = vr.issues.filter(x => x.level === 'error');
       const warns = vr.issues.filter(x => x.level === 'warn');
@@ -732,7 +871,14 @@ async function main() {
       }
     }
   }
-  console.log(`\nTotal: frames=${report.renderedFrames}, errors=${totalErr}, warnings=${totalWarn}, lint=${lintPath}`);
+  console.log(`\nTotal: ok=${report.ok}, frames=${report.renderedFrames}, errors=${totalErr}, warnings=${totalWarn}, lint=${lintPath}`);
+  if (failureReasons.length > 0) {
+    console.error(`\n[MenuPreview][FAIL] 检测到 ${failureReasons.length} 项执行失败（返回非零退出码 1）：`);
+    for (const r of failureReasons) {
+      console.error(`  - ${r}`);
+    }
+    process.exitCode = 1;
+  }
 }
 
 main().catch((err) => {
