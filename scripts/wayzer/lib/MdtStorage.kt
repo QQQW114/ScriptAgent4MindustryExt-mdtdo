@@ -1476,9 +1476,8 @@ object MdtStorage {
         val boundGameUids = PlayerSubjects.selectAll().where { PlayerSubjects.account eq accountEntity }
             .map { it[PlayerSubjects.id].value }
         val allSubjectUids = (listOf(accountSubjectUid) + boundGameUids).distinct()
-        val ts = now()
         // 严格遵循 股票全局锁 -> UID 升序锁 -> 业务子表清理，防止与交易/风控产生锁序反转死锁
-        lockGlobalStockMarketInTx(ts)
+        val ts = lockGlobalStockMarketInTx()
         lockStockSubjectsSortedInTx(*allSubjectUids.toTypedArray(), ts = ts)
 
         allSubjectUids
@@ -7336,15 +7335,22 @@ object MdtStorage {
      * - 全局多表/交易/新闻/风控/删号清理路径统一先锁 `StockMarketState("global")`，再按 `uid` 升序锁定 `TrustProfiles` 与 `StockAccounts`，最后才读写 `StockSymbols` 与子表；
      * - 仅影响单用户的银证划转（`transferStockCashIn` / `transferStockCashOut`）锁定对应 `uid` 的 `TrustProfiles` + `StockAccounts` 并配合单行原子 SQL；`accumulateStockRoundMillis` 仅对 `StockMarketState` 做单行原子累加。
      */
-    private fun lockGlobalStockMarketInTx(ts: Instant = now()) {
+    private fun lockGlobalStockMarketInTx(): Instant {
         StockMarketState.insertIgnore {
             it[StockMarketState.id] = "global"
             it[StockMarketState.tradingDay] = 1
         }
+        val prevUpdated = StockMarketState.select(StockMarketState.updatedAt)
+            .where { StockMarketState.id eq "global" }
+            .forUpdate()
+            .first()[StockMarketState.updatedAt]
+        val nowTs = now()
+        val effectiveTs = if (nowTs.isAfter(prevUpdated)) nowTs else prevUpdated
         StockMarketState.update({ StockMarketState.id eq "global" }) {
-            it[updatedAt] = ts
+            it[updatedAt] = effectiveTs
         }
-        captureStockDayInTx(ts)
+        captureStockDayInTx(effectiveTs)
+        return effectiveTs
     }
 
     // 持有市场全局锁时，在当天第一笔变动前记录隔夜价格。交易日切换不会重置。
@@ -7374,28 +7380,33 @@ object MdtStorage {
     private fun StockDayResult.addSpot(
         held: Long, price: Long, base: Long, fills: List<ResultRow>,
     ) {
-        val initial = held - fills.sumOf { row ->
+        val initial = (held - fills.sumOf { row ->
             val n = row[StockAudits.qty]
             if (row[StockAudits.action] == "SELL_FILL") -n else n
-        }
+        }).coerceAtLeast(0L)
         var shares = initial
-        var cost = initial * base
+        var costBd = BigDecimal.valueOf(initial).multiply(BigDecimal.valueOf(base))
         for (row in fills) {
             val n = row[StockAudits.qty]
             val cash = row[StockAudits.mdcDelta]
             net += cash
             if (row[StockAudits.action] == "SELL_FILL") {
-                if (shares > 0) cost = BigDecimal.valueOf(cost).multiply(BigDecimal.valueOf(shares - n))
-                    .divide(BigDecimal.valueOf(shares), 0, RoundingMode.HALF_UP).longValueExact()
-                shares -= n
+                if (shares > 0L) {
+                    val remShares = (shares - n).coerceAtLeast(0L)
+                    costBd = costBd.multiply(BigDecimal.valueOf(remShares))
+                        .divide(BigDecimal.valueOf(shares), 0, RoundingMode.HALF_UP)
+                }
+                shares = (shares - n).coerceAtLeast(0L)
             } else {
                 // 吃单可跨多个价位，审计价只代表最后一笔，故用实际成交总额。
-                cost += (-cash - row[StockAudits.feeMdc]) * 1000L
+                val fillNotionalMdc = (-cash - row[StockAudits.feeMdc]).coerceAtLeast(0L)
+                costBd = costBd.add(BigDecimal.valueOf(fillNotionalMdc).multiply(BigDecimal.valueOf(1000L)))
                 shares += n
             }
         }
         net += roundHalfUpMdc(held, price) - roundHalfUpMdc(initial, base)
-        floating += roundMilliToIntMdc(held * price - cost)
+        val floatingMilliBd = BigDecimal.valueOf(held).multiply(BigDecimal.valueOf(price)).subtract(costBd)
+        floating += floatingMilliBd.movePointLeft(3).setScale(0, RoundingMode.HALF_UP).longValueExact()
     }
 
     fun stockDayRanks(loss: Boolean, nameLimit: Int): List<LeaderboardEntry> = transaction {
@@ -7409,10 +7420,11 @@ object MdtStorage {
         }.orderBy(StockAudits.id to SortOrder.ASC).toList()
         val bases = events.filter { it[StockAudits.action] == "DAY_BASE" }.associateBy { it[StockAudits.symbol] }
         if (bases.isEmpty()) return@transaction emptyList()
-        // 首次安装时没有此前的午夜快照，从首个基准点开始统计。
+        // 首次安装时没有此前的午夜快照，从首个基准点之后（按自增 ID + 时间戳严格保序）开始统计。
         val since = bases.values.first()[StockAudits.createdAt]
+        val baseMaxId = bases.values.maxOf { it[StockAudits.id].value }
         val results = mutableMapOf<String, StockDayResult>()
-        val fills = events.filter { it[StockAudits.createdAt] >= since && isPersistentAccountUid(it[StockAudits.uid]) }
+        val fills = events.filter { it[StockAudits.id].value > baseMaxId && isPersistentAccountUid(it[StockAudits.uid]) }
             .filter { row ->
                 if (row[StockAudits.action] != "MARGIN_OPEN") return@filter true
                 results.getOrPut(row[StockAudits.uid]) { StockDayResult() }.net -= row[StockAudits.feeMdc]
@@ -8363,8 +8375,7 @@ object MdtStorage {
         val cleanReqId = clientReqId.trim().take(64)
 
         return transactionWithDeadlockRetry {
-            val ts = now()
-            lockGlobalStockMarketInTx(ts)
+            val ts = lockGlobalStockMarketInTx()
             if (cleanReqId.isNotEmpty()) {
                 val dup = StockOrders.selectAll().where {
                     (StockOrders.uid eq uid) and (StockOrders.clientReqId eq cleanReqId)
@@ -9003,8 +9014,7 @@ object MdtStorage {
             return StockTransferResult(false, "guest", "请先登录正式账号。")
         }
         return transactionWithDeadlockRetry {
-            val ts = now()
-            lockGlobalStockMarketInTx(ts)
+            val ts = lockGlobalStockMarketInTx()
             lockStockSubjectsSortedInTx(uid, ts = ts)
             val orderRow = StockOrders.selectAll().where {
                 (StockOrders.id eq orderId) and (StockOrders.uid eq uid)
@@ -9315,8 +9325,7 @@ object MdtStorage {
         minFeeMdc: Long = 1L,
         maxDailyMarginProfitMdc: Long = 1_500L,
     ): List<String> = transactionWithDeadlockRetry {
-        val ts = now()
-        lockGlobalStockMarketInTx(ts)
+        val ts = lockGlobalStockMarketInTx()
         val openUids = StockMarginPositions.select(StockMarginPositions.uid).where {
             val base = (StockMarginPositions.status eq "OPEN")
             if (targetSymbols != null && targetSymbols.isNotEmpty()) {
@@ -9377,8 +9386,7 @@ object MdtStorage {
         }
 
         return transactionWithDeadlockRetry {
-            val ts = now()
-            lockGlobalStockMarketInTx(ts)
+            val ts = lockGlobalStockMarketInTx()
             val stateRow = StockMarketState.selectAll().where { StockMarketState.id eq "global" }.firstOrNull()
                 ?: return@transactionWithDeadlockRetry StockMarginResult(false, "not_initialized", "股票市场尚未初始化。")
             val tradingDay = stateRow[StockMarketState.tradingDay]
@@ -9502,8 +9510,7 @@ object MdtStorage {
             return StockMarginResult(false, "guest", "请先注册并登录正式账号。")
         }
         return transactionWithDeadlockRetry {
-            val ts = now()
-            lockGlobalStockMarketInTx(ts)
+            val ts = lockGlobalStockMarketInTx()
             lockStockSubjectsSortedInTx(uid, ts = ts)
             val row = StockMarginPositions.selectAll().where {
                 (StockMarginPositions.id eq positionId) and (StockMarginPositions.uid eq uid)
@@ -9606,8 +9613,7 @@ object MdtStorage {
         impactBps: Int,
         source: String = "AUTO",
     ): StockNewsRecord? = transactionWithDeadlockRetry {
-        val ts = now()
-        lockGlobalStockMarketInTx(ts)
+        val ts = lockGlobalStockMarketInTx()
         val stateRow = StockMarketState.selectAll().where { StockMarketState.id eq "global" }.firstOrNull()
             ?: return@transactionWithDeadlockRetry null
         recordStockNewsInTx(
@@ -9705,8 +9711,7 @@ object MdtStorage {
         }
         val cleanName = playerName.trim().take(64).ifBlank { uid }
         return transactionWithDeadlockRetry {
-            val ts = now()
-            lockGlobalStockMarketInTx(ts)
+            val ts = lockGlobalStockMarketInTx()
             val offerRow = StockIpoOffers.selectAll().where { StockIpoOffers.id eq offerId }.firstOrNull()
                 ?: return@transactionWithDeadlockRetry StockIpoResult(false, "not_found", "未找到 IPO 发行标的 #$offerId。")
             if (offerRow[StockIpoOffers.status] != "OPEN") {
@@ -9977,8 +9982,7 @@ object MdtStorage {
     }
 
     fun settleStockIpoOffer(offerId: Int): StockIpoResult = transactionWithDeadlockRetry {
-        val ts = now()
-        lockGlobalStockMarketInTx(ts)
+        val ts = lockGlobalStockMarketInTx()
         val offerRow = StockIpoOffers.selectAll().where { StockIpoOffers.id eq offerId }.firstOrNull()
             ?: return@transactionWithDeadlockRetry StockIpoResult(false, "not_found", "未找到 IPO #$offerId。")
         if (offerRow[StockIpoOffers.status] != "OPEN") {
@@ -10004,8 +10008,7 @@ object MdtStorage {
         minMarginFeeMdc: Long = 1L,
         maxDailyMarginProfitMdc: Long = 1_500L,
     ): StockDayRolloverResult = transactionWithDeadlockRetry {
-        val ts = now()
-        lockGlobalStockMarketInTx(ts)
+        val ts = lockGlobalStockMarketInTx()
         val stateRow = StockMarketState.selectAll().where { StockMarketState.id eq "global" }.first()
         val curDay = stateRow[StockMarketState.tradingDay]
         val curAccumulated = stateRow[StockMarketState.activeRoundMillis]
