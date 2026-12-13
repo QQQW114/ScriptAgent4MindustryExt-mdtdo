@@ -17,22 +17,28 @@
 | **门户 Web** | `main` / `mdc-do` | `updater\update-web.bat` | `stats-web/**`（无需停游戏服，更新后重启 Web 进程） |
 | **仅邮件服务（主服）** | `main` | `updater\update-email-service.bat` | `email-service/**`（默认只增改不删） |
 
-常用命令：
+生产操作需单独授权。主服和分服分别设置目标路径、备份目录和 `branch`（主服 `main`，分服 `mdc-do`）。在 cmd 中将 `MAIN_SHA`、`SUB_SHA` 设为各自验收通过的 40 位提交号，按目标选择命令。
 
 ```bat
-:: 1. 每次先干跑预览（零改动，核对新增/变更/删除清单）
-update-mainserver.bat -DryRun
-update-subserver.bat -DryRun
+update-mainserver.bat -DryRun -Commit %MAIN_SHA%
+update-mainserver.bat -Commit %MAIN_SHA%
+update-web.bat -Branch main -Commit %MAIN_SHA%
 
-:: 2. 正式更新
-update-mainserver.bat
-update-subserver.bat
-
-:: 3. 出错快速回滚
-update-plugins.bat -Rollback
-update-web.bat -Rollback
-update-email-service.bat -Rollback
+update-subserver.bat -DryRun -Commit %SUB_SHA%
+update-subserver.bat -Commit %SUB_SHA%
+update-web.bat -Branch mdc-do -Commit %SUB_SHA%
 ```
+
+每次启动只解析一次指定的 SHA 或 ref，省略 `-Commit` 时锁定目标分支头。各阶段用同一个完整 SHA 下载归档、比对、备份并记录版本。解析或下载失败即中止。预览、正式部署和独立组件是不同调用，要显式复用相同的 SHA。各组件独立备份，后续阶段失败时已完成的组件保留。
+
+回滚前核对 `<backupPath>\plugins\.meta-<时间>.json` 的 `previousVersion.sha`，选择**更新前**包含目标版本的备份。
+
+```bat
+update-plugins.bat -RollbackTo 20261018-173000 -DryRun
+update-plugins.bat -RollbackTo 20261018-173000
+```
+
+插件回滚将全部受管文件与所选快照对齐，删除快照中没有的文件，包括后续各次新增的脚本和未受保护的手放文件。省略时间可用 `-Rollback` 恢复最近一次更新前的备份。主服、分服快捷入口只回滚插件。资源、Web 和邮件需分别用各自入口选择对应备份。
 
 > 代理下载支持：`-Proxy http://127.0.0.1:7897` 或 `-ProxyPort 7897`（也自动读取 `HTTPS_PROXY`）。
 
@@ -55,10 +61,8 @@ socketInputAddress=localhost
 - 退出码 `2`：预检阶段拒绝（如含 `.kt` 改动或 Socket 不可用），**目标文件零改动**；
 - 退出码 `3`：文件已落盘但部分脚本热重载失败，建议重启游戏服恢复干净状态。
 
-### 必须停服并清空编译缓存的场景
-以下任一改动**禁止热重载**，必须停服后执行 `update-plugins-clear-cache.bat`（或手工清空 `config/scripts/cache/`）再冷启动：
-
-1. 修改了 `scripts/wayzer/vote.lib.kt`、`scripts/wayzer/lib/*.kt` 或其他 `.kt` 模块库；
+### 必须停服并清理编译缓存的场景
+1. 插件更新或回滚新增、修改、删除任何 `.kt`（包括 `wayzer/vote.lib.kt`、`wayzer/lib/`、`coreLibrary/db/lib/`、`coreMindustry/lib/`）时，运行中拒绝执行（退出码 2）。`-Force`、`-NoHotReload` 和 `requireServerStopped=false` 都不能绕过。先停服，再执行原命令。更新器替换文件后清理 `.ktc` 并记录数量，最后由运维手动冷启动并检查脚本加载结果。退出码 0 只表示文件处理完成。
 2. 更换服务端 JAR（`server-*.jar` + `server.properties` 的 `jar=`）、ScriptAgent 插件本体（`config/mods/ScriptAgent4MindustryExt-3.4.0-allInOne.jar`）或 `libs/` 依赖库；
 3. 首次启用或大幅跨版本升级。
 
@@ -72,7 +76,7 @@ socketInputAddress=localhost
 |---|---|---|
 | 游戏数据库与脚本配置 | `config\scripts\data\` | 含 H2 数据库 `h2DB.db.mv.db`、KV 存储 `kvStore.mv`、`ip2region_v4.xdb`、`lang.ini`、`config.conf`（含各服邮箱 Token 与参数） |
 | 外部内容包 | `config\scripts\external-cp\` | 生产已上架 DP / CP 包 |
-| 编译缓存 | `config\scripts\cache\` | 运行中勿动；停服清缓存时清空内容让服务端重建 |
+| 编译缓存 | `config\scripts\cache\` | 运行中勿动，停服清缓存只删除 `.ktc` |
 | 游戏服运行数据 | `config\saves\`、`maps\`、`stats\`、`logs\`、`music-jukebox\`、`assetCache\`、`settings*.bin`、`rules.hjson` | 存档、地图、统计、日志与游戏设置（`config\assets\` 由仓库 `assets/` 以只增改不删策略同步） |
 | 服务端配置 | `mdtserver\server.properties` | 仅按需合并单个键（如切换 `jar=`），不要整文件覆盖 |
 | 门户 Web 配置与数据 | `stats-web\web-config.json`、`web-config.ps1`、`stats-web\web-data\` | 含生产管理员密码哈希、监听配置、待审投稿与审计日志 |
