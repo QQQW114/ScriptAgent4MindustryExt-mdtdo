@@ -1,12 +1,8 @@
-# MDT DO 开发、调试与文档协作工作流
+# MDT DO 与 MDC DO 协作规则
 
-> 目标：为所有人类协作者与 AI Agent（尤其是**单模块、短会话**的 Vibe Coding 模式）提供一套统一、防呆、可机检的开发与维护流程。
-
----
+这里统一说明谁来决定、何时关联 Issue、如何交付和授权。工程约束与验收矩阵见 [AGENTS.md](../AGENTS.md)，模块入口见 [architecture.md](architecture.md)。
 
 ## 1. 信息与职责分层
-
-维护良好的仓库需要让**文档只干文档该干的事**，过程记录与临时产物放到更合适的载体：
 
 | 载体 | 唯一职责 | 生命周期 | 常见误用（禁止） |
 |---|---|---|---|
@@ -18,68 +14,29 @@
 
 ---
 
-## 2. 改动分级：什么时候必须开 Issue
+## 2. 任务范围与决定权
 
-| 级别 | 判定标准 | 流程要求 |
-|---|---|---|
-| **小改动** | 单脚本 Bug 修复、文案微调、单个配置项或文档纠偏 | 直接从 `main` 切分支 → 修改 → 验收 → 开 PR |
-| **中/大改动** | 新增功能模块、跨多个脚本联动、修改 `wayzer/lib/*.kt` 或 `vote.lib.kt`、变更数据库表结构、Web/更新器架构改动 | **必须先开 GitHub Issue**（使用 `.github/ISSUE_TEMPLATE/feature-task.md`）明确目标与“不做什么” → 按模块拆分子任务 → 每个模块开独立会话与 PR（关联 `Refs #N` / `Closes #N`） |
+- 先核对目标分支、提交、未提交改动和关联的 Issue、PR。按实际影响查阅相关领域文档与源码，确认已有入口、依赖和两服差异。任务拆分、对话数量和 PR 范围由实际工作决定。
+- 单脚本修复、文案或参数微调可直接切分支。新增模块、跨脚本联动、修改核心库或表结构、调整 Web 或更新器架构，须先创建或关联 GitHub Issue，明确目标、范围和验收条件。核心库改动还须写明必要性。
+- 已有决定按[项目共识](architecture.md#5-设计原则系统例外与实现参考)和领域文档执行。常规接入由 Agent 查现行注册代码和接口。局部玩法仍有实质取舍时，向当前需求方说明建议和影响。调整全服方向、跨系统经济或权限规则，由项目负责人决定。
+- 新确认的跨系统原则写入项目共识，局部例外写在对应领域文档并与共识互链。判断现有行为时，以目标分支源码、适用配置和运行证据为准。与设计冲突时说明差异和影响，不能把现有写法当作已获确认的规则。
 
 ---
 
-## 3. 单模块新会话 5 步线性闭环（推荐标准流程）
+## 3. 开发与交付
 
-```mermaid
-flowchart LR
-    S1["1. 定向启动\n读 AGENTS + 路由表 + 目标文档"] --> S2["2. 锁定范围\n大改动先开 Issue / 切分支"]
-    S2 --> S3["3. 修改与最小同步\n改代码 + 1篇领域文档 + CHANGELOG"]
-    S3 --> S4["4. 自动化门禁\nmdt-dev check + verify"]
-    S4 --> S5["5. 提交 PR & 结束会话\n贴验收摘要 / 下一模块开新对话"]
-```
+1. 通用改动从最新 `main` 切出 `feat/`、`fix/`、`docs/` 或 `chore/` 分支。只改任务涉及的内容，保留其他任务的工作。
+2. 行为、命令、配置或数据结构变化时，同步更新受影响的文档，删除过期描述。涉及玩家体验或运维部署时，在 [CHANGELOG.md](../CHANGELOG.md) 的 `Unreleased` 下写一行摘要。
+3. 按 [AGENTS.md](../AGENTS.md) §5 执行所有适用的验收，命令见 [调试手册](dev-and-debug.md)。静态检查只能发现部分文本问题，无法证明技术描述正确。改动脚本必须真实冷启动，改动 `.kt` 核心库须加 `-ClearCache`，严禁热重载核心库。
+4. 核对待提交文件。提交或 PR 写明受测分支与提交、环境、检查结果、未验证项及分服状态。部分交付用 `Refs #N` 关联 Issue，写清已完成与剩余项。全部适用项通过后才用 `Closes #N`。
 
-### 第 1 步：定向启动（不乱扫全仓）
-1. 读根目录 [AGENTS.md](../AGENTS.md) 确认红线。
-2. 查 [docs/architecture.md](architecture.md) 模块路由表，定位目标代码路径与唯一对应的领域文档。
-3. 只读取该 1 篇领域文档与目标源码，不在无关文件上消耗上下文。
+### 合并与授权
 
-### 第 2 步：切分支与确认边界
-- 从最新 `main` 切分支：`feat/<topic>` / `fix/<topic>` / `docs/<topic>` / `chore/<topic>`。
-- 中/大改动确认对应 GitHub Issue 已建立；草稿与测试清单写入 `.scratch/`。
-- 如需修改 `wayzer/lib/*.kt` 或 `vote.lib.kt`，先在 Issue 说明必要性，并准备好执行**清缓存冷启动**。
+有权限的协作者可自行合并已通过对应验收的常规 PR。紧急修复按团队明确约定处理。
 
-### 第 3 步：修改代码 + 最小文档更新
-- 遵守最小改动原则，不顺手重构或格式化无关文件。
-- 仅在行为、命令、配置或数据结构变化时更新对应 **1 篇领域文档**（只改现行事实，删除过期旧描述）。
-- 涉及玩家可见或运维部署变化时，在根目录 `CHANGELOG.md` 的 `Unreleased` 下追加 **1 行**摘要。
-
-### 第 4 步：强制执行本地门禁脚本
-所有验收统一走 `tools/mdt-dev.ps1`（完整命令见 [docs/dev-and-debug.md](dev-and-debug.md)）。
-
-> **作用域硬规则**：`mdt-dev.ps1 check` 仅是**轻量、快速的静态文本预检小工具**，**不调用 Kotlin / ScriptAgent 编译器、不启动服务端**，只能拦截常见静态违规，**绝对不能替代冷启动验收**。凡改动任何 `.kts` 或 `.kt` 脚本，最终完成改动前**必须**冷启动服务端跑通 `verify -Mode cold`（改 `.kt` 核心库必须加 `-ClearCache`）；仅纯文档、纯 `tools/` 非脚本改动或纯同步已验收代码可豁免冷启动，且须在交付说明中明确写出。
-
-```powershell
-# 1) 轻量静态预检（秒级文本/规范检查，不编译 Kotlin，不可替代冷启动）
-pwsh -NoProfile -File tools\mdt-dev.ps1 check
-
-# 2) 脚本改动：开发途中改纯 .kts 可快速热重载（最终交付前仍须冷启动一次）
-pwsh -NoProfile -File tools\mdt-dev.ps1 reload -Scripts wayzer/cmds/xxx
-
-# 3) 脚本改动最终完成必跑：冷启动全量验收（改 .kt 核心库必须加 -ClearCache）
-pwsh -NoProfile -File tools\mdt-dev.ps1 verify -Mode cold
-#    协作者独立克隆仓库请加 -SyncToServer；交付须贴出启动汇总/scriptdiag/listFailed
-
-# 4) Web / 邮件服务改动跑隔离冒烟
-pwsh -NoProfile -File tools\mdt-dev.ps1 smoke-web
-pwsh -NoProfile -File tools\mdt-dev.ps1 smoke-email
-
-# 5) 菜单改动（AI Agent 视觉自检必跑：抓拍多视口 PNG 拼图并直接读图核对）
-pwsh -NoProfile -File tools\mdt-dev.ps1 menu-preview -Command "/posts" -DebugOverlay -AutoStart
-```
-
-### 第 5 步：标准 PR 交付并结束会话
-- 核对 `git status` 只含预期文件；
-- 按 `.github/PULL_REQUEST_TEMPLATE.md` 填写 PR，直接粘贴 `mdt-dev.ps1` 输出的验收摘要，并如实写明**未验证项**（如需要真实玩家/客户端交互的链路）；
-- **本模块完成后结束当前 AI 会话**，下一个模块开启全新对话。
+- 本地文件同步、本地提交和任务整合是不同操作。Agent 按当前操作者授权的范围执行，整合请求只覆盖指定任务。
+- Agent 写入远端（含更新 Issue、推送分支、创建或合并 PR）须有当前操作者的明确授权。主服合入与分服推送分别确认目标分支。
+- 生产更新或回滚须单独获得目标服的明确授权。提交、合并或推送均不授予生产操作权限。
 
 ---
 
@@ -105,6 +62,6 @@ pwsh -NoProfile -File tools\mdt-dev.ps1 menu-preview -Command "/posts" -DebugOve
 
 ## 5. 主服（`main`）与分服（`mdc-do`）同步协作
 
-- **所有通用功能与 Bug 修复均先合入 `main`**，经 review 与验收后再按 [docs/mdc-do-sync.md](mdc-do-sync.md) 同步到 `mdc-do`。
-- **主工作区维护者双仓同步**：在 `server/mdtdo/` 完成调试后，使用 `tools/sync-repo.ps1` 将改动安全同步到开源仓 `ScriptAgent4MindustryExt-mdtdo/`，确认 `git status` 无误后再由维护者提交与推送。
-- **严禁未通过冷启动验收的代码合入主线**：编译失败等于不合格交付，不允许“先合并再修”。
+- 通用变更先合入 `main`，再按 [分服同步规范](mdc-do-sync.md) 跟进 `mdc-do`。游戏内邮件属于通用功能，注册邮箱验证与独立发信服务仅用于主服。保留各服注册流程、运营配置和运行数据。
+- 分别报告两服的同步、验收与部署状态。分服尚未跟进时标明待同步内容，主服验收只代表主服。
+- 本地维护工作区的 `tools/sync-repo.ps1` 仅在本机镜像文件。先核对分支和预览差异，避免覆盖其他任务或分服定制。根目录规则文件与 `.github/` 在镜像范围外，需分别核对。独立克隆直接在目标仓库工作。

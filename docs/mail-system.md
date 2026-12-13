@@ -26,7 +26,7 @@
 
 ## 2. 身份主体与双因子准入规则
 
-邮件、领奖与联动抽奖采用独立主体解析 `TrustLevel.resolveMailActorIdentity(player)`，严格拦截未认证普通游客：
+邮件、领奖与联动抽奖通过 `TrustLevel.resolveMailActorIdentity(player)` 解析身份。临时身份仅在这些流程中有效，其他系统仍按各自的登录与权限要求处理，见[项目共识](architecture.md#5-设计原则系统例外与实现参考)。
 
 | 玩家形态 | 解析主体 ID | 允许能力 | 约束说明 |
 |---|---|---|---|

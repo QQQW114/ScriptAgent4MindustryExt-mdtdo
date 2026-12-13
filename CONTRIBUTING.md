@@ -16,28 +16,13 @@
 | `docs/` | 现行架构、工作流与各系统规范文档（只记现行事实） |
 | `.scratch/` | 本地临时草稿箱（除 README 外全部 `.gitignore`，放测试计划与排查笔记） |
 
-## 分支策略
+## 开发与交付
 
-- **`main`**：主服（MDT DO）主线分支，包含完整功能（含 QQ 邮箱绑定与 `email-service/`）。**所有 PR 默认提向 `main`**，严禁直推。
-- **`mdc-do`**：分服（MDC DO）分支，本质是客制化主服（关闭部分帖子系统、经济倍率宽松、账号系统无邮箱验证与 `email-service/`）。通用功能合入 `main` 后再按 [`docs/mdc-do-sync.md`](docs/mdc-do-sync.md) 同步到 `mdc-do`。
-- **特性/修复分支**：`feat/<topic>`、`fix/<topic>`、`docs/<topic>`、`chore/<topic>`。
-
-## 标准协作流程
-
-1. **先分大小**：
-   - 小改动（单脚本修复/文案/参数）：直接从 `main` 切分支开发。
-   - 中/大改动（新模块、跨多脚本、修改 `.kt` 核心库、数据库表变更、Web/更新器架构改动）：**先提 GitHub Issue**（使用 `.github/ISSUE_TEMPLATE/feature-task.md`），拆分模块、明确边界，再按模块分 PR 推进并关联 `Refs #N` / `Closes #N`。
-2. **单模块、短会话开发**：每次只做一件事，不顺手重构无关文件；完成后立刻开 PR 并结束当前 AI 会话。
-3. **跑通本地验收门禁**：
-   - 无服务端环境也必须先跑：`pwsh -NoProfile -File tools\mdt-dev.ps1 check`（必须 0 报错）。
-   - 修改 `scripts/` 时配置本机测试服路径（复制 `tools/dev-local.example.json` 为 `tools/dev-local.json`），运行：
-     `pwsh -NoProfile -File tools\mdt-dev.ps1 verify -Mode cold -SyncToServer`（改 `.kt` 库必须加 `-ClearCache`）。
-   - 修改 `stats-web/` 或 `email-service/` 时运行 `smoke-web` / `smoke-email`。
-   - 涉及菜单（`MenuBuilder` / `MenuV2` / `MenuV3`）改动时，AI Agent 须运行 `pwsh -NoProfile -File tools\mdt-dev.ps1 menu-preview ...` 生成多视口 PNG 拼图并读图核对（无需官方资产即可零配置开箱使用，也可用 `tools/menu-preview/sync-assets.mjs` 拉取官方字体与贴图；详见 `tools/menu-preview/README.md`）。
-4. **最小文档同步**：
-   - 行为/配置/指令变化 → 同步修改对应 1 篇 `docs/<系统>.md`（只写现行事实），并在 `CHANGELOG.md` 顶部补充 1 行摘要。
-   - 测试计划、排查记录、过程草稿放 `.scratch/`（不入库）或写在 PR 描述里，**不要提交进 `docs/`**。
-5. **提交信息**：中文，`type(scope): 简明摘要`（`feat` / `fix` / `docs` / `refactor` / `chore` / `perf`），正文写清动机、变更与验证结果。
+1. 按 [协作规则](docs/workflow.md) 判断任务范围和决定权。小改动可直接切分支，中大型改动先创建或关联 Issue。根据 [模块导航](docs/architecture.md) 查阅相关源码和文档，按实际影响更新文档。
+2. 通用改动从最新 `main` 开发，合入后按 [分服同步规范](docs/mdc-do-sync.md) 跟进 `mdc-do`。分服保留自己的账号流程和运营配置。
+3. 按 [AGENTS.md](AGENTS.md) §5 执行适用的验收。独立克隆的测试服配置和命令见 [调试手册](docs/dev-and-debug.md)。只有静态检查结果时，不得把脚本标为已通过冷启动。
+4. 提交信息用中文，格式为 `type(scope): 简明摘要`（`feat` / `fix` / `docs` / `refactor` / `chore` / `perf`）。正文写清动机、变更与验证结果。部分交付用 `Refs #N` 并注明剩余项。
+5. 有权限的协作者可自行合并已验收的常规 PR。紧急修复按团队约定处理。Agent 的远端操作与生产发布分别遵守 [授权规则](docs/workflow.md#合并与授权)。
 
 ## 绝对红线速览
 
@@ -49,4 +34,4 @@
 
 ## AI 辅助开发声明
 
-本仓库接受 AI / Vibe Coding 贡献，但与人类代码适用同一质量门槛：必须通过 `tools/mdt-dev.ps1 check` 与对应实机验收，由维护者 review 后合并。
+人类与 AI 辅助开发适用相同的验收标准。交付时写清受测版本、环境、检查结果、未覆盖项和分服状态。

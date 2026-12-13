@@ -12,6 +12,8 @@
 
 ## 玩家指令
 
+游客可以浏览商品。购买称号和技能时，`shopCore.kts` 的 `completeShopPurchase` 核对正式账号并扣款，扣款失败不发货。身份和余额限制见[项目共识](architecture.md#5-设计原则系统例外与实现参考)。
+
 - `/shop`、`/商店`、`/shops`：打开商店列表。
 - `/titleshop`、`/称号商店`：直接打开称号商店。
 - `/skillshop [protocol]`、`/技能商店 [协议]`：直接打开技能商店（MenuV3 双页签：常规商店技能 / 协议技能；传入 `protocol` 或 `协议` 直接定位协议技能页签）。

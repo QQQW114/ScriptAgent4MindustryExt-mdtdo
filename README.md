@@ -4,7 +4,6 @@
 
 ```text
 warning：本仓库包含大量 AI 辅助生成与维护的代码与文档，稳定运行得益于 ScriptAgent 架构与自动化冷启动验收工具链。
-协作前请先阅读 AGENTS.md 与 docs/workflow.md，遵守单模块短会话与机器门禁规范。
 ```
 
 ## 仓库目录
@@ -31,18 +30,20 @@ warning：本仓库包含大量 AI 辅助生成与维护的代码与文档，稳
 - **AI Agent 必读**：[AGENTS.md](AGENTS.md)
 - **人类贡献者指南**：[CONTRIBUTING.md](CONTRIBUTING.md)
 - **系统架构与模块路由**：[docs/architecture.md](docs/architecture.md)
-- **统一工作流与文档纪律**：[docs/workflow.md](docs/workflow.md)
+- **任务分级、决定权、合并与发布授权**：[协作规则](docs/workflow.md)
 - **本地调试与排障手册**：[docs/dev-and-debug.md](docs/dev-and-debug.md)
 - **生产部署与双服同步**：[docs/deployment.md](docs/deployment.md) · [docs/mdc-do-sync.md](docs/mdc-do-sync.md)
 - **未决事项与变更日志**：[docs/backlog.md](docs/backlog.md) · [CHANGELOG.md](CHANGELOG.md)
 
 ## 快速验证（本地开发 / 提 PR 前）
 
+按 [AGENTS.md](AGENTS.md) §5 选择验收项。纯文档改动只跑静态检查。脚本改动必须冷启动，核心库改动须加 `-ClearCache`，禁止热重载核心库。
+
 ```powershell
 # 1. 静态体检（无需本地测试服，秒级完成）
 pwsh -NoProfile -File tools\mdt-dev.ps1 check
 
-# 2. 如有本地测试服：复制 tools/dev-local.example.json 为 tools/dev-local.json 填 serverDir 后运行冷启动验收
+# 2. 独立克隆先复制 tools/dev-local.example.json 为 tools/dev-local.json，serverDir 指向隔离测试服
 pwsh -NoProfile -File tools\mdt-dev.ps1 verify -Mode cold -SyncToServer
 
 # 3. 涉及菜单改动时（专为 AI Agent 视觉自检设计；人类可直接进游戏测试）：

@@ -14,7 +14,8 @@
 - **分服快速同步**：`update-subserver` = 只同步插件 `scripts`（默认分支 `mdc-do`，
   **不部署 `email-service` 与邮箱验证脚本**，保留分服原有账号与玩法配置）。
 
-> 两个服的分支约定（分支由维护者统一维护，更新器只按分支名下载 zip，**不会切/改任何 git 分支**）：
+> 使用更新器操作生产服前，Agent 须取得针对目标服的明确授权。分支推送、合并及发布权限见 [协作规则](../docs/workflow.md#合并与授权)。
+>
 > **主服 MDT DO = `main`**（包含 QQ 邮箱验证与 `email-service`）；**分服 MDC DO = `mdc-do`**（不含邮箱验证与 `email-service`，与 `main` 同步通用功能与修复）。
 > 详见 [§2.1](#21-主服--分服分支策略与快速同步)。
 
@@ -74,7 +75,7 @@ updater/
 |---|---|---|---|
 | **主服 MDT DO** | `update-mainserver.bat` | 插件 `scripts/**`（严格镜像 + 可选热重载）+ `email-service/**`（只增改，保护 `config.json`/`logs`） | `main` |
 | **主服仅插件** | `update-mainserver-scripts.bat` | 只同步 `scripts/**`（严格镜像 + 热重载），完全不检查/不更新 email-service | `main` |
-| **分服 MDC DO** | `update-subserver.bat` | 只同步插件 `scripts/**`（严格镜像 + 可选热重载），不部署 email-service/账号系统 | `mdc-do`（`-Branch` 可覆盖） |
+| **分服 MDC DO** | `update-subserver.bat` | 只同步插件 `scripts/**`（严格镜像 + 可选热重载），保留分服账号流程 | `mdc-do`（`-Branch` 可覆盖） |
 
 ```bat
 :: 第一次使用先预览（零风险，不改任何文件）
@@ -98,7 +99,7 @@ update-subserver.bat
 |---|---|---|---|---|
 | `update-mainserver.bat` | **主服一键**：`scripts/**`（严格镜像 + 运行中逐个热重载）+ `email-service/**`（只新增/更新） | 插件部分同 `update-plugins`；email-service 不需要停游戏服 | `data\`、`external-cp\`、`cache\`；`email-service` 的 `config.json`、`logs\`、`dist\` | 邮件服务如正在运行需**重启**；游戏服无需重启 |
 | `update-mainserver-scripts.bat` | **主服仅插件**：只同步 `scripts/**`（`main`，严格镜像 + 运行中逐个热重载），不检查/不更新 email-service | 同 `update-plugins`（socket 可用时逐个热重载） | `data\`、`external-cp\`、`cache\` | 无（服务器未运行则手动启动验证） |
-| `update-subserver.bat` | **分服一键**：只严格镜像 `scripts/**`（默认分支 `mdc-do`，不含账号系统） | 同 `update-plugins`（socket 可用时热重载） | `data\`、`external-cp\`、`cache\` | 无（服务器未运行则手动启动验证） |
+| `update-subserver.bat` | **分服一键**：只严格镜像 `scripts/**`（默认分支 `mdc-do`） | 同 `update-plugins`（socket 可用时热重载） | `data\`、`external-cp\`、`cache\` | 无（服务器未运行则手动启动验证） |
 | `update-email-service.bat` | 只同步 `email-service/**`（默认只新增/更新、不删除本地文件） | 否 | `config.json`、`logs\`、`dist\` | 更新后自动重启计划任务（`-NoRestartEmailService` 可关闭） |
 | `update-plugins.bat` | 严格镜像 `scripts/**` → `serverScriptsPath`；服务器运行中时通过 console socket **逐个**热重载变更脚本 | **否**（socket 可用时逐个热重载；首次部署 socket 需停服一次） | `data\`、`external-cp\`、`cache\`（不碰不备份不删） | 无（服务器未运行则手动启动验证） |
 | `update-web.bat` | 严格镜像 `stats-web/**` → `statsWebPath` | 否 | `web-data\`、`web-config.json`、`web-config.ps1` | **重启 Web 进程** |
@@ -125,10 +126,9 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\update-plugins.ps1 -Dr
 
 要点：
 
-- 更新器**只按分支名下载 zip**，**不会**在服务器上 `git checkout`/`merge`/切换任何分支；
-  分支的创建/合并/推送由维护者统一负责（当前约定：主服 `main`、分服 `mdc-do`）。
+- 更新器按分支名下载 zip，不在服务器上切换或合并分支。通用改动先合入 `main`，再按 [分服同步规范](../docs/mdc-do-sync.md) 跟进 `mdc-do`。
 - 分服默认分支 `mdc-do` 可通过 `-Branch <分支名>` 覆盖（例如临时演练另一个基线的分支）；
-  主服默认 `main`，同样可覆盖。**分服不要用 `main`**，否则会把账号/邮箱系统带过去。
+  主服默认 `main`，同样可覆盖。**分服不要用 `main`**，否则会引入主服注册邮箱验证依赖。
 - 两个服的 updater 各自独立部署、各自复制一份 `updater\`，`config.json` 填本机路径；
   分支的默认值在 `.bat`/`.ps1` 里（主服 `main`、分服 `mdc-do`），一般不用改 `config.json` 的 `branch`。
 
@@ -174,7 +174,7 @@ update-subserver.bat -Branch mdc-do
 update-subserver.bat -Rollback
 ```
 
-- 分服脚本**不同步** `email-service`、`stats-web`，也不部署任何账号/邮箱系统服务；
+- 分服脚本随插件同步通用功能（包括游戏内邮件），不同步 `email-service` 和 `stats-web`。
   分服要更新 Web 仍可用独立的 `update-web.bat`（如果分服也跑 Web）。
 - 其余保护规则、热重载、停服要求、退出码与 `update-plugins` 一致。
 
@@ -598,12 +598,11 @@ A：`.\update-plugins.bat -Rollback`（或 `-RollbackTo <备份目录名>`）。
 **Q：主服和分服分别用哪个脚本、哪个分支？**
 A：主服 MDT DO 用 `update-mainserver.bat`（默认分支 `main`，同步 plugins + email-service）；
 分服 MDC DO 用 `update-subserver.bat`（默认分支 `mdc-do`，只同步 plugins）。
-分支由维护者统一维护，更新器只下载 zip、不切分支；分服用 `-Branch` 可临时覆盖，但**不要**长期指向 `main`
-（会把邮箱绑定脚本带过去）。详见 §2.1。
+分服的分支选择与更新范围见 §2.1。
 
 **Q：分服会不会被带上邮箱绑定服务？**
 A：不会。分服脚本 `update-subserver.bat` 只部署仓库 `scripts/**`，且默认从 `mdc-do` 分支下载
-（该分支不包含邮箱验证脚本，保留原有验证码体系）；它也不同步 `email-service/`。
+（该分支使用 QQ 号和密码注册，不包含邮箱验证脚本），也不同步 `email-service/`。
 
 **Q：email-service 更新后要做什么？`config.json` 会被覆盖吗？**
 A：`config.json` 在 `protectedEmailFiles` 里（默认），**永远不会**被仓库内容覆盖/删除，
