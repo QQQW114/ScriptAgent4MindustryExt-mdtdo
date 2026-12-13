@@ -69,9 +69,9 @@ MDT DO 是一套完整的 Mindustry 专服产品，统一维护游戏服务端�
 | 游戏内邮件与计数型资产交换 | `scripts/wayzer/user/mailSystem.kts`、`scripts/wayzer/lib/MdtStorage.kt` | [mail-system.md](mail-system.md) |
 | 惩罚与检举体系 | `scripts/wayzer/ext/playerMute.kts`、`playerBuildBan.kts`、`cmds/voteOb.kts`、`voteMute.kts`、`user/punishmentReport.kts` | [punishment-system-design.md](punishment-system-design.md) |
 | 数据库与持久化 | `scripts/coreLibrary/db/`、`DBConnector.kts`、`wayzer/lib/MdtStorage.kt`、`tools/db-migration/` | [database-system.md](database-system.md) |
-| 技能系统 | `scripts/wayzer/user/ext/skills*.kts`、`wayzer/user/skillShop.kts` | [skill-system.md](skill-system.md) |
-| 抽奖系统 | `scripts/wayzer/user/ext/skillsLottery.kts`、`skillsLotteryUnits.kts` | [lottery-system.md](lottery-system.md) |
-| 商店系统 | `scripts/wayzer/user/shopCore.kts`、`titleShop.kts`、`skillShop.kts` | [shop-system.md](shop-system.md) |
+| 技能系统（`/skill`、`/skill lottery` 为商店技能，非抽奖大厅） | `scripts/wayzer/user/ext/skills.kts`、`skills.lib.kt`、`skillsCommon.kts`、`skillsLevel2.kts`、`skillsLevel3.kts`、`skillsHybrid.kts`、`skillsGodAdmin.kts`、`scripts/wayzer/user/skillShop.kts`（协议菜单按 `proto_` 前缀分类） | [skill-system.md](skill-system.md) |
+| 抽奖系统（`/lottery`、`/抽奖`、`/skill` 顶层 `lottery_hall`） | `scripts/wayzer/user/ext/skillsLottery.kts`、`skillsLotteryUnits.kts`、`scripts/wayzer/user/skillShop.kts`（共享 `MdtPlayerSkills` 协议解锁；允许双因子 `staff:<uuid>` 例外，不可外推至商店） | [lottery-system.md](lottery-system.md) |
+| 商店系统（`/shop`、`/titleshop`、`/skillshop`） | `scripts/wayzer/user/shopList.kts`、`shopCore.kts`、`titleShop.kts`（空表预设不覆盖已有库表）、`skillShop.kts`（按 `protocolTier` 分区；直购与抽奖共享 `MdtPlayerSkills`）、`scripts/wayzer/lib/MdtStorage.kt` | [shop-system.md](shop-system.md) |
 | 成就系统 | `scripts/wayzer/user/achievement.kts` | [achievement-system.md](achievement-system.md) |
 | 帖子系统 | `scripts/wayzer/user/forumPosts.kts` | [forum-posts.md](forum-posts.md) |
 | Wiki 系统 | `scripts/wayzer/user/wiki.kts` | [wiki-system.md](wiki-system.md) |
