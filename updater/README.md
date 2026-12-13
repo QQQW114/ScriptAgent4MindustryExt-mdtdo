@@ -9,12 +9,12 @@
 - 服务器门户 Web：仓库 `stats-web/**` → `statsWebPath`（更新后需重启 Web 进程）；
 - 邮件服务（主服 MDT DO）：仓库 `email-service/**` → `emailServicePath`（只新增/更新，
   **保护生产 `config.json` 与 `logs\`/`dist\`**，更新成功后自动重启计划任务 `MDT Email Service` 使新代码生效）；
-- 清缓存变体：先清空脚本编译缓存，再严格镜像更新插件（必须停服）；
-- **主服快速同步**：`update-mainserver` = 插件 `scripts`（分支 `main`，可运行中热重载）+ `email-service`；
-- **分服快速同步**：`update-subserver` = 只同步插件 `scripts`（默认分支 `mdc-do`，
+- 清缓存入口必须停服，镜像完成后删除编译缓存 `*.ktc`。
+- **主服快速同步** `update-mainserver` 更新 `main` 的 `scripts`、`assets` 和 `email-service`。
+- **分服快速同步** `update-subserver` 更新 `mdc-do` 的 `scripts` 和 `assets`，
   **不部署 `email-service` 与邮箱验证脚本**，保留分服原有账号与玩法配置）。
 
-> 两个服的分支约定（分支由维护者统一维护，更新器只按分支名下载 zip，**不会切/改任何 git 分支**）：
+> 更新器按锁定的提交下载归档，服务器无需切换 Git 分支。
 > **主服 MDT DO = `main`**（包含 QQ 邮箱验证与 `email-service`）；**分服 MDC DO = `mdc-do`**（不含邮箱验证与 `email-service`，与 `main` 同步通用功能与修复）。
 > 详见 [§2.1](#21-主服--分服分支策略与快速同步)。
 
@@ -24,9 +24,9 @@
 updater/
 ├─ config.json                          # 唯一需要改的文件（绝对路径 + 仓库/代理/保护规则）
 ├─ UpdateCommon.ps1                     # 公共实现（各入口脚本共用；一般不用改）
-├─ update-mainserver.ps1 / .bat         # ★ 主服（MDT DO）快速同步：scripts(main) + email-service
-├─ update-mainserver-scripts.bat         # ★ 主服只更新 scripts(main)，不检查/不更新 email-service
-├─ update-subserver.ps1 / .bat          # ★ 分服（MDC DO）快速同步：只 scripts(默认 mdc-do)
+├─ update-mainserver.ps1 / .bat         # 主服 scripts + assets + email-service
+├─ update-mainserver-scripts.bat         # 主服 scripts + assets
+├─ update-subserver.ps1 / .bat          # 分服 scripts + assets
 ├─ update-email-service.ps1 / .bat      # ★ 只同步 email-service（保护 config.json / logs）
 ├─ update-assets.ps1 / .bat             # ★ 只同步服务器静态资源 assets（只增改不删，支持回滚）
 ├─ update-plugins.ps1 / .bat            # ① 严格镜像更新服务器插件脚本（运行中可 console socket 逐个热重载）
@@ -63,8 +63,7 @@ updater/
 6. **只想更新 Web**：随时运行 `.\update-web.bat`（**不需要**关闭游戏服），更新完**重启 Web 进程**
    （关闭 `start-web` 窗口后重新运行 `start-web.bat`）。
 
-> 生产升级推荐顺序：`-DryRun` 预览 → 服务器运行中直接 `update-plugins.bat`（socket 热重载）
-> 或停服后 `update-plugins.bat` → 启动服务器验证；Web 可以独立更新，`update-web.bat` 后重启 Web 即可。
+> 生产操作需另获明确授权。预览和正式更新请传入同一个验收通过的完整 SHA，详见 [版本检查](#7-版本检查)。
 
 ### 1.1 主服 / 分服一条命令（2026-11-02 新增，推荐）
 
@@ -72,19 +71,17 @@ updater/
 
 | 服务器 | 命令 | 同步内容 | 分支 |
 |---|---|---|---|
-| **主服 MDT DO** | `update-mainserver.bat` | 插件 `scripts/**`（严格镜像 + 可选热重载）+ `email-service/**`（只增改，保护 `config.json`/`logs`） | `main` |
-| **主服仅插件** | `update-mainserver-scripts.bat` | 只同步 `scripts/**`（严格镜像 + 热重载），完全不检查/不更新 email-service | `main` |
-| **分服 MDC DO** | `update-subserver.bat` | 只同步插件 `scripts/**`（严格镜像 + 可选热重载），不部署 email-service/账号系统 | `mdc-do`（`-Branch` 可覆盖） |
+| **主服 MDT DO** | `update-mainserver.bat` | `scripts`、`assets`、`email-service` | `main` |
+| **主服插件与资源** | `update-mainserver-scripts.bat` | `scripts`、`assets` | `main` |
+| **分服 MDC DO** | `update-subserver.bat` | `scripts`、`assets` | `mdc-do` |
 
 ```bat
-:: 第一次使用先预览（零风险，不改任何文件）
-update-mainserver.bat -DryRun
-update-mainserver-scripts.bat -DryRun
-update-subserver.bat  -DryRun
-:: 正式更新
-update-mainserver.bat
-update-mainserver-scripts.bat
-update-subserver.bat
+:: 在 cmd 中将 MAIN_SHA 或 SUB_SHA 设为对应服务器已验收的完整提交号，按目标选择命令
+update-mainserver.bat -DryRun -Commit %MAIN_SHA%
+update-mainserver.bat -Commit %MAIN_SHA%
+update-mainserver-scripts.bat -Commit %MAIN_SHA%
+update-subserver.bat -DryRun -Commit %SUB_SHA%
+update-subserver.bat -Commit %SUB_SHA%
 ```
 
 > 分支名、`main` / `mdc-do` 的用途与完整注意事项见 [§2.1](#21-主服--分服分支策略与快速同步)。
@@ -96,13 +93,13 @@ update-subserver.bat
 
 | 脚本 | 作用 | 需要停游戏服 | 受保护内容（默认） | 更新后要做什么 |
 |---|---|---|---|---|
-| `update-mainserver.bat` | **主服一键**：`scripts/**`（严格镜像 + 运行中逐个热重载）+ `email-service/**`（只新增/更新） | 插件部分同 `update-plugins`；email-service 不需要停游戏服 | `data\`、`external-cp\`、`cache\`；`email-service` 的 `config.json`、`logs\`、`dist\` | 邮件服务如正在运行需**重启**；游戏服无需重启 |
-| `update-mainserver-scripts.bat` | **主服仅插件**：只同步 `scripts/**`（`main`，严格镜像 + 运行中逐个热重载），不检查/不更新 email-service | 同 `update-plugins`（socket 可用时逐个热重载） | `data\`、`external-cp\`、`cache\` | 无（服务器未运行则手动启动验证） |
-| `update-subserver.bat` | **分服一键**：只严格镜像 `scripts/**`（默认分支 `mdc-do`，不含账号系统） | 同 `update-plugins`（socket 可用时热重载） | `data\`、`external-cp\`、`cache\` | 无（服务器未运行则手动启动验证） |
+| `update-mainserver.bat` | **主服一键**：`scripts/**`（严格镜像 + 运行中逐个热重载）+ `assets/**` + `email-service/**`（只新增/更新） | 插件部分同 `update-plugins`；email-service 不需要停游戏服 | `data\`、`external-cp\`、`cache\`；`email-service` 的 `config.json`、`logs\`、`dist\` | 邮件服务如正在运行需**重启**；涉及 `.kt` 时游戏服需冷启动 |
+| `update-mainserver-scripts.bat` | **主服插件与资源**：同步 `assets/**` 和 `scripts/**`（`main`，严格镜像 + 运行中逐个热重载），不检查/不更新 email-service | 同 `update-plugins`（socket 可用时逐个热重载） | `data\`、`external-cp\`、`cache\` | 无（服务器未运行则手动启动验证） |
+| `update-subserver.bat` | **分服一键**：同步 `scripts/**` 和 `assets/**`（`mdc-do`） | 同 `update-plugins`（socket 可用时热重载） | `data\`、`external-cp\`、`cache\` | 无（服务器未运行则手动启动验证） |
 | `update-email-service.bat` | 只同步 `email-service/**`（默认只新增/更新、不删除本地文件） | 否 | `config.json`、`logs\`、`dist\` | 更新后自动重启计划任务（`-NoRestartEmailService` 可关闭） |
 | `update-plugins.bat` | 严格镜像 `scripts/**` → `serverScriptsPath`；服务器运行中时通过 console socket **逐个**热重载变更脚本 | **否**（socket 可用时逐个热重载；首次部署 socket 需停服一次） | `data\`、`external-cp\`、`cache\`（不碰不备份不删） | 无（服务器未运行则手动启动验证） |
 | `update-web.bat` | 严格镜像 `stats-web/**` → `statsWebPath` | 否 | `web-data\`、`web-config.json`、`web-config.ps1` | **重启 Web 进程** |
-| `update-plugins-clear-cache.bat` | **显式清空**编译缓存（默认 `<serverScriptsPath>\cache`）后再严格镜像 `scripts/**` | **是** | 同 `update-plugins`（但会先清空 cache 内容） | 手动启动服务器（首次会全量重新编译，较慢属正常） |
+| `update-plugins-clear-cache.bat` | 严格镜像 `scripts/**` 后清理 `*.ktc` | **是** | 同 `update-plugins` | 手动冷启动服务器 |
 
 每个 `.bat` 只是 `powershell.exe -File <同名>.ps1 %*` 的包装（已 `chcp 65001`，透传全部参数）。
 命令行运行 `.ps1` 也可以，例如：
@@ -120,28 +117,22 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\update-plugins.ps1 -Dr
 
 | 服务器 | 用途 | Git 分支 | 同步脚本 | 部署内容 |
 |---|---|---|---|---|
-| **主服 MDT DO** | 功能最全的正式服，包含账号与 QQ 邮箱验证系统 | `main` | `update-mainserver.bat` | 插件 `scripts/**` + `email-service/**` |
-| **分服 MDC DO** | 客制化经济自由分服（不部署邮箱验证与 `email-service`，同步通用功能） | `mdc-do` | `update-subserver.bat` | 只部署插件 `scripts/**`（不含 `email-service` 与邮箱验证脚本） |
+| **主服 MDT DO** | 功能最全的正式服，包含账号与 QQ 邮箱验证系统 | `main` | `update-mainserver.bat` | 插件 `scripts/**` + `assets/**` + `email-service/**` |
+| **分服 MDC DO** | 客制化经济自由分服（不部署邮箱验证与 `email-service`，同步通用功能） | `mdc-do` | `update-subserver.bat` | 插件 `scripts/**` + `assets/**`（不含 `email-service` 与邮箱验证脚本） |
 
 要点：
 
-- 更新器**只按分支名下载 zip**，**不会**在服务器上 `git checkout`/`merge`/切换任何分支；
-  分支的创建/合并/推送由维护者统一负责（当前约定：主服 `main`、分服 `mdc-do`）。
-- 分服默认分支 `mdc-do` 可通过 `-Branch <分支名>` 覆盖（例如临时演练另一个基线的分支）；
-  主服默认 `main`，同样可覆盖。**分服不要用 `main`**，否则会把账号/邮箱系统带过去。
-- 两个服的 updater 各自独立部署、各自复制一份 `updater\`，`config.json` 填本机路径；
-  分支的默认值在 `.bat`/`.ps1` 里（主服 `main`、分服 `mdc-do`），一般不用改 `config.json` 的 `branch`。
+- 主服和分服分别部署 `updater/`，配置各自的目标路径、备份根目录和 `branch`。主服填 `main`，分服填 `mdc-do`。
+- 主服和分服快捷入口固定各自分支。邮件服务只允许 `main`，分服插件归档中含主服邮箱绑定脚本时会中止。
 
 #### 主服（MDT DO）用法
 
 ```bat
-:: 1) 预览：两个阶段（插件 scripts、email-service）会新增/修改/删除哪些文件
-update-mainserver.bat -DryRun
-:: 2) 正式同步：插件 scripts（main 分支，运行中经 socket 逐个热重载）+ email-service
-update-mainserver.bat
-:: 3) 只同步其中一项
-update-mainserver.bat -NoEmailService    :: 只更新插件 scripts
-update-mainserver.bat -NoScripts         :: 只更新 email-service（不需要停游戏服）
+update-mainserver.bat -DryRun -Commit %MAIN_SHA%
+update-mainserver.bat -Commit %MAIN_SHA%
+:: 只同步插件与资源，或只同步邮件服务
+update-mainserver.bat -NoEmailService -Commit %MAIN_SHA%
+update-mainserver.bat -NoScripts -NoAssets -Commit %MAIN_SHA%
 :: 4) email-service 的备份/回滚（独立入口，主脚本的 -Rollback 只回滚插件）
 update-email-service.bat -Rollback
 ```
@@ -158,24 +149,18 @@ update-email-service.bat -Rollback
   - 仓库新增了配置字段时，更新器不会改生产 `config.json`：请对照 `config.example.json` 手工补字段。
 - 主服脚本在**改动任何文件之前**会预检 email-service：`config.json` 的 `emailServicePath` 必须已配置且目录存在，
   否则直接退出码 2（插件阶段也不会动）——避免「插件更新完才发现邮件服务没配置」的半更新状态。
-- 两阶段各自备份（`<backupPath>\plugins\` 与 `<backupPath>\email\`）并各自写 `.last-version`；
-  阶段 1 失败（退出码 1/2）时会**跳过**阶段 2，避免脚本没更新好就继续改生产。
+- 插件、资源、邮件服务使用同一个 SHA，分别备份和写入 `.last-version`。任一阶段返回 1 或 2 时跳过后续阶段，已完成的阶段保留。
 
 #### 分服（MDC DO）用法
 
 ```bat
-:: 1) 预览（默认分支 mdc-do）
-update-subserver.bat -DryRun
-:: 2) 正式同步：只更新插件 scripts（严格镜像，保护 data/external-cp/cache）
-update-subserver.bat
-:: 3) 明确指定分支（一般不需要；默认就是 mdc-do）
-update-subserver.bat -Branch mdc-do
+update-subserver.bat -DryRun -Commit %SUB_SHA%
+update-subserver.bat -Commit %SUB_SHA%
 :: 4) 回滚分服插件到上一次更新前
 update-subserver.bat -Rollback
 ```
 
-- 分服脚本**不同步** `email-service`、`stats-web`，也不部署任何账号/邮箱系统服务；
-  分服要更新 Web 仍可用独立的 `update-web.bat`（如果分服也跑 Web）。
+- 分服保留自己的账号系统。若另有 Web 服务，请单独运行 `update-web.bat -Branch mdc-do -Commit %SUB_SHA%`。
 - 其余保护规则、热重载、停服要求、退出码与 `update-plugins` 一致。
 
 #### 首次部署（两个服一样）
@@ -198,8 +183,9 @@ update-subserver.bat -Rollback
 | 参数 | 说明 |
 |---|---|
 | `-DryRun` | 只下载、校验并显示将「新增/修改/删除」的文件清单与运行中热重载计划（含「将逐个执行哪些 sa 命令 / 将拒绝」），**不备份、不改目标、不清缓存、不发任何 sa 命令、不写版本标记**。 |
-| `-NoEmailService` ★ | （仅 `update-mainserver`）只同步插件 `scripts`，跳过 email-service 阶段。 |
-| `-NoScripts` ★ | （仅 `update-mainserver`）只同步 email-service，跳过插件 `scripts` 阶段。 |
+| `-NoEmailService` ★ | 跳过邮件服务。 |
+| `-NoScripts` ★ | 跳过插件。 |
+| `-NoAssets` | 跳过插件更新附带的资源同步。 |
 | `-NoRestartEmailService` ★ | （`update-mainserver` / `update-email-service`）同步邮件服务后不自动重启计划任务。 |
 | `-NoHotReload` | 关闭运行中热重载（等同 `-HotReload off`）：服务器运行中时按 `requireServerStopped` 处理（默认拒绝，退出码 2）。首次部署 console socket 或只想停服更新时使用。 |
 | `-HotReload <mode>` | 覆盖 `config.json` 的 `hotReloadMode`：`socket`（默认，socket 可用则逐个热重载）\| `auto`（同 socket，不可用时按 `requireServerStopped` 回退）\| `off`（等同 `-NoHotReload`）。 |
@@ -211,9 +197,11 @@ update-subserver.bat -Rollback
 | `-Rollback` | 回滚到最近一次更新前的备份（主服脚本只回滚插件脚本；email-service 回滚用 `update-email-service.bat -Rollback`）。 |
 | `-RollbackTo <ts>` | 回滚到指定备份（备份目录名，如 `20261018-173000`；也可传备份目录完整路径）。 |
 | `-KeepBackups <n>` | 覆盖配置里的备份保留份数（默认 5）。 |
-| `-Branch <name>` | 覆盖仓库分支。默认值：主服 `update-mainserver`= `main`；分服 `update-subserver`= `mdc-do`；其余脚本用 `config.json` 的 `branch`（`main`）。 |
+| `-Branch <name>` | 指定通用入口的目标分支。主服快捷入口和邮件服务限 `main`，分服快捷入口限 `mdc-do`。 |
+| `-Commit <sha或ref>` | 指定已验收提交。省略时锁定本次运行开始时的分支头。 |
 | `-Repo <owner/name>` | 覆盖仓库（默认 `QQQW114/ScriptAgent4MindustryExt-mdtdo`）。 |
-| `-SourceZip <path>` | 离线/测试用：直接使用本地仓库 zip（结构同 GitHub zip，根目录含 `scripts/`、`stats-web/`、`email-service/`），跳过下载和远端版本检查。 |
+| `-SourceRepo <path>` | 从本地 Git 仓库按 SHA 导出归档。 |
+| `-SourceZip <path>` | 使用带提交号的可信 Git 归档，见 §11。 |
 | `-KeepTemp` | 保留本次下载解压的临时目录（排障用；默认无论成功失败都会清理）。 |
 
 `-Rollback` 与 `-RollbackTo` 可以和 `-DryRun` 组合：只预览会恢复/删除哪些文件，不实际修改。
@@ -227,7 +215,7 @@ update-subserver.bat -Rollback
 | 字段 | 默认值 | 说明 |
 |---|---|---|
 | `repo` | `QQQW114/ScriptAgent4MindustryExt-mdtdo` | 仓库（owner/name）。仓库根目录含 `scripts/`、`stats-web/`、`email-service/`；`docs/`、`README.md` 等会被忽略。 |
-| `branch` | `main` | 分支（按脚本下载 zip 用，更新器不会切换 git 分支）。主服 `main`；分服脚本默认用 `mdc-do` 覆盖本项。 |
+| `branch` | `main` | 主服填 `main`，分服填 `mdc-do`。 |
 | `proxy` | `""` | 下载代理，如 `http://127.0.0.1:7897`；空 = 直连（仍会读取环境变量 `HTTPS_PROXY`）。 |
 | `proxyPort` | `0` | 本机代理端口快捷方式；与 `proxy` 同时存在时以 `proxy` 为准。 |
 | `proxyFallbackDirect` | `true` | 代理失败后是否自动回退直连。 |
@@ -235,7 +223,7 @@ update-subserver.bat -Rollback
 | `statsWebPath` | `""`（示例 `E:\stats-web`） | **必填**（用 update-web 时）：生产 Web 目录绝对路径。 |
 | `backupPath` | `""`（示例 `E:\mdt-updater-backup`） | **必填**：备份根目录，自动创建 `<backupPath>\plugins\`、`<backupPath>\web\`、`<backupPath>\email\`。 |
 | `keepBackups` | `5` | 每类备份保留份数，超出删最旧（默认 1–50）。 |
-| `protectedServerDirs` | `["data","external-cp","cache"]` | 服务器脚本目录中受保护的子目录（相对路径）：不复制、不备份、不删除。默认含 `cache`（编译缓存），普通更新不会动它。 |
+| `protectedServerDirs` | `["data","external-cp","cache"]` | 服务器脚本目录中受保护的子目录（相对路径）：不复制、不备份、不删除。默认含 `cache`（编译缓存），镜像时跳过。 |
 | `protectedServerFiles` | `[]` | 服务器脚本目录中受保护的文件（相对路径）。 |
 | `protectedWebDirs` | `["web-data"]` | Web 目录中受保护的子目录。 |
 | `protectedWebFiles` | `["web-config.json","web-config.ps1"]` | Web 目录中受保护的文件（仓库里的默认配置绝不能覆盖生产配置）。 |
@@ -245,7 +233,7 @@ update-subserver.bat -Rollback
 | `emailServicePruneDeleted` | `false` | 邮件服务是否严格镜像：`false`（默认）= 只新增/更新、保留目标目录里仓库没有的本地文件；`true` = 与插件 `scripts/` 相同的严格镜像（会删除多余文件）。 |
 | `emailServiceTaskName` | `MDT Email Service` | 邮件服务计划任务名；email-service 更新成功后自动重启它。 |
 | `restartEmailServiceAfterUpdate` | `true` | email-service 同步成功后是否自动重启上述计划任务；`false` = 只落盘不重启。 |
-| `cachePath` | `""` | 编译缓存目录；空 = 自动 `<serverScriptsPath>\cache`。仅 `update-plugins-clear-cache` 会**显式清空**它（cache 默认在受保护列表里，普通更新不碰）。 |
+| `cachePath` | `""` | 编译缓存目录，默认 `<serverScriptsPath>\cache`。清缓存操作只删除 `.ktc`。 |
 | `hotReloadMode` | `"socket"` | 运行中热更新模式：`socket`（默认，socket 可用则逐个热重载；不可用时按 `requireServerStopped` 回退）\| `auto`（语义同 socket，保留兼容）\| `off`（关闭热重载，服务器运行中按 `requireServerStopped` 处理即拒绝）。 |
 | `consoleSocketHost` | `"127.0.0.1"` | SA console socket 地址，需与 `server.properties` 的 `socketInputAddress` 一致；生产建议只绑 localhost。 |
 | `consoleSocketPort` | `6859` | SA console socket 端口，需与 `server.properties` 的 `socketInputPort` 一致，且 `socketInput=true`。 |
@@ -277,7 +265,7 @@ update-subserver.bat -Rollback
 > 目标目录里仓库没有的本地文件会**保留**（报告里单独列出），避免误删人工放置的脚本/备份/密钥。
 > 需要与插件一样严格镜像时，把 `config.json` 的 `emailServicePruneDeleted` 设为 `true`。
 
-受保护规则（默认值见上表，可在 `config.json` 修改）：
+下列路径始终受保护，可在 `config.json` 追加保护范围。
 
 | 类别 | 不复制（仓库里有也不拷） | 不删除（目标里有也保留） | 不备份 |
 |---|---|---|---|
@@ -289,9 +277,7 @@ update-subserver.bat -Rollback
 
 - 生产 `data\config.conf`、`data\h2DB.db.mv.db`、`external-cp\*.zip`、`web-data\**` 永远不会被更新器覆盖或删除；
 - 生产邮件服务的 `email-service\config.json`（密钥/发件配置）、`logs\`、`dist\` 永远不会被更新器覆盖或删除；
-- **编译缓存 `cache\` 默认也受保护**：普通 `update-plugins` 的严格镜像不会删除 `cache\` 及其中的缓存文件；
-  只有 `update-plugins-clear-cache.bat` 会**显式清空** `<cachePath>` 的内容后再镜像（适合缓存损坏/需要强制重编译，
-  即使版本没变化也会执行），清空后服务器下次启动会重新编译全部脚本；
+- `cache/` 不参加镜像或备份。涉及 `.kt` 差异或使用清缓存入口时，更新器在停服替换文件后单独清理 `.ktc`。
 - 仓库里的 `scripts\data\config.conf`（模板）、`scripts\external-cp\.gitkeep`、`stats-web\web-config.json`
   （默认配置）、`email-service\config.example.json`（仓库里没有 `config.json`）只会被识别为「受保护、跳过」，
   不会写进生产；
@@ -306,29 +292,21 @@ update-subserver.bat -Rollback
   （记录新增/修改/删除清单、更新前版本等）。每个子目录各有自己的 `.last-version`。
 - 备份范围：目标目录中**参与镜像的文件**（受保护内容不会被更新改动，因此不备份——也避免每次复制
   GB 级的 `web-data`/数据库/编译缓存）；保留最近 `keepBackups` 份（默认 5），超出删除最旧。
-  注意：`cache\` 默认受保护、不在备份里，所以清缓存脚本 `-Rollback` 只恢复脚本本身，缓存需要服务器重新编译。
-- 回滚：`.\update-plugins.bat -Rollback`（最近一份）或 `-RollbackTo 20261018-173000`（指定一份）。
-  回滚会：把备份文件恢复回目标目录 + 删除「那次更新新增、备份里不存在」的文件；
-  受保护内容不动。服务器运行中且热重载可用时，回滚后也会按同规则逐个热重载被恢复/删除的脚本；
-  否则回滚后插件需手动启动服务器、Web 需重启 Web 进程。
+- `update-plugins.bat -Rollback` 恢复最近一次更新前的快照。`-RollbackTo 20261018-173000` 指定备份，先核对同名元数据中的 `previousVersion.sha`。
+  更新器核对备份位置、分支、仓库、目标目录和文件数，再将脚本目录与备份逐项比对。所有未受保护且备份中没有的文件都会删除，包括此后多次更新新增和手放的脚本。先用 `-DryRun` 查看清单。
+  如果差异含 `.kt`，停服要求与更新相同，见 §9。
   邮件服务回滚用 `update-email-service.bat -Rollback`（回滚成功后会自动重启计划任务，可用 `-NoRestartEmailService` 关闭）；
   `update-mainserver.bat -Rollback` 只回滚插件 scripts（不回滚 email-service）。
 - 若某次更新失败（复制/校验异常），更新器会自动用刚创建的备份恢复目标目录，并在日志里说明。
-- 本地版本标记：`<backupPath>\plugins\.last-version` / `<backupPath>\web\.last-version` /
-  `<backupPath>\email\.last-version`（JSON，记录部署的 commit SHA、时间、变更统计）。
-  删掉它会让下一次运行重新下载部署；加 `-Force` 可强制重部署。
-
-> 手工恢复：直接把 `<backupPath>\plugins\<时间>\` 下的内容复制回 `serverScriptsPath` 即可（等价于一次回滚）。
+- `plugins`、`assets`、`web`、`email` 在各自备份目录写入 `.last-version`。脚本回滚后版本取自备份的 `previousVersion`，没有历史提交号时留空。
 
 ---
 
 ## 7. 版本检查
 
-- 每次更新前调用 GitHub API：`https://api.github.com/repos/<repo>/commits/<branch>` 取最新 commit SHA，
-  与本地 `.last-version` 比较：相同则提示「已是最新」并退出（`-Force` 可跳过）。
-- **版本检查失败不阻塞**：API 限流/无外网/代理没配时会打印告警，继续下载 zip 做内容比对；
-  下载失败则安全中止（目标目录零改动）。
-- 下载地址：`https://codeload.github.com/<repo>/zip/refs/heads/<branch>`。
+- 一次运行只解析一次目标提交。指定 SHA 或 ref 时检查提交是否属于目标分支，无法解析或验证时中止。GitHub 下载地址为 `https://codeload.github.com/<repo>/zip/<完整SHA>`。
+- 各阶段按该 SHA 取文件并记录 `deployedCommitSha` 和 `.last-version.sha`。相同来源、仓库、分支、目标路径及版本可跳过下载，`-Force` 强制比对。旧版标记会重新比对。
+- 每次独立启动都会重新解析 ref。预览、正式更新及独立 Web 更新要复用同一个 40 位 SHA，不能靠两次读取分支头来保证一致。
 
 ---
 
@@ -342,6 +320,8 @@ update-subserver.bat -Rollback
 ---
 
 ## 9. 停服要求（什么时候需要停服）
+
+更新或回滚只要新增、修改或删除任何 `.kt`，即使 `requireServerStopped=false` 也会在运行时拒绝执行（退出码 2）。停服后重新执行原命令，待文件替换和 `.ktc` 清理完成，再手动冷启动验证。`-Force` 和 `-NoHotReload` 都不能绕过此限制。
 
 - **不需要停服**：服务器运行中、`server.properties` 已开启 console socket 三行配置、热重载模式非 `off`，
   且本次变更**全部是 `.kts` 脚本** → 更新器严格镜像后**逐个**热重载变更脚本（详见第 10 章）；
@@ -509,8 +489,9 @@ update-subserver.bat -Rollback
 
 ## 11. 离线 / 测试用法
 
-- `-SourceZip <仓库zip>`：直接用本地 zip（结构同 GitHub zip：根目录含 `scripts/`、`stats-web/`、`email-service/`），
-  跳过下载和远端版本检查，适合内网/断网生产、以及自动化测试。
+- `-SourceRepo <目录> -Commit <SHA>` 使用本地分支历史验证提交，并用 `git archive` 导出锁定版本。需要本机安装 Git，工作区未提交的修改不会进入归档。
+- `-SourceZip <文件> -Commit <完整SHA>` 只使用可信来源的 `git archive --format=zip` 归档。每个阶段都核对 ZIP 注释中的提交号。离线 ZIP 无法验证分支历史或来源，导出前需自行核对目标分支。
+- 回滚只使用备份，不能与 `-Commit`、`-SourceRepo` 或 `-SourceZip` 组合。
 - `-KeepTemp`：保留解压后的临时目录，便于排障（默认成功后/失败后都会清理系统临时目录）。
 - 先 `-DryRun` 是零风险步骤：只下载+比对+打印清单。
 
@@ -572,8 +553,7 @@ A：实测对「源文件已不存在」的脚本发 `sa unload` 会让 SA 事�
 A：检查 `config.json` 的 `gamePort` 是否与生产 `server.properties` 的 `port` 一致；另外确认没有别的程序占用该端口。
 
 **Q：更新后编译缓存会没吗？什么时候需要清缓存？**
-A：普通 `update-plugins` **不会动** `cache\`（它默认在 `protectedServerDirs` 里）。需要强制重新编译
-（缓存损坏/历史旧字节码/版本没变化也想重编）时用 `update-plugins-clear-cache.bat`，它会先清空缓存再严格镜像。
+A：更新或回滚涉及 `.kt` 时会自动清理 `.ktc`。要在相同版本下强制重编译，请停服后运行 `update-plugins-clear-cache.bat` 再冷启动。
 
 **Q：Web 更新完没变化？**
 A：需要重启 Web 进程（关闭 `start-web` 窗口 → 重新运行 `start-web.bat`）。静态页面刷新即可，但
@@ -592,18 +572,10 @@ A：不会。`data` 在 `protectedServerDirs` 里，既不复制也不删除；�
 A：不会，它在 `protectedWebFiles` 里。生产的管理员密码/端口等配置不会被更新器改动。
 
 **Q：想回滚到上一次更新前？**
-A：`.\update-plugins.bat -Rollback`（或 `-RollbackTo <备份目录名>`）。服务器运行中且热重载可用时，
-回滚恢复文件后也会逐个热重载对应脚本；否则回滚后需手动启动服务器（Web 需重启 Web 进程）。
+A：先用 `update-plugins.bat -Rollback -DryRun` 核对恢复和删除清单。涉及 `.kt` 时必须停服，详见 §6、§9。
 
 **Q：主服和分服分别用哪个脚本、哪个分支？**
-A：主服 MDT DO 用 `update-mainserver.bat`（默认分支 `main`，同步 plugins + email-service）；
-分服 MDC DO 用 `update-subserver.bat`（默认分支 `mdc-do`，只同步 plugins）。
-分支由维护者统一维护，更新器只下载 zip、不切分支；分服用 `-Branch` 可临时覆盖，但**不要**长期指向 `main`
-（会把邮箱绑定脚本带过去）。详见 §2.1。
-
-**Q：分服会不会被带上邮箱绑定服务？**
-A：不会。分服脚本 `update-subserver.bat` 只部署仓库 `scripts/**`，且默认从 `mdc-do` 分支下载
-（该分支不包含邮箱验证脚本，保留原有验证码体系）；它也不同步 `email-service/`。
+A：主服用 `update-mainserver.bat`（`main`），分服用 `update-subserver.bat`（`mdc-do`）。两者都同步插件与资源，只有主服同步邮件服务。详见 §2.1。
 
 **Q：email-service 更新后要做什么？`config.json` 会被覆盖吗？**
 A：`config.json` 在 `protectedEmailFiles` 里（默认），**永远不会**被仓库内容覆盖/删除，
@@ -643,7 +615,7 @@ A：可以（设置环境变量 `MDT_UPDATER_NO_PAUSE=1` 避免 pause 卡住）�
     默认「只增改不删」保留本地额外文件；`emailServicePruneDeleted=true` 时严格镜像删除；两阶段各自
     备份（`backup\plugins`、`backup\email`）与 `.last-version`；备份不含受保护内容；`-NoEmailService` /
     `-NoScripts` 只跑单阶段；`-RollbackTo` 恢复被删脚本/文件并删除该次新增文件、受保护内容不动；
-  - 分服 `update-subserver`：`-DryRun` 零改动；默认分支 `mdc-do`（日志核对）、`-Branch main` 可覆盖；
+  - 分服 `update-subserver`：`-DryRun` 零改动，默认分支 `mdc-do`（日志核对）；
     严格镜像/保护目录同插件；不同步 email-service；
   - 合并退出码：配置缺失/目标目录不存在/热重载不可用且服务器运行中 → 退出码 2 且目标零改动；
     `-NoScripts + -Rollback` → 退出码 2；`-NoHotReload`/热重载参数正确透传给插件阶段；
@@ -681,7 +653,7 @@ A：可以（设置环境变量 `MDT_UPDATER_NO_PAUSE=1` 避免 pause 卡住）�
     `auto` 不可用 + `requireServerStopped=false` 回退旧行为；CLI `-HotReload socket` 覆盖 config；
     服务器未运行时不连 socket、正常镜像退出码 0；
 - Web 侧：`web-config.json`/`web-config.ps1`/`web-data/` 保护、严格镜像、备份与回滚；
-- 清缓存脚本：显式清空 `cache` 内容后完成严格镜像；普通更新不删缓存（受保护）；缓存不备份、回滚只恢复脚本。
+- 清缓存入口要求停服，缓存不参与备份。
 
 > 生产首次使用前，建议先用 `-DryRun` 对照确认删除清单里没有你手工放进 `config\scripts\` 的自定义文件
 > （严格镜像会删除仓库中没有的文件；如有需要请把它们加入 `protectedServerFiles`）。
