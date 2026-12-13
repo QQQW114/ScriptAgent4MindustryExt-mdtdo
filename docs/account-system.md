@@ -1,7 +1,7 @@
 # MDT 账号系统说明
 
 > 相关脚本：`scripts/wayzer/user/accountAuth.kts`、`accountPassword.kts`、`serverFeatureSettings.kts`、`accountGuestControl.kts`、`accountIpGuard.kts`、`wayzer/lib/MdtStorage.kt`。  
-> 主服（`main`）QQ 邮箱绑定细节另见 [account-email-binding.md](account-email-binding.md)。
+> 主服（`main`）QQ 邮箱绑定细节另见 [main: docs/account-email-binding.md](https://github.com/QQQW114/ScriptAgent4MindustryExt-mdtdo/blob/main/docs/account-email-binding.md)。
 
 ---
 
@@ -9,7 +9,7 @@
 
 - **账号唯一标识**：QQ 号作为唯一账号名；登录成功后业务主体由设备 UUID 切换为 `account:<id>`。
 - **主服 vs 分服注册校验差异**：
-  - **主服 MDT DO（`main` 分支）**：已移除旧 4 位 `/captcha` 注册验证码；注册与老号补绑均通过 QQ 邮箱验证码完成（详见 [account-email-binding.md](account-email-binding.md)），入服 10 秒后若无其他弹窗会显示注册/绑定引导；管理员可用 `/registerrequirement <0~72|on|off>` 配置注册前累计在线小时数（默认 1 小时，0=关闭）。
+  - **主服 MDT DO（`main` 分支）**：已移除旧 4 位 `/captcha` 注册验证码；注册与老号补绑均通过 QQ 邮箱验证码完成（详见 [main: docs/account-email-binding.md](https://github.com/QQQW114/ScriptAgent4MindustryExt-mdtdo/blob/main/docs/account-email-binding.md)），入服 10 秒后若无其他弹窗会显示注册/绑定引导；管理员可用 `/registerrequirement <0~72|on|off>` 配置注册前累计在线小时数（默认 1 小时，0=关闭）。
   - **分服 MDC DO（`mdc-do` 分支）**：不启用邮箱绑定与 `email-service`，直接输入 QQ 号与密码完成 `/register` 注册（无 `/captcha`），入服不弹绑定引导。
 - **自动登录与防 UUID 冒充隔离**：
   - 自动登录继续信任游戏 **UUID + USID**，不校验 IP（避免正常切换宽带/流量后反复登录），并在自动登录成功时同步刷新该设备的 `lastIp`；

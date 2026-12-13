@@ -15,10 +15,11 @@ from __future__ import annotations
 import argparse
 import json
 import pathlib
+import posixpath
 import re
 import subprocess
 import sys
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Set, Tuple
 
 MAIN_ONLY_PREFIXES = (
     "email-service/",
@@ -295,32 +296,154 @@ def verify_historical_samples(repo: pathlib.Path) -> int:
     return 0 if all_ok else 1
 
 
-def check_doc_paths(repo: pathlib.Path) -> int:
-    """Mirror of tools/mdt-dev.ps1 doc-path & broken-link verification for cross-platform checks."""
-    docs_dir = repo / "docs"
-    md_files: List[pathlib.Path] = []
-    for top in ("README.md", "AGENTS.md", "CONTRIBUTING.md", "CHANGELOG.md"):
-        p = repo / top
-        if p.exists():
-            md_files.append(p)
-    for sub in ("stats-web/README.md", "updater/README.md", "email-service/README.md"):
-        p = repo / sub
-        if p.exists():
-            md_files.append(p)
-    if docs_dir.exists():
-        md_files.extend(sorted(docs_dir.glob("*.md")))
+def _github_heading_slug(heading: str) -> str:
+    s = heading.strip()
+    s = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", s)
+    s = s.replace("`", "").lower()
+    kept = [ch for ch in s if ch.isalnum() or ch in (" ", "-", "_")]
+    return "".join(kept).replace(" ", "-")
 
-    link_re = re.compile(r"\[[^\]]+\]\(([^)#]+)(?:#[^)]+)?\)")
+
+def _extract_md_anchors(text: str) -> Set[str]:
+    anchors: Set[str] = set()
+    counts: Dict[str, int] = {}
+    in_fence = False
+    for line in text.splitlines():
+        if line.strip().startswith("```"):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        m = re.match(r"^#{1,6}\s+(.+?)\s*#*\s*$", line)
+        if not m:
+            continue
+        base = _github_heading_slug(m.group(1))
+        if not base:
+            continue
+        n = counts.get(base, 0)
+        counts[base] = n + 1
+        anchors.add(base if n == 0 else f"{base}-{n}")
+    return anchors
+
+
+def _is_main_only_citation_exempt(is_subserver: bool, rel_mf: str, line: str, target_path: str) -> bool:
+    """In subserver trees, allow backticked main-only path citations only in mdc-do-sync.md
+    or on lines explicitly marked as main-server-only. Never exempts broken Markdown links."""
+    if not is_subserver or not is_main_only_path(target_path):
+        return False
+    return rel_mf == "docs/mdc-do-sync.md" or ("主服" in line)
+
+
+def check_doc_paths(repo: pathlib.Path, ref: Optional[str] = None) -> int:
+    """Mirror of tools/mdt-dev.ps1 5f doc-path & broken-link verification.
+
+    Supports both working-tree layouts (outer server/mdtdo workspace and standalone plugin repo)
+    as well as read-only inspection of any Git commit/branch via --ref (e.g. --ref origin/mdc-do).
+    """
+    top_docs = ("README.md", "AGENTS.md", "CONTRIBUTING.md", "CHANGELOG.md")
+    sub_docs = ("stats-web/README.md", "updater/README.md", "email-service/README.md", "tools/menu-preview/README.md")
+
+    if ref is not None:
+        commit_sha = resolve_commit(repo, ref)
+        _, ls_out, _ = run_git(repo, ["ls-tree", "-r", "--name-only", commit_sha])
+        tree_files: Set[str] = {line.strip() for line in ls_out.splitlines() if line.strip()}
+        tree_dirs: Set[str] = set()
+        for f in tree_files:
+            parent = posixpath.dirname(f)
+            while parent:
+                tree_dirs.add(parent)
+                parent = posixpath.dirname(parent)
+
+        def exists_rel(rel_p: str) -> bool:
+            norm = rel_p.strip("/")
+            return norm in tree_files or norm in tree_dirs
+
+        def read_rel(rel_p: str) -> Optional[str]:
+            norm = rel_p.strip("/")
+            if norm not in tree_files:
+                return None
+            rc, out, _ = run_git(repo, ["show", f"{commit_sha}:{norm}"], check=False)
+            return out if rc == 0 else None
+
+        md_rel_paths: List[str] = []
+        for p in top_docs + sub_docs:
+            if p in tree_files:
+                md_rel_paths.append(p)
+        md_rel_paths.extend(sorted(f for f in tree_files if f.startswith("docs/") and f.endswith(".md") and f.count("/") == 1))
+        scope_label = f"{ref}@{commit_sha[:7]}"
+    else:
+        outer_scripts = repo / "mdtserver" / "config" / "scripts"
+        outer_assets = repo / "mdtserver" / "config" / "assets"
+        is_outer_workspace = outer_scripts.is_dir() and not (repo / "scripts").is_dir()
+        scripts_dir = outer_scripts if is_outer_workspace else (repo / "scripts")
+        assets_dir = outer_assets if (is_outer_workspace and outer_assets.is_dir()) else (repo / "assets")
+
+        def resolve_fs_path(rel_p: str) -> pathlib.Path:
+            norm = rel_p.strip("/")
+            if norm == "scripts":
+                return scripts_dir
+            if norm.startswith("scripts/"):
+                return scripts_dir / norm[len("scripts/"):]
+            if norm == "assets":
+                return assets_dir
+            if norm.startswith("assets/"):
+                return assets_dir / norm[len("assets/"):]
+            direct = repo / norm
+            if is_outer_workspace and norm == "LICENSE.md" and not direct.exists():
+                nested_lic = repo / "ScriptAgent4MindustryExt-mdtdo" / "LICENSE.md"
+                if nested_lic.exists():
+                    return nested_lic
+            return direct
+
+        def exists_rel(rel_p: str) -> bool:
+            return resolve_fs_path(rel_p).exists()
+
+        def read_rel(rel_p: str) -> Optional[str]:
+            p = resolve_fs_path(rel_p)
+            if not p.is_file():
+                return None
+            return p.read_text(encoding="utf-8", errors="replace")
+
+        md_rel_paths = []
+        for p in top_docs + sub_docs:
+            if (repo / p).is_file():
+                md_rel_paths.append(p)
+        docs_dir = repo / "docs"
+        if docs_dir.is_dir():
+            md_rel_paths.extend(sorted(f"docs/{p.name}" for p in docs_dir.glob("*.md") if p.is_file()))
+        scope_label = "mdtdo-workspace" if is_outer_workspace else "plugin-repo"
+
+    is_subserver = (
+        not exists_rel("email-service")
+        and not exists_rel("docs/account-email-binding.md")
+        and (exists_rel("docs/architecture.md") or exists_rel("docs/mdc-do-sync.md"))
+    )
+
+    anchor_cache: Dict[str, Set[str]] = {}
+
+    def get_anchors(rel_doc: str) -> Set[str]:
+        if rel_doc not in anchor_cache:
+            txt = read_rel(rel_doc)
+            anchor_cache[rel_doc] = _extract_md_anchors(txt) if txt is not None else set()
+        return anchor_cache[rel_doc]
+
+    link_re = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
     script_re = re.compile(r"(?:mdtserver/config/)?(scripts/[a-zA-Z0-9_./-]+\.(?:kts|kt))")
-    short_re = re.compile(r"\b((?:coreMindustry|coreLibrary|wayzer|mapScript|lemon|bootStrap|ext|user|cmds|map|reGrief|security)/[a-zA-Z0-9_.-]+\.(?:kts|kt))\b")
+    short_re = re.compile(
+        r"(?<![a-zA-Z0-9_./-])((?:coreMindustry|coreLibrary|wayzer|mapScript|lemon|bootStrap|ext|user|cmds|map|reGrief|security)/[a-zA-Z0-9_./-]+\.(?:kts|kt))\b"
+    )
     repo_re = re.compile(r"`((?:docs|tools|updater|stats-web|email-service)/[a-zA-Z0-9_./-]+)`")
 
     errors: List[str] = []
-    for mf in md_files:
-        rel_mf = mf.relative_to(repo).as_posix()
-        lines = mf.read_text(encoding="utf-8").splitlines()
+    for rel_mf in md_rel_paths:
+        content = read_rel(rel_mf)
+        if content is None:
+            continue
+        lines = content.splitlines()
+        mf_dir = posixpath.dirname(rel_mf)
         disabled = False
         in_fence = False
+        is_changelog = (rel_mf == "CHANGELOG.md")
         for idx, line in enumerate(lines, 1):
             stripped = line.strip()
             if stripped.startswith("```"):
@@ -334,38 +457,54 @@ def check_doc_paths(repo: pathlib.Path) -> int:
                 continue
             if disabled or re.search(r"<!--\s*doc-lint-ignore\s*-->", line):
                 continue
-
             if in_fence:
                 continue
 
             line_no_code = re.sub(r"``.*?``|`[^`]+`", "", line)
             for m in link_re.finditer(line_no_code):
-                target = m.group(1).strip()
-                if not target or target.startswith(("http://", "https://", "mailto:")):
+                raw_target = m.group(1).strip()
+                if not raw_target or raw_target.startswith(("http://", "https://", "mailto:")):
                     continue
-                if target.endswith("/"):
-                    cand = (mf.parent / target.rstrip("/")).resolve()
+                if "#" in raw_target:
+                    path_part, frag = raw_target.split("#", 1)
                 else:
-                    cand = (mf.parent / target).resolve()
-                if not cand.exists():
-                    errors.append(f"{rel_mf}:{idx} broken link -> {target}")
+                    path_part, frag = raw_target, None
+
+                if path_part:
+                    joined = posixpath.join(mf_dir, path_part.rstrip("/")) if mf_dir else path_part.rstrip("/")
+                    resolved = posixpath.normpath(joined)
+                    if resolved == ".." or resolved.startswith("../") or not exists_rel(resolved):
+                        errors.append(f"{rel_mf}:{idx} broken link -> {path_part}")
+                        continue
+                    anchor_doc = resolved
+                else:
+                    anchor_doc = rel_mf
+
+                if frag and anchor_doc.endswith(".md"):
+                    if frag.lower() not in get_anchors(anchor_doc):
+                        errors.append(f"{rel_mf}:{idx} broken anchor -> {raw_target}")
+
+            if is_changelog:
+                continue
 
             for m in script_re.finditer(line):
                 sp = m.group(1)
                 if "*" in sp or "xxx" in sp or "<" in sp:
                     continue
-                if not (repo / sp).exists():
+                if not exists_rel(sp) and not _is_main_only_citation_exempt(is_subserver, rel_mf, line, sp):
                     errors.append(f"{rel_mf}:{idx} missing script path -> {sp}")
 
             for m in short_re.finditer(line):
                 sp = m.group(1)
-                if "xxx" in sp or "<" in sp:
+                if "*" in sp or "xxx" in sp or "<" in sp:
                     continue
                 if sp.startswith(("ext/", "user/", "cmds/", "map/", "reGrief/", "security/")):
-                    ok = (repo / "scripts" / "wayzer" / sp).exists() or (repo / "scripts" / "wayzer" / "user" / sp).exists()
+                    cands = [f"scripts/wayzer/{sp}", f"scripts/wayzer/user/{sp}"]
                 else:
-                    ok = (repo / "scripts" / sp).exists()
-                if not ok:
+                    cands = [f"scripts/{sp}"]
+                if not any(exists_rel(c) for c in cands) and not any(
+                    _is_main_only_citation_exempt(is_subserver, rel_mf, line, c) for c in cands
+                ):
                     errors.append(f"{rel_mf}:{idx} missing script shorthand -> {sp}")
 
             for m in repo_re.finditer(line):
@@ -374,15 +513,15 @@ def check_doc_paths(repo: pathlib.Path) -> int:
                     continue
                 if rp.startswith(("scripts/data/", "scripts/cache/", "scripts/external-cp/", "stats-web/web-data/")):
                     continue
-                if not (repo / rp).exists():
+                if not exists_rel(rp) and not _is_main_only_citation_exempt(is_subserver, rel_mf, line, rp):
                     errors.append(f"{rel_mf}:{idx} missing repo path -> {rp}")
 
     if errors:
-        print(f"DOC_PATH_CHECK FAIL ({len(errors)} errors):")
+        print(f"DOC_PATH_CHECK FAIL [{scope_label}] ({len(errors)} errors):")
         for e in errors:
             print("  -", e)
         return 1
-    print(f"DOC_PATH_CHECK PASS ({len(md_files)} markdown files, 0 broken paths/links)")
+    print(f"DOC_PATH_CHECK PASS [{scope_label}] ({len(md_rel_paths)} markdown files, 0 broken paths/links)")
     return 0
 
 
@@ -391,6 +530,7 @@ def main() -> int:
     parser.add_argument("--repo", default=".", help="Path to git repository root")
     parser.add_argument("--main", default="main", help="Main branch/commit ref")
     parser.add_argument("--sub", default="mdc-do", help="Subserver branch/commit ref")
+    parser.add_argument("--ref", default=None, help="Git ref/commit for --check-paths (e.g. origin/mdc-do)")
     parser.add_argument("--json", action="store_true", help="Print JSON output")
     parser.add_argument("--verify-samples", action="store_true", help="Verify Issue #49 Section 5 fixed samples")
     parser.add_argument("--check-paths", action="store_true", help="Check broken markdown links and explicit repo paths")
@@ -401,7 +541,7 @@ def main() -> int:
     if args.verify_samples:
         return verify_historical_samples(repo)
     if args.check_paths:
-        return check_doc_paths(repo)
+        return check_doc_paths(repo, ref=args.ref)
 
     res = classify_diff(repo, args.main, args.sub)
     if args.json:

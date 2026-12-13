@@ -578,8 +578,25 @@ function Invoke-StaticChecks {
                 $docWarns.Add("${rel} 共 $($lines.Count) 行（超过 450 行推荐上限，建议精简或拆归 Issue/PR）")
             }
 
-            # 5f. 显式源码/文档路径与 Markdown 相对断链检查
+            # 5f. 显式源码/文档路径与 Markdown 相对断链/锚点检查（兼容主工作区与独立插件仓布局）
+            if ($null -eq $mdAnchorCache) {
+                $mdAnchorCache = @{}
+                $isSubserverTree = (-not (Test-Path -LiteralPath (Join-Path $RepoRoot "email-service"))) -and
+                    (-not (Test-Path -LiteralPath (Join-Path $RepoRoot "docs\account-email-binding.md"))) -and
+                    ((Test-Path -LiteralPath (Join-Path $RepoRoot "docs\architecture.md")) -or (Test-Path -LiteralPath (Join-Path $RepoRoot "docs\mdc-do-sync.md")))
+                $mainOnlyExact = @(
+                    "docs/account-email-binding.md",
+                    "docs/email-service.md",
+                    "scripts/wayzer/user/accountMigrate.kts",
+                    "scripts/wayzer/user/emailBind.kts",
+                    "scripts/wayzer/user/emailOnboarding.kts",
+                    "updater/update-email-service.bat",
+                    "updater/update-email-service.ps1",
+                    "updater/update-mainserver-scripts.bat"
+                )
+            }
             $allowDocPaths = @("email-service/config.json", "stats-web/web-config.json", "mdtserver/server.properties", "tools/dev-local.json", "tools/sync-repo.ps1")
+            $isChangelogDoc = ($rel -ieq "CHANGELOG.md")
             $inFence = $false
             $lintDisPath = $false
             for ($ln = 0; $ln -lt $lines.Count; $ln++) {
@@ -595,43 +612,133 @@ function Invoke-StaticChecks {
                 if ($inFence) { continue }
 
                 $lineNoCode = [regex]::Replace($rawLine, '``.*?``|`[^`]+`', '')
-                $linkMatches = [regex]::Matches($lineNoCode, '\[[^\]]+\]\(([^)#]+)(?:#[^)]+)?\)')
+                $linkMatches = [regex]::Matches($lineNoCode, '\[[^\]]+\]\(([^)]+)\)')
                 foreach ($lm in $linkMatches) {
-                    $lTarget = $lm.Groups[1].Value.Trim()
-                    if ([string]::IsNullOrWhiteSpace($lTarget) -or $lTarget -match '^(https?://|mailto:)') { continue }
-                    $cleanTarget = $lTarget.TrimEnd('/')
-                    $resolvedTarget = Join-Path $df.DirectoryName ($cleanTarget.Replace('/', [System.IO.Path]::DirectorySeparatorChar))
-                    if (-not (Test-Path -LiteralPath $resolvedTarget)) {
-                        $docErrors.Add("${rel}:$($ln+1) Markdown 断链 -> $lTarget")
+                    $rawTarget = $lm.Groups[1].Value.Trim()
+                    if ([string]::IsNullOrWhiteSpace($rawTarget) -or $rawTarget -match '^(https?://|mailto:)') { continue }
+                    $hashIdx = $rawTarget.IndexOf('#')
+                    if ($hashIdx -ge 0) {
+                        $lTarget = $rawTarget.Substring(0, $hashIdx).Trim()
+                        $lAnchor = $rawTarget.Substring($hashIdx + 1).Trim()
+                    } else {
+                        $lTarget = $rawTarget
+                        $lAnchor = ""
+                    }
+
+                    $anchorTargetPath = $null
+                    if (-not [string]::IsNullOrWhiteSpace($lTarget)) {
+                        $cleanTarget = $lTarget.TrimEnd('/')
+                        $resolvedTarget = Join-Path $df.DirectoryName ($cleanTarget.Replace('/', [System.IO.Path]::DirectorySeparatorChar))
+                        $targetExists = Test-Path -LiteralPath $resolvedTarget
+                        if (-not $targetExists -and $RepoLayout -eq "mdtdo-workspace") {
+                            $fullCand = [System.IO.Path]::GetFullPath($resolvedTarget)
+                            $scriptsPrefix = (Join-Path $RepoRoot "scripts")
+                            $assetsPrefix = (Join-Path $RepoRoot "assets")
+                            if ($fullCand.Equals($scriptsPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+                                $resolvedTarget = $ScriptsSourceDir
+                                $targetExists = Test-Path -LiteralPath $resolvedTarget
+                            } elseif ($fullCand.StartsWith($scriptsPrefix + [System.IO.Path]::DirectorySeparatorChar, [System.StringComparison]::OrdinalIgnoreCase)) {
+                                $resolvedTarget = Join-Path $ScriptsSourceDir $fullCand.Substring($scriptsPrefix.Length + 1)
+                                $targetExists = Test-Path -LiteralPath $resolvedTarget
+                            } elseif ($fullCand.Equals($assetsPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+                                $resolvedTarget = Join-Path $RepoRoot "mdtserver\config\assets"
+                                $targetExists = Test-Path -LiteralPath $resolvedTarget
+                            } elseif ($fullCand.StartsWith($assetsPrefix + [System.IO.Path]::DirectorySeparatorChar, [System.StringComparison]::OrdinalIgnoreCase)) {
+                                $resolvedTarget = Join-Path (Join-Path $RepoRoot "mdtserver\config\assets") $fullCand.Substring($assetsPrefix.Length + 1)
+                                $targetExists = Test-Path -LiteralPath $resolvedTarget
+                            } elseif ($cleanTarget -ieq "LICENSE.md") {
+                                $nestedLic = Join-Path $RepoRoot "ScriptAgent4MindustryExt-mdtdo\LICENSE.md"
+                                if (Test-Path -LiteralPath $nestedLic) {
+                                    $resolvedTarget = $nestedLic
+                                    $targetExists = $true
+                                }
+                            }
+                        }
+                        if (-not $targetExists) {
+                            $docErrors.Add("${rel}:$($ln+1) Markdown 断链 -> $lTarget")
+                            continue
+                        }
+                        $anchorTargetPath = [System.IO.Path]::GetFullPath($resolvedTarget)
+                    } else {
+                        $anchorTargetPath = $df.FullName
+                    }
+
+                    if (-not [string]::IsNullOrWhiteSpace($lAnchor) -and $anchorTargetPath.EndsWith(".md", [System.StringComparison]::OrdinalIgnoreCase) -and (Test-Path -LiteralPath $anchorTargetPath -PathType Leaf)) {
+                        if (-not $mdAnchorCache.ContainsKey($anchorTargetPath)) {
+                            $aSet = New-Object System.Collections.Generic.HashSet[string]([System.StringComparer]::OrdinalIgnoreCase)
+                            $aCounts = @{}
+                            $aInFence = $false
+                            foreach ($aLine in [System.IO.File]::ReadAllLines($anchorTargetPath, [System.Text.Encoding]::UTF8)) {
+                                if ($aLine.Trim().StartsWith('```')) { $aInFence = -not $aInFence; continue }
+                                if ($aInFence) { continue }
+                                if ($aLine -match '^#{1,6}\s+(.+?)\s*#*\s*$') {
+                                    $hTxt = [regex]::Replace($Matches[1].Trim(), '\[([^\]]+)\]\([^)]+\)', '$1').Replace('`', '').ToLowerInvariant()
+                                    $sbSlug = New-Object System.Text.StringBuilder
+                                    foreach ($ch in $hTxt.ToCharArray()) {
+                                        if ([char]::IsLetterOrDigit($ch) -or $ch -eq ' ' -or $ch -eq '-' -or $ch -eq '_') {
+                                            [void]$sbSlug.Append($ch)
+                                        }
+                                    }
+                                    $baseSlug = $sbSlug.ToString().Replace(' ', '-')
+                                    if (-not [string]::IsNullOrEmpty($baseSlug)) {
+                                        $cnt = if ($aCounts.ContainsKey($baseSlug)) { $aCounts[$baseSlug] } else { 0 }
+                                        $aCounts[$baseSlug] = $cnt + 1
+                                        $finalSlug = if ($cnt -eq 0) { $baseSlug } else { "${baseSlug}-${cnt}" }
+                                        [void]$aSet.Add($finalSlug)
+                                    }
+                                }
+                            }
+                            $mdAnchorCache[$anchorTargetPath] = $aSet
+                        }
+                        if (-not $mdAnchorCache[$anchorTargetPath].Contains($lAnchor.ToLowerInvariant())) {
+                            $docErrors.Add("${rel}:$($ln+1) Markdown 锚点断链 -> $rawTarget")
+                        }
                     }
                 }
+
+                if ($isChangelogDoc) { continue }
 
                 $scMatches = [regex]::Matches($rawLine, '(?:mdtserver/config/)?(scripts/[a-zA-Z0-9_./-]+\.(?:kts|kt))')
                 foreach ($sm in $scMatches) {
                     $sp = $sm.Groups[1].Value
                     if ($sp.Contains('*') -or $sp.Contains('xxx') -or $sp.Contains('<')) { continue }
-                    $spAbs = Join-Path $RepoRoot ($sp.Replace('/', [System.IO.Path]::DirectorySeparatorChar))
+                    $spSub = $sp.Substring("scripts/".Length).Replace('/', [System.IO.Path]::DirectorySeparatorChar)
+                    $spAbs = Join-Path $ScriptsSourceDir $spSub
                     if (-not (Test-Path -LiteralPath $spAbs)) {
-                        $docErrors.Add("${rel}:$($ln+1) 失效脚本路径 -> $sp")
+                        $isMainOnlyRef = ($mainOnlyExact -contains $sp) -or $sp.StartsWith("email-service/")
+                        if (-not ($isSubserverTree -and $isMainOnlyRef -and ($rel -ieq "docs/mdc-do-sync.md" -or $rawLine.Contains("主服")))) {
+                            $docErrors.Add("${rel}:$($ln+1) 失效脚本路径 -> $sp")
+                        }
                     }
                 }
 
-                $shortMatches = [regex]::Matches($rawLine, '\b((?:coreMindustry|coreLibrary|wayzer|mapScript|lemon|bootStrap|ext|user|cmds|map|reGrief|security)/[a-zA-Z0-9_.-]+\.(?:kts|kt))\b')
+                $shortMatches = [regex]::Matches($rawLine, '(?<![a-zA-Z0-9_./-])((?:coreMindustry|coreLibrary|wayzer|mapScript|lemon|bootStrap|ext|user|cmds|map|reGrief|security)/[a-zA-Z0-9_./-]+\.(?:kts|kt))\b')
                 foreach ($shm in $shortMatches) {
                     $sh = $shm.Groups[1].Value
-                    if ($sh.Contains('xxx') -or $sh.Contains('<')) { continue }
+                    if ($sh.Contains('*') -or $sh.Contains('xxx') -or $sh.Contains('<')) { continue }
                     $shFs = $sh.Replace('/', [System.IO.Path]::DirectorySeparatorChar)
                     $ok = $false
+                    $cands = @()
                     if ($sh -match '^(ext|user|cmds|map|reGrief|security)/') {
-                        $c1 = Join-Path (Join-Path $RepoRoot "scripts\wayzer") $shFs
-                        $c2 = Join-Path (Join-Path $RepoRoot "scripts\wayzer\user") $shFs
+                        $c1 = Join-Path (Join-Path $ScriptsSourceDir "wayzer") $shFs
+                        $c2 = Join-Path (Join-Path $ScriptsSourceDir "wayzer\user") $shFs
                         $ok = (Test-Path -LiteralPath $c1) -or (Test-Path -LiteralPath $c2)
+                        $cands = @("scripts/wayzer/$sh", "scripts/wayzer/user/$sh")
                     } else {
-                        $c3 = Join-Path (Join-Path $RepoRoot "scripts") $shFs
+                        $c3 = Join-Path $ScriptsSourceDir $shFs
                         $ok = Test-Path -LiteralPath $c3
+                        $cands = @("scripts/$sh")
                     }
                     if (-not $ok) {
-                        $docErrors.Add("${rel}:$($ln+1) 失效脚本简写路径 -> $sh")
+                        $exemptShort = $false
+                        if ($isSubserverTree -and ($rel -ieq "docs/mdc-do-sync.md" -or $rawLine.Contains("主服"))) {
+                            foreach ($cand in $cands) {
+                                if ($mainOnlyExact -contains $cand) { $exemptShort = $true; break }
+                            }
+                        }
+                        if (-not $exemptShort) {
+                            $docErrors.Add("${rel}:$($ln+1) 失效脚本简写路径 -> $sh")
+                        }
                     }
                 }
 
@@ -642,7 +749,10 @@ function Invoke-StaticChecks {
                     if ($rp -match '^(scripts/data/|scripts/cache/|scripts/external-cp/|stats-web/web-data/)') { continue }
                     $rpAbs = Join-Path $RepoRoot ($rp.Replace('/', [System.IO.Path]::DirectorySeparatorChar))
                     if (-not (Test-Path -LiteralPath $rpAbs)) {
-                        $docErrors.Add("${rel}:$($ln+1) 失效仓库相对路径 -> $rp")
+                        $isMainOnlyRef = ($mainOnlyExact -contains $rp) -or $rp.StartsWith("email-service/")
+                        if (-not ($isSubserverTree -and $isMainOnlyRef -and ($rel -ieq "docs/mdc-do-sync.md" -or $rawLine.Contains("主服")))) {
+                            $docErrors.Add("${rel}:$($ln+1) 失效仓库相对路径 -> $rp")
+                        }
                     }
                 }
             }

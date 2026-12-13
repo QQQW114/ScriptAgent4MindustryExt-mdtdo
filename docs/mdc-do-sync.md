@@ -51,6 +51,14 @@ python3 tools/subserver-diff.py --main origin/main --sub origin/mdc-do --json
 
 > 另有共用文件 `scripts/wayzer/user/accountAuth.kts`、`scripts/coreMindustry/menu.kts` 在两分支上关于邮箱注册/绑定入口存在差异，同步通用修复时请按文件或 `git cherry-pick` 仔细核对，避免带入邮箱依赖。
 
+### 通用文档指向主服专属文档的链接约定
+
+- 同步到 `mdc-do` 的通用文档（如 `docs/architecture.md`、`docs/account-system.md`、`docs/deployment.md`）在引用主服专属文档（`docs/account-email-binding.md`、`docs/email-service.md`、`email-service/README.md`）时，**禁止使用仓库内相对链接**，必须使用指向 `main` 分支的明确链接，避免分服文档产生 404 断链；
+- 核查分服或任意 Git ref 文档链接完整性可执行：
+  ```powershell
+  python3 tools/subserver-diff.py --check-paths --ref origin/mdc-do
+  ```
+
 ---
 
 ## 3. 标准同步步骤
