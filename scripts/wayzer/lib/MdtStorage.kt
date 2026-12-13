@@ -7344,6 +7344,116 @@ object MdtStorage {
         StockMarketState.update({ StockMarketState.id eq "global" }) {
             it[updatedAt] = ts
         }
+        captureStockDayInTx(ts)
+    }
+
+    // 持有市场全局锁时，在当天第一笔变动前记录隔夜价格。交易日切换不会重置。
+    private fun captureStockDayInTx(ts: Instant) {
+        val start = shanghaiTodayStartInstant(ts)
+        if (StockAudits.select(StockAudits.id).where {
+                (StockAudits.action eq "DAY_BASE") and (StockAudits.createdAt greaterEq start)
+            }.limit(1).any()) return
+        StockSymbols.selectAll().where { StockSymbols.isIndex eq false }.forEach { row ->
+            StockAudits.insert {
+                it[action] = "DAY_BASE"
+                it[uid] = "system"
+                it[symbol] = row[StockSymbols.id].value
+                it[priceMilli] = row[StockSymbols.lastPriceMilli]
+                it[qty] = computeStockMarkPriceMilli(row[StockSymbols.anchorPriceMilli])
+                it[createdAt] = ts
+            }
+        }
+    }
+
+    private class StockDayResult {
+        var net = 0L
+        var floating = 0L
+    }
+
+    // 先由收盘持股和当日流水反推期初股数，再按成交顺序重算剩余持仓均价。
+    private fun StockDayResult.addSpot(
+        held: Long, price: Long, base: Long, fills: List<ResultRow>,
+    ) {
+        val initial = held - fills.sumOf { row ->
+            val n = row[StockAudits.qty]
+            if (row[StockAudits.action] == "SELL_FILL") -n else n
+        }
+        var shares = initial
+        var cost = initial * base
+        for (row in fills) {
+            val n = row[StockAudits.qty]
+            val cash = row[StockAudits.mdcDelta]
+            net += cash
+            if (row[StockAudits.action] == "SELL_FILL") {
+                if (shares > 0) cost = BigDecimal.valueOf(cost).multiply(BigDecimal.valueOf(shares - n))
+                    .divide(BigDecimal.valueOf(shares), 0, RoundingMode.HALF_UP).longValueExact()
+                shares -= n
+            } else {
+                // 吃单可跨多个价位，审计价只代表最后一笔，故用实际成交总额。
+                cost += (-cash - row[StockAudits.feeMdc]) * 1000L
+                shares += n
+            }
+        }
+        net += roundHalfUpMdc(held, price) - roundHalfUpMdc(initial, base)
+        floating += roundMilliToIntMdc(held * price - cost)
+    }
+
+    fun stockDayRanks(loss: Boolean, nameLimit: Int): List<LeaderboardEntry> = transaction {
+        // 与写入方按相同顺序取锁，避免成交和持仓来自两个不同的时点。
+        StockMarketState.selectAll().where { StockMarketState.id eq "global" }.forUpdate().firstOrNull()
+        val start = shanghaiTodayStartInstant()
+        val prices = StockSymbols.selectAll().associateBy { it[StockSymbols.id].value }
+        val events = StockAudits.selectAll().where {
+            (StockAudits.createdAt greaterEq start) and
+                (StockAudits.action inList listOf("DAY_BASE", "BUY_FILL", "SELL_FILL", "IPO_ALLOC", "MARGIN_OPEN"))
+        }.orderBy(StockAudits.id to SortOrder.ASC).toList()
+        val bases = events.filter { it[StockAudits.action] == "DAY_BASE" }.associateBy { it[StockAudits.symbol] }
+        if (bases.isEmpty()) return@transaction emptyList()
+        // 首次安装时没有此前的午夜快照，从首个基准点开始统计。
+        val since = bases.values.first()[StockAudits.createdAt]
+        val results = mutableMapOf<String, StockDayResult>()
+        val fills = events.filter { it[StockAudits.createdAt] >= since && isPersistentAccountUid(it[StockAudits.uid]) }
+            .filter { row ->
+                if (row[StockAudits.action] != "MARGIN_OPEN") return@filter true
+                results.getOrPut(row[StockAudits.uid]) { StockDayResult() }.net -= row[StockAudits.feeMdc]
+                false
+            }.groupBy { it[StockAudits.uid] to it[StockAudits.symbol].orEmpty() }
+        val positions = StockPositions.selectAll().where { StockPositions.totalShares greater 0L }
+            .associate { (it[StockPositions.uid] to it[StockPositions.symbol]) to it[StockPositions.totalShares] }
+        for (key in positions.keys + fills.keys) {
+            val (uid, sym) = key
+            if (!isPersistentAccountUid(uid)) continue
+            val price = prices[sym]?.get(StockSymbols.lastPriceMilli) ?: continue
+            results.getOrPut(uid) { StockDayResult() }.addSpot(
+                positions[key] ?: 0L, price, bases[sym]?.get(StockAudits.priceMilli) ?: price, fills[key].orEmpty()
+            )
+        }
+        StockMarginPositions.selectAll().where {
+            (StockMarginPositions.status eq "OPEN") or (StockMarginPositions.closedAt greaterEq since)
+        }.forEach { row ->
+            val uid = row[StockMarginPositions.uid]
+            if (!isPersistentAccountUid(uid)) return@forEach
+            val sym = row[StockMarginPositions.symbol]
+            val anchor = prices[sym]?.get(StockSymbols.anchorPriceMilli) ?: return@forEach
+            fun pnl(mark: Long) = computeStockMarginPnlPreviewMdc(
+                row[StockMarginPositions.side], row[StockMarginPositions.notionalMdc],
+                row[StockMarginPositions.entryPriceMilli], mark
+            ).coerceAtLeast(-row[StockMarginPositions.marginMdc])
+            val mark = computeStockMarkPriceMilli(anchor)
+            val prior = if (row[StockMarginPositions.createdAt] < since) pnl(bases[sym]?.get(StockAudits.qty) ?: mark) else 0L
+            val result = results.getOrPut(uid) { StockDayResult() }
+            if (row[StockMarginPositions.status] == "OPEN") {
+                val change = pnl(mark) - prior
+                result.floating += change
+                result.net += change
+            } else result.net += row[StockMarginPositions.realizedPnlMdc] - prior
+        }
+        val scores = results.mapValues { (_, r) -> if (loss) -r.net else r.floating }
+            .filterValues { it > 0 }.entries.sortedWith(compareByDescending<Map.Entry<String, Long>> { it.value }.thenBy { it.key })
+        val names = PlayerSubjects.select(PlayerSubjects.id, PlayerSubjects.lastName)
+            .where { PlayerSubjects.id inList scores.take(nameLimit).map { it.key } }
+            .associate { it[PlayerSubjects.id].value to it[PlayerSubjects.lastName] }
+        scores.map { (uid, amount) -> LeaderboardEntry(uid, names[uid], amount.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()) }
     }
 
     private fun lockStockSubjectsSortedInTx(vararg uids: String, ts: Instant = now()) {

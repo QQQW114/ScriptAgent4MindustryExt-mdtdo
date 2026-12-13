@@ -53,6 +53,7 @@ private data class RankCategory(
 private data class RankCacheEntry(
     val entries: List<MdtStorage.LeaderboardEntry>,
     val loadedAt: Long,
+    val stockRanks: Map<String, MdtStorage.LeaderboardSelfRank> = emptyMap(),
 )
 
 private data class SelfRankCacheEntry(
@@ -141,7 +142,19 @@ private val rankCategories = listOf(
     RankCategory("redpacket_sent", "发红包排行", "历史累计发出个人 MDC 红包总额排行。", "MDC", MenuV4Theme.DANGER) {
         MdtStorage.topRedPacketSentAmount(RANK_LIMIT)
     },
+    RankCategory("stock_loss", "今日亏损排行", "今日股票净亏损，含持仓变动和费用。", "MDC", MenuV4Theme.DANGER) {
+        MdtStorage.stockDayRanks(true, RANK_LIMIT)
+    },
+    RankCategory("stock_gain", "今日浮盈排行", "当前持仓今天的净浮盈，已平仓部分不计。", "MDC", MenuV4Theme.SUCCESS) {
+        MdtStorage.stockDayRanks(false, RANK_LIMIT)
+    },
 )
+
+private fun RankCategory.isStock() = code.startsWith("stock_")
+
+private fun RankCategory.isCurrent(loadedAt: Long): Boolean =
+    !isStock() || (isDatabaseFeatureEnabled(DatabaseFeature.StockMarket) &&
+        loadedAt >= MdtStorage.shanghaiTodayStartInstant().toEpochMilli())
 
 private val rankChips = rankCategories.map { cat ->
     MenuV4Chip(
@@ -165,18 +178,27 @@ private fun clearRankCache(vararg codes: String) {
 
 private fun loadRankSnapshotCached(category: RankCategory, force: Boolean = false): RankCacheEntry {
     val now = System.currentTimeMillis()
-    if (!leaderboardEnabled()) return RankCacheEntry(emptyList(), now)
+    if (!leaderboardEnabled() || !category.isCurrent(now)) return RankCacheEntry(emptyList(), now)
     val generation = rankGeneration.get()
     val cached = rankCache.getIfPresent(category.code)
-    if (!force && cached != null && now - cached.loadedAt <= RANK_CACHE_TTL_MILLIS) {
+    if (!force && cached != null && category.isCurrent(cached.loadedAt) && now - cached.loadedAt <= RANK_CACHE_TTL_MILLIS) {
         return cached
     }
     val entries = category.load().filter { it.value > 0 }
-    val snapshot = RankCacheEntry(entries, now)
+    val ranks = if (category.isStock()) entries.mapIndexed { index, entry ->
+        entry.uid to MdtStorage.LeaderboardSelfRank(index + 1, entry.value)
+    }.toMap() else emptyMap()
+    val snapshot = RankCacheEntry(entries.take(RANK_LIMIT), now, ranks)
     if (leaderboardEnabled() && rankGeneration.get() == generation) {
         rankCache.put(category.code, snapshot)
     }
     return snapshot
+}
+
+private fun loadBoard(category: RankCategory, viewerUid: String, force: Boolean): Pair<RankCacheEntry, MdtStorage.LeaderboardSelfRank?> {
+    val snapshot = loadRankSnapshotCached(category, force)
+    val own = if (category.isStock()) snapshot.stockRanks[viewerUid] else loadSelfRankCached(category, viewerUid, force)
+    return snapshot to own
 }
 
 private fun loadSelfRankCached(
@@ -372,8 +394,7 @@ private suspend fun openLeaderboard(player: Player, initialCategoryIndex: Int = 
     val safeInitialIdx = initialCategoryIndex.coerceIn(0, rankCategories.lastIndex)
     val initialCategory = rankCategories[safeInitialIdx]
     val (initialSnapshot, initialSelfRank) = db {
-        loadRankSnapshotCached(initialCategory, force = false) to
-            loadSelfRankCached(initialCategory, viewerUid, force = false)
+        loadBoard(initialCategory, viewerUid, false)
     }
     if (!ensureLeaderboardEnabled(player)) return
 
@@ -393,10 +414,9 @@ private suspend fun openLeaderboard(player: Player, initialCategoryIndex: Int = 
         val safeSelectedIdx = selectedIdx.coerceIn(0, rankCategories.lastIndex)
         selectedIdx = safeSelectedIdx
         val activeCategory = rankCategories[safeSelectedIdx]
-        if (currentLoadedCode != activeCategory.code) {
+        if (currentLoadedCode != activeCategory.code || !activeCategory.isCurrent(currentLoadedAt)) {
             val (reloaded, reloadedSelf) = db {
-                loadRankSnapshotCached(activeCategory, force = false) to
-                    loadSelfRankCached(activeCategory, viewerUid, force = false)
+                loadBoard(activeCategory, viewerUid, false)
             }
             currentLoadedCode = activeCategory.code
             currentEntries = reloaded.entries
@@ -414,8 +434,7 @@ private suspend fun openLeaderboard(player: Player, initialCategoryIndex: Int = 
             selectedIdx = nextIdx
             val reqSeq = ++loadSeq
             val (snapshot, selfRank) = db {
-                loadRankSnapshotCached(targetCategory, force = force) to
-                    loadSelfRankCached(targetCategory, viewerUid, force = force)
+                loadBoard(targetCategory, viewerUid, force)
             }
             if (targetMenu.isClosed || reqSeq != loadSeq) return false
             if (!ensureLeaderboardEnabled(player)) {
@@ -439,7 +458,7 @@ private suspend fun openLeaderboard(player: Player, initialCategoryIndex: Int = 
                     row()
                 }
                 filterChipBar(
-                    chips = rankChips,
+                    chips = if (isDatabaseFeatureEnabled(DatabaseFeature.StockMarket)) rankChips else rankChips.filterNot { it.key.startsWith("stock_") },
                     selectedKeys = setOf(rankCategories[selectedIdx].code),
                     group = "rankCategoryGroup",
                     idPrefix = "rank_chip_",
@@ -453,6 +472,7 @@ private suspend fun openLeaderboard(player: Player, initialCategoryIndex: Int = 
                                 currentLoadedCode == key &&
                                 cached != null &&
                                 cached.loadedAt == currentLoadedAt &&
+                                rankCategories[targetIdx].isCurrent(currentLoadedAt) &&
                                 System.currentTimeMillis() - cached.loadedAt <= RANK_CACHE_TTL_MILLIS
                             if (!isFreshSameBoard) {
                                 switchOrReload(selfMenu, targetIdx, force = false)
@@ -581,7 +601,7 @@ listenTo<RedPacketSentEvent> {
 }
 
 listenTo<DatabaseFeatureChangedEvent> {
-    if (feature == DatabaseFeature.Leaderboard) {
+    if (feature == DatabaseFeature.Leaderboard || feature == DatabaseFeature.StockMarket) {
         rankGeneration.incrementAndGet()
         clearRankCache()
     }

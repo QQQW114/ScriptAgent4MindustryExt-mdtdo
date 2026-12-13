@@ -5,6 +5,8 @@
 
 ## Unreleased
 
+- `/rank` 新增股票今日亏损、今日浮盈前十名及个人排名，按上海时间自然日统计。
+
 - **股票交易市场（#48）**：新增 `/stock` 现货、杠杆、IPO 与银证划转，`/stocktoggle` 控制开关。门户新增只读行情与 K 线看板，部署须停服更新核心库，详见 [交易规则](docs/stock-market.md)。
 - **封禁系统与原版 `settings.bin` 联动及防误封拦截**：拦截游戏内原版玩家列表「封禁」按钮误触发的永久+IP连坐封禁，打通 `/banlist`、`/banips`、`/unbanX`、`/unbanip` 与 `/security check` 对原版 `settings.bin` UUID/IP/网段封禁的展示、校验与同步解除。
 - **服务端运行基线升级至 MindustryX B513（v160.8）**：主服（MDT DO）与分服（MDC DO）服务端 JAR 基线同步跟进至 `server-2026.11.28.B513.jar`（Mindustry v160.8 / `prerelease-2026.11.28.B513`），门户展示标签与兼容/架构/部署文档同步更新。
