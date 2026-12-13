@@ -69,9 +69,9 @@ MDT DO 是一套完整的 Mindustry 专服产品，统一维护游戏服务端�
 | 游戏内邮件与计数型资产交换 | `scripts/wayzer/user/mailSystem.kts`、`scripts/wayzer/lib/MdtStorage.kt` | [mail-system.md](mail-system.md) |
 | 惩罚与检举体系 | `scripts/wayzer/ext/playerMute.kts`、`scripts/wayzer/ext/playerBuildBan.kts`、`scripts/wayzer/cmds/voteOb.kts`、`scripts/wayzer/cmds/voteMute.kts`、`scripts/wayzer/user/punishmentReport.kts` | [punishment-system-design.md](punishment-system-design.md) |
 | 数据库与持久化 | `scripts/coreLibrary/db/`、`scripts/coreLibrary/DBConnector.kts`、`scripts/wayzer/lib/MdtStorage.kt`、`tools/db-migration/` | [database-system.md](database-system.md) |
-| 技能系统 | `scripts/wayzer/user/ext/skills*.kts`、`scripts/wayzer/user/skillShop.kts` | [skill-system.md](skill-system.md) |
-| 抽奖系统 | `scripts/wayzer/user/ext/skillsLottery.kts`、`scripts/wayzer/user/ext/skillsLotteryUnits.kts` | [lottery-system.md](lottery-system.md) |
-| 商店系统 | `scripts/wayzer/user/shopCore.kts`、`scripts/wayzer/user/shopList.kts`、`scripts/wayzer/user/titleShop.kts`、`scripts/wayzer/user/skillShop.kts` | [shop-system.md](shop-system.md) |
+| 技能系统（`/skill`、`/skill lottery` 为商店技能，非抽奖大厅） | `scripts/wayzer/user/ext/skills.kts`、`scripts/wayzer/user/ext/skills.lib.kt`、`scripts/wayzer/user/ext/skillsCommon.kts`、`scripts/wayzer/user/ext/skillsLevel2.kts`、`scripts/wayzer/user/ext/skillsLevel3.kts`、`scripts/wayzer/user/ext/skillsHybrid.kts`、`scripts/wayzer/user/ext/skillsGodAdmin.kts`、`scripts/wayzer/user/skillShop.kts`（协议菜单按 `proto_` 前缀分类） | [skill-system.md](skill-system.md) |
+| 抽奖系统（`/lottery`、`/抽奖`、`/skill` 顶层 `lottery_hall`） | `scripts/wayzer/user/ext/skillsLottery.kts`、`scripts/wayzer/user/ext/skillsLotteryUnits.kts`、`scripts/wayzer/user/skillShop.kts`（共享 `MdtPlayerSkills` 协议解锁；允许双因子 `staff:<uuid>` 例外，不可外推至商店） | [lottery-system.md](lottery-system.md) |
+| 商店系统（`/shop`、`/titleshop`、`/skillshop`） | `scripts/wayzer/user/shopList.kts`、`scripts/wayzer/user/shopCore.kts`、`scripts/wayzer/user/titleShop.kts`（空表预设不覆盖已有库表）、`scripts/wayzer/user/skillShop.kts`（按 `protocolTier` 分区；直购与抽奖共享 `MdtPlayerSkills`）、`scripts/wayzer/lib/MdtStorage.kt` | [shop-system.md](shop-system.md) |
 | 成就系统 | `scripts/wayzer/user/achievement.kts` | [achievement-system.md](achievement-system.md) |
 | 帖子系统 | `scripts/wayzer/user/forumPosts.kts` | [forum-posts.md](forum-posts.md) |
 | Wiki 系统 | `scripts/wayzer/user/wiki.kts` | [wiki-system.md](wiki-system.md) |
@@ -117,7 +117,7 @@ MDT DO 是一套完整的 Mindustry 专服产品，统一维护游戏服务端�
 - [每日签到](trust-system.md#当前mdc来源与流转)达到参与门槛后，若亏损超过余额，只扣到零，累计 MDC 不变。[商店购买](shop-system.md#玩家指令)必须付足全价，余额不足就拒绝交易，保留原余额。
 - [游戏内邮件](mail-system.md#2-身份主体与双因子准入规则)和 [`/lottery`](lottery-system.md)允许符合条件的未注册管理人员使用临时身份 `staff:<uuid>`。该身份不能用于商店购买，购物须登录正式账号 `account:<id>`。游戏内邮件两服共用，注册邮箱验证与独立发信服务仅用于主服。
 
-**实现参考**用来定位可复用的入口和接口。普通商品按[商店文档](shop-system.md)自行接入，称号查 `/titleshopadmin set`，技能查 `skillShop.kts` 的 `skillDefinitions`。同类菜单查实际注册位置和权限，例如`/signin` 可从个人中心和 `/help` 进入。
+**实现参考**用来定位可复用的入口和接口。普通商品按[商店文档](shop-system.md)自行接入，称号查 `/titleshopadmin set`，技能查 `skillShop.kts` 的 `skillDefinitions`。同类菜单查实际注册位置和权限，例如 `/signin` 可从个人中心和 `/help` 进入。
 
 ### 长期架构不变量
 
