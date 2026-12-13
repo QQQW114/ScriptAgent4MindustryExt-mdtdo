@@ -35,7 +35,7 @@ pwsh -NoProfile -File tools\mdt-dev.ps1 status
 
 | 命令 | 适用场景 | 行为与验收标准 |
 |---|---|---|
-| `mdt-dev.ps1 check` | 每次改完代码或文档的**轻量快速静态预检** | 7 项纯文本/正则扫描：KDoc 嵌套 `/*`、`listen<T>` 误用、`contextScript` ↔ `@file:Depends` 缺失、`.ps1` BOM / `.bat` ASCII+CRLF、文档防退化 Linter、敏感文件防泄漏、双仓漂移。**注意：不编译 Kotlin、不启动服务端，不能替代脚本改动后的 `verify -Mode cold`** |
+| `mdt-dev.ps1 check` | 每次改完代码或文档的**轻量快速静态预检** | 纯文本/正则/断链扫描：KDoc 嵌套 `/*`、`listen<T>` 误用、`contextScript` ↔ `@file:Depends` 缺失、`.ps1` BOM / `.bat` ASCII+CRLF、文档防退化与断链检查、敏感文件防泄漏、双仓漂移。**注意：不编译 Kotlin、不启动服务端，不能替代脚本改动后的 `verify -Mode cold`** |
 | `mdt-dev.ps1 start [-ClearCache] [-ForceRestart] [-SyncToServer]` | 启动后台无头开发服持续调试 | 检查端口 → 可选清缓存 → 调用 `start-server.ps1 -Once -Headless` → 等待新控制台日志出现 `共找到N/加载N/启用N/出错0` 与 `Server loaded.` → 自动经 6859 复核 `scriptdiag count` 与 `sa listFailed`；超时自动抓 `jstack` |
 | `mdt-dev.ps1 stop` | 停止开发服 | 仅按 PID 文件与本工作区命令行精准结束进程树（绝不误杀其他 Java 进程），等待 6567/6859 释放 |
 | `mdt-dev.ps1 status` | 查看本机服务状态 | 输出托管进程 PID、6567/6859/8090/40150 端口状态、在线 `scriptdiag count` / `sa listFailed` 与双仓差异 |
@@ -45,9 +45,10 @@ pwsh -NoProfile -File tools\mdt-dev.ps1 status
 | `mdt-dev.ps1 logs [-Type console\|game\|script\|error] [-Tail 80]` | 快速排查最新日志 | 一键读取最新 `console-*.log`、`log-0.txt`、`script-load/current.log` 或 `script-load/last-error.log` |
 | `mdt-dev.ps1 smoke-web [-Port 18090]` | Web 门户改动冒烟 | 在独立临时目录与端口起实例，验证 `/api/health`、`/api/status`、`/api/events` 与三页面均 200 后自动清理 |
 | `mdt-dev.ps1 smoke-email [-Port 40159]` | 邮件服务改动冒烟 | 用临时 `mockSend=true` 配置验证 `/health`(200)、无 Token(401)、非 QQ 域名(400)、合法 mock 发信(200) 后自动清理 |
-| `mdt-dev.ps1 menu-preview [-Command "/posts"] [-Suite core] [-InputFile ...]` | 菜单可视化渲染与布局体检 | 控制台虚拟玩家抓取真实菜单（V1/V2/V3）或离线渲染 `.msui`/JSON，输出多视口 PNG、拼图与 `lint.json` 到 `.scratch/menu-preview/`（加 `-AutoStart` 自动启停开发服，详见 `tools/menu-preview/README.md`） |
+| `mdt-dev.ps1 menu-preview [-Command "/posts"] [-Suite core] [-InputFile ...]` | 菜单可视化渲染与布局体检 | 控制台虚拟玩家抓取真实菜单（`MenuV4`/`MenuBuilder`/`MenuV2`）或离线渲染 `.msui`/JSON，输出多视口 PNG、拼图与 `lint.json` 到 `.scratch/menu-preview/`（加 `-AutoStart` 自动启停开发服，详见 `tools/menu-preview/README.md`） |
+| `mdt-dev.ps1 diff-subserver [-MainRef main] [-SubRef mdc-do]` | 主/分服只读提交差异分类 | 仅只读比较两个提交/分支，按主服独有/两服定制/待同步/无法判断输出差异（不依赖提交领先数；跨平台亦可运行 `tools/subserver-diff.py`） |
 
-### 主工作区双仓同步（`tools/sync-repo.ps1`，仅主工作区使用）
+### 主工作区双仓同步（仅本机主维护工作区使用，独立克隆不含同步器）
 
 ```powershell
 # 查看 6 个同步域（scripts / docs / stats-web / updater / email-service / tools）差异

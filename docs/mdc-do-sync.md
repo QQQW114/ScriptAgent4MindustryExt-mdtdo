@@ -17,6 +17,15 @@
 
 ## 2. 同步范围
 
+在具备两条分支完整历史的克隆中比较两个目标提交。以下命令只读，均可传入具体提交代替远端跟踪分支。
+
+```powershell
+pwsh -NoProfile -File tools\mdt-dev.ps1 diff-subserver -MainRef origin/main -SubRef origin/mdc-do -Json
+python3 tools/subserver-diff.py --main origin/main --sub origin/mdc-do --json
+```
+
+`mainOnly` 为主服独有文件，`dualCustom` 要逐处核对，`pendingSync` 列出待同步候选，`unknown` 需要人工确认。工具依据两端文件内容及历史分类，不能判断定制文件内部的通用修改是否已经跟进。对照结果后再决定同步范围。
+
 ### 应该从 `main` 同步到 `mdc-do` 的内容
 
 - `scripts/**` 中的通用玩法、命令、地图标签、贴图资源、安全风控、性能保护、惩罚检举、游戏内邮件系统与后端计数型资产交换接口（`scripts/wayzer/user/mailSystem.kts` 与对应 `MdtStorage.kt` / `TrustSystemEvents.kt` / `DatabaseFeatureSettings.kt` 变更，不依赖 `email-service` 或邮箱绑定）与 Bug 修复；

@@ -75,7 +75,7 @@ MDT DO 是一套完整的 Mindustry 专服产品，统一维护游戏服务端�
 | 成就系统 | `scripts/wayzer/user/achievement.kts` | [achievement-system.md](achievement-system.md) |
 | 帖子系统 | `scripts/wayzer/user/forumPosts.kts` | [forum-posts.md](forum-posts.md) |
 | Wiki 系统 | `scripts/wayzer/user/wiki.kts` | [wiki-system.md](wiki-system.md) |
-| 排行榜 / 私聊 / Tips / 介绍 / 地区语言 / 进服长名折叠 | `scripts/wayzer/user/leaderboard.kts`、`ext/privateMsg.kts`、`user/tips.kts`、`ext/serverDesc.kts`、`ext/regionWelcome.kts`、`ext/joinNameDisplay.kts` | [leaderboard-system.md](leaderboard-system.md) · [private-message.md](private-message.md) · [tips-system.md](tips-system.md) · [server-description.md](server-description.md) · [region-welcome-language.md](region-welcome-language.md) · [join-name-display.md](join-name-display.md) |
+| 排行榜 / 私聊 / Tips / 介绍 / 地区语言 / 进服长名折叠 | `scripts/wayzer/user/leaderboard.kts`、`scripts/wayzer/user/privateMessage.kts`、`user/tips.kts`、`scripts/wayzer/ext/serverDescription.kts`、`scripts/wayzer/ext/regionAutoLang.kts`、`ext/joinNameDisplay.kts` | [leaderboard-system.md](leaderboard-system.md) · [private-message.md](private-message.md) · [tips-system.md](tips-system.md) · [server-description.md](server-description.md) · [region-welcome-language.md](region-welcome-language.md) · [join-name-display.md](join-name-display.md) |
 
 ### 安全风控、性能、网络与地图玩法
 
@@ -99,7 +99,7 @@ MDT DO 是一套完整的 Mindustry 专服产品，统一维护游戏服务端�
 | 模块 | 主要代码路径 | 权威领域文档 |
 |---|---|---|
 | `/help` 分区帮助菜单 | `scripts/coreMindustry/menu.kts` | [help-menu.md](help-menu.md) |
-| MenuV3 服务端菜单与跨菜单导航 | `scripts/coreMindustry/lib/menuV3.kt`、`menuNav.kt` | [custom-menu.md](custom-menu.md) |
+| MenuV4 服务端菜单与跨菜单导航 | `scripts/coreMindustry/lib/menuV4.kt`、`menuNav.kt` | [custom-menu.md](custom-menu.md) |
 | Agent 菜单可视化预览与布局体检 | `tools/menu-preview/**`、`scripts/wayzer/cmds/menuPreviewCapture.kts` | [../tools/menu-preview/README.md](../tools/menu-preview/README.md) |
 | 门户 Web（实时状态/公开榜单/上传/审核/日志） | `stats-web/**` | [web-portal.md](web-portal.md) / [../stats-web/README.md](../stats-web/README.md) |
 | 服务器状态统计 JSON 契约 | `scripts/wayzer/ext/serverStats.kts` | [server-status-stats.md](server-status-stats.md) |
