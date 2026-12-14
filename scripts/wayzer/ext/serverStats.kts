@@ -149,6 +149,7 @@ private fun normalizeStatsLevel(level: String): String = when (level.trim().lowe
     "0", "1", "2", "3" -> level.trim().lowercase()
     "3+", "3p", "3plus" -> "3+"
     "3++", "3pp", "3plusplus" -> "3++"
+    "4-", "4m", "4minus", "3+++" -> "4-"
     "4", "admin", "4+admin", "4admin" -> "4"
     else -> "0"
 }
@@ -561,7 +562,7 @@ private fun buildStatusText(): String {
 }
 
 private fun canManageStats(operator: Player?): Boolean =
-    operator == null || with(trustLevel) { isTrustAdmin(operator) }
+    operator == null || with(trustLevel) { isSeniorAdminOrHigher(operator) }
 
 onEnable {
     serverStartMillis = System.currentTimeMillis()

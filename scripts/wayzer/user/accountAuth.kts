@@ -92,6 +92,37 @@ private fun denyAccountAdmin(operator: Player?): Boolean {
     return false
 }
 
+private fun isProtectedLevel4Account(accountId: Int, onlineHolder: Player?): Boolean {
+    if (onlineHolder?.admin == true) return true
+    val uid = MdtStorage.accountSubjectUid(accountId)
+    return with(trustLevel) { getTrustLevelOrder(uid, onlineHolder) >= trustLevelOrder("4") }
+}
+
+private fun denySeniorAdminOnLevel4(operator: Player?, actionLabel: String): Boolean {
+    val message = "[red]权限受限：常务管理（4-）无权${actionLabel} 4 级管理员的账号。"
+    operator?.sendMessage(message) ?: logger.warning(message)
+    return false
+}
+
+private suspend fun confirmRegistrationCommunityNotice(player: Player): Boolean {
+    val notice = buildString {
+        appendLine("[gold]欢迎加入 MDT DO 开源社区服！注册前请先了解：[]")
+        appendLine("[white]1. 非盈利开源社区：[]本服由个人兴趣免费维护，不收费、无任何充值入口。")
+        appendLine("[white]2. 虚拟积分约定：[]服内 MDC 等均为纯虚拟娱乐积分，无现实价值，严禁私下拿现金/红包/实物买卖。")
+        appendLine("[white]3. 社区氛围与隐私：[]仅用 QQ 邮箱验证防多号防熊；请友善交流，禁止发布违法或违规像素画/帖子。")
+        append("[lightgray]完整规则可随时在游戏内输入 [gold]/wiki[] 或 [gold]/agreement[] 查看。")
+    }
+    return MenuV4.confirm(
+        player = player,
+        title = "注册前社区须知",
+        message = notice,
+        confirmText = MenuV4Theme.tint(MenuV4Theme.SUCCESS, "已知晓，继续注册"),
+        cancelText = MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "取消"),
+        confirmIcon = "ok",
+        timeout = 90.seconds,
+    ) == true
+}
+
 private val registerWarning = """
     请务必加入QQ群并牢记账号密码。
     注册必须验证 QQ 邮箱（只允许 数字@qq.com），邮箱前缀就是你的 QQ 号。
@@ -1048,6 +1079,10 @@ suspend fun registerFlow(player: Player) {
         }
         if (!with(ipGuard) { allowAccountRegister(player) }) return
         registrationOnlineRequirementError(player)?.let { player.sendMessage(it); return }
+        if (!confirmRegistrationCommunityNotice(player)) {
+            player.sendMessage("[yellow]已取消账号注册。")
+            return
+        }
         val password = askNewPasswordTwice(player, "注册账号") ?: return
         val (qq, email) = with(emailBind) { verifyEmailForRegistration(player) } ?: return
         if (!Groups.player.contains(player) || player.con == null) return
@@ -1555,6 +1590,11 @@ private suspend fun adminResetPassword(admin: Player?, qq: String, newPassword: 
         return false
     }
     val onlineHolder = onlinePlayerBySubject(MdtStorage.accountSubjectUid(account.id))
+    if (admin != null && !with(trustLevel) { isTrustAdmin(admin) } &&
+        withContext(Dispatchers.IO) { isProtectedLevel4Account(account.id, onlineHolder) }
+    ) {
+        return denySeniorAdminOnLevel4(admin, "重置密码")
+    }
     if (admin != null && !confirmAdminPasswordReset(admin, qq, newPassword.length, onlineHolder?.plainName())) {
         admin.sendMessage("[yellow]已取消重置密码")
         return false
@@ -1692,12 +1732,22 @@ private suspend fun logoutDeletedAccount(accountId: Int, qq: String, reason: Str
 
 private suspend fun adminDeleteAccount(operator: Player?, target: String, confirmedByConsole: Boolean = false): Boolean {
     if (!canManageAccount(operator)) return denyAccountAdmin(operator)
+    if (operator != null && !with(trustLevel) { isTrustAdmin(operator) }) {
+        operator.sendMessage("[red]权限受限：删除账号（/deleteaccount）仅限核心 4 级管理员或控制台执行。")
+        return false
+    }
     val lookup = withContext(Dispatchers.IO) { resolveAccountRef(target) }
     if (lookup == null) {
         operator?.sendMessage("[red]未找到账号：$target，可使用 QQ号、玩家3位ID、完整UUID 或 account:<id>") ?: logger.warning("未找到账号：$target")
         return false
     }
     val account = lookup.account
+    val onlineHolder = onlinePlayerBySubject(MdtStorage.accountSubjectUid(account.id))
+    if (operator != null && !with(trustLevel) { isTrustAdmin(operator) } &&
+        withContext(Dispatchers.IO) { isProtectedLevel4Account(account.id, onlineHolder) }
+    ) {
+        return denySeniorAdminOnLevel4(operator, "删除")
+    }
     if (operator != null && !confirmAccountDeletion(operator, account.qq, "确认管理删除账号")) {
         operator.sendMessage("[yellow]已取消删除账号")
         return false
@@ -1958,3 +2008,4 @@ command("accountqq", "管理指令：查询玩家对应QQ账号") {
 }
 
 PermissionApi.registerDefault("wayzer.admin.account", group = "@admin")
+PermissionApi.registerDefault("wayzer.admin.account", group = "@seniorAdmin")

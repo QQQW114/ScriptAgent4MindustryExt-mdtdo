@@ -317,17 +317,23 @@ function Get-PortalClientIp {
             if (Test-PortalIpInCidr -Ip $remote -Rule $rule) { $isTrustedPeer = $true; break }
         }
         if ($isTrustedPeer) {
-            $xff = ""
-            try { $xff = [string]$Context.Request.Headers["X-Forwarded-For"] } catch { }
-            if (-not [string]::IsNullOrWhiteSpace($xff)) {
-                $chain = @($xff.Split(',') | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne "" })
-                for ($i = $chain.Count - 1; $i -ge 0; $i--) {
-                    $cand = $chain[$i]
-                    $candTrusted = $false
-                    foreach ($rule in $trusted) {
-                        if (Test-PortalIpInCidr -Ip $cand -Rule $rule) { $candTrusted = $true; break }
+            $cfIp = ""
+            try { $cfIp = [string]$Context.Request.Headers["CF-Connecting-IP"] } catch { }
+            if (-not [string]::IsNullOrWhiteSpace($cfIp)) {
+                $remote = $cfIp.Trim()
+            } else {
+                $xff = ""
+                try { $xff = [string]$Context.Request.Headers["X-Forwarded-For"] } catch { }
+                if (-not [string]::IsNullOrWhiteSpace($xff)) {
+                    $chain = @($xff.Split(',') | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne "" })
+                    for ($i = $chain.Count - 1; $i -ge 0; $i--) {
+                        $cand = $chain[$i]
+                        $candTrusted = $false
+                        foreach ($rule in $trusted) {
+                            if (Test-PortalIpInCidr -Ip $cand -Rule $rule) { $candTrusted = $true; break }
+                        }
+                        if (-not $candTrusted) { $remote = $cand; break }
                     }
-                    if (-not $candTrusted) { $remote = $cand; break }
                 }
             }
         }
@@ -682,7 +688,7 @@ function Get-PortalStaticTarget {
     $segments = $rel.Split([char[]]@('/', '\'))
     if ($segments.Count -eq 0) { return @{ ok = $false; reason = "bad path" } }
     $first = $segments[0].ToLowerInvariant()
-    if ($first -eq "server" -or $first -eq "web-data" -or $first -eq ".git" -or $first -eq "node_modules") {
+    if ($first -eq "server" -or $first -eq "web-data" -or $first -eq "deploy" -or $first -eq ".git" -or $first -eq "node_modules") {
         return @{ ok = $false; reason = "denied" }
     }
     foreach ($seg in $segments) {
@@ -696,7 +702,7 @@ function Get-PortalStaticTarget {
     $leafLower = $leaf.ToLowerInvariant()
     # 静态白名单：仅允许顶层前端页面与 assets/ 目录，防止自定义 -Config JSON 或备份文件被下载。
     $firstSegLower = $segments[0].ToLowerInvariant()
-    $allowedRootFiles = @("index.html", "upload.html", "admin.html", "favicon.ico", "robots.txt")
+    $allowedRootFiles = @("index.html", "upload.html", "admin.html", "rules.html", "favicon.ico", "robots.txt")
     if ($segments.Count -eq 1) {
         if ($allowedRootFiles -notcontains $leafLower) {
             return @{ ok = $false; reason = "denied" }

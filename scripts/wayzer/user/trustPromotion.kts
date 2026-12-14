@@ -109,8 +109,8 @@ private fun trustLevelCodeFromStats(uid: String, stats: MdtStorage.TrustPromotio
 }
 
 private fun targetLevelCode(player: Player?, stats: MdtStorage.TrustPromotionStats, current: String): String {
-    // 3++/4 都是人工任命层级，自动晋升系统既不产生，也不降级。
-    if (current == "3++" || current == "4") return current
+    // 3++/4-/4 都是人工任命层级，自动晋升系统既不产生，也不降级。
+    if (current == "3++" || current == "4-" || current == "4") return current
 
     val bound = player != null && PlayerData[player].authed || with(trustLevel) { trustLevelOrder(current) >= 10 }
     val boundFloor = if (bound) defaultBoundTrustLevelCode() else "0"

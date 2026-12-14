@@ -195,7 +195,7 @@ fun clearSeniorityLevelCache() {
 }
 
 private fun isTrustLevel4(uid: String, player: Player?): Boolean =
-    with(trustLevel) { getTrustLevelOrder(uid, player) >= trustLevelOrder("4") }
+    with(trustLevel) { getTrustLevelOrder(uid, player) >= trustLevelOrder("4-") }
 
 fun isSessionAuthedForSeniority(player: Player): Boolean = PlayerData[player].authed
 
@@ -525,7 +525,7 @@ private fun resolveSeniorityTarget(text: String): SeniorityTarget {
 
 private fun canManageSeniority(operator: Player?): Boolean {
     if (operator == null) return true
-    return with(trustLevel) { isTrustAdmin(operator) }
+    return with(trustLevel) { isSeniorAdminOrHigher(operator) }
 }
 
 private fun nextRequirementText(uid: String, levelCode: String): String {
@@ -547,7 +547,7 @@ private fun seniorityStatusText(uid: String, name: String, player: Player?): Str
     val millis = playMillis(uid)
     val currentMdc = with(trustPoint) { getTrustPoints(uid) }
     val totalMdc = with(trustPoint) { getTotalTrustPoints(uid) }
-    val overrideText = if (effective == "4" && stored != "4" && isTrustLevel4(uid, player)) " [gray](信任4级/admin覆盖)" else ""
+    val overrideText = if (effective == "4" && stored != "4" && isTrustLevel4(uid, player)) " [gray](信任4-/4级/admin覆盖)" else ""
     return """
         |[cyan]玩家：[white]$name
         |[cyan]UID：[white]$uid
@@ -902,7 +902,7 @@ private suspend fun openSeniorityAndTrustMenu(player: Player) {
 
                                 if (!cur.authed) {
                                     label("[yellow]游客默认 0 级；登录/注册账号后即可开启自动信任等级评定。", align = "left", wrap = true, cell = { growX() })
-                                } else if (cur.trustCode == "4" || cur.trustCode == "3++") {
+                                } else if (cur.trustCode == "4" || cur.trustCode == "4-" || cur.trustCode == "3++") {
                                     label(
                                         "[green]你当前为 [${tierColor}]${cur.trustDisplay} 级[]（人工任命层级，不受自动降级影响）。",
                                         align = "left",

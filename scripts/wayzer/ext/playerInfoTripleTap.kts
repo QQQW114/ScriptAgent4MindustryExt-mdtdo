@@ -234,6 +234,7 @@ private fun normalizeTrustCodeForProfile(level: String?): String? = when (level?
     "3" -> "3"
     "3+", "3p", "3plus" -> "3+"
     "3++", "3pp", "3plusplus" -> "3++"
+    "4-", "4m", "4minus", "3+++" -> "4-"
     "4", "admin", "4+admin", "4admin" -> "4"
     else -> null
 }

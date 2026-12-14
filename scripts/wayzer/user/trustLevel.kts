@@ -27,7 +27,9 @@ import java.util.concurrent.ConcurrentHashMap
  * - 3级：更高活跃度与认可度的玩家
  * - 3+级：位于 3 与 4 之间的高可信+层级
  * - 3++级：人工任命的插件协管，只获得明确白名单权限
- * - 4级：admin 层级；在线 admin 永远视为 4 级
+ * - 4-级：人工任命的常务管理，保留日常高权（不限时长封禁/论坛Wiki管理/跳过投票/只读查账/非4级账号改密/自设MDC/无限点赞），
+ *         硬禁用 /js、设等级、scriptAgent.*、修改他人 MDC 及修改 4 级账号密码
+ * - 4级：核心 admin 层级（服主与极少数核心协作者）；在线 admin 永远视为 4 级
  */
 
 private fun normalizeLevelCode(level: String): String? = when (level.trim().lowercase()) {
@@ -37,6 +39,7 @@ private fun normalizeLevelCode(level: String): String? = when (level.trim().lowe
     "3" -> "3"
     "3+", "3p", "3plus" -> "3+"
     "3++", "3pp", "3plusplus" -> "3++"
+    "4-", "4m", "4minus", "3+++" -> "4-"
     "4", "admin", "4+admin", "4admin" -> "4"
     else -> null
 }
@@ -114,17 +117,18 @@ fun trustLevelOrder(levelCode: String): Int = when (normalizeLevelCode(levelCode
     "3" -> 30
     "3+" -> 35
     "3++" -> 38
+    "4-" -> 39
     "4" -> 40
     else -> 0
 }
 
-/** 用于赞踩额度等旧逻辑：3+/3++ 按 3 级处理，4 级按管理员处理。 */
+/** 用于赞踩额度等旧逻辑：3+/3++ 按 3 级处理，4-/4 级均保留管理员无限赞踩。 */
 fun trustQuotaLevel(levelCode: String): Int = when (normalizeLevelCode(levelCode) ?: "0") {
     "0" -> 0
     "1" -> 1
     "2" -> 2
     "3", "3+", "3++" -> 3
-    "4" -> 4
+    "4-", "4" -> 4
     else -> 0
 }
 
@@ -154,6 +158,8 @@ fun getTrustLevelOrder(player: Player): Int = getTrustLevelOrder(PlayerData[play
 fun hasTrustLevel(player: Player, requiredLevelCode: String): Boolean =
     getTrustLevelOrder(player) >= trustLevelOrder(requiredLevelCode)
 fun isTrustAdmin(player: Player): Boolean = hasTrustLevel(player, "4")
+fun isSeniorAdmin(player: Player): Boolean = getTrustLevelCode(player) == "4-"
+fun isSeniorAdminOrHigher(player: Player): Boolean = hasTrustLevel(player, "4-")
 fun isPluginAdmin(player: Player): Boolean = getTrustLevelCode(player) == "3++"
 fun isPluginAdminOrHigher(player: Player): Boolean = hasTrustLevel(player, "3++")
 
@@ -175,7 +181,7 @@ fun invalidateMailStaffCache(uuid: String) {
 fun canMigrateStaffSubject(player: Player): Boolean {
     if (player.admin) return true
     val cred = mailStaffCredCache[player.uuid()] ?: return false
-    return cred.enabled && cred.usid == player.usid() && cred.levelCode in setOf("3++", "4")
+    return cred.enabled && cred.usid == player.usid() && cred.levelCode in setOf("3++", "4-", "4")
 }
 
 /**
@@ -196,7 +202,7 @@ fun resolveMailActorIdentity(player: Player): MailActorIdentity? {
     val cred = mailStaffCredCache[player.uuid()] ?: return null
     if (!cred.enabled) return null
     if (cred.usid != player.usid()) return null
-    if (cred.levelCode !in setOf("3++", "4")) return null
+    if (cred.levelCode !in setOf("3++", "4-", "4")) return null
     return MailActorIdentity(MdtStorage.staffSubjectUid(player.uuid()), cred.levelCode, isStaffTemp = true)
 }
 
@@ -228,7 +234,7 @@ suspend fun unbindMailStaffCredential(
 }
 
 /**
- * 分层玩家管理边界：3+ 只能处理低于 3+，3++ 可处理低于 3++，4 级保留全局管理。
+ * 分层玩家管理边界：3+ 只能处理低于 3+，3++ 可处理低于 3++，4- 可处理低于 4-（不能动 4 级或同级 4-），4 级保留全局管理。
  */
 fun canModerateTrustTarget(operator: Player, targetUid: String, target: Player? = null): Boolean {
     val operatorUid = PlayerData[operator].id
@@ -237,6 +243,7 @@ fun canModerateTrustTarget(operator: Player, targetUid: String, target: Player? 
     val targetOrder = getTrustLevelOrder(targetUid, target)
     return when {
         operatorOrder >= trustLevelOrder("4") -> true
+        operatorOrder >= trustLevelOrder("4-") -> targetOrder < trustLevelOrder("4-")
         operatorOrder >= trustLevelOrder("3++") -> targetOrder < trustLevelOrder("3++")
         operatorOrder >= trustLevelOrder("3+") -> targetOrder < trustLevelOrder("3+")
         else -> false
@@ -248,7 +255,7 @@ fun canModerateTrustTarget(operator: Player, target: Player): Boolean =
 
 /**
  * 直接强制观战/禁言/禁建的统一目标边界：
- * 3+ 只能处理 0/1/2 级，3++ 可处理低于 3++，4 级保留全局管理。
+ * 3+ 只能处理 0/1/2 级，3++ 可处理低于 3++，4- 可处理低于 4-，4 级保留全局管理。
  */
 fun canDirectRestrictTrustTarget(operator: Player, targetUid: String, target: Player? = null): Boolean {
     val operatorUid = PlayerData[operator].id
@@ -257,6 +264,7 @@ fun canDirectRestrictTrustTarget(operator: Player, targetUid: String, target: Pl
     val targetOrder = getTrustLevelOrder(targetUid, target)
     return when {
         operatorOrder >= trustLevelOrder("4") -> true
+        operatorOrder >= trustLevelOrder("4-") -> targetOrder < trustLevelOrder("4-")
         operatorOrder >= trustLevelOrder("3++") -> targetOrder < trustLevelOrder("3++")
         operatorOrder >= trustLevelOrder("3+") -> targetOrder < trustLevelOrder("3")
         else -> false
@@ -328,6 +336,7 @@ fun trustLevelName(levelCode: String): String = when (normalizeLevelCode(levelCo
     "3" -> "高可信"
     "3+" -> "高可信+"
     "3++" -> "插件协管"
+    "4-" -> "常务管理"
     "4" -> if (levelCode.trim().lowercase().contains("admin")) "管理员+admin" else "管理员"
     else -> "未知"
 }
@@ -397,6 +406,16 @@ PermissionApi.registerDefault(
     group = "@admin",
 )
 
+// 4- 常务管理：日常高权（不限时长封禁、论坛/Wiki 管理、跳过投票、只读查账、非4级账号改密、自设MDC），
+// 显式不包含 scriptAgent.* 与 coreLibrary.*，且 /js、/setlevel、修改他人 MDC、修改 4 级账号密码均在指令侧硬拦截。
+PermissionApi.registerDefault(
+    "suffix.staffMark",
+    "coreMindustry.*",
+    "wayzer.*",
+    "mapScript.*",
+    group = "@seniorAdmin",
+)
+
 // 3++ 不进入 @admin，只获得这里明确列出的协管白名单。
 PermissionApi.registerDefault(
     "suffix.staffMark",
@@ -432,6 +451,9 @@ listenTo<RequestPermissionEvent>(Event.Priority.After) {
     if (levelCode == "3++" && "@pluginAdmin" !in group) {
         group += "@pluginAdmin"
     }
+    if (levelCode == "4-" && "@seniorAdmin" !in group) {
+        group += "@seniorAdmin"
+    }
     if (levelCode == "4" && "@admin" !in group) {
         group += "@admin"
     }
@@ -448,21 +470,28 @@ listen<EventType.PlayerJoin> {
 }
 
 command("setlevel", "管理指令：设置玩家信任等级") {
-    usage = "<uuid/3位id> <0|1|2|3|3+|3++|4>"
+    usage = "<uuid/3位id> <0|1|2|3|3+|3++|4-|4>"
     permission = "wayzer.admin.trustLevel"
     body {
         if (!canSetLevel(player)) {
-            returnReply("[red]权限不足：只有4级用户或admin可以修改玩家等级".with())
+            returnReply("[red]权限不足：只有核心 4 级管理员或控制台可以修改玩家等级".with())
         }
         if (arg.size < 2) replyUsage()
 
         val target = resolveLevelTarget(arg[0])
         val level = normalizeLevelCode(arg[1]) ?: replyUsage()
-        val (oldLevel, newLevel) = withContext(Dispatchers.IO) {
-            val old = getTrustLevelCode(target.uid, target.player)
+        var clearedNativeAdmin = false
+        val oldLevel = withContext(Dispatchers.IO) {
+            getTrustLevelCode(target.uid, target.player)
+        }
+        if (trustLevelOrder(level) < trustLevelOrder("4") && target.player?.admin == true) {
+            withContext(Dispatchers.game) {
+                clearedNativeAdmin = setNativeAdmin(target.player, false)
+            }
+        }
+        val newLevel = withContext(Dispatchers.IO) {
             setTrustLevel(target.uid, level)
-            val updated = getTrustLevelCode(target.uid, target.player)
-            old to updated
+            getTrustLevelCode(target.uid, target.player)
         }
         if (oldLevel != newLevel) {
             emitTrustLevelChanged(target.uid, oldLevel, newLevel)
@@ -472,9 +501,10 @@ command("setlevel", "管理指令：设置玩家信任等级") {
                 broadcast("[yellow]${target.name} 的等级降为了[orange]${newLevel}级[yellow]！".with())
             }
         }
+        val nativeNote = if (clearedNativeAdmin) " [yellow](已同步取消原生 admin 以免被覆写为 4 级)" else ""
 
         reply(
-            "[green]已设置 [white]{name}[green] 的信任等级：[yellow]{old}[green] -> [yellow]{new} [gray]({levelName})"
+            "[green]已设置 [white]{name}[green] 的信任等级：[yellow]{old}[green] -> [yellow]{new} [gray]({levelName})$nativeNote"
                 .with(
                     "name" to target.name,
                     "old" to oldLevel,
@@ -561,20 +591,20 @@ onEnable {
     }
 }
 
-command("mailstaffbind", "管理指令：为未注册3++/4级管理员绑定邮件与抽奖双因子凭证(UUID+USID)") {
-    usage = "<在线玩家/3位id/#id> [3++|4]"
+command("mailstaffbind", "管理指令：为未注册3++/4-/4级管理员绑定邮件与抽奖双因子凭证(UUID+USID)") {
+    usage = "<在线玩家/3位id/#id> [3++|4-|4]"
     aliases = listOf("邮件协管绑定")
     permission = "wayzer.admin.trustLevel"
     body {
         if (!canSetLevel(player)) {
-            returnReply("[red]权限不足：只有4级用户或控制台可以绑定邮件双因子凭证".with())
+            returnReply("[red]权限不足：只有核心 4 级管理员或控制台可以绑定邮件双因子凭证".with())
         }
         if (arg.isEmpty()) replyUsage()
         val target = resolveOnlineLevelTarget(arg[0])
             ?: returnReply("[red]未找到在线玩家；绑定双因子凭证需要读取在线玩家的 UUID 与 USID".with())
         val levelCode = normalizeLevelCode(arg.getOrNull(1) ?: "3++")
-        if (levelCode !in setOf("3++", "4")) {
-            returnReply("[red]仅支持绑定 3++ 或 4 级未注册管理员凭证".with())
+        if (levelCode !in setOf("3++", "4-", "4")) {
+            returnReply("[red]仅支持绑定 3++、4- 或 4 级未注册管理员凭证".with())
         }
         val actorUid = player?.let { PlayerData[it].id } ?: "console"
         val actorName = player?.name ?: "console"

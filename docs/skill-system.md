@@ -52,8 +52,8 @@
 | `Level2`（2 级） | 资历 ≥ 2 级 | 默认 `SkillPrecheck` + `SkillNoPvp` | 娱乐技能 `fortune` 全图/PVP/死亡可用（`skillsLevel2.kts`） |
 | `Level3`（3 级） | 资历 ≥ 3 级 | `SkillPrecheckLevel3` + `SkillNoPvp`（默认绕过普通 `@noSkills`，但受投票纯净模式 `@pureNoLevel3Skills` 与 PVP 限制） | `gaokao`、`omg` 全图/PVP/死亡可用（`skillsLevel3.kts`） |
 | `Shop` — 常规商店 / 协议分区 | 分类页签全员可见；单技能需在 `MdtPlayerSkills` 已解锁且满足对应资历/认可条件（`skillShop.kts` `storeSkillVisible`） | `ShopSkillPrecheck`：常规商店受 `@noSkills` + PVP 限制；`protocolTier != NONE` 的协议技能**额外受 `@pure` 禁用** | 明确声明 `ignoreNoSkills = true, pvpDisabled = false` 的项目豁免（如 `banme`、`imcute`、`lottery`、`facephd`、`rain` 及协议 `proto_fireworks`，以 `skillDefinitions` 为准） |
-| `Admin`（管理员技能） | `skills.kts` `skillAdmin(player)`：**仅资历 4 级（含信任 4 级 / 已登录原生 admin）** | 跳过 `@noSkills`、`@pureNoLevel3Skills` 与 PVP，不消耗 MDC/冷却 | **硬性边界**：信任 `3++` 属于有限插件协管（`isPluginAdmin`），**即使资历被手动设为 4 也不开放管理员技能** |
-| 顶层入口：`hybrid` / `lottery_hall` / `godmenu` | 经 `SkillMainMenuRegistry` 注册并显示在 `/skill` 顶栏：`hybrid` 需资历 ≥ 3 级；`lottery_hall` 需资历 ≥ 2 级或双因子 `staff:<uuid>`；`godmenu` 仅 `godMenuAllowed`（`trustLevel.isTrustAdmin`，即信任 4 级/已登录原生 admin） | 各自在对应脚本内校验 | `skillsHybrid.kts`、`skillsLottery.kts`、`skillsGodAdmin.kts` |
+| `Admin`（管理员技能） | `skills.kts` `skillAdmin(player)`：**仅资历 4 级（含信任 `4-`/`4` 级 / 已登录原生 admin）** | 跳过 `@noSkills`、`@pureNoLevel3Skills` 与 PVP，不消耗 MDC/冷却 | **硬性边界**：信任 `3++` 属于有限插件协管（`isPluginAdmin`），**即使资历被手动设为 4 也不开放管理员技能** |
+| 顶层入口：`hybrid` / `lottery_hall` / `godmenu` | 经 `SkillMainMenuRegistry` 注册并显示在 `/skill` 顶栏：`hybrid` 需资历 ≥ 3 级；`lottery_hall` 需资历 ≥ 2 级或双因子 `staff:<uuid>`；`godmenu` 仅 `godMenuAllowed`（`trustLevel.isSeniorAdminOrHigher`，即信任 `4-`/`4` 级或已登录原生 admin） | 各自在对应脚本内校验 | `skillsHybrid.kts`、`skillsLottery.kts`、`skillsGodAdmin.kts` |
 
 > **费用免除边界**：管理员技能 `freeSkillCost`（`SkillCostManager`）仅免除本局技能**释放**消耗（`ResetEvent` 自动关闭），不影响商店购买扣费；`doublemdcreward` 通过 `@doubleMdcReward` 标签与服务器结算倍率叠乘，同样在 `ResetEvent` 自动清除（见 `skills.kts` `ResetEvent` 监听）。
 
@@ -74,7 +74,7 @@
 1. **灭火技能纯 tile 实现（禁止全实体遍历）**：`extinguish` 与 `firetruck` 统一调用 `skills.kts` `clearNearbyFires()`，仅在玩家周围 10 格半径逐格执行 `Fires.has` → `Fires.extinguish` / `Fires.remove` + `Fx.fireRemove` 并散射原版海啸水弹（`emitTsunamiWaterScatter`），**严禁遍历 `Groups.all` 查找 `Fire`**；火焰蔓延开关归属性能保护（见 [performance-guard.md](performance-guard.md#火焰处理移除全部实体遍历)），职责不重叠。
 2. **出生点保护口径（`spawnOverlapError`）**：核心区（`coreZone` / `corezone4`）与预制防线（`basicdefense` / `standarddefense`）统一复用 `skills.kts` `spawnOverlapError()`——只要放置矩形压到任意 `Blocks.spawn` 覆盖层即拒绝释放，防止抹除或占位刷怪点。跨脚本调用时须显式写 `skillsCore.spawnOverlapError(...)`（避免同名辅助函数自递归）。
 3. **地图脚本与临时玩法生命周期复用**：`floodon/floodoff`、`lordon/lordoff` 及 `/loadmapscript`、`/unloadmapscript`、`/mapscripts` 共享 `scripts/wayzer/map/funRuleModes.kts` 的安全启停与事务检查逻辑（只允许 `mapScript/` 内相对路径，避免卸载时误停常驻公共脚本）；其中 `mapScript/14668.kts`（Lord）为整图专用脚本，不保证任意地图适配。
-4. **对局重置与状态回收**：`skills.kts` 在 `ResetEvent` 重置所有 `SkillCooldown`、关闭 `SkillCostManager` 并移除 `@doubleMdcReward`；`skillShop.kts` 在 `WorldLoadEvent` / `ResetEvent` / `onDisable` 统一回收协议 World Markers、护盾、传送门、规则倍率还原与面对面读博挂单（含异常重启后的持久化退款 `refundStoredFaceDoctorBets`）。
+4. **对局重置与状态回收**：`skills.kts` 在 `ResetEvent` 重置所有 `SkillCooldown`、关闭 `SkillCostManager` 并移除 `@doubleMdcReward`；`skillShop.kts` 在 `WorldLoadEvent` / `ResetEvent` / `onDisable` 统一回收协议 World Markers、护盾、传送门、规则倍率还原与面对面读博纯荣誉对决挂单（历史遗留下注记录在启动时经 `refundStoredFaceDoctorBets` 自动退款）；`lottery` 与 `ultirandom` 首次释放须先确认 `/agreement` 18+ 扩展玩法协议。
 5. **投票玩法指令**：`scripts/wayzer/cmds/voteFunRules.kts` 提供 `/vote killunits`、`/vote infinitefire`、`/vote infinitefirepromax`、`/vote reactor <on|off|status>`、`/vote pure [status]`、`/vote pureoff`；纯净模式添加 `@noSkills` 与 `@pureNoLevel3Skills`，关闭时精确恢复开启前原标签状态且不跨局延续。
 
 ---

@@ -56,7 +56,7 @@
 - **正文模式**：`4` 级管理员可在「自由分段正文模式（标题最长 `48` 字符、正文最多 `2400` 字符、支持追加与撤销最后一段）」与「预设结构化模板（`server_cold_update_comp`、`maintenance_notice_comp`）」间切换。
 - **署名样式**：发送者可在撰写台随时在 **以服务器名义（`服务器（管理：xxx）`，`SERVER`）** 与 **以个人名义（`管理员：xxx`，`ADMIN`）** 之间切换，渲染层与确认弹窗均强制展示最终署名。
 - **单人每日限额与附件范围**：
-  - `MDC`：每人每自然日上限 `500` MDC（`MdtStorage.DAILY_MAIL_MDC_LIMIT`），按发送者当日发出邮件的「单人可领面额（`perPersonMdc`）」之和累加统计，不乘收件人数。
+  - `MDC`：严格限定**仅核心 `4` 级管理员**可发信（`4-` 不可发信），每人每自然日上限 `500` MDC（`MdtStorage.DAILY_MAIL_MDC_LIMIT`），按发送者当日发出邮件的「单人可领面额（`perPersonMdc`）」之和累加统计，不乘收件人数。
   - `LOTTERY_TICKET`：每封可附带 `0~99` 张单抽免费券，无每日累计上限。
 
 ### 每日发信额度口径说明（按单人面额计扣，不乘人数）
@@ -100,7 +100,7 @@
 
 ## 6. 计数型资产交换后端接口（仅 4 级 / 系统权限，无 UI）
 
-`MailSystem` 通过 `MAIL_EXCHANGE_ASSET_HANDLERS` 暴露可复用、表驱动的计数型资产单向划转与双边原子互换接口（面向后续交易、工坊、活动扩展，当前版本不提供菜单入口）：
+`MailSystem` 通过 `MAIL_EXCHANGE_ASSET_HANDLERS` 暴露可复用、表驱动的计数型资产单向划转与双边原子互换接口（受配置开关 `countableExchangeEnabled` 管控，默认 `false` 关闭以防玩家间变相交易）：
 
 - **公开函数**（均受 `DatabaseFeature.Mail` 开关约束）：
   - `supportedCountableExchangeAssets()`、`canAccessCountableAssetExchange(player)`、`getCountableAssetBalance(uid, assetType)`

@@ -1,0 +1,21 @@
+{
+  "bind": "127.0.0.1",
+  "port": 40148,
+  "admin": {
+    "username": "admin",
+    "password": "",
+    "passwordHash": "<运行 start-web.ps1 -GenPasswordHash 生成的 PBKDF2 哈希>",
+    "sessionHours": 12
+  },
+  "security": {
+    "trustProxyHeaders": true,
+    "trustedProxies": [
+      "127.0.0.1",
+      "::1"
+    ]
+  },
+  "logs": {
+    "enabled": true,
+    "requireLogin": true
+  }
+}

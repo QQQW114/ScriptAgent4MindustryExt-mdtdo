@@ -1295,7 +1295,7 @@ private fun applyWorldProcessorEditAutoLock(source: String) {
                 "已自动锁定为关闭；如需开启请由4级/admin使用 /worldprocessor edit on（开启后所有玩家可编辑）。"
     )
     Groups.player.forEach { p ->
-        if (with(trustLevel) { isTrustAdmin(p) }) {
+        if (with(trustLevel) { isSeniorAdminOrHigher(p) }) {
             p.sendMessage(
                 "[yellow][世界处理器编辑] 当前地图规则允许所有玩家编辑世界处理器，系统已自动关闭该权限。" +
                         "[gray]如确需开放请使用 /worldprocessor edit on（注意：开启后所有玩家均可编辑）。"

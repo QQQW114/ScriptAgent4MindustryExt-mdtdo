@@ -3,6 +3,7 @@
 @file:Depends("wayzer/user/trustLevel", "信任等级")
 @file:Depends("wayzer/user/seniorityLevel", "资历等级")
 @file:Depends("wayzer/user/trustPoint", "MDC经济")
+@file:Depends("wayzer/user/riskAgreement", "扩展玩法18+授权协议")
 @file:Depends("coreMindustry/menu", "签到 MenuV4 界面")
 
 package wayzer.user
@@ -49,6 +50,11 @@ name = "每日/每周签到系统"
 private val trustLevel = contextScript<TrustLevel>()
 private val seniorityLevel = contextScript<SeniorityLevel>()
 private val trustPoint = contextScript<TrustPoint>()
+private val riskAgreement = contextScript<RiskAgreement>()
+private val broadcastHighVolatilityResult by config.key(
+    true,
+    "高波动/久留美签到是否全服广播开奖过程与结果（默认开启；关闭后仅向本人提示）"
+)
 
 private val SIGN_IN_DRAMATIC_DELAY_MS = 3_000L
 private val KURUMI_COLOR = "#ff7eb6"
@@ -81,8 +87,8 @@ private enum class SignInMode(
     ),
     GAMBLE(
         code = "gamble",
-        plainTitle = "赌狗签到",
-        richName = "[gold]赌狗签到[]",
+        plainTitle = "运气波动",
+        richName = "[gold]运气波动[]",
         rangeTag = "-2.5x ~ +2.5x",
         minBalanceFactor = 1,
         requiredSeniority = 0,
@@ -155,13 +161,13 @@ private fun dailyBaseMdcForTrustLevel(levelCode: String): Int = when (levelCode)
     "3" -> 15
     "3+" -> 30
     "3++" -> 300
-    "4" -> 1
+    "4-", "4" -> 1
     else -> 0
 }
 
 private fun weeklySalaryMdcForTrustLevel(levelCode: String): Int? = when (levelCode) {
     "3++" -> 750
-    "4" -> 2
+    "4-", "4" -> 2
     else -> null
 }
 
@@ -214,30 +220,29 @@ private val zeroMdcQuotes = listOf(
 )
 
 private val highJackpotQuotes = listOf(
-    "赌狗王出现！老实赚钱，很枯燥吧？",
-    "老实赚钱，很枯燥吧？全仓做多直冲云霄！",
-    "我失去的东西，今天一定要连本带利亲手拿回来！",
-    "这就是高倍杠杆的浪漫！K线一路拉爆空头！",
+    "欧气爆棚！今天这波手气直接拉满！",
+    "今日幸运儿驾到，虚拟积分开心落袋！",
+    "状态在线！偶尔走一次好运真是神清气爽！",
+    "运气站在你这边，纯属娱乐图一乐！",
 )
 
 private val mildProfitQuotes = listOf(
-    "稳稳落袋为安，见好就收才是真赢家！",
-    "K线终于站在你这边一次了，今天不亏就是赚！",
-    "小赚一笔也是肉，记得留好保证金哦~",
+    "稳稳落袋为安，见好就收开心玩游戏！",
+    "今天手气不错，小赚一笔刚刚好！",
+    "小有收获也是乐子，继续安心打图吧~",
 )
 
 private val mildLossQuotes = listOf(
-    "输的钱只是暂时替你保管，你不继续赌不就是认栽了吗！",
-    "要涨就别给我跌啊！只是技术性回调而已……大概？",
-    "小回撤不算亏，这波就当给系统交学费了！",
+    "小小波动不必在意，虚拟积分图一乐，明天再试试！",
+    "轻微回调而已，开心玩游戏最重要~",
+    "今日运气稍逊一筹，下次再来碰碰运气！",
 )
 
 private val severeCrashQuotes = listOf(
-    "输的钱只是暂时替你保管，你不继续赌不就是认栽了吗！",
-    "利润去哪里了……？！强制平仓！天台风有点大！",
-    "只要赢回来，借钱也无所谓……才怪，请理性对待杠杆！",
-    "一切都是自作自受吧~ 欢迎加入天台吹风俱乐部！",
-    "满仓杠杆一时爽，一秒归零泪两行！",
+    "大起大落太刺激，虚拟积分图一乐，切勿当真！",
+    "今日遭遇大幅波动，体验了一把过山车！",
+    "娱乐数值偶尔归零也不心疼，稳妥签到随时欢迎你~",
+    "高波动模式起伏较大，建议量力而行、开心第一！",
 )
 
 private fun pickResultQuote(mode: SignInMode, multiplierTenths: Int, theoreticalDelta: Int, wasClamped: Boolean): Pair<String, String> {
@@ -256,12 +261,12 @@ private fun pickResultQuote(mode: SignInMode, multiplierTenths: Int, theoretical
     }
     return when {
         isHighJackpot -> {
-            val tag = if (mode == SignInMode.KURUMI) "[pink]【赌狗王出现 · 久留美暴富】" else "[gold]【赌狗王出现！】"
+            val tag = if (mode == SignInMode.KURUMI) "[pink]【欧皇时刻 · 久留美大捷】" else "[gold]【欧皇时刻！】"
             tag to highJackpotQuotes.random()
         }
-        theoreticalDelta > 0 -> "[green]【盈利落袋】" to mildProfitQuotes.random()
-        isSevereCrash -> "[red]【强制平仓 · 爆仓警告】" to severeCrashQuotes.random()
-        else -> "[scarlet]【浮亏回调】" to mildLossQuotes.random()
+        theoreticalDelta > 0 -> "[green]【好运落袋】" to mildProfitQuotes.random()
+        isSevereCrash -> "[red]【大幅波动提醒】" to severeCrashQuotes.random()
+        else -> "[scarlet]【小幅回调】" to mildLossQuotes.random()
     }
 }
 
@@ -368,19 +373,23 @@ private suspend fun settleDailySignInNow(
     return res
 }
 
-private fun broadcastStage1(playerName: String, mode: SignInMode) {
+private fun broadcastStage1(player: Player, playerName: String, mode: SignInMode) {
     val safeName = escapeMarkup(playerName)
     val msg = when (mode) {
         SignInMode.GAMBLE ->
-            "[gold]★ [white]$safeName [yellow]发起了 [gold]赌狗签到[yellow]（-2.5x ~ +2.5x），3 秒后揭晓命运倍率……"
+            "[gold]★ [white]$safeName [yellow]发起了 [gold]运气波动签到[yellow]（-2.5x ~ +2.5x），3 秒后揭晓今日倍率……"
         SignInMode.KURUMI ->
-            "[pink]★ [white]$safeName [pink]开启了 [pink]久留美[gray]（-100x ~ +80x）[pink]高倍杠杆签到，全仓梭哈中，3 秒后开盘……"
+            "[pink]★ [white]$safeName [pink]开启了 [pink]久留美[gray]（-100x ~ +80x）[pink]高波动娱乐签到，3 秒后揭晓倍率……"
         SignInMode.SAFE -> return
     }
-    broadcast("{msg}".with("msg" to msg))
+    if (broadcastHighVolatilityResult) {
+        broadcast("{msg}".with("msg" to msg))
+    } else if (Groups.player.contains(player)) {
+        player.sendMessage(msg)
+    }
 }
 
-private fun broadcastStage2(playerName: String, mode: SignInMode, rec: MdtStorage.SignInDailyRecord) {
+private fun broadcastStage2(player: Player, playerName: String, mode: SignInMode, rec: MdtStorage.SignInDailyRecord) {
     val safeName = escapeMarkup(playerName)
     val multStr = formatMultiplier(mode.code, rec.multiplierTenths)
     val multColor = when {
@@ -398,7 +407,11 @@ private fun broadcastStage2(playerName: String, mode: SignInMode, rec: MdtStorag
         |$tag [white]$safeName [gray]在 ${mode.richName}[gray] 中抽到了 $multColor$multStr [gray]倍率，结算：$mdcText
         |[lightgray]「$quote」
     """.trimMargin()
-    broadcast("{msg}".with("msg" to msg))
+    if (broadcastHighVolatilityResult) {
+        broadcast("{msg}".with("msg" to msg))
+    } else if (Groups.player.contains(player)) {
+        player.sendMessage(msg)
+    }
 }
 
 private suspend fun startDailySignInFlow(
@@ -410,6 +423,14 @@ private suspend fun startDailySignInFlow(
     val view = loadSignInPageView(player)
     validateDailyEligibility(view, mode)?.let { err ->
         return false to err
+    }
+    if (mode != SignInMode.SAFE) {
+        val agreed = with(riskAgreement) {
+            ensureRiskAgreementAccepted(player, "每日签到 · ${mode.plainTitle}")
+        }
+        if (!agreed) {
+            return false to "[yellow]未确认 18+ 扩展玩法协议，已取消 ${mode.richName}[yellow]；你仍可使用 [green]稳妥签到[]。"
+        }
     }
 
     val uid = view.uid
@@ -452,7 +473,7 @@ private suspend fun startDailySignInFlow(
         return false to "[yellow]你当前有一笔签到正在开奖中，请稍候片刻。"
     }
 
-    broadcastStage1(playerName, mode)
+    broadcastStage1(player, playerName, mode)
     onSettledRefresh?.invoke()
 
     launch(Dispatchers.game) {
@@ -474,7 +495,7 @@ private suspend fun startDailySignInFlow(
             when (res.status) {
                 "ok" -> {
                     val rec = res.record!!
-                    broadcastStage2(playerName, mode, rec)
+                    broadcastStage2(player, playerName, mode, rec)
                     if (Groups.player.contains(player)) {
                         val toastMsg = if (rec.theoreticalDelta == 0) {
                             "[yellow]呀，你运气真好，抽到了0MDC!"
@@ -747,7 +768,7 @@ private suspend fun openSignInMenu(player: Player) {
                         label("[gold]每日签到中心[]", align = "left", wrap = true, cell = { growX() })
                         row()
                         label(
-                            "[lightgray]每日 00:00 刷新 · 赌狗与 [pink]久留美[] 享 3 秒开奖与全服广播",
+                            "[lightgray]每日 00:00 刷新 · 运气波动与 [pink]久留美[] 需首次确认 18+ 扩展协议",
                             align = "left",
                             wrap = true,
                             cell = { growX(); padTop(2f) },
@@ -862,7 +883,7 @@ private suspend fun openSignInMenu(player: Player) {
                                         margin = 3f,
                                     )
                                     kpiTile(
-                                        caption = "赌狗签到",
+                                        caption = "运气波动",
                                         valueMarkup = "[gold]${stats.gambleCount} 人[]",
                                         accentColor = MenuV4Theme.WARNING,
                                         margin = 3f,
@@ -969,10 +990,10 @@ private suspend fun openSignInMenu(player: Player) {
                         val gambleMin = SignInMode.GAMBLE.minBalanceFactor * cur.baseDailyMdc
                         val gambleEnough = cur.isAuthedAccount && currentMdc >= gambleMin
                         val gambleSub = when {
-                            !cur.isAuthedAccount -> "需登录账号且持有 ≥1倍基础 MDC；0.1 步长随机 -2.5x ~ +2.5x，3 秒开奖广播"
-                            todayRec != null -> "今日已签到 · 0.1 步长随机 -2.5x ~ +2.5x，3 秒开奖全服广播"
+                            !cur.isAuthedAccount -> "需登录账号且持有 ≥1倍基础 MDC；0.1 步长随机 -2.5x ~ +2.5x（首次需确认 18+ 协议）"
+                            todayRec != null -> "今日已签到 · 0.1 步长随机 -2.5x ~ +2.5x（纯娱乐虚构积分）"
                             !gambleEnough -> "需持有 ≥ $gambleMin MDC（1倍基础）才可参加（当前 $currentMdc MDC）"
-                            else -> "0.1 步长随机抽取，预计波动 -${computeRoundedMdc(cur.baseDailyMdc, 25)} ~ +${computeRoundedMdc(cur.baseDailyMdc, 25)} MDC（3 秒广播）"
+                            else -> "0.1 步长随机波动，预计 -${computeRoundedMdc(cur.baseDailyMdc, 25)} ~ +${computeRoundedMdc(cur.baseDailyMdc, 25)} MDC（首次需确认 18+ 协议）"
                         }
                         renderSignInModeCard(
                             mode = SignInMode.GAMBLE,
@@ -993,11 +1014,11 @@ private suspend fun openSignInMenu(player: Player) {
                         val kurumiUnlocked = cur.isAuthedAccount && cur.seniority >= SignInMode.KURUMI.requiredSeniority
                         val kurumiEnough = cur.isAuthedAccount && currentMdc >= kurumiMin
                         val kurumiSub = when {
-                            !cur.isAuthedAccount -> "资历 2 级解锁 · 整数倍率 -100x ~ +80x，需 ≥25倍基础 MDC，3 秒开奖广播"
+                            !cur.isAuthedAccount -> "资历 2 级解锁 · 整数倍率 -100x ~ +80x，需 ≥25倍基础 MDC（首次需确认 18+ 协议）"
                             !kurumiUnlocked -> "需资历 2 级解锁（当前资历 ${cur.seniority} 级）· 整数倍率 -100x ~ +80x，需 ≥ $kurumiMin MDC"
-                            todayRec != null -> "今日已签到 · 整数倍率 -100x ~ +80x，3 秒开奖全服广播"
+                            todayRec != null -> "今日已签到 · 整数倍率 -100x ~ +80x（高波动娱乐模式）"
                             !kurumiEnough -> "已满足资历 2 级；需持有 ≥ $kurumiMin MDC（25倍基础）才可参加（当前 $currentMdc MDC）"
-                            else -> "高倍杠杆心跳对决！预计波动 -${cur.baseDailyMdc * 100} ~ +${cur.baseDailyMdc * 80} MDC（3 秒广播）"
+                            else -> "高波动趣味签到！预计 -${cur.baseDailyMdc * 100} ~ +${cur.baseDailyMdc * 80} MDC（首次需确认 18+ 协议）"
                         }
                         renderSignInModeCard(
                             mode = SignInMode.KURUMI,
@@ -1039,7 +1060,7 @@ private suspend fun openSignInMenu(player: Player) {
                         // 6. 信任等级基础收益说明
                         row()
                         label(
-                            "[gray]每日基础 MDC：1级=5 · 2级=10 · 3级=15 · 3+=30 · 3++=300（周薪750） · 4级=1（周薪2）；负倍率只扣当前 MDC（最低至 0）",
+                            "[gray]每日基础 MDC：1级=5 · 2级=10 · 3级=15 · 3+=30 · 3++=300（周薪750） · 4-/4级=1（周薪2）；负倍率只扣当前 MDC（最低至 0）",
                             align = "left",
                             wrap = true,
                             cell = { growX(); padTop(6f) },
@@ -1144,7 +1165,7 @@ private suspend fun openSignInLeaderboardMenu(player: Player) {
                 )
                 row()
                 label(
-                    "[cyan]今日统计 ($today)：[white]共 ${stats.totalCount} 人  [gray]·  [green]稳妥 ${stats.safeCount}  [gray]·  [gold]赌狗 ${stats.gambleCount}  [gray]·  [pink]久留美 ${stats.kurumiCount}",
+                    "[cyan]今日统计 ($today)：[white]共 ${stats.totalCount} 人  [gray]·  [green]稳妥 ${stats.safeCount}  [gray]·  [gold]波动 ${stats.gambleCount}  [gray]·  [pink]久留美 ${stats.kurumiCount}",
                     align = "left",
                     wrap = true,
                     cell = { growX(); padBottom(6f); padLeft(2f) },
@@ -1270,7 +1291,7 @@ command("signin", "打开每日/每周签到中心") {
                 MdtStorage.getSignInTodayStats(today) to MdtStorage.getSignInWeekClaimCount(week)
             }
             returnReply(
-                "[cyan]今日签到 ($today)：[white]${stats.totalCount}人 [gray](稳妥 ${stats.safeCount} / 赌狗 ${stats.gambleCount} / 久留美 ${stats.kurumiCount})  [cyan]本周工资已领：[white]${weekClaims}人".with()
+                "[cyan]今日签到 ($today)：[white]${stats.totalCount}人 [gray](稳妥 ${stats.safeCount} / 波动 ${stats.gambleCount} / 久留美 ${stats.kurumiCount})  [cyan]本周工资已领：[white]${weekClaims}人".with()
             )
         }
         when (sub) {
@@ -1293,7 +1314,7 @@ command("signin", "打开每日/每周签到中心") {
                 } ?: ""
                 reply(
                     """
-                        |[cyan]今日全服签到 (${view.todayDate})：[white]${stats.totalCount}人 [gray](稳妥 ${stats.safeCount} / 赌狗 ${stats.gambleCount} / [pink]久留美[] ${stats.kurumiCount})
+                        |[cyan]今日全服签到 (${view.todayDate})：[white]${stats.totalCount}人 [gray](稳妥 ${stats.safeCount} / 波动 ${stats.gambleCount} / [pink]久留美[] ${stats.kurumiCount})
                         |[cyan]你的今日状态：[white]$dailyText$weeklyText
                     """.trimMargin().with()
                 )
@@ -1308,8 +1329,8 @@ command("signinadmin", "管理指令：签到统计查看与玩家签到重置")
     usage = "<status|reset <玩家3位id/UUID/QQ/account:id> [daily|weekly|all]>"
     requirePermission("wayzer.admin.signIn")
     body {
-        if (player != null && !with(trustLevel) { isTrustAdmin(player!!) }) {
-            returnReply("[red]权限不足：仅已登录的 4 级管理员或控制台可使用。".with())
+        if (player != null && !with(trustLevel) { isSeniorAdminOrHigher(player!!) }) {
+            returnReply("[red]权限不足：仅已登录的 4- 常务管理、4 级管理员或控制台可使用。".with())
         }
         when (arg.firstOrNull()?.lowercase()) {
             null, "status", "状态" -> {
@@ -1322,7 +1343,7 @@ command("signinadmin", "管理指令：签到统计查看与玩家签到重置")
                 reply(
                     """
                         |[cyan]签到系统状态：[white]$featureState
-                        |[cyan]今日签到 ($today)：[white]${stats.totalCount} 人 [gray](稳妥 ${stats.safeCount} / 赌狗 ${stats.gambleCount} / [pink]久留美[] ${stats.kurumiCount})
+                        |[cyan]今日签到 ($today)：[white]${stats.totalCount} 人 [gray](稳妥 ${stats.safeCount} / 波动 ${stats.gambleCount} / [pink]久留美[] ${stats.kurumiCount})
                         |[cyan]本周工资 ($week 起)：[white]$weekClaims 人已领取
                         |[cyan]正在开奖中人数：[white]${pendingSignIns.size}
                     """.trimMargin().with()
