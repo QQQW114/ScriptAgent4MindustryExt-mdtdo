@@ -1,5 +1,4 @@
 @file:Depends("wayzer/user/ext/skills", "技能系统核心")
-@file:Depends("wayzer/user/riskAgreement", "扩展玩法18+授权协议")
 @file:Depends("wayzer/ext/soundEffectMenu", "服务器小音效菜单")
 
 package wayzer.user.ext
@@ -79,7 +78,6 @@ import kotlin.time.Duration.Companion.seconds
 
 private val skillsCore = contextScript<Skills>()
 private val soundEffects = contextScript<wayzer.ext.SoundEffectMenu>()
-private val riskAgreement = contextScript<wayzer.user.RiskAgreement>()
 private fun levelError(player: Player, required: String): String? = skillsCore.levelError(player, required)
 private fun spendSkillCost(player: Player, cost: Int, code: String): Boolean = skillsCore.spendSkillCost(player, cost, code)
 private val trustPoint get() = skillsCore.trustPoint
@@ -735,7 +733,6 @@ command("gaokao", "3级技能：参加高考".with(), commands = SkillCommands) 
     attr(ClientOnly)
     skillBody {
         levelError(player, "3")?.let { returnReply("[red]$it".with()) }
-        if (!with(riskAgreement) { ensureRiskAgreementAccepted(player, "随机积分技能（参加高考）") }) return@skillBody
         val uid = PlayerData[player].id
         val today = LocalDate.now().toString()
         val key = "skill.gaokao.$uid.lastDate"

@@ -1732,6 +1732,10 @@ private suspend fun logoutDeletedAccount(accountId: Int, qq: String, reason: Str
 
 private suspend fun adminDeleteAccount(operator: Player?, target: String, confirmedByConsole: Boolean = false): Boolean {
     if (!canManageAccount(operator)) return denyAccountAdmin(operator)
+    if (operator != null && !with(trustLevel) { isTrustAdmin(operator) }) {
+        operator.sendMessage("[red]权限受限：删除账号（/deleteaccount）仅限核心 4 级管理员或控制台执行。")
+        return false
+    }
     val lookup = withContext(Dispatchers.IO) { resolveAccountRef(target) }
     if (lookup == null) {
         operator?.sendMessage("[red]未找到账号：$target，可使用 QQ号、玩家3位ID、完整UUID 或 account:<id>") ?: logger.warning("未找到账号：$target")

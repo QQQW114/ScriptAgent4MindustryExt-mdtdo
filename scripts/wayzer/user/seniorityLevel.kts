@@ -525,7 +525,7 @@ private fun resolveSeniorityTarget(text: String): SeniorityTarget {
 
 private fun canManageSeniority(operator: Player?): Boolean {
     if (operator == null) return true
-    return with(trustLevel) { isTrustAdmin(operator) }
+    return with(trustLevel) { isSeniorAdminOrHigher(operator) }
 }
 
 private fun nextRequirementText(uid: String, levelCode: String): String {

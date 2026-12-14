@@ -52,8 +52,8 @@ private val seniorityLevel = contextScript<SeniorityLevel>()
 private val trustPoint = contextScript<TrustPoint>()
 private val riskAgreement = contextScript<RiskAgreement>()
 private val broadcastHighVolatilityResult by config.key(
-    false,
-    "高波动/久留美签到是否全服广播开奖过程与结果（默认关闭，仅向本人提示，避免公屏刷屏诱导）"
+    true,
+    "高波动/久留美签到是否全服广播开奖过程与结果（默认开启；关闭后仅向本人提示）"
 )
 
 private val SIGN_IN_DRAMATIC_DELAY_MS = 3_000L
@@ -93,7 +93,7 @@ private enum class SignInMode(
         minBalanceFactor = 1,
         requiredSeniority = 0,
         dramaticPause = true,
-        broadcastResult = false,
+        broadcastResult = true,
         accentColor = MenuV4Theme.WARNING,
         icon = "refresh",
     ),
@@ -105,7 +105,7 @@ private enum class SignInMode(
         minBalanceFactor = 25,
         requiredSeniority = 2,
         dramaticPause = true,
-        broadcastResult = false,
+        broadcastResult = true,
         accentColor = "#ff7eb6",
         icon = "star",
     );
@@ -923,7 +923,7 @@ private suspend fun openSignInMenu(player: Player) {
                                     )
                                     row()
                                     label(
-                                        "[lightgray]3 秒后揭晓随机倍率，请勿重复点击！",
+                                        "[lightgray]3 秒后揭晓随机倍率并全服广播，请勿重复点击！",
                                         align = "left",
                                         wrap = true,
                                         cell = { growX(); padTop(2f) },

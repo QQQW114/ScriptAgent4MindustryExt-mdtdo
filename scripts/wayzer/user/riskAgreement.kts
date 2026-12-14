@@ -38,12 +38,8 @@ private val agreementVersion by config.key(
     "当前协议版本号（修改版本号可要求玩家重新确认一次）"
 )
 private val guardianContact by config.key(
-    "官方 QQ 群管理员或门户页脚公告的联系方式",
+    "服主 QQ：3571850781（或官方 QQ 群管理员）",
     "监护人协助限制账号与合规反馈渠道（展示在协议页与弹窗中）"
-)
-private val sandboxServerNotice by config.key(
-    "",
-    "可选：测试服/沙盒服补充声明（留空不显示；分服可填写沙盒测试服定位与清档说明）"
 )
 
 private val AGREEMENT_KEY_PREFIX = "risk_agree:"
@@ -103,9 +99,7 @@ private fun deserializeRecord(uid: String, raw: String?): RiskAgreementRecord? {
 
 fun currentAgreementVersion(): String = currentVersion()
 
-fun guardianContactText(): String = guardianContact.trim().ifBlank { "官方 QQ 群管理员" }
-
-fun sandboxNoticeText(): String = sandboxServerNotice.trim()
+fun guardianContactText(): String = guardianContact.trim().ifBlank { "服主 QQ：3571850781" }
 
 fun getAgreementRecord(uid: String): RiskAgreementRecord? {
     if (!MdtStorage.isPersistentAccountUid(uid)) return null
@@ -178,7 +172,6 @@ suspend fun ensureRiskAgreementAccepted(player: Player, featureName: String): Bo
     var accepted = false
     val ver = currentVersion()
     val contact = guardianContactText()
-    val sandboxNote = sandboxNoticeText()
 
     MenuV4.openModal(
         player = player,
@@ -218,17 +211,6 @@ suspend fun ensureRiskAgreementAccepted(player: Player, featureName: String): Bo
                 row()
                 divider(color = MenuV4Theme.ACCENT, height = 2f, padV = 4f)
                 row()
-                if (sandboxNote.isNotEmpty()) {
-                    table(background = MenuV4Theme.SURFACE_TOOLBAR, margin = 8f, cell = { growX(); padBottom(6f) }) {
-                        label(
-                            text = "[cyan]测试服定位说明：[][white]$sandboxNote[]",
-                            align = "left",
-                            wrap = true,
-                            cell = { growX() },
-                        )
-                    }
-                    row()
-                }
                 table(background = MenuV4Theme.SURFACE_CARD_BG, margin = 10f, cell = { growX(); padBottom(8f) }) {
                     label(
                         text = buildString {
@@ -290,7 +272,6 @@ suspend fun openAgreementPage(player: Player) {
     val authed = data.authed && MdtStorage.isPersistentAccountUid(data.id)
     val ver = currentVersion()
     val contact = guardianContactText()
-    val sandboxNote = sandboxNoticeText()
 
     MenuV4.open(
         player = player,
@@ -355,18 +336,6 @@ suspend fun openAgreementPage(player: Player) {
                 divider(color = MenuV4Theme.ACCENT, height = 2f, padV = 4f)
                 row()
 
-                if (sandboxNote.isNotEmpty()) {
-                    table(background = MenuV4Theme.SURFACE_TOOLBAR, margin = 10f, cell = { growX(); padBottom(8f) }) {
-                        label(
-                            text = "[cyan]服务器定位：[][white]$sandboxNote[]",
-                            align = "left",
-                            wrap = true,
-                            cell = { growX() },
-                        )
-                    }
-                    row()
-                }
-
                 accentGroupHeading("一、非盈利开源定位与虚拟积分说明", MenuV4Theme.INFO)
                 row()
                 table(background = MenuV4Theme.SURFACE_CARD_BG, margin = 10f, cell = { growX(); padBottom(8f) }) {
@@ -388,7 +357,7 @@ suspend fun openAgreementPage(player: Player) {
                 table(background = MenuV4Theme.SURFACE_CARD_BG, margin = 10f, cell = { growX(); padBottom(8f) }) {
                     label(
                         text = buildString {
-                            appendLine("• 适用范围：高波动签到（运气波动 / 久留美模式）、抽奖大厅（/lottery）、商店随机 MDC 玩法、高考随机技能以及股票模拟盘等具有随机 MDC 波动的系统。")
+                            appendLine("• 适用范围：高波动签到（运气波动 / 久留美模式）、抽奖大厅（/lottery）、商店随机 MDC 玩法以及股票模拟盘等具有随机 MDC 波动的系统。")
                             appendLine("• 成年确认：点击同意即表示你已知晓上述玩法的随机娱乐性质，并确认自己已年满 [yellow]18 周岁[]。")
                             append("• 未满 18 周岁提示：未满 18 周岁的玩家请勿使用上述扩展随机功能，但仍可自由体验常规联机对局、稳妥签到与基础技能。监护人如需协助限制账号，请联系 [white]$contact[]。")
                         },

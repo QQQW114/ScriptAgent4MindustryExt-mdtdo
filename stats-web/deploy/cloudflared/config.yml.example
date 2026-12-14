@@ -8,6 +8,8 @@
 
 tunnel: <YOUR-TUNNEL-UUID>
 credentials-file: C:\ProgramData\cloudflared\<YOUR-TUNNEL-UUID>.json
+# 国内机房普遍对 UDP/QUIC 限速或阻断，建议显式强制 HTTP/2（TCP 443 出站）
+protocol: http2
 
 ingress:
   # 主服门户（stats-web 监听 127.0.0.1:40148）

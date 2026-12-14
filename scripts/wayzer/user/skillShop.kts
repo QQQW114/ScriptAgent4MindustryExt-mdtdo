@@ -2878,7 +2878,7 @@ command("ultirandom", "商店技能：[purple]终极随机".with(), commands = S
             }
             6 -> {
                 val count = replaceLogicDisplaysWithSolarPanels()
-                broadcast("[purple]{player.name}[white]激活了[purple]终极随机[white]：画板清理令！已将[accent]{count}[white]个逻辑显示单元替换为太阳能板！".with("player" to player, "count" to count), quite = true)
+                broadcast("[purple]{player.name}[white]激活了[purple]终极随机[white]：涩图禁令！已将[accent]{count}[white]个逻辑显示单元替换为太阳能板！".with("player" to player, "count" to count), quite = true)
             }
             7 -> {
                 val result = openAllTechLimitsByUltimate()
