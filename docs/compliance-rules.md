@@ -50,7 +50,7 @@
 |---|---|---|
 | 玩家间转账与个人红包 | `scripts/wayzer/user/trustPoint.kts` | `allowPlayerTransferAndRedPacket` 默认 `false`，关闭 `/pay` 与个人 `/redpacket`（保留系统抽奖共振红包） |
 | 面对面读博（`facephd`） | `scripts/wayzer/user/skillShop.kts` | 保留原技能与局势预言对决玩法，改造为**纯荣誉对决（不扣除、不转移任何 MDC）**，移除 `"赌博"` 别名，启动时自动退还历史遗留未结下注 |
-| 邮件发奖与资产互换 | `scripts/wayzer/user/mailSystem.kts` | `/mail admin` 严格限定**仅核心 4 级**（`4-` 不可发信），单封抽奖券上限保持 `99` 张，每日单人 MDC 面额维持 `MdtStorage.DAILY_MAIL_MDC_LIMIT`（`500` MDC）；跨账号计数型资产互换 `countableExchangeEnabled` 默认 `false` |
+| 邮件发奖与资产互换 | `scripts/wayzer/user/mailSystem.kts`、`MdtStorage.kt` | `/mail admin` 严格限定**仅核心 4 级**（`4-` 不可发信），单封抽奖券上限保持 `99` 张，每日单人 MDC 面额上限 `dailyMailMdcLimit` 默认 `0`（**无上限**，可配置）；跨账号计数型资产互换 `countableExchangeEnabled` 默认 `false` |
 | 被赞方每日获赞 MDC 上限 | `scripts/wayzer/user/trustPointReward.kts` | `dailyReceivedLikeMdcCap` 默认 `500` MDC（可配置，`0` 为不限），基于 `MdtKvExpirable` 跨重启持久化；超上限后口碑点赞仍正常累计，不再加币 |
 
 ---
