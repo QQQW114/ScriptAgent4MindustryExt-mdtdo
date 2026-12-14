@@ -59,7 +59,7 @@ socketInputAddress=localhost
 
 - 退出码 `0`：更新与热重载全部成功；
 - 退出码 `2`：预检阶段拒绝（如含 `.kt` 改动或 Socket 不可用），**目标文件零改动**；
-- 退出码 `3`：文件已落盘但部分脚本热重载失败，建议重启游戏服恢复干净状态。
+- 退出码 `3` 表示文件已落盘，热重载未确认生效。检查插件 `.last-version` 的 `reloadError` 和加载日志。`pending_reload` 或 `reload_failed` 时，指定同一提交重试会核对文件并按原清单重新加载，通过后写 `applied`。若要换版本、回滚或无法重试，先停服再执行。停服部署写 `applied_stopped`，随后需手动冷启动验证。
 
 ### 必须停服并清理编译缓存的场景
 1. 插件更新或回滚新增、修改、删除任何 `.kt`（包括 `wayzer/vote.lib.kt`、`wayzer/lib/`、`coreLibrary/db/lib/`、`coreMindustry/lib/`）时，运行中拒绝执行（退出码 2）。`-Force`、`-NoHotReload` 和 `requireServerStopped=false` 都不能绕过。先停服，再执行原命令。更新器替换文件后清理 `.ktc` 并记录数量，最后由运维手动冷启动并检查脚本加载结果。退出码 0 只表示文件处理完成。
