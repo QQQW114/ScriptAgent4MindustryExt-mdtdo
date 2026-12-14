@@ -97,6 +97,13 @@ pwsh -NoProfile -File tools\mdt-dev.ps1 status
 - **严格冷启动三项硬证据**：冷启动仅读取本次 `wrapperPid` 写入的 `console-*.log` 与新于启动时间的 `log-0.txt`，必须同时取得 ① 本次启动汇总 `共找到N脚本,加载成功N,启用成功N,出错0` 与 `Server loaded.`、② 可解析的 `scriptdiag count`（`失败0` 且 `根指令注册数>0`）、③ `sa list` 正常且单连接哨兵确认执行完成的 `sa listFailed` 为空。缺任一项即 FAIL。
 - **统一验收摘要 JSON（`schemaVersion: 1`）**：两套工具输出同口径结构，明确记录 `git`（`branch` / `headCommit` / `treeSha` / `dirty`）、`environment`（`os` / `osFamily` / `runtime` / `tool` / `java` / `serverJar` / `scriptAgentJar` / `database` 区分 `H2` 与 `PostgreSQL`）、`platformCapabilities`（Windows 专属能力清单与跨平台能力清单）、`coreLibDiff`、`metrics` 与 `untested`（诚实标注未实测的 OS / JAR 版本 / 数据库）。
 
+### 候选验收
+
+- 在仓库根目录执行 `python tools/mdt-integrate.py plan-verify --base origin/main --candidate HEAD --json`，查看两棵树的差异、必跑项、复用来源或失效原因和分服状态。可改用 `--sub-ref` 指定分服提交。成功整合后也会输出计划。
+- 用 `record-verify --summary-json .scratch/verify.json` 登记可信的本机摘要，须确认测试服已同步受测脚本。记录保存在 Git 共享目录的 `mdt-verify-cache/`。仅复用干净提交、同树、同系统和平台能力、同 Java 主版本、同 JAR、同数据库和运行时的通过项。清缓存冷启可覆盖普通冷启，实际跑过静态检查才覆盖 `check`。
+- 规划时用 `--server-dir` 指定隔离测试服，或用 `--env-os`、`--env-java`、`--env-jar`、`--env-agent`、`--env-db`、`--env-runtime` 指定目标环境。默认采用 Python 运行时，Windows 冒烟采用 pwsh。
+- 在干净候选工作树执行 `python tools/mdt-integrate.py verify-candidate --base origin/main --execute --server-dir <隔离测试服>`，或在整合时加 `--verify --server-dir <隔离测试服>`，执行缺失的自动检查并登记通过结果。冷启动会同步脚本。逐项完成 `pendingChecks` 与 `manualChecks`，包括读图和业务核对，另行报告分服验收情况。
+
 ### 主工作区双仓同步（仅本机主维护工作区使用，独立克隆不含同步器）
 
 ```powershell

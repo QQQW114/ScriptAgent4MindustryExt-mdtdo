@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Discover local MDT task markers and merge their pinned commits in a separate worktree."""
+"""Discover and integrate MDT tasks, plan candidate verification and reuse local evidence."""
 
 from __future__ import annotations
 
@@ -9,8 +9,12 @@ from datetime import datetime, timezone
 import hashlib
 import json
 from pathlib import Path
+import re
+import runpy
+import shutil
 import subprocess
 import sys
+import tempfile
 
 
 def git(*args, cwd=".", allow_one=False):
@@ -233,9 +237,244 @@ def integrate(args, folder, trees, candidates, report):
     return report
 
 
+TOOLS = Path(__file__).resolve().parent
+COLD = "verify:cold"
+CLEAR = "verify:cold+clearCache"
+WINDOWS = ("smoke-web", "smoke-email")
+POWERSHELL = shutil.which("pwsh") or "powershell.exe"
+NOTICE = "仅限本地。远端推送与生产部署仍须维护者分别明确授权。"
+
+
+def historical_candidate(base, ref):
+    tip = commit(ref)
+    if not tip:
+        raise ValueError(f"找不到候选 {ref}")
+    # Count the changes actually landed by each PR, including merge resolutions.
+    merges = git("rev-list", "--first-parent", "--merges", "--parents", f"{base}..{tip}")
+    touched = Counter()
+    tasks = []
+    for line in reversed(merges.splitlines()):
+        sha, parent, *heads = line.split()
+        files = changed(parent, sha)
+        touched.update(files)
+        tasks.append(dict(mergeCommit=sha, heads=heads, changedFiles=files))
+    return dict(candidateCommit=tip, candidateTreeSha=git("rev-parse", tip + "^{tree}"),
+                changedFilesFromBase=changed(base, tip), mergedTasks=tasks,
+                overlappingFiles=sorted(p for p, n in touched.items() if n > 1))
+
+
+def requirements(report):
+    files = report["changedFilesFromBase"]
+    scripts = [p for p in files if p.endswith((".kt", ".kts"))]
+    clear = any(p.endswith(".kt") for p in scripts)
+    checks = ["check"]
+    if scripts:
+        checks.append(CLEAR if clear else COLD)
+    menus = {p for p in files if p.startswith("tools/menu-preview/") or
+             p.endswith("/menuPreviewCapture.kts") or re.search(r"/coreMindustry/menu[^/]*\.kts?$", p)}
+    database = {p for p in files if p.startswith(("tools/db-migration/", "scripts/coreLibrary/db/"))
+                or p.endswith(("/MdtStorage.kt", "/DBConnector.kts", "/DatabaseFeatureSettings.kt", ".sql"))}
+    # Inspect both committed trees so deleted menus and removed schema code also count.
+    for pattern, paths in ((r"MenuV[234]|MenuBuilder|MenuNav", menus),
+                           (r"MdtStorage|DBConnector|SchemaUtils|Table\(|CREATE TABLE|ALTER TABLE", database)):
+        if scripts:
+            hits = git("grep", "-z", "-l", "-E", pattern, report["baseCommit"], report["candidateCommit"],
+                       "--", *scripts, allow_one=True)
+            paths.update(line.partition(":")[2] for line in hits.split("\0") if line)
+    manual = {}
+    if menus:
+        checks.append("menu-preview")
+        manual["菜单预览，逐图核对并复查 lint.json"] = sorted(menus)
+    for prefix, check in zip(("stats-web/", "email-service/"), WINDOWS):
+        if any(p.startswith(prefix) for p in files):
+            checks.append(check)
+    if database:
+        manual["数据库建表、迁移与读写验证"] = sorted(database)
+    if scripts:
+        manual["受影响业务回归"] = scripts
+    if report["overlappingFiles"]:
+        manual["共同改动逐处核对"] = report["overlappingFiles"]
+    updater = [p for p in files if p.startswith("updater/")]
+    if updater:
+        manual["更新器隔离演练，禁止操作生产"] = updater
+    report.update(changedFileCount=len(files), requiresCoreLibClearCache=clear, requiredChecks=checks,
+                  windowsOnly=[c for c in checks if c in WINDOWS], manualChecks=manual)
+
+
+def fingerprint(env, caps):
+    java = re.search(r'(?:version\s+"?|^)(?:1\.)?(\d+)', env["java"])
+    return dict(osFamily=env["osFamily"].lower(), java=java[1] if java else env["java"],
+                serverJar=env["serverJar"], scriptAgentJar=env["scriptAgentJar"],
+                database=env["database"], runtime=env["runtime"], platformCapabilities=caps)
+
+
+def record_verify(cache, path, expected=None):
+    data = json.loads(path.read_text(encoding="utf-8-sig"))
+    if data["schemaVersion"] != 1 or data["result"] != "PASS":
+        raise ValueError("需要 schemaVersion 1 PASS 摘要")
+    ctx, metrics, scope = data["git"], data["metrics"], data["scope"]
+    if ctx["dirty"] is not False or ctx.get("dirtyCount", 0):
+        raise ValueError("dirty_worktree")
+    sha = ctx["headCommit"]
+    if not sha or commit(sha) != sha or (expected and expected != sha):
+        raise ValueError("commit_mismatch")
+    if git("rev-parse", sha + "^{tree}") != ctx["treeSha"]:
+        raise ValueError("tree_mismatch")
+    env, caps = data["environment"], data["platformCapabilities"]
+    fp = fingerprint(env, caps)
+    if (not all(fp.values()) or caps["hostOs"] != fp["osFamily"] or not caps["productionTargetOs"]
+            or not caps["windowsOnlyCapabilities"] or not caps["crossPlatformCapabilities"]):
+        raise ValueError("env_incomplete")
+    covers = []
+    if scope in ("cold", "cold+clearCache"):
+        if (data["action"] not in ("verify", "start") or fp["database"] not in ("H2", "PostgreSQL")
+                or not fp["java"].isdigit() or fp["serverJar"] in ("N/A", "unknown")
+                or metrics["scriptsErrors"] != 0 or metrics["scriptDiagParsed"] is not True
+                or metrics["scriptDiagFailed"] != 0 or metrics["rootCommands"] <= 0
+                or metrics["listFailedVerified"] is not True or metrics["listFailedCount"] != 0):
+            raise ValueError("冷启动环境或三项硬证据不完整")
+        covers.append(COLD)
+        if scope == "cold+clearCache":
+            if data["coreLibDiff"]["clearCacheEffective"] is not True:
+                raise ValueError("未确认清缓存")
+            covers.append(CLEAR)
+    elif scope in WINDOWS and data["action"] == scope and fp["osFamily"] == "windows":
+        covers.append(scope)
+    elif scope != "check" or data["action"] != "check":
+        raise ValueError("scope_insufficient")
+    if data["action"] in ("check", "verify") and metrics["staticCheckRuns"] > 0 and metrics["staticCheckPassed"] is True:
+        covers.append("check")
+    if not covers or not data["finishedAt"]:
+        raise ValueError("缺失实测证据或时间")
+    record = dict(commit=sha, treeSha=ctx["treeSha"], scope=scope, covers=covers, result="PASS",
+                  dirty=False, environment=env, fingerprint=fp, metrics=metrics, finishedAt=data["finishedAt"],
+                  untested=data["untested"])
+    save(cache / (key(json.dumps(record, sort_keys=True)) + ".json"), record)
+    return record
+
+
+def lookup(records, check, tree, env):
+    # Report the closest match, not every unrelated commit in the shared cache.
+    reasons = set()
+    found_tree = False
+    for record in records:
+        if record["treeSha"] != tree:
+            continue
+        found_tree = True
+        if record["dirty"] is not False or record["result"] != "PASS" or check not in record["covers"]:
+            continue
+        mismatch = [f"env_{k}_mismatch" for k in env if record["fingerprint"].get(k) != env[k]]
+        if not mismatch:
+            return dict(reused=True, source=record)
+        reasons.update(mismatch)
+    reason = "scope_insufficient" if found_tree else "tree_mismatch" if records else "no_record"
+    return dict(reused=False, reasons=sorted(reasons) or [reason])
+
+
+def execute_missing(report, cache, root, server):
+    pending = report["pendingChecks"]
+    tip = report["candidateCommit"]
+    cold = next((c for c in pending if c in (COLD, CLEAR)), None)
+    if cold and not server:
+        raise ValueError("冷启动须用 --server-dir 指定隔离测试服，将向该目录同步候选脚本")
+    commands = []
+    dev = [sys.executable, "-X", "utf8", "tools/mdt-dev.py"]
+    base = ["--base-ref", report["baseCommit"]]
+    if cold:
+        cmd = dev + ["verify", "--mode", "cold", "--server-dir", str(server), "--sync-to-server"] + base
+        if cold == CLEAR:
+            cmd.append("--clear-cache")
+        if "check" not in pending:
+            cmd.append("--skip-check")
+        commands.append((cold, cmd))
+    elif "check" in pending:
+        commands.append(("check", dev + ["check"] + base))
+    if sys.platform == "win32":
+        for name in WINDOWS:
+            if name in pending:
+                commands.append((name, [POWERSHELL, "-NoProfile", "-File", "tools/mdt-dev.ps1", name]))
+    with tempfile.TemporaryDirectory() as folder:
+        for name, cmd in commands:
+            path = Path(folder) / (name.replace(":", "-") + ".json")
+            cmd.extend(["-SummaryJson" if name in WINDOWS else "--summary-json", str(path)])
+            proc = subprocess.run(cmd, cwd=root, stdout=sys.stderr)
+            if proc.returncode:
+                report["failedCheck"] = name
+                break
+            record = record_verify(cache, path, tip)
+            report["executed"][name] = record
+            pending[:] = [c for c in pending if c not in record["covers"]]
+
+
+def verify_candidate(args, cache, report):
+    tip = report["candidateCommit"]
+    root = Path(report.get("candidateDir") or git("rev-parse", "--show-toplevel"))
+    requirements(report)
+    sub = commit(args.sub_ref)
+    if sub:
+        diff = runpy.run_path(str(TOOLS / "subserver-diff.py"))["classify_diff"]
+        status = diff(Path(git("rev-parse", "--show-toplevel")), tip, sub)
+        status.update(subRef=args.sub_ref, review="两服定制文件逐处人工核对，未知差异单独复查")
+    else:
+        status = dict(subRef=args.sub_ref, error="找不到分服引用，未比较")
+    report.update(subserver=status, notice=NOTICE)
+
+    overrides = {k: getattr(args, "env_" + opt) for opt, k in
+                 (("os", "osFamily"), ("db", "database"), ("jar", "serverJar"), ("java", "java"),
+                  ("runtime", "runtime"), ("agent", "scriptAgentJar")) if getattr(args, "env_" + opt)}
+    if args.execute and overrides:
+        raise ValueError("执行时使用真实环境，--env-* 仅用于规划")
+    if args.execute and (git("rev-parse", "HEAD", cwd=root) != tip or dirty(root)):
+        raise ValueError("执行须在候选提交的干净工作树中进行 (commit_mismatch / dirty_worktree)")
+    needs_server = any(c in report["requiredChecks"] for c in (COLD, CLEAR))
+    server = args.server_dir.resolve() if args.server_dir and needs_server else None
+    # Planning arbitrary revisions never loads code from the target revision.
+    dev = runpy.run_path(str((root / "tools" if args.execute else TOOLS) / "mdt-dev.py"))
+    app = dev["MdtDevApp"](argparse.Namespace())
+    caps = dev["get_platform_capabilities"]()
+    env = app.get_environment_summary(str(server) if server else "")
+    env.update(overrides)
+    caps["hostOs"] = env["osFamily"].lower()
+    fp = fingerprint(env, caps)
+    smoke_fp = fp
+    if report["windowsOnly"] and sys.platform == "win32" and "runtime" not in overrides:
+        version = subprocess.check_output([POWERSHELL, "-NoProfile", "-Command",
+            "'powershell ' + $PSVersionTable.PSVersion.ToString() + ' (' + $PSVersionTable.PSEdition + ')'"],
+            text=True).strip()
+        smoke_env = app.get_environment_summary() if server else env
+        smoke_env.update(overrides)
+        smoke_fp = fingerprint(dict(smoke_env, runtime=version), caps)
+
+    records = []
+    for path in cache.glob("*.json"):
+        record = json.loads(path.read_text(encoding="utf-8"))
+        if key(json.dumps(record, sort_keys=True)) != path.stem:
+            raise ValueError(f"验收记录内容已变化：{path.name}")
+        records.append(record)
+    records.sort(key=lambda r: r["finishedAt"], reverse=True)
+    results = {}
+    for check in report["requiredChecks"]:
+        expected = smoke_fp if check in WINDOWS else fp
+        if check == "menu-preview":
+            results[check] = dict(reused=False, reasons=["manual_review"])
+        else:
+            results[check] = lookup(records, check, report["candidateTreeSha"], expected)
+    report.update(fingerprint=fp, checks=results, executed={},
+                  reusedChecks=[c for c in results if results[c]["reused"]],
+                  pendingChecks=[c for c in results if not results[c]["reused"]])
+    if report["windowsOnly"]:
+        report["smokeFingerprint"] = smoke_fp
+    if args.execute:
+        execute_missing(report, cache, root, server)
+    return report
+
+
 def run(args):
     common = Path(git("rev-parse", "--path-format=absolute", "--git-common-dir"))
     folder = common / "mdt-tasks"
+    cache = common / "mdt-verify-cache"
+    if args.command == "record-verify":
+        return {"recorded": record_verify(cache, args.summary_json)}
     if args.command == "unmark":
         branch = args.branch or git("branch", "--show-current")
         (folder / (key(branch) + ".json")).unlink()
@@ -248,6 +487,9 @@ def run(args):
         raise ValueError(f"找不到本地基线 {args.base}")
     if args.command == "mark-ready":
         return mark_ready(args, folder, base)
+    if args.command in ("plan-verify", "verify-candidate"):
+        report = dict(baseRef=args.base, baseCommit=base, **historical_candidate(base, args.candidate))
+        return verify_candidate(args, cache, report)
 
     trees = list(worktrees())
     candidates = {c["branch"]: c for c in (json.loads(p.read_text(encoding="utf-8"))
@@ -268,24 +510,40 @@ def run(args):
                     report["ready"].remove(task)
                     report["alreadyMerged"].append(dict(task, reason=match, mergedInto=branch))
         return report
-    return integrate(args, folder, trees, candidates, report)
+    report = integrate(args, folder, trees, candidates, report)
+    if report["candidateCommit"] and not report["dryRun"] and not report["conflicts"]:
+        verify_candidate(args, cache, report)
+    return report
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    parser.set_defaults(only=set(), exclude=set(), candidate_branch=None)
-    for name in ("mark-ready", "unmark", "clear-merged", "discover", "integrate"):
+    parser.set_defaults(only=set(), exclude=set(), candidate_branch=None, execute=False)
+    for name in ("mark-ready", "unmark", "clear-merged", "discover", "integrate",
+                 "record-verify", "plan-verify", "verify-candidate"):
         sub = commands.add_parser(name)
         sub.add_argument("--json", action="store_true")
         if name == "unmark":
             sub.add_argument("--branch")
+        elif name == "record-verify":
+            sub.add_argument("--summary-json", required=True, type=Path)
         else:
             sub.add_argument("--base")
+        if name in ("plan-verify", "verify-candidate", "integrate"):
+            sub.add_argument("--sub-ref", default="origin/mdc-do")
+            sub.add_argument("--server-dir", type=Path, help="隔离测试服目录，执行冷启动会同步候选脚本")
+            for option in ("os", "db", "java", "jar", "agent", "runtime"):
+                sub.add_argument("--env-" + option, help="仅用于规划")
+        if name in ("plan-verify", "verify-candidate"):
+            sub.add_argument("--candidate", default="HEAD")
+        if name == "verify-candidate":
+            sub.add_argument("--execute", action="store_true", help="在当前干净候选工作树执行缺失的自动检查")
         if name == "mark-ready":
             sub.add_argument("--note")
             sub.add_argument("--commit", default="HEAD")
         if name == "integrate":
+            sub.add_argument("--verify", dest="execute", action="store_true", help="在整合工作树执行缺失的自动检查")
             sub.add_argument("--candidate-branch")
             sub.add_argument("--candidate-dir", type=Path)
             sub.add_argument("--dry-run", action="store_true")
@@ -295,7 +553,7 @@ def main():
     args = parser.parse_args()
     try:
         result = run(args)
-    except (OSError, RuntimeError, ValueError) as exc:
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as exc:
         if args.json:
             print(json.dumps({"error": str(exc)}))
         else:
@@ -306,6 +564,8 @@ def main():
         print(json.dumps(result, indent=2))
     elif args.command == "mark-ready":
         print(f"{result['branch']} -> {result['baseRef']} @ {result['readyCommit']}")
+    elif "recorded" in result:
+        print("已登记", json.dumps(result["recorded"], ensure_ascii=False))
     elif "unmarked" in result:
         print("已取消标记", ", ".join(result["unmarked"]))
     else:
@@ -318,11 +578,29 @@ def main():
                       "标记后另有提交" if task.get("extraCommitsAfterReady") else "")
                 if group == "conflicts":
                     print(", ".join(task["files"]), task["suggestion"])
-        if result.get("candidateCommit"):
+        if result.get("candidateCommit") and "candidateDir" in result:
             print(result["candidateBranch"], result["candidateCommit"], result["candidateDir"])
         if result.get("overlappingFiles"):
             print("共同改动", ", ".join(result["overlappingFiles"]))
-    return 1 if result.get("conflicts") else 0
+        if "checks" in result:
+            print("主服候选", result["candidateCommit"], "tree", result["candidateTreeSha"], result["changedFileCount"], "个文件")
+            for name, decision in result["checks"].items():
+                print(name, "(Windows)" if name in WINDOWS else "",
+                      "复用，跳过 " + json.dumps(decision["source"], ensure_ascii=False) if decision["reused"]
+                      else ", ".join(decision["reasons"]))
+            for name, record in result["executed"].items():
+                print(name, "已执行", json.dumps(record, ensure_ascii=False))
+            print("待完成", ", ".join(result["pendingChecks"]) or "无自动检查")
+            for label, paths in result["manualChecks"].items():
+                print(label, ", ".join(paths))
+            sub = result["subserver"]
+            print(sub["subRef"], sub.get("error") or sub["counts"])
+            if "counts" in sub:
+                print(sub["review"])
+                for group in ("pendingSync", "dualCustom", "unknown"):
+                    print(group, ", ".join(x["path"] for x in sub[group]))
+            print(NOTICE)
+    return 1 if result.get("conflicts") or result.get("failedCheck") else 0
 
 
 if __name__ == "__main__":
