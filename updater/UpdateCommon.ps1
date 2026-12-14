@@ -1223,7 +1223,7 @@ function Assert-ServerStopped {
 #       返回退出码 3 并提示 sa load 或重启服务器。
 # ----------------------------------------------------------------------------
 
-# 命令发出后完全没有 [ScriptAgent] 日志行时的兜底等待（秒）：超过后按 no-op 完成处理。
+# 卸载未启用脚本时可能没有日志。加载必须等到启用标记。
 $script:NoOpGraceSeconds = 8
 
 function Get-ReloadLogLength {
@@ -1584,7 +1584,7 @@ function Get-HotReloadActionPlan {
 #   - 日志出现该 id 的完成标记（load → 启用脚本；unload → 卸载脚本）；
 #   - 之后连续 reloadSettleMillis 内没有新的 [ScriptAgent] 行（等依赖方级联重启写完）；
 #   - 超时 perScriptTimeoutSeconds → 失败（TimedOut）；
-#   - 命令发出后 noOpGraceSeconds 内完全没有 [ScriptAgent] 行 → 按 no-op 完成处理（NoOp）。
+#   - 仅 unload 在 noOpGraceSeconds 内完全没有 [ScriptAgent] 行时按 no-op 处理。
 function Wait-ScriptReloadComplete {
     param(
         [Parameter(Mandatory = $true)][string]$LogPath,
@@ -1644,7 +1644,7 @@ function Wait-ScriptReloadComplete {
                     AgentLines = @($agentLines.ToArray()); Offset = [long]$Offset
                 }
             }
-        } elseif (-not $sawAgentLine -and $now -gt $noOpDeadline) {
+        } elseif ($ActionKind -eq 'unload' -and -not $sawAgentLine -and $now -gt $noOpDeadline) {
             $watch.Stop()
             return [pscustomobject]@{
                 Ok = $true; NoOp = $true; TimedOut = $false; FailureLine = ''
@@ -2206,7 +2206,7 @@ function Show-HotReloadPreview {
     Write-Log '  ② 严格镜像（备份 → 写入/覆盖 → 删除仓库中已不存在的文件）'
     Write-Log ('  ③ 镜像后：{0}逐个 sa load（changed {1} 个 → added {2} 个）：{3}' -f $(if ($scanNeeded) { '先 sa scan（等 1.5 秒，清理已删脚本注册表/发现新脚本），然后' } else { '' }), $changedIds.Count, $addedIds.Count, $(if ($loadCommands.Count -gt 0) { $loadCommands -join ' → ' } else { '（无）' }))
     Write-Log '  ④ sa listFailed 收尾（阶段二失败/超时退出码 3；阶段一 unload 失败退出码 2 且目标零改动）'
-    Write-Log ('  每个脚本：等日志出现完成标记后，再等 {0} 毫秒静默才发下一条；单脚本超时 {1} 秒；完全没有日志行时 {2} 秒后按 no-op 继续。' -f $Context.ReloadSettleMillis, $Context.PerScriptTimeoutSeconds, $Context.NoOpGraceSeconds)
+    Write-Log ('  每个脚本：等日志出现完成标记后，再等 {0} 毫秒静默才发下一条；单脚本超时 {1} 秒；仅卸载时完全没有日志行可在 {2} 秒后继续。' -f $Context.ReloadSettleMillis, $Context.PerScriptTimeoutSeconds, $Context.NoOpGraceSeconds)
     Write-Log ('  console socket：{0}:{1}；脚本加载日志：{2}' -f [string]$Context.Socket.Host, [int]$Context.Socket.Port, [string]$Context.LogPath)
     if ([bool]$Context.AnnounceEnabled) {
         Write-Log '  正式执行前后会各发一条 say 服务端广播：开始「服务器插件即将热重载更新…」、结束「插件更新完成…/失败摘要」，玩家游戏内可见。'
@@ -2601,6 +2601,48 @@ function Show-Preview {
     Write-Log 'DryRun 完成：未做任何修改（下载/解压只在系统临时目录进行，结束后已清理）。'
 }
 
+function Complete-MirrorDeployment {
+    param($Config, $Settings, $Marker, $Analysis, [bool]$AnnounceEnd, [string]$Stage)
+    $context = $script:HotReloadContext
+    if ($Settings.BackupKind -ne 'plugins' -or -not $context.ServerRunning) {
+        $Marker.status = if ($Settings.BackupKind -eq 'plugins') { 'applied_stopped' } else { 'applied' }
+        Write-VersionMarker -Path $Settings.MarkerPath -Marker $Marker
+        return
+    }
+
+    # 重试时磁盘已没有差异，必须保留原加载清单。已删除的脚本只需重新 scan，不能再 unload。
+    if ($Analysis) {
+        $Marker.reloadPlan = @{
+            AddedPaths = @($Analysis.Added -match '\.kts$')
+            ChangedPaths = @($Analysis.Modified -match '\.kts$')
+            RemovedScriptCount = @($Analysis.Deleted -match '\.kts$').Count
+        }
+    }
+    if (-not $context.UseHotReload) { $Marker.reloadPlan = $null }
+    $plan = $Marker.reloadPlan
+    $Marker.status = 'pending_reload'
+    $Marker.reloadError = ''
+    Write-VersionMarker -Path $Settings.MarkerPath -Marker $Marker
+    try {
+        if (-not $context.UseHotReload) { throw '运行中仅同步了文件，未执行热重载，请停服后重新更新。' }
+        $info = Invoke-HotReloadPostLoad -Config $Config -Context $context -Stage $Stage -AnnounceEnd $AnnounceEnd `
+            -AddedPaths $plan.AddedPaths -ChangedPaths $plan.ChangedPaths -RemovedScriptCount $plan.RemovedScriptCount `
+            -CheckListFailed ($plan.RemovedScriptCount -gt 0 -or $plan.AddedPaths.Count -gt 0 -or $plan.ChangedPaths.Count -gt 0)
+    } catch {
+        $info = [pscustomobject]@{ ExitCode = 3; Summary = $_.Exception.Message }
+    }
+    if ($info.ExitCode -ne 0) {
+        $Marker.status = 'reload_failed'
+        $Marker.reloadError = $info.Summary
+        Write-Log ('文件已同步，热重载未生效：' + $info.Summary) 'ERROR'
+    } else {
+        $Marker.status = 'applied'
+        $Marker.reloadPlan = $null
+    }
+    Write-VersionMarker -Path $Settings.MarkerPath -Marker $Marker
+    return $info
+}
+
 function Invoke-UpdateFlow {
     param(
         [Parameter(Mandatory = $true)]$Config,
@@ -2614,17 +2656,23 @@ function Invoke-UpdateFlow {
     $remote = $Cli.PinnedCommit
     Write-Step ('1/6 已锁定提交：{0}（{1} / {2}）' -f $remote.Sha, $Config.Branch, $remote.Source)
     if ($null -ne $localMarker) {
-        Write-Log ('本地已部署版本：{0}（{1} 部署，分支 {2}）' -f $localMarker.sha, $localMarker.deployedAt, $localMarker.branch)
+        Write-Log ('本地文件版本：{0}（{1} 同步，分支 {2}，状态 {3}）' -f $localMarker.sha, $localMarker.deployedAt, $localMarker.branch, $localMarker.status)
     } else {
         Write-Log '本地没有版本标记（首次运行，或备份目录被清理过）。'
     }
 
-    $upToDate = $false
+    $sameVersion = $false
     # 旧标记可能记录了分支推进前的 SHA，首次升级必须实际比对。
     if ($localMarker.schema -eq 2 -and $localMarker.targetPath -eq $Settings.TargetPath -and $localMarker.source -eq $remote.Source) {
-        $upToDate = (([string]$remote.Sha -ieq [string]$localMarker.sha) -and
+        $sameVersion = (([string]$remote.Sha -ieq [string]$localMarker.sha) -and
                      ([string]$localMarker.repo -ieq [string]$Config.Repo) -and
                      ([string]$localMarker.branch -ieq [string]$Config.Branch))
+    }
+    $upToDate = $sameVersion -and $localMarker.status -in @('applied', 'applied_stopped')
+    $retry = $Settings.BackupKind -eq 'plugins' -and $localMarker.targetPath -eq $Settings.TargetPath -and
+        $localMarker.status -in @('pending_reload', 'reload_failed')
+    if ($retry) {
+        Write-Log ('上次热重载未确认生效：{0}。将重新核对文件和加载清单。' -f $localMarker.reloadError) 'WARN'
     }
     if ($upToDate -and -not $force -and -not $Settings.ClearCache) {
         Write-Log '已部署指定提交，跳过下载与更新。需要重新比对目录时请加 -Force。' 'OK'
@@ -2701,6 +2749,15 @@ function Invoke-UpdateFlow {
     # ---------- 4.1 运行中热重载：变更类型预检（必须在改动任何文件之前） ----------
     $hotReload = $script:HotReloadContext
     $hotReloadActive = ($null -ne $hotReload -and [bool]$hotReload.UseHotReload -and -not $Settings.IsWeb -and -not $Settings.IsEmail -and -not $Settings.IsAssets)
+    if ($hotReload.ServerRunning -and ($retry -or ($sameVersion -and -not $upToDate))) {
+        if (-not $sameVersion -or -not $localMarker.reloadPlan -or -not $hotReloadActive -or
+            $analysis.Added.Count -or $analysis.Modified.Count -or $analysis.Deleted.Count) {
+            throw 'REFUSED: 上次热重载未确认生效，无法按原清单重试，请停服后重新更新。'
+        }
+        Write-Log '文件与指定提交一致，按原清单重试热重载并检查 sa listFailed。'
+        $info = Complete-MirrorDeployment -Config $Config -Settings $Settings -Marker $localMarker -Stage '重试'
+        return New-UpdateResult -ExitCode $info.ExitCode -Summary $info.Summary
+    }
     if ($hotReloadActive) {
         $allChanges = @()
         $allChanges += @($analysis.Added)
@@ -2849,28 +2906,12 @@ function Invoke-UpdateFlow {
         backup       = $(if ($null -ne $backup) { $backup.Timestamp } else { '' })
         cacheCleared = $cacheCleared
     }
-    Write-VersionMarker -Path $Settings.MarkerPath -Marker $marker
-    Write-Log ('已写入本地版本标记：{0}' -f $Settings.MarkerPath)
-
+    $hotReloadInfo = Complete-MirrorDeployment -Config $Config -Settings $Settings -Marker $marker -Analysis $analysis -AnnounceEnd $doAnnounce -Stage '更新'
     if ($null -ne $backup) {
         Remove-OldBackups -BackupRoot $Settings.BackupRoot -Keep ([int]$Config.KeepBackups) -CurrentTimestamp $backup.Timestamp
     }
-
-    # ---------- 运行中热重载 · 阶段二：镜像后加载 changed/added（文件已更新；失败/超时退出码 3） ----------
-    $hotReloadInfo = $null
-    if ($hotReloadActive) {
-        $checkListFailed = (@($analysis.Added).Count -gt 0 -or @($analysis.Modified).Count -gt 0 -or ($null -ne $preUnloadInfo -and [bool]$preUnloadInfo.Attempted))
-        $removedScriptCount = @(Get-HotReloadScriptIds -RelPaths @($analysis.Deleted)).Count
-        $hotReloadInfo = Invoke-HotReloadPostLoad -Config $Config -Context $hotReload `
-            -AddedPaths @($analysis.Added) -ChangedPaths @($analysis.Modified) -RemovedScriptCount $removedScriptCount -CheckListFailed $checkListFailed -AnnounceEnd $doAnnounce -Stage '更新'
-        if ($hotReloadInfo.Done -and [int]$hotReloadInfo.ExitCode -ne 0) {
-            Write-Log ''
-            Write-Log ('严格镜像已完成（文件已更新），但运行中热重载未成功：{0}' -f $hotReloadInfo.Summary) 'ERROR'
-            Write-Log '文件状态说明：目标目录已是指定版本，只是运行中的服务器可能没有成功加载新脚本。' 'WARN'
-            Write-Log '恢复建议：1) 在服务器控制台执行 sa listFailed / sa load；2) 修复失败脚本后再次运行本更新器（会重新比对，内容未变时不会重复下载/改动）；3) 仍不行就重启服务器。' 'WARN'
-            $summary = ('更新完成（文件已更新：新增 {0} / 修改 {1} / 删除 {2}），但 {3}' -f $analysis.Added.Count, $analysis.Modified.Count, $analysis.Deleted.Count, $hotReloadInfo.Summary)
-            return New-UpdateResult -ExitCode 3 -Summary $summary
-        }
+    if ($hotReloadInfo.ExitCode) {
+        return New-UpdateResult -ExitCode 3 -Summary $hotReloadInfo.Summary
     }
 
     # ---------- 收尾提示 ----------
@@ -2993,6 +3034,12 @@ function Invoke-RollbackFlow {
     # ---------- 运行中热重载 · 阶段一（回滚）：恢复前先卸载将被删除的新增脚本 ----------
     # 同更新流程：必须先 unload（文件还在）再删文件，避免 SA 事务卡住 console socket。
     $hotReloadCtx = $script:HotReloadContext
+    if ($hotReloadCtx.ServerRunning) {
+        $current = Read-VersionMarker -Path $Settings.MarkerPath
+        if ($current.status -in @('pending_reload', 'reload_failed')) {
+            throw 'REFUSED: 上次热重载未确认生效，请先停服再回滚。'
+        }
+    }
     $hotReloadActive = ($null -ne $hotReloadCtx -and [bool]$hotReloadCtx.UseHotReload -and -not $Settings.IsWeb -and -not $Settings.IsEmail -and -not $Settings.IsAssets)
     $preUnloadInfo = $null
     $doAnnounce = $false
@@ -3045,23 +3092,9 @@ function Invoke-RollbackFlow {
         source        = 'rollback'
         rolledBackTo  = $backup.Name
     }
-    Write-VersionMarker -Path $Settings.MarkerPath -Marker $marker
-    Write-Log ('已更新本地版本标记（回滚后）：{0}' -f $Settings.MarkerPath)
-
-    # ---------- 运行中热重载 · 阶段二（回滚）：恢复后先 scan（若删了脚本）再逐个 load 被恢复的脚本 ----------
-    $hotReloadInfo = $null
-    if ($hotReloadActive) {
-        $checkListFailed = (@($rollbackChangedRelPaths).Count -gt 0 -or ($null -ne $preUnloadInfo -and [bool]$preUnloadInfo.Attempted))
-        $rollbackRemovedScriptCount = @(Get-HotReloadScriptIds -RelPaths @($rollbackRemovedRelPaths)).Count
-        $hotReloadInfo = Invoke-HotReloadPostLoad -Config $Config -Context $hotReloadCtx `
-            -AddedPaths @() -ChangedPaths @($rollbackChangedRelPaths) -RemovedScriptCount $rollbackRemovedScriptCount -CheckListFailed $checkListFailed -AnnounceEnd $doAnnounce -Stage '回滚'
-        if ($hotReloadInfo.Done -and [int]$hotReloadInfo.ExitCode -ne 0) {
-            Write-Log ''
-            Write-Log ('回滚已恢复文件，但运行中热重载未成功：{0}' -f $hotReloadInfo.Summary) 'ERROR'
-            Write-Log '恢复建议：在服务器控制台执行 sa load / sa listFailed 排查失败脚本，或重启服务器。' 'WARN'
-            $summary = ('回滚完成（文件已恢复：{0} 个；删除更新新增 {1} 个），但 {2}' -f $restore.Copied, $restore.Deleted, $hotReloadInfo.Summary)
-            return New-UpdateResult -ExitCode 3 -Summary $summary
-        }
+    $hotReloadInfo = Complete-MirrorDeployment -Config $Config -Settings $Settings -Marker $marker -Analysis $analysis -AnnounceEnd $doAnnounce -Stage '回滚'
+    if ($hotReloadInfo.ExitCode) {
+        return New-UpdateResult -ExitCode 3 -Summary $hotReloadInfo.Summary
     }
 
     if ($Settings.IsWeb) {

@@ -307,7 +307,7 @@ update-subserver.bat -Rollback
 ## 7. 版本检查
 
 - 一次运行只解析一次目标提交。指定 SHA 或 ref 时检查提交是否属于目标分支，无法解析或验证时中止。GitHub 下载地址为 `https://codeload.github.com/<repo>/zip/<完整SHA>`。
-- 各阶段按该 SHA 取文件并记录 `deployedCommitSha` 和 `.last-version.sha`。相同来源、仓库、分支、目标路径及版本可跳过下载，`-Force` 强制比对。旧版标记会重新比对。
+- 各阶段按该 SHA 取文件并记录 `deployedCommitSha` 和 `.last-version.sha`。来源、仓库、分支、目标路径及版本一致，且状态为 `applied` 或 `applied_stopped` 时可跳过下载。用 `-Force` 强制比对。
 - 每次独立启动都会重新解析 ref。预览、正式更新及独立 Web 更新要复用同一个 40 位 SHA，不能靠两次读取分支头来保证一致。
 
 ---
@@ -391,7 +391,7 @@ update-subserver.bat -Rollback
    - 出现完成标记（`卸载脚本 <id>`）后等 `reloadSettleMillis` 静默；单脚本超时
      `perScriptTimeoutSeconds`（默认 120 秒）→ 该脚本失败，**停止后续**，**中止更新、退出码 2、目标目录零改动**；
    - 日志出现该 id 的失败行（`编译脚本失败` / `出错` / `Exception` 等）→ 同上退出码 2；
-   - 兜底：命令发出后 8 秒内完全没有 `[ScriptAgent]` 行 → 打印警告并按 no-op 继续；
+   - 仅卸载时，8 秒内完全没有 `[ScriptAgent]` 行会警告并继续。加载必须看到启用标记。
 6. **备份 + 应用严格镜像**（新增/覆盖 + 删除仓库中已不存在的文件，已有流程，复制后哈希校验）；
    若这一步失败：自动用备份恢复目标目录；若阶段一已 unload 过脚本，会 best-effort 重新 load 它们，避免
    「文件在但脚本未加载」的状态；
@@ -456,13 +456,8 @@ update-subserver.bat -Rollback
   但已执行的 `sa unload` 可能已生效（对应脚本在运行中的服务器里被卸载），若开启广播会 best-effort 发
   `say 插件更新中止，请稍后再试；部分功能可能暂时不可用。`。处理：
   查看 `script-load\current.log` 与更新器日志；直接重跑本更新器（会重新比对并继续），或重启服务器后再更新。
-- **退出码 3（阶段二：镜像后 load 失败/超时/listFailed 非空）**：**目标目录已经是新版文件**，
-  但运行中的服务器没有成功加载全部脚本（编译失败/超时/listFailed 非空）；
-  - 不需要重跑更新器：下一次运行内容未变时不会重复改文件；
-  - 处理：看 `mdtserver\logs\script-load\current.log` 的 `[ScriptAgent]` 失败行；在服务器控制台执行
-    `sa listFailed` / `sa load <id>`；修复后仍不行的重启服务器；
-  - 退出码 3 时更新器**不再发送后续脚本命令**（避免踩踏），已完成的脚本会列在控制台/日志里；
-    若开启广播，会 best-effort 发失败摘要 `say`（最多列 5 个失败 id）。
+- **退出码 3** 表示文件已同步，运行中的服务器未确认加载成功。插件的 `.last-version` 在镜像后记录 `pending_reload` 和加载清单，失败时记录 `reload_failed` 和 `reloadError`，全部加载并通过 `sa listFailed` 后才写 `applied`。
+- 排查脚本加载日志后，用相同的 `-Commit <完整 SHA>` 重试。文件一致时按原清单重新加载，不重复备份、卸载或改写脚本。要换版本、回滚或无法按原清单重试时，先停服再执行。停服部署成功写 `applied_stopped`，随后需手动冷启动验证。
 
 ### 10.6 限制与注意事项
 
@@ -518,7 +513,7 @@ update-subserver.bat -Rollback
 | `0` | 成功 / 已是最新 / `-DryRun` 预览完成 / 按要求未做修改 |
 | `1` | 失败（下载、校验、备份、复制、清理等出错；目标目录未被破坏或已自动恢复） |
 | `2` | 拒绝执行（服务器运行中且热重载不可用/关闭、含 `.kt`/非 `.kts` 变更、console socket 或脚本加载日志不可用、**镜像前 unload 将被删除脚本失败/超时**、配置缺失、另一个更新进程在跑、备份不存在等；目标目录未改动） |
-| `3` | **文件已更新，但运行中热重载失败/超时**（编译失败、单脚本超时、`sa listFailed` 非空）；可 `sa load` 或重启恢复，无需重跑更新器 |
+| `3` | 文件已同步，热重载未确认生效。按原提交重试或停服恢复 |
 
 > `update-mainserver` 是两阶段（插件 + email-service），退出码按 **`1` > `2` > `3` > `0`** 聚合：
 > 阶段 1 失败（1/2）时会跳过阶段 2；阶段 1 为 3（文件已更新但热重载失败）时仍会继续 email-service 阶段。
@@ -538,9 +533,7 @@ A：检查 `server.properties` 三行 socket 配置是否已改、是否重启�
 先停服更新。只预览不改文件可用 `-DryRun`。
 
 **Q：更新完退出码 3（热重载失败/超时）怎么办？**
-A：文件已经是最新版，只是运行中的服务器没加载成功。看 `mdtserver\logs\script-load\current.log` 的
-`[ScriptAgent]` 失败行和更新器打印的失败脚本；在服务器控制台执行 `sa listFailed` / `sa load <id>`，
-修复后仍不行就重启服务器。不需要重跑更新器。
+A：查看 `.last-version` 的 `reloadError` 和脚本加载日志，按 §10.5 重试或停服恢复。
 
 **Q：为什么更新器要一个一个热重载？**
 A：`sa load` 会触发该脚本依赖方级联重启；一口气发多条命令会让级联重启互相踩踏，出现奇怪的加载顺序问题。
@@ -651,8 +644,8 @@ A：可以（设置环境变量 `MDT_UPDATER_NO_PAUSE=1` 避免 pause 卡住）�
     `reloadLogPath` 不存在、`hotReloadMode=off`、`-NoHotReload`；
   - 阶段一失败（退出码 2、目标零改动、未生成备份、只发过 unload）：卸载将被删除脚本失败/超时；
   - 阶段二失败（退出码 3、文件已更新、停止后续）：日志出现编译失败行、单脚本等待超时、`sa listFailed` 非空；
-  - 其他：`-DryRun` 发命令=0 且打印新顺序计划；无任何 `[ScriptAgent]` 行时 8 秒兜底按 no-op 继续（退出码 0）；
-    `auto` 不可用 + `requireServerStopped=false` 回退旧行为；CLI `-HotReload socket` 覆盖 config；
+  - 其他：`-DryRun` 只预览；卸载时 8 秒无日志会继续，加载时未见启用标记将超时；
+    `auto` 不可用且 `requireServerStopped=false` 时仅同步文件，退出码 3，需停服恢复。CLI `-HotReload socket` 覆盖配置。
     服务器未运行时不连 socket、正常镜像退出码 0；
 - Web 侧：`web-config.json`/`web-config.ps1`/`web-data/` 保护、严格镜像、备份与回滚；
 - 清缓存入口要求停服，缓存不参与备份。

@@ -34,11 +34,13 @@
 
 每个任务使用独立的分支和工作树。Git 需支持 `merge-tree --write-tree`。在工作树根目录执行以下命令，Windows 也可用 `tools/mdt-integrate.ps1` 传入相同参数。
 
-1. 完成局部验证并提交后，在任务分支执行 `python tools/mdt-integrate.py mark-ready --note "任务摘要"`。默认锁定当前提交，可用 `--commit` 指定分支历史中的提交。后续提交和未提交改动留在原处。重新标记可更新提交，`unmark` 取消标记。
-2. 在同仓任意工作树执行 `python tools/mdt-integrate.py discover --json`，核对已完成、暂缓和已合入的任务。默认取本机 `main` 和 `origin/main` 中较新的提交，整合前确认引用已更新。两者分叉或使用其他目标时，给各命令传相同的 `--base`。
-3. 获得整合授权后，执行 `python tools/mdt-integrate.py integrate --json`。可用 `--dry-run` 预览名单，`--only` 或 `--exclude` 接受逗号分隔的分支名。工具在仓库旁创建独立候选工作树，按标记提交合并。重复执行会跳过已纳入的改动。冲突时停在上次成功的提交，按提示协调后重新标记。按候选相对基线的实际差异验收，重点核对共同改动的文件。目标分支合入后可用 `clear-merged` 移除对应标记。
+1. 执行 `python tools/mdt-integrate.py start-task --name <短名>` 查看在途任务，并在仓库旁的 `.scratch/wt-tasks/` 创建独立工作树和 `feat/<短名>` 分支。可用 `--branch`、`--dir` 自定分支和目录。先更新本地引用，默认取 `main` 和 `origin/main` 中较新的提交。两者分叉或另有整合目标时，给各命令传相同的 `--base`。
+2. 在新工作树验收并提交，执行 `python tools/mdt-integrate.py mark-ready --note "任务摘要"`。默认锁定当前提交，或用 `--commit` 指定分支历史中的提交。后续提交和未提交改动留在原处。重新标记可更新提交，`unmark` 取消标记。
+3. 用 `python tools/mdt-integrate.py discover --json` 核对名单。获得整合授权后，执行 `python tools/mdt-integrate.py integrate --verify --server-dir <隔离测试服> --json`，在独立候选工作树合并并按[验收计划](dev-and-debug.md#候选验收)执行缺失的自动检查。可用 `--dry-run` 预览，`--only` 或 `--exclude` 接受逗号分隔的分支名。冲突时停在上次成功的提交，协调后重新标记。目标分支合入后用 `clear-merged` 移除对应标记。
 
-4. 同批任务按最终候选的[验收计划](dev-and-debug.md#候选验收)合做一次必要的冷启动，逐项补齐菜单、业务、数据库和平台检查。独立准备合入的功能仍须独立验收。推送前核对基线、候选提交和两服差异，基线变化后重新整合并规划。
+`unmarkedWithCommits` 列出有独立提交但未标记的本地分支，需确认补标或暂缓，不会自动合入。发现标记提交夹带未登记、暂缓或排除分支的未完成提交时，`unreadyAncestorLeak` 会列出分支和提交号并阻止整合。先分离改动或完成相关任务再标记。
+
+同批任务可在最终候选合做一次必要的冷启动，逐项补齐共同改动、菜单、业务、数据库和平台检查。独立交付的功能仍须独立验收。推送前核对基线、候选提交和两服差异，基线变化后重新整合并规划。
 
 完成标记保存在本机 Git 共享目录的 `mdt-tasks/` 下。未推送任务仅本机可见。任务分支仍可独立交付，跨机通过获授权的分支或 PR 协作。整合后推送仍须单独授权。
 

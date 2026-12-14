@@ -108,28 +108,42 @@ def compare(tip, sha, fork=None):
     return None, conflicts
 
 
-def discover(folder, trees, candidates, base_ref, base):
+def discover(folder, trees, candidates, args, base):
+    base_ref = args.base
     markers = {m["branch"]: m for m in (json.loads(p.read_text(encoding="utf-8")) for p in folder.glob("*.json"))}
     active = {b: p for b, p in trees if b}
-    report = dict(baseRef=base_ref, baseCommit=base, ready=[], alreadyMerged=[], deferred=[])
+    refs = git("for-each-ref", "--format=%(refname:strip=2) %(objectname)", "refs/heads")
+    heads = dict(line.split() for line in refs.splitlines())
+    report = dict(baseRef=base_ref, baseCommit=base, ready=[], alreadyMerged=[], deferred=[],
+                  unmarkedWithCommits=[], unreadyAncestorLeak=[])
     for branch, path in trees:
         if not branch:
-            report["deferred"].append(dict(branch=None, worktree=str(path), reason="未检出任务分支"))
+            head = git("rev-parse", "HEAD", cwd=path) if path.is_dir() else None
+            report["deferred"].append(dict(branch=None, worktree=str(path), headCommit=head, reason="未检出任务分支"))
     base_name = target(base_ref)
     expected = candidates.get(base_name, {}).get("target", base_name)
-    for branch in sorted(markers.keys() | active.keys()):
+    for branch in sorted(markers.keys() | heads.keys()):
         if branch not in markers and branch in {"main", "mdc-do", base_name, *candidates}:
             continue
         path = active.get(branch)
-        task = dict(markers.get(branch, {}), branch=branch, worktree=str(path) if path else None,
+        head = heads.get(branch)
+        task = dict(markers.get(branch, {}), branch=branch, headCommit=head, worktree=str(path) if path else None,
                     extraUncommitted=bool(path and path.is_dir() and dirty(path)), extraCommitsAfterReady=False)
         sha = task.get("readyCommit")
         if not sha:
+            fork = git("merge-base", base, head, allow_one=True)
+            if fork and fork != head:
+                report["unmarkedWithCommits"].append(dict(
+                    task, aheadCount=int(git("rev-list", "--count", f"{base}..{head}")),
+                    latestSubject=git("show", "-s", "--format=%s", head), changedFiles=changed(fork, head),
+                    dirty=task["extraUncommitted"], hint="请确认是否补跑 mark-ready 或暂缓"))
+                continue
+            if not path:
+                continue
             reason = "未标记完成"
         elif target(task["baseRef"]) != expected:
             reason = "目标基线不匹配"
         else:
-            head = commit("refs/heads/" + branch)
             if not head or not commit(sha) or git("merge-base", head, sha, allow_one=True) != sha:
                 reason = "分支或标记提交缺失，或标记已不在分支历史中"
             elif not (fork := git("merge-base", base, sha, allow_one=True)):
@@ -140,12 +154,49 @@ def discover(folder, trees, candidates, base_ref, base):
                 match, conflicts = compare(base, sha, fork)
                 if match:
                     report["alreadyMerged"].append(dict(task, reason=match, mergedInto=base_ref))
+                elif (args.only and branch not in args.only) or branch in args.exclude:
+                    report["deferred"].append(dict(task, reason="未在本次选择范围内"))
                 else:
                     if conflicts:
                         task["conflictsWithBase"] = conflicts
                     report["ready"].append(task)
                 continue
         report["deferred"].append(dict(task, reason=reason))
+    if args.command in ("discover", "integrate"):
+        check_ancestors(report)
+    return report
+
+
+def check_ancestors(report):
+    ready = report["ready"]
+    unfinished = report["unmarkedWithCommits"] + report["deferred"]
+    unfinished.extend(t for t in ready + report["alreadyMerged"] if t["extraCommitsAfterReady"])
+    approved = {t["readyCommit"] for t in ready}
+    for task in ready[:]:
+        sha = task["readyCommit"]
+        pending = set(git("rev-list", f"{report['baseCommit']}..{sha}").splitlines())
+        leaks = []
+        for other in unfinished:
+            head = other.get("headCommit")
+            if not head or task["branch"] == other["branch"]:
+                continue
+            for shared in git("merge-base", "--all", sha, head, allow_one=True).splitlines():
+                if shared in pending and (shared == sha or shared not in approved):
+                    leaks.append(dict(branch=other["branch"] or other["worktree"], commit=shared))
+        if leaks:
+            ready.remove(task)
+            report["unreadyAncestorLeak"].append(dict(task, ancestors=leaks, reason="夹带未完成任务的提交"))
+
+
+def start_task(args, trees, report):
+    if not re.fullmatch(r"[\w-][\w.-]*", args.name):
+        raise ValueError("--name 请使用单个任务短名")
+    branch = args.branch or "feat/" + args.name
+    if branch in ("main", "mdc-do", target(args.base)) or git("check-ref-format", "--branch", branch) != branch:
+        raise ValueError("请使用独立的任务分支名")
+    path = (args.dir or trees[0][1].parent / ".scratch" / "wt-tasks" / args.name).resolve()
+    git("worktree", "add", "-b", branch, str(path), report["baseCommit"])
+    report.update(branch=branch, worktree=str(path))
     return report
 
 
@@ -156,7 +207,6 @@ def candidate_name(args, base):
 
 def integrate(args, folder, trees, candidates, report):
     base = report["baseCommit"]
-    only, exclude = args.only, args.exclude
     branch = candidate_name(args, base)
     if branch in ("main", "mdc-do", target(args.base)) or git("check-ref-format", "--branch", branch) != branch:
         raise ValueError("请使用独立的候选分支名")
@@ -164,12 +214,7 @@ def integrate(args, folder, trees, candidates, report):
     owner_file = folder / "candidates" / (key(branch) + ".json")
     path = args.candidate_dir or (Path(owner["dir"]) if owner else trees[0][1].parent / ("mdt-candidate-" + key(branch)[:12]))
     path = path.resolve()
-    selected = []
-    for task in report.pop("ready"):
-        if (only and task["branch"] not in only) or task["branch"] in exclude:
-            report["deferred"].append(dict(task, reason="未在本次选择范围内"))
-        else:
-            selected.append(task)
+    selected = report.pop("ready")
 
     tip = commit("refs/heads/" + branch)
     if tip:
@@ -308,11 +353,22 @@ def fingerprint(env, caps):
                 database=env["database"], runtime=env["runtime"], platformCapabilities=caps)
 
 
+def verified_scripts(data):
+    proof = data.get("scriptsVerification")
+    if not isinstance(proof, dict) or proof.get("scriptsContentMatch") is not True:
+        return False
+    digest = proof.get("worktreeScriptsDigest")
+    return isinstance(digest, str) and bool(digest.strip()) and digest == proof.get("serverScriptsDigest")
+
+
 def record_verify(cache, path, expected=None):
     data = json.loads(path.read_text(encoding="utf-8-sig"))
     if data["schemaVersion"] != 1 or data["result"] != "PASS":
         raise ValueError("需要 schemaVersion 1 PASS 摘要")
-    ctx, metrics, scope = data["git"], data["metrics"], data["scope"]
+    scope = data["scope"]
+    if scope in ("cold", "cold+clearCache") and not verified_scripts(data):
+        raise ValueError("unverified_server_scripts")
+    ctx, metrics = data["git"], data["metrics"]
     if ctx["dirty"] is not False or ctx.get("dirtyCount", 0):
         raise ValueError("dirty_worktree")
     sha = ctx["headCommit"]
@@ -349,6 +405,8 @@ def record_verify(cache, path, expected=None):
     record = dict(commit=sha, treeSha=ctx["treeSha"], scope=scope, covers=covers, result="PASS",
                   dirty=False, environment=env, fingerprint=fp, metrics=metrics, finishedAt=data["finishedAt"],
                   untested=data["untested"])
+    if COLD in covers:
+        record["scriptsVerification"] = data["scriptsVerification"]
     save(cache / (key(json.dumps(record, sort_keys=True)) + ".json"), record)
     return record
 
@@ -363,7 +421,11 @@ def lookup(records, check, tree, env):
         found_tree = True
         if record["dirty"] is not False or record["result"] != "PASS" or check not in record["covers"]:
             continue
-        mismatch = [f"env_{k}_mismatch" for k in env if record["fingerprint"].get(k) != env[k]]
+        if record["scope"] in ("cold", "cold+clearCache") and not verified_scripts(record):
+            reasons.add("unverified_server_scripts")
+            continue
+        fields = env if check in WINDOWS else ("osFamily", "java", "serverJar", "scriptAgentJar", "database")
+        mismatch = [f"env_{k}_mismatch" for k in fields if record["fingerprint"].get(k) != env[k]]
         if not mismatch:
             return dict(reused=True, source=record)
         reasons.update(mismatch)
@@ -426,13 +488,13 @@ def verify_candidate(args, cache, report):
         raise ValueError("执行时使用真实环境，--env-* 仅用于规划")
     if args.execute and (git("rev-parse", "HEAD", cwd=root) != tip or dirty(root)):
         raise ValueError("执行须在候选提交的干净工作树中进行 (commit_mismatch / dirty_worktree)")
-    needs_server = any(c in report["requiredChecks"] for c in (COLD, CLEAR))
-    server = args.server_dir.resolve() if args.server_dir and needs_server else None
+    server = args.server_dir.resolve() if args.server_dir else None
     # Planning arbitrary revisions never loads code from the target revision.
     dev = runpy.run_path(str((root / "tools" if args.execute else TOOLS) / "mdt-dev.py"))
     app = dev["MdtDevApp"](argparse.Namespace())
     caps = dev["get_platform_capabilities"]()
-    env = app.get_environment_summary(str(server) if server else "")
+    detected = str(server) if server else app.get_effective_server_dir(required=False)
+    env = app.get_environment_summary(detected)
     env.update(overrides)
     caps["hostOs"] = env["osFamily"].lower()
     fp = fingerprint(env, caps)
@@ -441,7 +503,7 @@ def verify_candidate(args, cache, report):
         version = subprocess.check_output([POWERSHELL, "-NoProfile", "-Command",
             "'powershell ' + $PSVersionTable.PSVersion.ToString() + ' (' + $PSVersionTable.PSEdition + ')'"],
             text=True).strip()
-        smoke_env = app.get_environment_summary() if server else env
+        smoke_env = app.get_environment_summary() if detected else env
         smoke_env.update(overrides)
         smoke_fp = fingerprint(dict(smoke_env, runtime=version), caps)
 
@@ -494,12 +556,18 @@ def run(args):
     trees = list(worktrees())
     candidates = {c["branch"]: c for c in (json.loads(p.read_text(encoding="utf-8"))
                                           for p in (folder / "candidates").glob("*.json"))}
-    report = discover(folder, trees, candidates, args.base, base)
+    report = discover(folder, trees, candidates, args, base)
+    if args.command == "start-task":
+        return start_task(args, trees, report)
     if args.command == "clear-merged":
         merged = [t["branch"] for t in report["alreadyMerged"]]
         for branch in merged:
             (folder / (key(branch) + ".json")).unlink()
         return {"unmarked": merged}
+    if report["unreadyAncestorLeak"]:
+        if args.command == "integrate":
+            report.update(included=[], planned=[], candidateCommit=None, dryRun=args.dry_run)
+        return report
     if args.command == "discover":
         branch = candidate_name(args, base)
         owner = candidates.get(branch)
@@ -520,7 +588,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     parser.set_defaults(only=set(), exclude=set(), candidate_branch=None, execute=False)
-    for name in ("mark-ready", "unmark", "clear-merged", "discover", "integrate",
+    for name in ("start-task", "mark-ready", "unmark", "clear-merged", "discover", "integrate",
                  "record-verify", "plan-verify", "verify-candidate"):
         sub = commands.add_parser(name)
         sub.add_argument("--json", action="store_true")
@@ -542,11 +610,16 @@ def main():
         if name == "mark-ready":
             sub.add_argument("--note")
             sub.add_argument("--commit", default="HEAD")
+        if name == "start-task":
+            sub.add_argument("--name", required=True)
+            sub.add_argument("--branch")
+            sub.add_argument("--dir", type=Path)
         if name == "integrate":
             sub.add_argument("--verify", dest="execute", action="store_true", help="在整合工作树执行缺失的自动检查")
             sub.add_argument("--candidate-branch")
             sub.add_argument("--candidate-dir", type=Path)
             sub.add_argument("--dry-run", action="store_true")
+        if name in ("discover", "integrate"):
             for option in ("--only", "--exclude"):
                 sub.add_argument(option, type=lambda value: set(value.split(",")), default=set())
 
@@ -570,6 +643,14 @@ def main():
         print("已取消标记", ", ".join(result["unmarked"]))
     else:
         print(result["baseRef"], result["baseCommit"])
+        if result.get("unmarkedWithCommits"):
+            print(f"发现 {len(result['unmarkedWithCommits'])} 个未登记完成但已有独立提交的任务分支，请确认是否补跑 mark-ready 或暂缓")
+            for task in result["unmarkedWithCommits"]:
+                print(task["branch"], task["aheadCount"], task["headCommit"], task["latestSubject"],
+                      task["worktree"] or "", "有未提交改动" if task["dirty"] else "")
+        for task in result.get("unreadyAncestorLeak", []):
+            for other in task["ancestors"]:
+                print("unreadyAncestorLeak", task["branch"], "夹带", other["branch"], other["commit"])
         for group in ("ready", "planned", "included", "deferred", "alreadyMerged", "conflicts"):
             for task in result.get(group, []):
                 print(group, task["branch"] or task["worktree"], task.get("readyCommit", ""),
@@ -578,6 +659,8 @@ def main():
                       "标记后另有提交" if task.get("extraCommitsAfterReady") else "")
                 if group == "conflicts":
                     print(", ".join(task["files"]), task["suggestion"])
+        if args.command == "start-task":
+            print("新任务", result["branch"], result["worktree"])
         if result.get("candidateCommit") and "candidateDir" in result:
             print(result["candidateBranch"], result["candidateCommit"], result["candidateDir"])
         if result.get("overlappingFiles"):
@@ -600,7 +683,7 @@ def main():
                 for group in ("pendingSync", "dualCustom", "unknown"):
                     print(group, ", ".join(x["path"] for x in sub[group]))
             print(NOTICE)
-    return 1 if result.get("conflicts") or result.get("failedCheck") else 0
+    return 1 if result.get("conflicts") or result.get("failedCheck") or result.get("unreadyAncestorLeak") else 0
 
 
 if __name__ == "__main__":
