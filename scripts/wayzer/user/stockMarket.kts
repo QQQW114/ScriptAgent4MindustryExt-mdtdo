@@ -69,7 +69,19 @@ private val seniorityLevel = contextScript<SeniorityLevel>()
 private val trustPoint = contextScript<TrustPoint>()
 
 // ---- 配置项（适配 main 主服与 mdc-do 分服差异化经济参数） ----
-private val dailyTransferInCapMdc by config.key(10_000L, "单日银证转入上限(MDC)")
+private val allowMarginTrading by config.key(
+    false,
+    "是否允许杠杆多空交易（合规风控默认关闭，仅保留1x生态指数现货模拟）"
+)
+private val allowPlayerLimitOrderBook by config.key(
+    false,
+    "是否允许玩家挂限价单参与盘口撮合（合规风控默认关闭，仅允许与系统做市商市价成交，阻断跨IP对敲转移MDC）"
+)
+private val restrictStockAdminWriteToConsole by config.key(
+    true,
+    "是否将 /stockadmin nextday/ipo/news/sweep 收拢为仅控制台可执行（防止游戏内管理员控盘）"
+)
+private val dailyTransferInCapMdc by config.key(2_000L, "单日银证转入上限(MDC)")
 private val spotFeeBps by config.key(20, "现货交易手续费(万分比，默认20=0.2%)")
 private val minOrderFeeMdc by config.key(1L, "单笔成交保底手续费(MDC)")
 private val minOrderNotionalMdc by config.key(100L, "单笔最小成交金额(MDC)")
@@ -99,8 +111,8 @@ private val BROADCAST_COOLDOWN_MS = 60_000L
 private val DEFAULT_STOCK_SEEDS = listOf(
     MdtStorage.StockSymbolSeed(
         symbol = "MDTIDX",
-        name = "MDT 综合指数",
-        sector = "综合大盘",
+        name = "MDT 生态活跃综合指数",
+        sector = "生态总指数",
         isIndex = true,
         totalShares = 0L,
         makerShares = 0L,
@@ -108,8 +120,8 @@ private val DEFAULT_STOCK_SEEDS = listOf(
     ),
     MdtStorage.StockSymbolSeed(
         symbol = "LOTT",
-        name = "欧皇彩票集团",
-        sector = "抽奖生态",
+        name = "星际科研探索社",
+        sector = "探索活跃",
         isIndex = false,
         totalShares = 100_000L,
         makerShares = 60_000L,
@@ -117,8 +129,8 @@ private val DEFAULT_STOCK_SEEDS = listOf(
     ),
     MdtStorage.StockSymbolSeed(
         symbol = "KRMI",
-        name = "久留美博弈银行",
-        sector = "签到金融",
+        name = "社区签到气象站",
+        sector = "日常活跃",
         isIndex = false,
         totalShares = 100_000L,
         makerShares = 60_000L,
@@ -126,7 +138,7 @@ private val DEFAULT_STOCK_SEEDS = listOf(
     ),
     MdtStorage.StockSymbolSeed(
         symbol = "MILT",
-        name = "星际军工重工",
+        name = "星际工坊制造局",
         sector = "技能战备",
         isIndex = false,
         totalShares = 100_000L,
@@ -768,7 +780,7 @@ private suspend fun openStockDetailModal(
 ) {
     var tradeMode = "SPOT" // SPOT | MARGIN
     var orderSide = "BUY"
-    var orderType = "LIMIT"
+    var orderType = if (allowPlayerLimitOrderBook) "LIMIT" else "MARKET"
     var qtyText = "10"
     var priceText = ""
     var marginSide = "LONG" // LONG | SHORT
@@ -781,7 +793,7 @@ private suspend fun openStockDetailModal(
     try {
         MenuV4.open(
             player = player,
-            title = "个股详情与交易 - $symbolCode",
+            title = "生态指数模拟详情 - $symbolCode",
             fillScreen = false,
             timeout = 180.seconds,
             layer = MenuV4Layer.MODAL,
@@ -805,7 +817,8 @@ private suspend fun openStockDetailModal(
             val sellable = pos?.sellableShares(market.tradingDay) ?: 0L
             val openMarginCountForSym = pSnap.marginPositions.count { it.symbol == symbolCode && it.status == "OPEN" }
             val isIpoDay1 = !sym.isIndex && sym.ipoListedDay > 0 && sym.ipoListedDay == market.tradingDay
-            if (isIpoDay1 && tradeMode == "MARGIN") tradeMode = "SPOT"
+            if ((!allowMarginTrading || isIpoDay1) && tradeMode == "MARGIN") tradeMode = "SPOT"
+            if (!allowPlayerLimitOrderBook && orderType != "MARKET") orderType = "MARKET"
 
             val (eligible, eligibilityMsg) = checkAccountEligibility(player)
             val statusNow = currentMarketStatus()
@@ -827,7 +840,9 @@ private suspend fun openStockDetailModal(
             val switchModeSpot = action("stk_mode_spot") { saveInputs(it); tradeMode = "SPOT"; lastStatusMsg = null; modal.refresh() }
             val switchModeMargin = action("stk_mode_margin") {
                 saveInputs(it)
-                if (isIpoDay1) {
+                if (!allowMarginTrading) {
+                    lastStatusMsg = "[yellow]合规风控限制：杠杆与做空功能已关闭，仅支持 1x 现货模拟。"
+                } else if (isIpoDay1) {
                     lastStatusMsg = "[yellow]IPO 上市首日禁止开立杠杆与做空仓位。"
                 } else {
                     tradeMode = "MARGIN"
@@ -837,7 +852,15 @@ private suspend fun openStockDetailModal(
             }
             val switchSideBuy = action("stk_side_buy") { saveInputs(it); orderSide = "BUY"; modal.refresh() }
             val switchSideSell = action("stk_side_sell") { saveInputs(it); orderSide = "SELL"; modal.refresh() }
-            val switchTypeLimit = action("stk_type_limit") { saveInputs(it); orderType = "LIMIT"; modal.refresh() }
+            val switchTypeLimit = action("stk_type_limit") {
+                saveInputs(it)
+                if (!allowPlayerLimitOrderBook) {
+                    lastStatusMsg = "[yellow]合规风控限制：已关闭玩家限价挂单撮合，仅支持按系统做市报价即时成交。"
+                } else {
+                    orderType = "LIMIT"
+                }
+                modal.refresh()
+            }
             val switchTypeMarket = action("stk_type_market") { saveInputs(it); orderType = "MARKET"; modal.refresh() }
             val preset1 = action("stk_q_1") { qtyText = "1"; modal.refresh() }
             val preset5 = action("stk_q_5") { qtyText = "5"; modal.refresh() }
@@ -886,7 +909,8 @@ private suspend fun openStockDetailModal(
                     modal.refresh()
                     return@action
                 }
-                val limitMilli = if (orderType == "LIMIT") {
+                val effectiveOrderType = if (allowPlayerLimitOrderBook) orderType else "MARKET"
+                val limitMilli = if (effectiveOrderType == "LIMIT") {
                     parsePriceMilli(priceText) ?: run {
                         lastStatusMsg = "[red]请输入有效的委托价格（最多3位小数）。"
                         modal.refresh()
@@ -906,11 +930,11 @@ private suspend fun openStockDetailModal(
                     modal.refresh()
                     return@action
                 }
-                val actionText = "${if (orderType == "MARKET") "市价" else "限价"}${if (orderSide == "BUY") "买入" else "卖出"}"
+                val actionText = "${if (effectiveOrderType == "MARKET") "系统报价即时" else "限价"}${if (orderSide == "BUY") "买入" else "卖出"}"
                 val confirmLines = buildList {
                     add("标的：[white]${sym.symbol} (${sym.name})[]")
                     add("方向与方式：[gold]$actionText[] · 数量 [white]$rawQty 股[]")
-                    add("参考价格：[white]${if (orderType == "MARKET") "按盘口即时成交" else "${formatPrice(limitMilli)} MDC"}[]")
+                    add("参考价格：[white]${if (effectiveOrderType == "MARKET") "按系统做市报价即时成交" else "${formatPrice(limitMilli)} MDC"}[]")
                     add("预估成交额：[gold]$estNotional MDC[]（四舍五入整数）")
                     add("预估手续费：[yellow]$estFee MDC[]（保底 $minOrderFeeMdc MDC）")
                     if (orderSide == "BUY") {
@@ -941,7 +965,7 @@ private suspend fun openStockDetailModal(
                                 playerName = player.plainName(),
                                 symbol = sym.symbol,
                                 side = orderSide,
-                                orderType = orderType,
+                                orderType = effectiveOrderType,
                                 limitPriceMilli = limitMilli,
                                 qty = rawQty,
                                 feeBps = spotFeeBps,
@@ -976,6 +1000,11 @@ private suspend fun openStockDetailModal(
 
             val submitMarginAct = action("stk_m_submit") { res ->
                 saveInputs(res)
+                if (!allowMarginTrading) {
+                    lastStatusMsg = "[yellow]合规风控限制：杠杆与做空功能已关闭，仅支持 1x 生态指数现货模拟。"
+                    modal.refresh()
+                    return@action
+                }
                 if (PlayerData[player].id != expectedUid || !PlayerData[player].authed) {
                     MenuV4Toast.info(player, "[yellow]检测到账号登录状态已变更，请重新打开 /stock。", 2.5f)
                     modal.close()
@@ -1100,33 +1129,44 @@ private suspend fun openStockDetailModal(
                 row()
                 label("[gray]近12日: [white]${buildAsciiSparkline(bars)}[]  [lightgray]做市: [green]${formatPrice(sym.makerBidMilli)}[] / [red]${formatPrice(sym.makerAskMilli)}[]", align = "left", wrap = true, cell = { growX(); padBottom(5f) })
                 row()
-                table(background = MenuV4Theme.SURFACE_CARD_BG, margin = 6f, cell = { growX(); padBottom(6f) }) {
-                    defaults { uniformX(); growX(); align("top") }
-                    table(align = "left") {
-                        label("[green]买盘 (Bids)", align = "left", cell = { growX(); padBottom(2f) })
-                        row()
-                        if (bids.isEmpty()) {
-                            label("[gray]暂无买盘", align = "left", cell = { growX() })
-                        } else {
-                            bids.take(3).forEachIndexed { idx, lv ->
-                                val tag = if (lv.isMaker) "[做市]" else "[玩家]"
-                                label("[green]买${idx + 1} ${formatPrice(lv.priceMilli)}×${lv.totalRemainingQty} $tag", align = "left", wrap = true, cell = { growX() })
-                                row()
+                if (allowPlayerLimitOrderBook) {
+                    table(background = MenuV4Theme.SURFACE_CARD_BG, margin = 6f, cell = { growX(); padBottom(6f) }) {
+                        defaults { uniformX(); growX(); align("top") }
+                        table(align = "left") {
+                            label("[green]买盘 (Bids)", align = "left", cell = { growX(); padBottom(2f) })
+                            row()
+                            if (bids.isEmpty()) {
+                                label("[gray]暂无买盘", align = "left", cell = { growX() })
+                            } else {
+                                bids.take(3).forEachIndexed { idx, lv ->
+                                    val tag = if (lv.isMaker) "[做市]" else "[玩家]"
+                                    label("[green]买${idx + 1} ${formatPrice(lv.priceMilli)}×${lv.totalRemainingQty} $tag", align = "left", wrap = true, cell = { growX() })
+                                    row()
+                                }
+                            }
+                        }
+                        table(align = "left") {
+                            label("[red]卖盘 (Asks)", align = "left", cell = { growX(); padBottom(2f) })
+                            row()
+                            if (asks.isEmpty()) {
+                                label("[gray]暂无卖盘", align = "left", cell = { growX() })
+                            } else {
+                                asks.take(3).forEachIndexed { idx, lv ->
+                                    val tag = if (lv.isMaker) "[做市]" else "[玩家]"
+                                    label("[red]卖${idx + 1} ${formatPrice(lv.priceMilli)}×${lv.totalRemainingQty} $tag", align = "left", wrap = true, cell = { growX() })
+                                    row()
+                                }
                             }
                         }
                     }
-                    table(align = "left") {
-                        label("[red]卖盘 (Asks)", align = "left", cell = { growX(); padBottom(2f) })
-                        row()
-                        if (asks.isEmpty()) {
-                            label("[gray]暂无卖盘", align = "left", cell = { growX() })
-                        } else {
-                            asks.take(3).forEachIndexed { idx, lv ->
-                                val tag = if (lv.isMaker) "[做市]" else "[玩家]"
-                                label("[red]卖${idx + 1} ${formatPrice(lv.priceMilli)}×${lv.totalRemainingQty} $tag", align = "left", wrap = true, cell = { growX() })
-                                row()
-                            }
-                        }
+                } else {
+                    table(background = MenuV4Theme.SURFACE_CARD_BG, margin = 6f, cell = { growX(); padBottom(6f) }) {
+                        label(
+                            "[cyan]纯系统模拟报价（已关闭玩家间挂单撮合）：[green]系统回收 ${formatPrice(sym.makerBidMilli)}[] / [red]系统申购 ${formatPrice(sym.makerAskMilli)} MDC[]",
+                            align = "left",
+                            wrap = true,
+                            cell = { growX() },
+                        )
                     }
                 }
                 row()
@@ -1137,22 +1177,26 @@ private suspend fun openStockDetailModal(
                     label(eligibilityMsg, align = "left", wrap = true, cell = { growX(); padBottom(5f) })
                     row()
                 }
-                label("[cyan]可用: [gold]${pSnap.stockAvailableMdc} MDC[] · 持仓: [white]${pos?.totalShares ?: 0L}股(可卖$sellable)[] · 杠杆: [white]${openMarginCountForSym}笔[]", align = "left", wrap = true, cell = { growX(); padBottom(4f) })
+                label("[cyan]可用: [gold]${pSnap.stockAvailableMdc} MDC[] · 持仓: [white]${pos?.totalShares ?: 0L}股(可卖$sellable)[]" + if (allowMarginTrading || openMarginCountForSym > 0) " · 杠杆: [white]${openMarginCountForSym}笔[]" else "", align = "left", wrap = true, cell = { growX(); padBottom(4f) })
                 row()
-                table(cell = { growX(); padBottom(4f) }) {
-                    defaults { uniformX(); growX(); height(34f); pad(2f) }
-                    button(text = if (tradeMode == "SPOT") "[gold]● 现货交易" else "[lightgray]现货交易", style = if (tradeMode == "SPOT") "flatTogglet" else "flatBordert", action = switchModeSpot)
-                    button(text = if (tradeMode == "MARGIN") "[gold]● 杠杆多空(1000x)" else if (isIpoDay1) "[gray]IPO首日禁杠杆" else "[lightgray]杠杆多空(1000x)", style = if (tradeMode == "MARGIN") "flatTogglet" else "flatBordert", disabled = isIpoDay1, action = switchModeMargin)
+                if (allowMarginTrading) {
+                    table(cell = { growX(); padBottom(4f) }) {
+                        defaults { uniformX(); growX(); height(34f); pad(2f) }
+                        button(text = if (tradeMode == "SPOT") "[gold]● 现货交易" else "[lightgray]现货交易", style = if (tradeMode == "SPOT") "flatTogglet" else "flatBordert", action = switchModeSpot)
+                        button(text = if (tradeMode == "MARGIN") "[gold]● 杠杆多空(1000x)" else if (isIpoDay1) "[gray]IPO首日禁杠杆" else "[lightgray]杠杆多空(1000x)", style = if (tradeMode == "MARGIN") "flatTogglet" else "flatBordert", disabled = isIpoDay1, action = switchModeMargin)
+                    }
+                    row()
                 }
-                row()
 
                 if (tradeMode == "SPOT") {
                     table(cell = { growX(); padBottom(4f) }) {
                         defaults { uniformX(); growX(); height(34f); pad(2f) }
                         button(text = if (orderSide == "BUY") "[green]● 买入" else "[lightgray]买入", style = if (orderSide == "BUY") "flatTogglet" else "flatBordert", action = switchSideBuy)
                         button(text = if (orderSide == "SELL") "[red]● 卖出" else "[lightgray]卖出", style = if (orderSide == "SELL") "flatTogglet" else "flatBordert", action = switchSideSell)
-                        button(text = if (orderType == "LIMIT") "[gold]● 限价" else "[lightgray]限价", style = if (orderType == "LIMIT") "flatTogglet" else "flatBordert", action = switchTypeLimit)
-                        button(text = if (orderType == "MARKET") "[gold]● 市价" else "[lightgray]市价", style = if (orderType == "MARKET") "flatTogglet" else "flatBordert", action = switchTypeMarket)
+                        if (allowPlayerLimitOrderBook) {
+                            button(text = if (orderType == "LIMIT") "[gold]● 限价" else "[lightgray]限价", style = if (orderType == "LIMIT") "flatTogglet" else "flatBordert", action = switchTypeLimit)
+                            button(text = if (orderType == "MARKET") "[gold]● 市价" else "[lightgray]市价", style = if (orderType == "MARKET") "flatTogglet" else "flatBordert", action = switchTypeMarket)
+                        }
                     }
                     row()
                     table(cell = { growX(); padBottom(4f) }) {
@@ -1245,7 +1289,7 @@ suspend fun openStockMarketMenu(player: Player) {
     try {
         MenuV4.open(
             player = player,
-            title = "MDT DO 股票交易市场",
+            title = "MDT DO 生态指数模拟盘",
             fillScreen = true,
             timeout = 240.seconds,
             layer = MenuV4Layer.MAIN,
@@ -1290,14 +1334,14 @@ suspend fun openStockMarketMenu(player: Player) {
 
                 table(align = "top", cell = { growX(); maxWidth(MenuV4Theme.WIDTH_READ); padTop(4f); padLeft(8f); padRight(8f) }) {
                     if (MenuNav.peek(player) != null) {
-                        breadcrumbBar("股票交易市场")
+                        breadcrumbBar("生态指数模拟盘")
                         row()
                     }
                     table(cell = { growX(); padBottom(4f) }) {
                         table(align = "left", cell = { growX() }) {
-                            label("[gold]MDT DO 股票交易市场[]", align = "left", wrap = true, cell = { growX() })
+                            label("[gold]MDT DO 生态指数模拟盘（非盈利娱乐）[]", align = "left", wrap = true, cell = { growX() })
                             row()
-                            label("[lightgray]混合撮合 · 整数MDC四舍五入 · 保级底仓护航 · PvP模式休市", align = "left", wrap = true, cell = { growX(); padTop(2f) })
+                            label("[lightgray]纯系统模拟报价 · 1x现货无杠杆 · 禁止玩家撮合 · MDC无现实价值", align = "left", wrap = true, cell = { growX(); padTop(2f) })
                         }
                         iconTextButton(
                             text = MenuV4Theme.tint(MenuV4Theme.INFO, "刷新行情"),
@@ -1313,7 +1357,15 @@ suspend fun openStockMarketMenu(player: Player) {
                         )
                     }
                     row()
-                    StockTab.entries.chunked(4).forEach { chunk ->
+                    val visibleTabs = StockTab.entries.filter { tab ->
+                        when (tab) {
+                            StockTab.MARGIN -> allowMarginTrading || pSnap.marginPositions.any { it.status == "OPEN" }
+                            StockTab.ORDERS -> allowPlayerLimitOrderBook || pSnap.openOrders.isNotEmpty()
+                            else -> true
+                        }
+                    }
+                    if (currentTab !in visibleTabs) currentTab = StockTab.MARKET
+                    visibleTabs.chunked(3).forEach { chunk ->
                         table(cell = { growX(); padBottom(3f) }) {
                             defaults { uniformX(); growX(); height(32f); pad(2f) }
                             chunk.forEach { tab ->
@@ -2099,6 +2151,9 @@ command("stockadmin", "管理指令：股市状态/切日/IPO/新闻/强平") {
     requirePermission("wayzer.admin.stockMarket")
     body {
         val sub = arg.getOrNull(0)?.lowercase() ?: "status"
+        if (sub != "status" && player != null && restrictStockAdminWriteToConsole) {
+            returnReply("[red]合规风控限制：/stockadmin 的切日、IPO、新闻与强平指令已收拢为仅服务器控制台可执行，游戏内仅支持只读 status。".with())
+        }
         when (sub) {
             "status" -> {
                 val snap = cachedMarketSnapshot

@@ -1,4 +1,4 @@
-# 股票交易市场系统（`stockMarket`）
+# 生态指数模拟盘系统（`stockMarket`）
 
 > 权威脚本：`scripts/wayzer/user/stockMarket.kts`（唯一新增游戏插件）<br>
 > 核心持久化与风控账本：`scripts/wayzer/lib/MdtStorage.kt`、`scripts/wayzer/lib/DatabaseFeatureSettings.kt`（`DatabaseFeature.StockMarket`）<br>
@@ -6,14 +6,19 @@
 
 ---
 
-## 1. 设计目标与核心约束
+## 1. 设计目标与合规风控约束
 
-股票交易市场接入服内 MDC 经济、生态活跃事件与对局生命周期，允许符合门槛的正式账号玩家在标准对战局内进行股票现货、逐仓杠杆多空与新股 IPO 申购交易，同时以严格风控保障 Trust 等级、MDC 总量与对局公平性：
+本模块为非盈利开源游戏社区内部的**生态活跃度 1x 现货模拟玩法**（不具备任何真实证券、期货或金融交易属性，MDC 无现实货币价值）：
 
-1. **极简插件架构**：游戏侧仅新增 `scripts/wayzer/user/stockMarket.kts` 单一插件脚本；原子资金与持仓事务统一收敛于 `MdtStorage.kt`。
-2. **整数 MDC 与四舍五入结算**：行情报价、锚定价值与强平判定内部保留千分位毫 MDC 精度（`1 MDC = 1000 mMDC`），**反映到玩家钱包、证券余额、成交清算、手续费、保证金、盈亏与退还的全部 MDC 一律为整数，统一按 `RoundingMode.HALF_UP` 四舍五入落账**；配合 `minOrderNotionalMdc >= 100` 与 `minOrderFeeMdc >= 1`（以及限价单分拆舍入缓冲冻结），杜绝拆单零费或舍入套利。
-3. **保级底仓锁定（爆仓不掉级，可归零不可负债）**：遵循全服「MDC 可归零不可负债」刚性底线，从主钱包转入证券账户时，依据 `trustPromotion.kts` 的未锁定降级线保留主钱包最低现存 MDC（`3+` 留 `101 MDC`、`3` 留 `51 MDC`，`0/1/2/3++/4` 及锁定账号或原生 `admin` 留 `0`）；证券亏损/强平最多使证券可用余额归零且不负债、不倒扣主钱包，盈利转出回主钱包仅增加 `current_points`（**绝不增加 `total_points`**）。涉及跨系统货币发行或全服经济规则变动须由负责人把关；分服 `mdc-do` 可通过 `config.key` 调节经济门槛，随 `main` 按 [mdc-do-sync.md](mdc-do-sync.md) 同步。
-4. **PvP 与沙盒休市停盘**：地图满足 `state.rules.pvp || MapManager.current.mode == Gamemode.pvp` 或处于沙盒/编辑器/`@unlimited` 模式时，市场自动进入休市停盘状态，禁止一切买入、卖出、撤单、开平仓、IPO 申购、资金转入、强平扫描与交易日计时（仅允许只读看盘与将已解冻证券现金转出回主钱包）。
+1. **默认关闭高危衍生与玩家撮合**：
+   - `allowMarginTrading` 默认 **`false`**：关闭杠杆多空与强平开仓，界面隐藏杠杆页签（仅当存在历史遗留未平仓位时保留退场平仓入口）；
+   - `allowPlayerLimitOrderBook` 默认 **`false`**：关闭玩家限价挂单与玩家间盘口撮合，全部买卖均按系统做市商基准报价即时成交，彻底切断跨账号/跨 IP 对敲转移 MDC 路径；
+   - `dailyTransferInCapMdc` 默认收紧至 **`2,000 MDC/日`**；
+   - `restrictStockAdminWriteToConsole` 默认 **`true`**：`/stockadmin` 的 `nextday`/`ipo`/`news`/`sweep` 写操作收拢为仅控制台可执行，游戏内管理员仅保留只读 `status`。
+2. **极简插件架构**：游戏侧仅新增 `scripts/wayzer/user/stockMarket.kts` 单一插件脚本；原子资金与持仓事务统一收敛于 `MdtStorage.kt`。
+3. **整数 MDC 与四舍五入结算**：行情报价与锚定价值内部保留千分位毫 MDC 精度（`1 MDC = 1000 mMDC`），**反映到玩家钱包、账户余额、成交清算、手续费与退还的全部 MDC 一律为整数，统一按 `RoundingMode.HALF_UP` 四舍五入落账**。
+4. **保级底仓锁定（可归零不可负债）**：从主钱包转入模拟账户时，依据 `trustPromotion.kts` 的未锁定降级线保留主钱包最低现存 MDC（`3+` 留 `101 MDC`、`3` 留 `51 MDC`，`0/1/2/3++/4` 及锁定账号或原生 `admin` 留 `0`）；转出回主钱包仅增加 `current_points`（**绝不增加 `total_points`**）。
+5. **PvP 与沙盒休市停盘**：地图满足 `state.rules.pvp || MapManager.current.mode == Gamemode.pvp` 或处于沙盒/编辑器/`@unlimited` 模式时，市场自动休市，仅允许只读查看与资金转出回主钱包。
 
 ---
 
@@ -27,10 +32,10 @@
 ### 2.2 上市标的与基本面采集
 | 代码 | 名称 | 板块 | 默认基准价 | 驱动来源（仅 `OPEN` 状态采集） |
 |---|---|---|---|---|
-| `MDTIDX` | MDT 综合指数 | 综合大盘 | `100.000` | 成分股总市值加权（只读参考，不可交易） |
-| `LOTT` | 欧皇彩票集团 | 抽奖生态 | `120.000` | `LotteryDrawnEvent` 抽奖次数与高稀有命中 |
-| `KRMI` | 久留美博弈银行 | 签到金融 | `150.000` | `SignInTodayStats` 赌狗/久留美签到活跃度 |
-| `MILT` | 星际军工重工 | 技能战备 | `200.000` | `ShopPurchaseEvent` 商店采购与在线人数刻度 |
+| `MDTIDX` | MDT 生态活跃综合指数 | 生态总指数 | `100.000` | 成分板块总市值加权（只读参考，不可交易） |
+| `LOTT` | 星际科研探索社 | 探索活跃 | `120.000` | `LotteryDrawnEvent` 探索次数与高稀有命中 |
+| `KRMI` | 社区签到气象站 | 日常活跃 | `150.000` | `SignInTodayStats` 每日签到活跃度 |
+| `MILT` | 星际工坊制造局 | 技能战备 | `200.000` | `ShopPurchaseEvent` 商店采购与在线人数刻度 |
 | `MEDI` | 社区文娱传媒 | 论坛口碑 | `100.000` | 发帖、点赞、认可、红包事件活跃度 |
 | `INFRA` | 基建能源资源 | 对局建设 | `180.000` | 非拆除有效建造事件（`BlockBuildEndEvent`）与在线时长 |
 
