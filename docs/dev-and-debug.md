@@ -1,4 +1,4 @@
-﻿# 本地开发、调试与排障手册
+# 本地开发、调试与排障手册
 
 > 面向所有 Windows 与 macOS 维护者及协作 Agent。
 > 核心原则：**统一主入口为跨平台 `python tools/mdt-dev.py`（覆盖 `context` / `doctor` / `setup` / `check` / `verify` / `smoke-biz` 等全流程）；`tools/mdt-dev.ps1` 定位为 Windows 后端与专属任务入口（`smoke-web` / `smoke-email` / `menu-preview` 抓包，并对 `context` / `doctor` / `setup` / `smoke-biz` 提供薄转发）。所有检查、冷启动、热重载与控制台交互均通过统一入口完成，不要手写临时启动脚本或粗暴杀全机 Java 进程。**
