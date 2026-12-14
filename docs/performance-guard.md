@@ -113,13 +113,11 @@ if (state.wavetime > savedWavetime && savedWavetime > 0f) state.wavetime = saved
   省上行的主力是这几条，unitCap 只是重叠手段。
 - 验证：冷启动 `共找到157脚本,加载成功153,启用成功148,出错0` ✓。
 - 仍待实测：需要一次"多人/低压复现"确认复活恢复正常（并观察上行是否因此变差——预计影响很小，因为清理措施仍在）。
-## 火焰处理（2026-09-13：移除全部实体遍历）
+## 火焰处理（移除全部实体遍历）
 
-160 移除了 `Groups.fire`，9-12 的适配曾把火焰相关逻辑统一改成 `Groups.all.count { it is Fire }`。
-这次把这个口径整体撤回，**火焰不再通过实体遍历处理**：
+**火焰不再通过实体遍历处理**（历史按火焰计数限火的脚本已整脚本删除）：
 
-- `wayzer/reGrief/limitFire.kts` **整脚本删除**（原实现每 tick 对 `Groups.all` 做一次全实体扫描统计火焰数）；
-- `performanceGuard.kts` / `serverPressureActions.kts` 的 `clearFires()` 删除，`recordCleanup` 去掉 `fires` 维度；
+- `performanceGuard.kts` / `serverPressureActions.kts` 移除了 `clearFires()` 与 `fires` 清理维度；
 - `wayzer/user/ext/skills.kts` 的 `clearNearbyFires()` 只保留按 tile 的写法（`Fires.has/extinguish/remove` + `Fx.fireRemove`），
   不再为了兜底再扫一遍全部实体。
 

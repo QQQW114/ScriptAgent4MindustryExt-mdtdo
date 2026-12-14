@@ -47,6 +47,7 @@ private val trustLevel = contextScript<TrustLevel>()
 private val textInput = contextScript<coreMindustry.UtilTextInput>()
 
 private val WIKI_SEEDED_KEY = "wiki.seeded.v1"
+private val WIKI_COMPLIANCE_SEEDED_KEY = "wiki.compliance.seeded.v1"
 private val WIKI_LIST_PAGE_SIZE = 8
 private val WIKI_MANAGE_PAGE_SIZE = 6
 // 双断点 responsiveListColumn 会序列化正文 2 份；单页同时限制字符与 UTF-8 字节数（5500B * 2 = 11000B），远离 32768B 解压上限。
@@ -2241,16 +2242,73 @@ private suspend fun openWikiTrashPageMenu(player: Player, id: String, trashPage:
     applyWikiModalOutcome(player, null, outcome)
 }
 
+private data class ComplianceWikiSeed(
+    val id: String,
+    val title: String,
+    val body: String,
+)
+
+private val complianceWikiSeeds: List<ComplianceWikiSeed> = listOf(
+    ComplianceWikiSeed(
+        id = "compliance-disclaimer",
+        title = "[gold]非盈利社区声明与行为规则",
+        body = """
+            |# 非盈利社区声明与行为规则
+            |1. 本服务器为个人兴趣自费维护的 Mindustry 开源联机社区服，不以营利为目的，不提供任何形式的充值、赞助换特权、提现或现实交易担保。
+            |2. 本服与任何第三方社区无隶属关系；规则中引用的外部友善社区准则仅作氛围参考。
+            |3. 玩家在公屏聊天、论坛帖子、Wiki、逻辑屏与像素画板中的内容由发布者自行负责，严禁发布违法违规、色情低俗、涉政、涉赌引流、恶意开盒挂人及侵权内容。
+            |4. 权限治理分层：日常管理由 3++（插件协管）与 4-（常务管理）负责；4- 不能使用 /js、不能修改他人 MDC、不能修改等级或删号、不能修改 4 级账号密码或锁定 Wiki；核心 4 级仅限服主与极少数核心协作者。
+            |5. 注册收集的 QQ 号与邮箱（主服）仅用于账号唯一标识、登录验证与防多号风控，你可随时通过 `/deleteownaccount` 自助注销账号与关联数据。
+        """.trimMargin(),
+    ),
+    ComplianceWikiSeed(
+        id = "mdc-policy",
+        title = "[gold]MDC 虚拟积分与扩展玩法规则",
+        body = """
+            |# MDC 虚拟积分与扩展玩法规则
+            |1. MDC（MDT DO Credit）仅为本服局内成长与娱乐积分，不具备任何法定货币或现实财产价值。
+            |2. 防止变相交易：默认关闭玩家间 /pay 转账、个人 /redpacket 红包与邮件计次互换；面对面读博已改为纯荣誉预言对决（不扣除、不转移任何 MDC）。
+            |3. 获赞防刷上限：单名玩家每日通过获赞最多获得 500 MDC（以服内配置为准），超出后口碑点赞仍正常累计但不再加币。
+            |4. 扩展随机玩法授权：高波动签到、抽奖大厅（/lottery）、商店随机玩法与模拟盘等需先通过 `/agreement` 确认知晓虚拟娱乐属性及已满 18 周岁；未满 18 岁请勿使用，仍可正常体验主对局与稳妥签到。
+            |5. 严禁在服内或群内以现金、红包、礼品卡、游戏皮肤或任何现实对价买卖、代刷或担保交易 MDC 与账号；违者一经核实直接封禁。
+        """.trimMargin(),
+    ),
+    ComplianceWikiSeed(
+        id = "minor-protection",
+        title = "[gold]未成年人保护与监护人反馈指引",
+        body = """
+            |# 未成年人保护与监护人反馈指引
+            |1. 本服务器为免费开源兴趣社区，不向任何玩家收取费用，不存在任何充值或消费项目。
+            |2. 未成年人应在法定监护人知情与监督下合理安排游玩时间；请勿使用需要 18 周岁确认的扩展随机/模拟类玩法（详见 `/agreement`）。
+            |3. 如监护人希望协助限制某账号继续访问本服、或遇到账号被冒用/不友善言行，请联系服主 QQ：3571850781（或官方 QQ 群管理员）。
+            |4. 核实基本监护关系后，管理组将尽快协助采取限制访问、封禁账号或配合注销账号等措施。
+        """.trimMargin(),
+    ),
+)
+
 private fun seedInitialWikiIfNeeded() {
     if (!wikiEnabled()) return
-    if (MdtStorage.getSetting(WIKI_SEEDED_KEY) == "true") return
-    if (!wikiEnabled()) return
-    if (MdtStorage.getWikiPageRecord(initialWikiId) == null && MdtStorage.isWikiEmpty()) {
+    if (MdtStorage.getSetting(WIKI_SEEDED_KEY) != "true") {
         if (!wikiEnabled()) return
-        saveWikiPage(initialWikiId, initialWikiTitle, initialWikiBody, null)
+        if (MdtStorage.getWikiPageRecord(initialWikiId) == null && MdtStorage.isWikiEmpty()) {
+            if (!wikiEnabled()) return
+            saveWikiPage(initialWikiId, initialWikiTitle, initialWikiBody, null)
+        }
+        if (!wikiEnabled()) return
+        MdtStorage.setSetting(WIKI_SEEDED_KEY, "true")
     }
-    if (!wikiEnabled()) return
-    MdtStorage.setSetting(WIKI_SEEDED_KEY, "true")
+    if (MdtStorage.getSetting(WIKI_COMPLIANCE_SEEDED_KEY) != "true") {
+        if (!wikiEnabled()) return
+        complianceWikiSeeds.forEach { seed ->
+            if (!wikiEnabled()) return
+            if (MdtStorage.getWikiPageRecord(seed.id) == null) {
+                saveWikiPage(seed.id, seed.title, seed.body, null, action = "初始化")
+                setWikiProtected(seed.id, true)
+            }
+        }
+        if (!wikiEnabled()) return
+        MdtStorage.setSetting(WIKI_COMPLIANCE_SEEDED_KEY, "true")
+    }
 }
 
 onEnable {

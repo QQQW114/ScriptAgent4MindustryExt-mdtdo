@@ -56,6 +56,10 @@ private val MAIL_INPUT_TIMEOUT_MILLIS = 15 * 60_000
 private val MAIL_MAX_TITLE_LENGTH = 48
 private val MAIL_MAX_BODY_LENGTH = 2400
 private val MAIL_MAX_TICKET_AMOUNT = 99
+private val countableExchangeEnabled by config.key(
+    false,
+    "是否启用计数型资产/道具交换接口（默认关闭以防变相交易 MDC 或抽奖券）"
+)
 private val MAIL_ADMIN_PAGE_SIZE = 5
 private val MAIL_INBOX_PAGE_SIZE = 5
 private val MAIL_COL_DESKTOP = 780f
@@ -2226,6 +2230,9 @@ private suspend fun executeExchangeInternal(
     amount: Int,
     reason: String,
 ): MdtStorage.MailAssetExchangeResult {
+    if (!countableExchangeEnabled) {
+        return MdtStorage.MailAssetExchangeResult(false, "compliance_disabled", "风控设置：计数型资产划转接口已关闭。")
+    }
     if (!isDatabaseFeatureEnabled(DatabaseFeature.Mail)) {
         return MdtStorage.MailAssetExchangeResult(false, "feature_disabled", "游戏内邮件及资产交换功能已被管理员暂停。")
     }
@@ -2279,6 +2286,9 @@ private suspend fun executeSwapInternal(
     amountB: Int,
     reason: String,
 ): MdtStorage.MailAssetSwapResult {
+    if (!countableExchangeEnabled) {
+        return MdtStorage.MailAssetSwapResult(false, "compliance_disabled", "风控设置：计数型资产交换接口已关闭。")
+    }
     if (!isDatabaseFeatureEnabled(DatabaseFeature.Mail)) {
         return MdtStorage.MailAssetSwapResult(false, "feature_disabled", "游戏内邮件及资产交换功能已被管理员暂停。")
     }

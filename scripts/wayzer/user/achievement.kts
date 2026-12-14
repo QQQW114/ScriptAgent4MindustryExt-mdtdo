@@ -1274,8 +1274,8 @@ private suspend fun showAchievementPage(player: Player) {
         var selectedFilter by state("all")
         var selectedPage by state(1)
         val canAdmin = player.hasPermission("wayzer.admin.achievement")
-        // 成就管理入口放宽为"权限 或 信任管理员"，让 4 级/运维可直接在菜单中打开管理弹窗。
-        val canAdminEntry = canAdmin || with(trustLevel) { isTrustAdmin(player) }
+        // 成就管理入口放宽为"权限 或 常务管理/信任管理员"，让 4-/4 级/运维可直接在菜单中打开管理弹窗。
+        val canAdminEntry = canAdmin || with(trustLevel) { isSeniorAdminOrHigher(player) }
 
         val reloadAndPatch: suspend (Boolean) -> Unit = { runCheck ->
             if (!selfMenu.isClosed && Groups.player.contains(player)) {

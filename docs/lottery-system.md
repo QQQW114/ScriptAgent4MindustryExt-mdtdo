@@ -1,120 +1,94 @@
 # 抽奖系统（Lottery）
 
-> 本文记录 MDT DO 抽奖系统的现行规则、指令、经济与双重保底、每日免费抽、3 选 1 弹窗、11 项协议技能互通、全服 300 抽共享红包池、能力/武器双槽模块化单位体系、World Markers 视觉演出及 MenuV3 界面呈现；技能总入口见 [skill-system.md](skill-system.md)，商店与协议商品见 [shop-system.md](shop-system.md)，红包领取见 [trust-system.md](trust-system.md)，数据库表结构见 [database-system.md](database-system.md)。
+> 本文面向开发与运维，记录 MDT DO 独立抽奖大厅（`/lottery`）的源码入口、准入与局部例外边界、核心经济/保底/核销契约、与商店协议技能的共享机制及维护验证点。具体万分比权重、14 台招牌单位明细与 45 个模块清单以源码定义为准，不在文档中维护重复抄录表。
+> 关联文档：技能总入口与 `/skill lottery` 区分见 [skill-system.md](skill-system.md)，商店与协议商品见 [shop-system.md](shop-system.md)，邮件券发信与临时主体规则见 [mail-system.md](mail-system.md)，资历与 MDC/红包口径见 [trust-system.md](trust-system.md)，表结构见 [database-system.md](database-system.md)。
 
 ---
 
-## 1. 模块组成与资源路径
+## 1. 源码入口与定义锚点
 
-| 路径 | 职责 |
+| 路径 | 职责与关键定义锚点 |
 |---|---|
-| `scripts/wayzer/user/ext/skillsLottery.kts` | `/lottery`、`/抽奖`、`/lotteryadmin` 指令、`/skill` 主菜单入口注册、五档概率结算、每日免费抽、3 选 1 弹窗与十连队列、个人 80/300 双重保底、全服 300 抽共享红包池、五档召唤法阵开奖演出、MenuV3 大厅与 5 页签图鉴、`MdtLotteryPity` / `MdtLotteryExtraState` / `MdtLotteryGlobalState` 持久化 |
-| `scripts/wayzer/user/ext/skillsLotteryUnits.kts` | 32 种主力单位池、12 角色细分子池 + 6 底盘共享池、23 能力 + 22 武器双槽模块引擎、14 台招牌单位预设、World Markers 光环/进度环/轨道空降视觉引擎、6 套 PNG 透明法阵贴图流式下发与并发上限管控 |
-| `scripts/wayzer/user/skillShop.kts` | 11 项传说/超越协议技能定义与执行引擎、`/skillshop` MenuV3 双页签商店、与抽奖系统共享 `MdtPlayerSkills` 持久化解锁状态 |
-| `scripts/wayzer/user/trustPoint.kts` + `scripts/wayzer/lib/MdtStorage.kt` | 全服共享保底触发的系统抽奖红包发放、有界均值随机分配与 `/grab` 领取 |
-| `config/lottery/jokes.txt`（可选） | 普通档位 MDC 奖励附带的轻幽默扩展文案池（每行一条，缺失时使用内置 30 条文案，支持 `/lotteryadmin reload` 重载） |
-| `lottery-banner.png`、`lottery-aura-{royal,nuke,storm,naval,bio,summon}.png` | 抽奖大厅横幅（480×96）与 6 套单位/法阵透明光环贴图（96×96），按连接世代经 `netServer.sendTexture` 首次下发缓存 |
+| `scripts/wayzer/user/ext/skillsLottery.kts` | `/lottery`、`/抽奖`、`/lotteryadmin` 指令；`/skill` 顶层入口 `lottery_hall`（`SkillMainMenuRegistry.register`）；配置项（`singleCost`、`tenCost`、`pityLimit`、`transcendentPityLimit`、`globalResonanceLimit`、`globalTranscendentBonus`、`lotteryEnabled`）；奖池与规划（`rollNormalReward`、`rollFreeDrawReward`、`rollChoiceBoxTrigger`、`planDrawBatch`）；原子扣费与回滚（`prepareAndDebitDrawAtomically`、`rollbackCommittedDrawDebit`）；协议发放与折算（`resolveProtocolSkillReward`、`buildChoiceOptionsForRoll`）；全服红包雨（`advanceGlobalResonance`、`launchGlobalRedPacketRain`）；MenuV4 界面（`openLotteryLobby`、图鉴与 3 选 1 弹窗）；本地持久化表 `MdtLotteryPity`、`MdtLotteryExtraState`、`MdtLotteryGlobalState` |
+| `scripts/wayzer/user/ext/skillsLotteryUnits.kts` | 模块化单位引擎与 World Markers 视觉系统：单位池 `unitPool`（T3/T4/T5 主力单位）、双槽模块表 `moduleDefs`（`ModuleKind.ABILITY` / `WEAPON`）、招牌预设 `signaturePresetDefs`、并发上限配置（`maxActiveScriptUnits`、`maxPlayerScriptUnits`）、即时增益与生成接口（`previewTierUnit`、`spawnPreviewedUnit`、`rollAndSpawnTierUnit`、`applyInstantOverclockShield`、`applyInstantFieldHeal`、`applyChaosGun`）、法阵贴图流式下发与诊断（`reloadAuraTextures`、`runtimeStatusLine`、`verifyBulletAndUnitBindings`） |
+| `scripts/wayzer/user/skillShop.kts` | 协议技能权威定义与解锁接口（`skillDefinitions`、`ProtocolTier`、`allProtocolSkills`、`unownedProtocolSkills`、`isProtocolSkillOwned`、`grantProtocolSkillFromLottery`） |
+| `scripts/wayzer/user/trustPoint.kts` + `scripts/wayzer/lib/MdtStorage.kt` | 邮件券 FEFO 核销/回补（`consumeMailTicketLotsFefoInTx`、`restoreMailTicketLotsInTx`）、抽奖 MDC 扣减与当前 MDC 返还（`debitMailMdcInTx`、`addCurrentMailMdcPoints`）、全服共享保底系统红包（`createLotterySystemRedPacket`）、共享协议持久化表 `MdtPlayerSkills` |
+| `scripts/wayzer/user/ext/lottery-banner.png`、`scripts/wayzer/user/ext/lottery-aura-{royal,nuke,storm,naval,bio,summon}.png` | 抽奖大厅横幅与 6 套单位/法阵透明光环贴图（按连接世代流式下发缓存，支持 `/lotteryadmin reload` 热重载） |
+| `config/lottery/jokes.txt`（运行期可选配置，不入库） | 外部轻幽默文案池（每行一条，`#` 开头为注释；缺失或为空时回退至 `BUILTIN_JOKES`） |
 
 ---
 
-## 2. 入口、指令与准入规则
+## 2. 入口、指令与准入例外
 
 ### 玩家与管理入口
 
-| 入口 / 指令 | 权限 / 条件 | 说明 |
+| 入口 / 指令 | 权限 / 准入 | 说明 |
 |---|---|---|
-| `/lottery`、`/抽奖` | 已登录账号（资历 ≥ 2 级）或双因子认证 `staff:<uuid>`（`3++` / `4` 级） | 打开抽奖大厅 MenuV4 界面（支持消费邮件单抽免费券、永久券与 MDC） |
-| `/skill` 主菜单 `lottery_hall` | 同 `/lottery` 准入条件 | 通过 `SkillMainMenuRegistry` 注册为 `/skill` 顶层入口，与杂交菜单并列 |
-| `/lotteryadmin status` | `wayzer.admin.lottery` | 查看系统开关、地图状态、经济与双保底参数、全服共享池进度、协议技能数量、横幅/法阵贴图与并发计数（`48/12`） |
-| `/lotteryadmin toggle` | `wayzer.admin.lottery` | 运行时切换抽奖系统启停开关 |
-| `/lotteryadmin reload` | `wayzer.admin.lottery` | 重载外部轻幽默文案池、横幅贴图与 6 套法阵贴图（并刷新连接贴图世代） |
+| `/lottery`、`/抽奖` | 正式登录账号且资历 ≥ 2 级，或经双因子核验的 `staff:<uuid>`（`3++` / `4` 级） | 打开抽奖大厅 MenuV4 界面（支持消费邮件单抽券、永久免费券与 MDC，及每日免费抽） |
+| `/skill` 顶栏 `lottery_hall` | 同 `/lottery` 准入 | 通过 `SkillMainMenuRegistry` 注册为 `/skill` 主菜单顶层入口 |
+| `/lotteryadmin status` | `wayzer.admin.lottery`（默认 `@admin`） | 查看启停状态、地图限制、经济与双保底参数、全服共振进度、协议数量、贴图缓存与单位引擎并发计数 |
+| `/lotteryadmin toggle` | `wayzer.admin.lottery` | 运行时切换全局开关（关闭后所有入口即时拦截） |
+| `/lotteryadmin reload` | `wayzer.admin.lottery` | 重载外部笑话文案、横幅贴图与 6 套法阵贴图并刷新连接贴图世代 |
 
-### 准入与地图限制
+> **与 `/skill lottery` 的区别**：`/skill lottery`（别名 `/skill 抽奖`）是 `scripts/wayzer/user/skillShop.kts` 中 ID `13` 的常规商店技能（一局一次抽取 MDC），**不是**本抽奖大厅；只有 `/lottery` 会进入五档奖池并发放商店中的传说/超越协议技能。
 
-- **账号与双因子准入**：默认面向**已登录账号**且**资历 ≥ 2 级**（信任 4 级或管理员自动满足）的玩家开放；同时向经 `TrustLevel.resolveMailActorIdentity` 双因子核验通过的未注册 `3++`/`4` 级管理员（`staff:<uuid>`，含在线原生 admin 与已绑定 `MdtMailStaffCredentials` 的 `3++` 协管）开放使用邮件券与 MDC 抽奖，未注册普通游客仍拒绝访问。`staff:<uuid>` 抽中协议技能时按规则自动折算为永久免费抽奖次数。
-- **禁用场景**：**PvP 模式**，以及地图规则带有 `@noSkills`、`@pure`、`@pureNoLevel3Skills` 任一标签时禁用抽奖；换图/重置对局（`ResetEvent`）时自动关闭所有打开的抽奖菜单，并校验对局世代与新图规则，禁止跨局携带抽奖窗口继续抽奖或把上局单位/buff 投放到新地图。
-- **允许场景**：非 PvP 常规局、**沙盒（Sandbox）**与**编辑器（Editor）**模式下均正常启用。
+### 准入、局部例外与地图限制
 
----
-
-## 3. 经济、五档概率、每日免费抽与 3 选 1
-
-### 消耗与 MDC 结算
-
-- **付费消耗与抽奖券 FEFO 优先核销**：默认单抽 **50 MDC**、十连抽 **450 MDC**（十连 9 折，支持配置项调整）。单抽/十连在 `MdtStorage.inTransaction` 同事务加锁后按严格优先级扣费（任一条件不足整笔拒绝、零部分落盘）：
-  1. 优先消耗邮件系统发放的未过期 `MdtMailTicketLot` 单抽免费券，严格遵循 **FEFO（最早截止时间优先，永不过期批次置后，同截止时间按批次 ID 升序）**；
-  2. 不足部分消耗传说/超越奖励或折算获得的永久免费抽奖次数（`MdtLotteryExtraState.freeTickets`）；
-  3. 仍不足部分按十连 9 折比例扣减剩余抽数所需 `MDC`（每券等价抵扣 1 抽比例费用）。若扣费提交后、奖励落地前出现异常，系统将在 `NonCancellable` 事务内回补对应批次邮件券（记 `LOTTERY_TICKET_ROLLBACK` 审计）、永久券及 `MDC`。
-- **每日免费抽**：已登录且资历 ≥ 2 级玩家每日可免费抽取 **1 次**（按服务器本地日期 `00:00` 刷新），使用独立削弱概率池（史诗/传说/超越概率降至正常池 1/3）；**计入个人 80 抽与 300 抽保底，不计入全服 300 抽共享池**。
-- **MDC 产出与入账口径**：仅**稀有**档位产出 MDC；抽奖获得的 MDC 返还与折算补偿**仅增加当前 MDC，不增加累计 MDC**（`addCurrentTrustPoints`）。
-
-### 五档概率表（万分比精确权重）
-
-| 品质 | 正常付费池 | 每日免费池（高阶 ÷3） | 奖励构成与保底/3 选 1 规则 |
-|---|---:|---:|---|
-| 普通（Common） | 55.00% | 60.66% | `幸运冷笑话`（35.0%）、`瞬态超频护盾 25s`（11.0%）、`战地群体修复`（9.0%）；不产出 MDC |
-| 稀有（Rare） | 32.00% | 35.00% | `3 模块 T3 单位`（17.0%）、`混沌枪膛 12s`（7.0%，时长可叠加）、`+50 MDC`（8.0%）；**15%** 触发 3 选 1（含 `+60 MDC` 选项） |
-| 史诗（Epic） | 9.20% | 3.07% | `3 模块 T4 单位`（9.20%）；**20%** 触发 T4 单位 3 选 1；**十连小保底**必含至少 1 个史诗及以上；不产出 MDC |
-| 传说（Legendary，`[gold]`） | 3.00% | 1.00% | `5 模块限时 180s T5 单位`（1.50%）、`传说协议技能`（1.05%）、`+8 次免费抽奖`（0.45%）；**25%** 触发 3 选 1；**80 抽硬保底** |
-| 超越（Transcendent，`[red]`） | 0.80% | 0.27% | `超越协议技能 3 选 1`（0.80%）；**100% 必触发 3 选 1**；**300 抽个人大保底**必出超越 3 选 1；付费命中为全服池额外 **+50 抽** |
-
-### 个人双重保底与 3 选 1 弹窗
-
-- **个人 80 抽传说保底（`MdtLotteryPity`）**：连续 79 抽未出传说及以上时，第 80 抽强制保底为传说（命中传说或超越均重置计数）。
-- **个人 300 抽超越大保底（`MdtLotteryExtraState`）**：累计达到第 300 抽时强制触发一次**超越协议技能 3 选 1**并重置 300 抽计数（期间提前自然命中超越同样重置）。
-- **3 选 1 MenuV3 弹窗**：触发时为玩家生成 3 个同品质候选奖励（单位展示具体机型、招牌名与模块组合，协议技能优先展示未拥有项），限时 **20 秒**选择；超时或主动关闭将自动随机择一发放并落地。十连中若触发多个 3 选 1，统一在十连演出结束后按顺序逐个弹出。
-- **协议技能互通与集齐折算**：抽中传说/超越协议技能时，优先从未拥有的同级协议池抽取并永久写入 `MdtPlayerSkills`（与 `/skillshop` 商店直购互通，解锁后在 `/skill shop` 的「协议技能」页签释放）；若该档全部协议均已拥有，自动折算为 **`+8 次免费抽奖`**（传说）或 **`+18 次免费抽奖`**（超越）。
-- **无存活单位与上限折算**：仅稀有档位的 T3 单位与混沌枪膛在无法投放/无存活附身单位时折算 **`+15 MDC`**（仅计入当前 MDC）；普通即时增益与史诗 T4 无法生效时不折算 MDC；传说 T5 满员或无法投放时折算 **`+2 次免费抽奖`**。
-
-### 全服 300 抽共享保底与系统红包雨
-
-- **全服共享池（`MdtLotteryGlobalState`）**：仅全服玩家**实际消耗 MDC 的付费抽奖**共同充能（付费抽 `+1`、付费轮命中超越额外 `+50` 能量，溢出结转至下一轮）；每日免费抽与免费抽奖次数均不计入全服池。
-- **阶段播报**：全服进度达 80%（240/300）与 95%（285/300）时全服提示即将满格。
-- **满 300 抽三波红包雨**：达 300 抽立即公示触发玩家与本轮充能 MVP，随后每间隔 **20 秒**连续发放 **3 个独立系统红包**，每波总额随机 **300–500 MDC**、份数按当前在线人数动态适配（`clamp(在线人数, 5, 20)`）。
-- **系统红包口径**：直接接入现有 `/grab <ID>` 与 `/redpackets` 流程，发送者记为 `system:lottery`（不扣个人余额、过期不退款），手气采用**有界均值随机（均值 ±35%）**更均衡，所有已登录账号（含触发者本人）均可领取，领取金额同时计入当前与累计 MDC。
+- **正式账号准入**：默认面向已登录正式账号（`account:<id>`）且资历 ≥ 2 级（信任 4 级或已登录原生 admin 自动视为资历 4 级）的玩家。
+- **`staff:<uuid>` 局部例外（不可外推）**：`resolveLotteryIdentity` 复用 `trustLevel.resolveMailActorIdentity(player)`，允许经双因子核验的未注册 `3++`/`4` 级管理员（`staff:<uuid>`）绕过资历检查使用邮件券与 MDC 参与抽奖（未注册普通游客仍一律拒绝）。由于 `MdtStorage.isPersistentAccountUid` 仅持久化 `account:<id>`，**`staff:<uuid>` 抽中协议技能时不会写入 `MdtPlayerSkills`，而是由 `resolveProtocolSkillReward` 自动折算为对应档位的永久免费抽奖次数**。此例外仅限邮件与抽奖流程，**禁止外推至商店**（详见 [mail-system.md](mail-system.md) 与 [shop-system.md](shop-system.md)）。
+- **地图与对局门控（`mapRuleDisableReason`）**：
+  - 禁用：非对局状态、**PvP 模式**，以及地图规则带有 `@noSkills`、`@pure`、`@pureNoLevel3Skills` 任一标签时禁用；
+  - 允许：非 PvP 常规局、沙盒（Sandbox）与编辑器（Editor）模式均正常启用；
+  - 跨局隔离：换图或重置（`ResetEvent`）推进 `lotteryRoundEpoch` 并调用 `closeAllActiveLotteryMenus`，防止跨局沿用旧弹窗或把上局单位/增益投放到新图。
 
 ---
 
-## 4. 能力/武器双槽模块化单位体系
+## 3. 经济、扣费核销、保底与协议互通契约
 
-### 双轨产出与两层分类
+### 单事务扣费优先级与异常回滚
 
-每次抽中 T3–T5 单位时，先按当前地图环境、禁用表与阵营单位上限过滤可用单位（`supportsEnv && !isBanned && Units.canCreate`），随后分流两条轨道：
+每次单抽/十连在 `prepareAndDebitDrawAtomically` 内通过 `MdtStorage.inTransaction` + `lockMailSubjectInTx` 串行加锁校验，任一环节余额不足则整笔拒绝、零落盘：
 
-1. **招牌命名预设（35%）**：共 **14 台**跨阶位定型招牌机，模块组合与战场定位协同固定：
-   - **T3（4 台）**：`工业奇迹`（`mega` 巨像，2 能力 + 1 武器特例）、`浮空戟鲸`（`bryde` 戟鲸）、`电弧血蛭`（`spiroct` 血蛭）、`噬巢瘤蠕虫`（`renale` 瘤蠕虫）
-   - **T4（5 台）**：`B29 荷包蛋运载机`（`quad` 雷霆）、`战地灾星`（`vela` 灾星）、`浮空蛟龙`（`sei` 蛟龙）、`浮空玄武`（`aegires` 玄武）、`寄生毒蛊`（`arkyid` 毒蛊）
-   - **T5（5 台，限时 180s）**：`铁幕王座`（`reign` 王座）、`浮空海神`（`omura` 海神）、`磁暴龙王`（`navanax` 龙王）、`重炮天帝`（`collaris` 天帝）、`瘤变母皇`（`latum` 瘤母虫）
-2. **随机双槽装配（65%）**：基于 **32 种主力单位**（11 T3 / 10 T4 / 11 T5）按 **12 角色细分子池 + `UNARMED_BODY` 防呆标** 与 **6 底盘共享池**（`AIR`、`NAVAL`、`HEAVY_GROUND`、`BOOST_MECH`、`LEGS`、`CRAWLER`）及生物再生亲和度（`CORE` / `SHARED` / `NONE`）抽取互斥族模块。
+1. **邮件单抽免费券（FEFO 优先）**：先消耗 `MdtMailTicketLot` 中未过期批次，按最早过期时间优先（有截止时间优先于永不过期，同截止时间按批次 ID 升序，见 `consumeMailTicketLotsFefoInTx`）；
+2. **永久免费抽奖次数**：不足部分消耗 `MdtLotteryExtraState.freeTickets`；
+3. **剩余抽数扣减 MDC**：不足部分按 `requiredPaidCost` 计算应扣 MDC（默认单抽 `50`、十连 `450` 即九折，单抽/十连均支持券+MDC 混合抵扣，详见 `singleCost` / `tenCost` 配置项）。
+4. **异常原子回滚**：若扣费提交后、奖励落地前发生异常，在 `NonCancellable + Dispatchers.IO` 事务内执行 `rollbackCommittedDrawDebit`，原路回补邮件券批次（记 `LOTTERY_TICKET_ROLLBACK` 审计）、MDC 与保底状态，并同步刷新在线缓存。
 
-### 槽位配比与稀有度隔离
+### 经济与保底核心口径（数值定义见 `skillsLottery.kts`）
 
-共注册 **23 个能力模块（`ABILITY`）+ 22 个武器模块（`WEAPON`）= 45 个模块**：
-
-| 底盘阶位 | 单位池规模 | 能力槽 + 武器槽 | 稀有度隔离 | 寿命与退场规则 |
-|---|---:|---:|---|---|
-| **T3** | 11 种 | **1 能力 + 2 武器** | 至多 1 个史诗；**0 传说** | 常驻存活 |
-| **T4** | 10 种 | **2 能力 + 1 武器** | 至多 1 个传说，其余史诗/普通 | 常驻存活 |
-| **T5** | 11 种 | **3 能力 + 2 武器** | 保底 **1–2 个传说**，其余史诗/普通 | **限时 180 秒**，到期调用 `Fx.unitDespawn(unit)` 粒子消散并 `Call.unitDespawn` 退场 |
-
-### 关键战斗机制与上限保障
-
-- **非单位即时增益**：`瞬态超频护盾`（25s `overclock`+`fast` + 25% 护盾封顶 40%）、`战地圣光急救`（自身满血 + 220px 友方单位/建筑回血 55%）、`混沌枪膛`（12s 可叠加，开火额外倾泻安全原版炮台弹药）。
-- **物理边界**：海军 6 舰专属且必带 `永续凌空`；`UNARMED_BODY`（`renale`/`oct`/`latum`）不分配主炮倍率模块；`微型导弹巢` 与 `创伤导弹舱` 互斥；`荷包蛋核爆舱` 距己方核心 ≤ 12 格强制保险锁定。
-- **并发上限与降级补偿**：全服默认上限 **48** 只、单玩家默认上限 **12** 只（母体裂变舱孵化子虫独立跟踪不占名额）。达上限时 T3/T4 转为非追踪常规强化形态；无法投放时 T3 折算 `+15 MDC`（仅计入当前 MDC），T5 满员或无法投放折算 `+2 次免费抽奖`。
+- **MDC 产出与入账口径**：五档奖池（普通 / 稀有 / 史诗 / 传说 / 超越）中**仅稀有档产出 MDC**；抽奖直接返还及降级折算的 MDC 统一走 `trustPoint.addCurrentMailMdcPoints`，**只增加当前 MDC，不增加累计 MDC**（避免刷抽奖绕过资历门槛）。
+- **每日免费抽**：按服务器本地日期（`todayDateKey()`）每日 1 次，使用独立削弱概率池（`rollFreeDrawReward`，高阶概率降至正常池 1/3）；**计入个人 80/300 保底，不计入全服共享共振池**。
+- **个人双重保底与十连保底（`planDrawBatch`）**：
+  - **80 抽传说保底**（`MdtLotteryPity`）：连续达 `pityLimit`（默认 80）必出传说（命中传说或超越均重置）；
+  - **300 抽超越大保底**（`MdtLotteryExtraState.pity300`）：累计达 `transcendentPityLimit`（默认 300）必出超越协议 3 选 1（提前自然命中超越同样重置，且同步重置 80 抽计数）；
+  - **十连小保底**：十连中若全低于史诗，最后一抽升级为史诗（`EPIC_UNIT_T4`）。
+- **3 选 1 弹窗（`buildChoiceOptionsForRoll`）**：按品质概率触发（超越 100% 触发），生成 3 项互异候选，限时 `CHOICE_TIMEOUT_SECONDS`（20 秒），超时或主动关闭自动随机择一落地；十连触发多个时在演出结束后顺序弹出。
+- **与商店共享协议技能解锁（`MdtPlayerSkills`）**：
+  - 抽奖通过 `skillShop.allProtocolSkills` / `unownedProtocolSkills`（按 `ProtocolTier` 过滤）定位传说与超越协议池，命中后调用 `skillShop.grantProtocolSkillFromLottery(uid, code)` 写入 `MdtPlayerSkills`（`sourceTag="lottery:<code>"`）并失效技能商店缓存；
+  - **重复与集齐折算**：优先抽取未拥有项；若该档协议已全部拥有（含曾通过 `/skillshop` 直购解锁）、并发命中已拥有项，或主体为 `staff:<uuid>`，均自动折算为永久免费抽奖次数（传说 `+LEGENDARY_REWARD_TICKETS`，超越 `+TRANSCENDENT_REWARD_TICKETS`）；
+  - 解锁后的协议在 `/skill` 中心按 `code.startsWith("proto_")` 归入「协议」页签（见 [shop-system.md](shop-system.md) 与 [skill-system.md](skill-system.md)）。
+- **全服共享共振池与系统红包雨（`MdtLotteryGlobalState`）**：
+  - **充能口径**：仅全服玩家**实际扣减 MDC 的付费抽**计入（`paidDrawsCount = actualCount - ticketsUsed`；每日免费抽与各类免费券均不计入）；付费轮命中超越额外充能 `globalTranscendentBonus`（默认 `+50`），溢出结转至下一轮；进度达 80% 与 95% 全服播报。
+  - **满额触发**：达 `globalResonanceLimit`（默认 300）公示触发者与本轮贡献王，随后分 3 波（间隔 20 秒）调用 `trustPoint.createLotterySystemRedPacket` 发放 `system:lottery` 系统红包（每波 `300~500 MDC`，份数按在线正式账号数钳位在 `5..30` 之间）；复用 `/grab <ID>` 与 `/redpackets`，采用有界均值随机、所有已登录账号（含触发者）可领、领取金额**同时计入当前与累计 MDC**（详见 [trust-system.md](trust-system.md)）。
 
 ---
 
-## 5. World Markers 视觉引擎与 MenuV3 界面
+## 4. 模块化单位引擎与视觉演出约束
 
-### World Markers 单位与开奖视觉体系
+具体 32 种单位、23 能力 + 22 武器双槽模块、14 台招牌预设与战斗参数统一维护在 `scripts/wayzer/user/ext/skillsLotteryUnits.kts`（`unitPool`、`moduleDefs`、`signaturePresetDefs`），以下为必须维持的设计不变量：
 
-- **持久化单位光环**：为每台抽奖特化单位建立独立 World Marker 组合（`TextureMarker` 旋转透明 PNG 法阵 + `ShapeMarker` 呼吸几何环 + `LightMarker` 动态泛光），并在核爆装填/T5 倒计时场景附加 `ShapeMarker` 扇形进度环（`arc`），受击触发 `Layer.shields` 六边形蜂窝能量盾闪烁。法阵坐标、旋转与头顶名牌由 60Hz 帧锁定循环按玩家视口定向推送（常规 30–60 FPS 跟随，按全服同屏扇出自动分级降频；小地图点独立 3Hz 同步；玩家拖动视角进入范围时即时补发坐标）。
-- **三段式轨道空降与退场**：T4/T5 生成时播放高空定位环 → 轨道激光柱（`LineMarker` + `Fx.pointBeam`）→ 落地冲击波（`Fx.scatheExplosion` / `Fx.dynamicSpikes`）；T5 限时到期先触发 `Fx.unitDespawn(unit)` 像素解体再清理全部 Marker（换图/卸载全量回收）。
-- **五档法阵开奖演出**：召唤阵围绕释放者旋转展开（十连在环周依次点亮 10 颗轨道星点），按品质动态控制节奏（普通 0.45s / 稀有 0.9s / 史诗 1.6s / 传说 2.8s 含紫转金反转 / 超越 3.8s 含金转猩红双阶段反转与全服天降宣告）；开启「跳过演出」可直达 3 选 1 与结算页。
+- **双轨生成与合法性过滤**：生成前先按当前地图环境、禁用表与阵营单位上限过滤；招牌预设（固定协同组合）与随机双槽装配（按 `RolePool`、`ChassisPool`、`BioRegenAffinity` 与互斥族抽取）共享槽位与稀有度隔离规则；T5 单位为限时存活（到期调用 `Fx.unitDespawn` + `Call.unitDespawn` 退场）。
+- **硬性物理与安全防呆**：海军单位必带凌空能力；`RolePool.UNARMED_BODY` 不分配主炮倍率模块；同类导弹模块互斥；核爆模块距己方核心安全距离内强制锁定。
+- **并发上限与降级补偿**：受全服上限（`maxActiveScriptUnits`，默认 `48`）与单玩家上限（`maxPlayerScriptUnits`，默认 `12`）约束（子虫独立跟踪不占名额）。无法投放或达上限时的兜底与补偿定义见 `skillsLottery.kts`（`FALLBACK_MDC_T3`、`FALLBACK_MDC_CHAOS`、`FALLBACK_TICKETS_T5`）与 `buildUnitResolvedDraw`：仅稀有 T3 / 混沌枪膛折算当前 MDC，传说 T5 满员折算永久免费抽。
+- **World Markers 与贴图生命周期**：单位光环、轨道空降、五档法阵开奖演出及横幅/法阵 PNG 均受连接世代追踪；换图/重置/卸载时全量回收全部 Marker 与定时任务，避免残留句柄。
 
-### MenuV4 界面结构
+---
 
-1. **`抽奖大厅`**：顶部渲染 `480×96` 工业横幅（`lottery-banner.png`），中部展示当前 MDC、本轮全服贡献抽数、全服共振进度与上轮共振记录、个人 80/300 双保底进度条与特化单位容量，底部提供单抽、十连（点击前校验 MDC 余额，不足时保留大厅并 Toast 提示）、每日免费抽、持久化的跳过演出开关、5 页签图鉴与直达协议商店入口。
-2. **`概率、协议与模块图鉴`**（5 页签）：提供 `概率规则`、`协议技能`（支持全部/未解锁/传说/超越筛选，点击卡片直达 `/skill protocol` 或 `/skillshop protocol`）、`能力模块`、`武器模块`、`招牌单位` 五个页签与独立分页滚动区。
-3. **`命运三选一` / `抽奖结果`**：3 选 1 弹窗保证 3 项互异奖励（不重复填充免费抽或严格劣势补偿），超时或换局自动结算；结算页顶部按品质统计徽章，底部支持快捷再抽、打开图鉴、返回大厅，并在解锁新协议时提供直达 `/skill protocol` 按钮。
+## 5. 维护与验证要点
+
+1. **调整协议技能池**：只在 `scripts/wayzer/user/skillShop.kts` 的 `skillDefinitions` 维护（确保 `protocolTier` 与 `proto_` 前缀匹配），`skillsLottery.kts` 自动通过 `allProtocolSkills` / `unownedProtocolSkills` 读取，无需在抽奖脚本硬编码协议清单。
+2. **调整奖池概率、保底或单位/模块池**：直接修改 `skillsLottery.kts`（配置项与 `rollNormalReward`/`rollFreeDrawReward`/`planDrawBatch`）或 `skillsLotteryUnits.kts`（`unitPool`/`moduleDefs`/`signaturePresetDefs`）；`/lottery` 图鉴的 5 个页签动态读取代码注册表，改动后自动同步。
+3. **验证要点**：
+   - 修改 `.kts` 必须运行 `pwsh -NoProfile -File tools\mdt-dev.ps1 verify -Mode cold`（确认 `出错0`、`scriptdiag` 失败 0、`listFailed` 空）；
+   - 改动菜单 UI 需运行 `tools/mdt-dev.ps1 menu-preview` 核对大厅、图鉴与结果页渲染；
+   - 涉及协议技能互通时，须交叉核对：① `/skillshop protocol` 直购后 `/lottery` 图鉴显示已解锁且抽中不再重复发技能；② 抽中协议后 `/skillshop protocol` 禁用直购且 `/skill protocol` 立即可见；③ `staff:<uuid>` 抽中协议不写 `MdtPlayerSkills` 而折算免费抽。

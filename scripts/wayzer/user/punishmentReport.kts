@@ -103,7 +103,7 @@ private fun hasStaffAccess(player: Player?): Boolean =
     player == null || with(trustLevel) { isPluginAdminOrHigher(player) }
 
 private fun hasAdminAccess(player: Player?): Boolean =
-    player == null || with(trustLevel) { isTrustAdmin(player) }
+    player == null || with(trustLevel) { isSeniorAdminOrHigher(player) }
 
 private fun formatLeft(millis: Long): String =
     runCatching { with(playerMute) { formatPunishLeft(millis) } }.getOrNull() ?: "${millis / 60_000}分钟"

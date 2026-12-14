@@ -26,6 +26,8 @@ param(
     [int]$KeepBackups = 0,
     [string]$Branch = '',
     [string]$Repo = '',
+    [ValidateNotNullOrEmpty()][string]$Commit,
+    [string]$SourceRepo = '',
     [string]$SourceZip = '',
     [switch]$KeepTemp
 )
@@ -48,6 +50,8 @@ $cli = @{
     KeepBackups = $KeepBackups
     Branch      = $Branch
     Repo        = $Repo
+    Commit      = $Commit
+    SourceRepo  = $SourceRepo
     SourceZip   = $SourceZip
     KeepTemp    = [bool]$KeepTemp
     NoHotReload = $true

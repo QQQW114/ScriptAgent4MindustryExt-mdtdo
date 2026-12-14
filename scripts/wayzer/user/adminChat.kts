@@ -7,7 +7,7 @@ name = "MDT管理员频道"
 private val trustLevel = contextScript<TrustLevel>()
 
 private fun canUseAdminChat(player: Player): Boolean =
-    with(trustLevel) { isTrustAdmin(player) }
+    with(trustLevel) { isSeniorAdminOrHigher(player) }
 
 private fun compactAdminChat(text: String): String =
     text.replace('\n', ' ')

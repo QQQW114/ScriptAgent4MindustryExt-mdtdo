@@ -21,6 +21,7 @@ private val tipsDisplaySeconds = 10f
 // .kts 顶层会被编译到脚本类上下文中，不能使用 const val。
 private val TIPS_DATA_KEY = "tips.items"
 private val TIPS_SEEDED_KEY = "tips.seeded.v1"
+private val TIPS_COMPLIANCE_SEEDED_KEY = "tips.compliance.seeded.v1"
 private val TIPS_LIST_PAGE_SIZE = 8
 private val RECENT_TIP_MEMORY_SIZE = 5
 private val tipsLock = Any()
@@ -59,6 +60,9 @@ private val defaultTips = listOf(
     SeedTip("tips", "你知道吗？你可以查看其它玩家的帖子！"),
     SeedTip("tips", "当你达到3+级时，你可以直接强制观战/禁言搞破坏/不友好的玩家！"),
     SeedTip("tips", "3++是由4级人工任命的插件协管，拥有管理图标和有限白名单权限，但不是完整admin。"),
+    SeedTip("tips", "4-为常务管理，负责日常高权管服，但不能使用 /js、修改他人 MDC、改等级、删号或动 4 级账号。"),
+    SeedTip("tips", "本服为免费非盈利开源社区服，MDC 纯属虚拟娱乐积分，严禁在服内或群内拿现金/红包/实物私下买卖。"),
+    SeedTip("tips", "高波动签到、抽奖、随机技能及模拟盘等扩展玩法需满 18 周岁确认，可随时输入 /agreement 查看或撤销。"),
     SeedTip("tips", "当你达到2级时，你可以直接强制观战0级可能搞破坏的玩家"),
     SeedTip("tips", "/skill解锁的技能会随等级提高，我们相信玩游戏从来是玩家更重要！"),
     SeedTip("idea", "注意你的言辞，你可能在了错误的地方"),
@@ -185,6 +189,35 @@ private fun seedDefaultTips(force: Boolean = false): Int {
     return added
 }
 
+private val compliancePatchTips = listOf(
+    SeedTip("tips", "4-为常务管理，负责日常高权管服，但不能使用 /js、修改他人 MDC、改等级、删号或动 4 级账号。"),
+    SeedTip("tips", "本服为免费非盈利开源社区服，MDC 纯属虚拟娱乐积分，严禁在服内或群内拿现金/红包/实物私下买卖。"),
+    SeedTip("tips", "高波动签到、抽奖、随机技能及模拟盘等扩展玩法需满 18 周岁确认，可随时输入 /agreement 查看或撤销。"),
+)
+
+private fun seedComplianceTipsOnce(): Int {
+    if (MdtStorage.getSetting(TIPS_COMPLIANCE_SEEDED_KEY) == "true") return 0
+    val existing = MdtStorage.getSetting(TIPS_DATA_KEY)
+        .orEmpty()
+        .lineSequence()
+        .mapNotNull(::deserializeTip)
+        .sortedBy { it.id }
+        .toMutableList()
+    val existedKeys = existing.map { it.tag to it.text }.toMutableSet()
+    var nextId = nextTipId(existing)
+    var added = 0
+    compliancePatchTips.forEach { seed ->
+        val tag = normalizeTag(seed.tag)
+        val text = seed.text.trim()
+        if (text.isBlank() || !existedKeys.add(tag to text)) return@forEach
+        existing += TipItem(nextId++, tag, text, defaultWeight(tag), enabled = true)
+        added++
+    }
+    if (added > 0) saveTips(existing)
+    MdtStorage.setSetting(TIPS_COMPLIANCE_SEEDED_KEY, "true")
+    return added
+}
+
 private fun pickRandomTip(): TipItem? {
     val candidates = loadTips().filter { it.enabled && it.text.isNotBlank() }
     if (candidates.isEmpty()) return null
@@ -272,8 +305,10 @@ onEnable {
     launch(Dispatchers.IO) {
         runCatching {
             val added = seedDefaultTips()
+            val patchAdded = seedComplianceTipsOnce()
             if (tipsCache == null) loadTips()
             if (added > 0) logger.info("Tips系统已导入默认Tips $added 条")
+            if (patchAdded > 0) logger.info("Tips系统已补种社区规则Tips $patchAdded 条")
         }.onFailure {
             logger.warning("初始化Tips系统失败：${it.message}")
         }

@@ -780,8 +780,8 @@ private fun formatUnbanIpReply(ip: String, result: IpUnbanResult) = when {
 suspend fun unbanIpForAdmin(ip: String): Boolean = unbanIpEverywhere(ip).anyUnbanned
 
 private fun canOperatorManageIpBans(operator: Player): Boolean = with(trustLevel) {
-    // 3++协管与4级/admin均拥有全部解/ban权限（含原版 settings.bin 中的IP/网段封禁）。
-    isTrustAdmin(operator) || isPluginAdmin(operator)
+    // 3++协管、4-常务管理与4级/admin均拥有全部解/ban权限（含原版 settings.bin 中的IP/网段封禁）。
+    isPluginAdminOrHigher(operator)
 }
 
 private fun canUnbanIpRecord(operator: Player, record: IpBanRecord): Boolean =
@@ -1637,7 +1637,7 @@ private fun checkTrafficPressure() {
  */
 private fun canManageSecurity(operator: Player?): Boolean {
     if (operator == null) return true
-    return with(trustLevel) { isTrustAdmin(operator) || isPluginAdmin(operator) }
+    return with(trustLevel) { isPluginAdminOrHigher(operator) }
 }
 
 private fun notifySecurityManagers(message: String) {
