@@ -1,4 +1,4 @@
-# 本地开发、调试与排障手册
+﻿# 本地开发、调试与排障手册
 
 > 面向所有 Windows 与 macOS 维护者及协作 Agent。
 > 核心原则：**统一主入口为跨平台 `python tools/mdt-dev.py`（覆盖 `context` / `doctor` / `setup` / `check` / `verify` / `smoke-biz` 等全流程）；`tools/mdt-dev.ps1` 定位为 Windows 后端与专属任务入口（`smoke-web` / `smoke-email` / `menu-preview` 抓包，并对 `context` / `doctor` / `setup` / `smoke-biz` 提供薄转发）。所有检查、冷启动、热重载与控制台交互均通过统一入口完成，不要手写临时启动脚本或粗暴杀全机 Java 进程。**
@@ -25,7 +25,7 @@
 |---|---|---|---|
 | **跨平台核心开发与验收** | `context`、`doctor`、`setup`、`check`、`env-check`、`status`、`start`、`stop`、`cmd`、`reload`、`verify`、`smoke-biz`、`logs`、`diff-subserver`、`sync-subserver`、`menu-preview` | 支持（`mdt-dev.py` 主入口；`mdt-dev.ps1` 为 Windows 后端/薄转发） | 支持（`mdt-dev.py` + `start-server.sh`） |
 | **数据库路径标注** | H2 文件库 vs PostgreSQL 17（工具自动识别 `config.conf` 并在摘要中区分） | 支持 | 支持 |
-| **Windows 专属能力** | `smoke-web`（`stats-web/server/*.ps1` HttpListener）、`smoke-email`（`email-service/server.ps1` HttpListener）、`updater/*.ps1` 自动更新器、`wayzer/reGrief/trafficMonitor.kts`（依赖 Windows `netstat -e` 网卡采样） | 支持 | 不支持（摘要明确标注为未覆盖的 Windows 专属项） |
+| **Windows 专属能力** | `smoke-web`（`stats-web/server/*.ps1` HttpListener）、`smoke-email`（仅主服 `email-service/server.ps1` HttpListener）、`updater/*.ps1` 自动更新器、`wayzer/reGrief/trafficMonitor.kts`（依赖 Windows `netstat -e` 网卡采样） | 支持 | 不支持（摘要明确标注为未覆盖的 Windows 专属项） |
 
 > 验收口径红线：未在对应平台或数据库上实测的项目，摘要 JSON 与交付说明必须诚实标出未测项（例如 Windows 下运行会标注未在 macOS 实测，H2 环境会标注未测 PostgreSQL，非 B513 JAR 会标注未测 B513 基线）。
 
