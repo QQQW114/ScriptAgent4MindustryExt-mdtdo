@@ -11,12 +11,15 @@ MDT DO 跨平台标准化开发调试与验收工具（Windows / macOS / Linux�
 from __future__ import annotations
 
 import argparse
+import contextlib
 import ctypes
 import datetime
+import hashlib
 import json
 import os
 import platform
 import re
+import runpy
 import shutil
 import signal
 import socket
@@ -475,6 +478,192 @@ def test_udp_or_tcp_port_listening(port: int) -> bool:
     return test_tcp_port_open("127.0.0.1", port, 250)
 
 
+def get_win_process_cwd(pid: int) -> str:
+    if get_os_family() != "windows" or pid <= 0 or ctypes.sizeof(ctypes.c_void_p) != 8:
+        return ""
+    try:
+        from ctypes import wintypes
+
+        class _PBI(ctypes.Structure):
+            _fields_ = [
+                ("Reserved1", ctypes.c_void_p),
+                ("PebBaseAddress", ctypes.c_void_p),
+                ("Reserved2", ctypes.c_void_p * 2),
+                ("UniqueProcessId", ctypes.c_void_p),
+                ("Reserved3", ctypes.c_void_p),
+            ]
+
+        class _USTR(ctypes.Structure):
+            _fields_ = [
+                ("Length", wintypes.USHORT),
+                ("MaximumLength", wintypes.USHORT),
+                ("Buffer", ctypes.c_void_p),
+            ]
+
+        ntdll = ctypes.windll.ntdll
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(0x0410, False, int(pid))
+        if not handle:
+            return ""
+        try:
+            pbi = _PBI()
+            ret_len = wintypes.ULONG(0)
+            if ntdll.NtQueryInformationProcess(handle, 0, ctypes.byref(pbi), ctypes.sizeof(pbi), ctypes.byref(ret_len)) != 0:
+                return ""
+            if not pbi.PebBaseAddress:
+                return ""
+            proc_params = ctypes.c_void_p(0)
+            read_sz = ctypes.c_size_t(0)
+            if not kernel32.ReadProcessMemory(handle, ctypes.c_void_p(pbi.PebBaseAddress + 0x20), ctypes.byref(proc_params), 8, ctypes.byref(read_sz)):
+                return ""
+            if not proc_params.value:
+                return ""
+            us = _USTR()
+            if not kernel32.ReadProcessMemory(handle, ctypes.c_void_p(proc_params.value + 0x38), ctypes.byref(us), ctypes.sizeof(us), ctypes.byref(read_sz)):
+                return ""
+            if not us.Length or not us.Buffer or us.Length > 4096:
+                return ""
+            buf = (ctypes.c_wchar * (us.Length // 2))()
+            if not kernel32.ReadProcessMemory(handle, ctypes.c_void_p(us.Buffer), buf, us.Length, ctypes.byref(read_sz)):
+                return ""
+            return "".join(buf)
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:
+        return ""
+
+
+def get_port_listening_pids(port: int) -> List[int]:
+    if port <= 0:
+        return []
+    pids: List[int] = []
+    seen: set[int] = set()
+    fam = get_os_family()
+    try:
+        if fam == "windows":
+            cp = subprocess.run(
+                ["netstat", "-ano"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=5,
+                check=False,
+            )
+            pat = re.compile(rf"[:\]]{port}\s+")
+            for line in cp.stdout.splitlines():
+                if not pat.search(line):
+                    continue
+                is_tcp_listen = bool(re.search(r"\bLISTENING\b", line))
+                is_udp = bool(re.match(r"^\s*UDP\b", line))
+                if not (is_tcp_listen or is_udp):
+                    continue
+                parts = line.split()
+                if parts and parts[-1].isdigit():
+                    pid_val = int(parts[-1])
+                    if pid_val > 0 and pid_val not in seen:
+                        seen.add(pid_val)
+                        pids.append(pid_val)
+            return pids
+        if shutil.which("lsof"):
+            for lsof_args in (["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-t"], ["lsof", "-nP", f"-iUDP:{port}", "-t"]):
+                cp = subprocess.run(
+                    lsof_args,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=5,
+                    check=False,
+                )
+                for line in cp.stdout.splitlines():
+                    t = line.strip()
+                    if t.isdigit():
+                        pid_val = int(t)
+                        if pid_val > 0 and pid_val not in seen:
+                            seen.add(pid_val)
+                            pids.append(pid_val)
+            return pids
+        if shutil.which("ss"):
+            cp = subprocess.run(
+                ["ss", "-lntup"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=5,
+                check=False,
+            )
+            pat = re.compile(rf"[:\]]{port}\s+")
+            for line in cp.stdout.splitlines():
+                if pat.search(line):
+                    for m in re.finditer(r"pid=(\d+)", line):
+                        pid_val = int(m.group(1))
+                        if pid_val > 0 and pid_val not in seen:
+                            seen.add(pid_val)
+                            pids.append(pid_val)
+    except Exception:
+        pass
+    return pids
+
+
+def compute_managed_scripts_digest(scripts_dir: Path) -> str:
+    if not scripts_dir or not scripts_dir.is_dir():
+        return ""
+    excluded_dirs = {"cache", "data", "external-cp"}
+    excluded_files = {".gitkeep"}
+    excluded_suffixes = (".ktc", ".db", ".log")
+    entries: List[Tuple[str, Path]] = []
+    for root_str, dirnames, filenames in os.walk(scripts_dir, topdown=True):
+        dirnames[:] = sorted(d for d in dirnames if d.lower() not in excluded_dirs)
+        root_p = Path(root_str)
+        for fname in filenames:
+            low = fname.lower()
+            if low in excluded_files or any(low.endswith(suf) for suf in excluded_suffixes):
+                continue
+            fpath = root_p / fname
+            if not fpath.is_file():
+                continue
+            rel = fpath.relative_to(scripts_dir).as_posix()
+            entries.append((rel, fpath))
+    if not entries:
+        return ""
+    entries.sort(key=lambda item: item[0])
+    agg = hashlib.sha256()
+    for rel, fpath in entries:
+        fh = hashlib.sha256()
+        with fpath.open("rb") as f:
+            while True:
+                chunk = f.read(65536)
+                if not chunk:
+                    break
+                fh.update(chunk)
+        agg.update(f"{rel}\0{fh.hexdigest().lower()}\n".encode("utf-8"))
+    return agg.hexdigest().lower()
+
+
+def extract_jar_build_tag(jar_name: str) -> str:
+    if not jar_name or jar_name == "N/A":
+        return "missing"
+    m = re.search(r"\b(B\d+)\b", jar_name, re.IGNORECASE)
+    if m:
+        return m.group(1).upper()
+    m2 = re.search(r"(B\d+)\.jar$", jar_name, re.IGNORECASE)
+    if m2:
+        return m2.group(1).upper()
+    return jar_name
+
+
+def parse_java_major(java_summary: str) -> Optional[int]:
+    if not java_summary or java_summary == "unknown":
+        return None
+    m = re.search(r'(?:version\s+"?|^)(?:1\.)?(\d+)', java_summary)
+    return int(m.group(1)) if m else None
+
+
 def invoke_console_socket_command(
     cmd_text: str,
     host: str,
@@ -828,12 +1017,19 @@ class MdtDevApp:
         return info
 
     # ---------- Target server dir safety & port consistency ----------
-    def assert_safe_server_dir(self, target_server_dir: str, operation: str = "operation") -> None:
+    def assert_safe_server_dir(
+        self,
+        target_server_dir: str,
+        operation: str = "operation",
+        require_existing_markers: bool = True,
+    ) -> None:
         if not target_server_dir or not target_server_dir.strip():
             raise RuntimeError(f"拒绝执行 {operation}：测试服目录为空。")
         srv_path = Path(target_server_dir)
-        if not srv_path.is_dir():
+        if require_existing_markers and not srv_path.is_dir():
             raise RuntimeError(f"拒绝执行 {operation}：测试服目录不存在或不是目录: {target_server_dir}")
+        if srv_path.exists() and not srv_path.is_dir():
+            raise RuntimeError(f"拒绝执行 {operation}：目标路径不是目录: {target_server_dir}")
 
         full_srv = os.path.abspath(str(srv_path))
         srv_key = normalize_path_key(full_srv)
@@ -869,21 +1065,23 @@ class MdtDevApp:
             if srv_key.startswith(repo_key + sep) and srv_key != expected_default_key and not srv_key.startswith(scratch_key + sep):
                 raise RuntimeError(f"拒绝执行 {operation}：主工作区内仅允许操作 mdtserver 或 .scratch 隔离测试目录: {full_srv}")
 
-        for marker in (".mdt-prod-lock", ".production", "PRODUCTION.lock"):
-            if (srv_path / marker).exists():
-                raise RuntimeError(f"拒绝执行 {operation}：目标目录存在生产保护标记 ({marker})，严禁开发工具触碰生产服: {full_srv}")
+        if srv_path.is_dir():
+            for marker in (".mdt-prod-lock", ".production", "PRODUCTION.lock"):
+                if (srv_path / marker).exists():
+                    raise RuntimeError(f"拒绝执行 {operation}：目标目录存在生产保护标记 ({marker})，严禁开发工具触碰生产服: {full_srv}")
 
-        props = read_server_properties(full_srv)
-        forbid_flag = get_server_prop_value(props, ["mdtDevForbid", "forbidMdtDev"], "")
-        env_flag = get_server_prop_value(props, ["environment", "env", "serverEnv"], "")
-        if re.match(r"^(true|1|yes|on)$", forbid_flag, re.IGNORECASE) or re.match(r"^(prod|production)$", env_flag, re.IGNORECASE):
-            raise RuntimeError(f"拒绝执行 {operation}：目标 server.properties 标记为生产服/禁止开发工具操作: {full_srv}")
+            props = read_server_properties(full_srv)
+            forbid_flag = get_server_prop_value(props, ["mdtDevForbid", "forbidMdtDev"], "")
+            env_flag = get_server_prop_value(props, ["environment", "env", "serverEnv"], "")
+            if re.match(r"^(true|1|yes|on)$", forbid_flag, re.IGNORECASE) or re.match(r"^(prod|production)$", env_flag, re.IGNORECASE):
+                raise RuntimeError(f"拒绝执行 {operation}：目标 server.properties 标记为生产服/禁止开发工具操作: {full_srv}")
 
-        has_launcher = (srv_path / "start-server.ps1").is_file() or (srv_path / "start-server.sh").is_file()
-        has_props = (srv_path / "server.properties").is_file()
-        has_jar = any(p.is_file() for p in srv_path.glob("server-*.jar"))
-        if not (has_launcher or has_props or has_jar):
-            raise RuntimeError(f"拒绝执行 {operation}：目标目录缺少独立测试服特征（未发现 start-server.ps1/sh、server.properties 或 server-*.jar）: {full_srv}")
+            if require_existing_markers:
+                has_launcher = (srv_path / "start-server.ps1").is_file() or (srv_path / "start-server.sh").is_file()
+                has_props = (srv_path / "server.properties").is_file()
+                has_jar = any(p.is_file() for p in srv_path.glob("server-*.jar"))
+                if not (has_launcher or has_props or has_jar):
+                    raise RuntimeError(f"拒绝执行 {operation}：目标目录缺少独立测试服特征（未发现 start-server.ps1/sh、server.properties 或 server-*.jar）: {full_srv}")
 
     def test_server_port_consistency(self, target_server_dir: str) -> List[str]:
         warnings_list: List[str] = []
@@ -942,6 +1140,146 @@ class MdtDevApp:
                 return legacy
         return None
 
+    def get_effective_server_ports(self, target_server_dir: str) -> Tuple[List[int], List[int]]:
+        game_ports: List[int] = [self.game_port]
+        sock_ports: List[int] = [self.socket_port]
+        props = read_server_properties(target_server_dir) if target_server_dir else {}
+        if props:
+            for key, bucket in (("port", game_ports), ("socketInputPort", sock_ports)):
+                val = get_server_prop_value(props, [key], "")
+                if val.isdigit():
+                    pv = int(val)
+                    if pv > 0 and pv not in bucket:
+                        bucket.append(pv)
+        return game_ports, sock_ports
+
+    def query_server_dir_processes_by_os(self, target_server_dir: str) -> List[Dict[str, Any]]:
+        if not target_server_dir:
+            return []
+        found: List[Dict[str, Any]] = []
+        seen: set[int] = set()
+        my_pid = os.getpid()
+        parent_pid = os.getppid() if hasattr(os, "getppid") else 0
+        norm_srv = normalize_path_key(target_server_dir)
+        norm_srv_slash = norm_srv.replace("\\", "/")
+        fam = get_os_family()
+
+        if fam == "windows":
+            ps_exe = shutil.which("powershell.exe") or shutil.which("pwsh")
+            if ps_exe:
+                ps_cmd = (
+                    "Get-CimInstance Win32_Process | "
+                    "Where-Object { $_.Name -match '^(java|javaw|powershell|pwsh|cmd)\\.exe$' } | "
+                    "ForEach-Object { [pscustomobject]@{ Id=$_.ProcessId; Ppid=$_.ParentProcessId; Name=$_.Name; Cmd=$_.CommandLine } } | "
+                    "ConvertTo-Json -Compress"
+                )
+                try:
+                    cp = subprocess.run(
+                        [ps_exe, "-NoProfile", "-Command", ps_cmd],
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.DEVNULL,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=8,
+                        check=False,
+                    )
+                    raw = cp.stdout.strip()
+                    rows = json.loads(raw) if raw else []
+                    if isinstance(rows, dict):
+                        rows = [rows]
+                    # Build ancestor chain so we never flag our own caller shell
+                    ppid_map = {int(r.get("Id") or 0): int(r.get("Ppid") or 0) for r in rows if isinstance(r, dict)}
+                    ancestors: set[int] = {my_pid, parent_pid}
+                    cur = parent_pid
+                    for _ in range(12):
+                        nxt = ppid_map.get(cur, 0)
+                        if nxt <= 0 or nxt in ancestors:
+                            break
+                        ancestors.add(nxt)
+                        cur = nxt
+
+                    for r in rows:
+                        if not isinstance(r, dict):
+                            continue
+                        pid_val = int(r.get("Id") or 0)
+                        if pid_val <= 0 or pid_val in ancestors or pid_val in seen:
+                            continue
+                        name = str(r.get("Name") or "")
+                        cmd = str(r.get("Cmd") or "")
+                        cmd_low = cmd.lower()
+                        cmd_slash = cmd_low.replace("\\", "/")
+                        if "mdt-dev.py" in cmd_low or "mdt-dev.ps1" in cmd_low or "mdt-integrate.py" in cmd_low:
+                            continue
+                        matched_src = ""
+                        is_server_cmd = ("server-" in cmd_low and ".jar" in cmd_low) or ("start-server.ps1" in cmd_low) or ("start-server.sh" in cmd_low)
+                        if (norm_srv in cmd_low or norm_srv_slash in cmd_slash) and (is_server_cmd or name.lower() in ("java.exe", "javaw.exe")):
+                            matched_src = "cmdline"
+                        elif name.lower() in ("java.exe", "javaw.exe"):
+                            cwd_txt = get_win_process_cwd(pid_val)
+                            if cwd_txt and normalize_path_key(cwd_txt) == norm_srv:
+                                matched_src = "cwd"
+                        if matched_src:
+                            seen.add(pid_val)
+                            found.append({"Id": pid_val, "Name": name, "Source": matched_src})
+                except Exception:
+                    pass
+        else:
+            try:
+                cp = subprocess.run(
+                    ["ps", "-eo", "pid=,ppid=,comm=,args="],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=5,
+                    check=False,
+                )
+                parsed: List[Tuple[int, int, str, str]] = []
+                ppid_map: Dict[int, int] = {}
+                for line in cp.stdout.splitlines():
+                    parts = line.strip().split(None, 3)
+                    if len(parts) < 4:
+                        continue
+                    try:
+                        p_id, pp_id = int(parts[0]), int(parts[1])
+                    except ValueError:
+                        continue
+                    parsed.append((p_id, pp_id, parts[2], parts[3]))
+                    ppid_map[p_id] = pp_id
+                ancestors = {my_pid, parent_pid}
+                cur = parent_pid
+                for _ in range(12):
+                    nxt = ppid_map.get(cur, 0)
+                    if nxt <= 0 or nxt in ancestors:
+                        break
+                    ancestors.add(nxt)
+                    cur = nxt
+                for pid_val, _, comm, cmdline in parsed:
+                    if pid_val in ancestors or pid_val in seen:
+                        continue
+                    if "mdt-dev.py" in cmdline or "mdt-dev.ps1" in cmdline or "mdt-integrate.py" in cmdline:
+                        continue
+                    matched_src = ""
+                    is_server_cmd = ("server-" in cmdline and ".jar" in cmdline) or ("start-server.sh" in cmdline)
+                    if norm_srv in cmdline and (is_server_cmd or "java" in comm.lower()):
+                        matched_src = "cmdline"
+                    elif "java" in comm.lower():
+                        proc_cwd = Path(f"/proc/{pid_val}/cwd")
+                        if proc_cwd.exists():
+                            try:
+                                if normalize_path_key(os.path.realpath(str(proc_cwd))) == norm_srv:
+                                    matched_src = "cwd"
+                            except OSError:
+                                pass
+                    if matched_src:
+                        seen.add(pid_val)
+                        found.append({"Id": pid_val, "Name": comm, "Source": matched_src})
+            except Exception:
+                pass
+        return found
+
     def get_server_managed_processes(self, target_server_dir: str) -> List[Dict[str, Any]]:
         result: List[Dict[str, Any]] = []
         seen: set[int] = set()
@@ -970,38 +1308,93 @@ class MdtDevApp:
                         seen.add(pid_val)
                         result.append({"Id": pid_val, "Name": label, "Source": "lockfile"})
 
-            # POSIX cmdline fallback
-            if get_os_family() != "windows":
-                try:
-                    cp = subprocess.run(
-                        ["ps", "-eo", "pid=,comm=,args="],
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.DEVNULL,
-                        text=True,
-                        encoding="utf-8",
-                        errors="replace",
-                        timeout=5,
-                        check=False,
-                    )
-                    norm_srv = normalize_path_key(target_server_dir)
-                    for line in cp.stdout.splitlines():
-                        parts = line.strip().split(None, 2)
-                        if len(parts) < 3:
-                            continue
-                        try:
-                            pid_val = int(parts[0])
-                        except ValueError:
-                            continue
-                        comm, cmdline = parts[1], parts[2]
-                        if pid_val == my_pid or pid_val in seen:
-                            continue
-                        if norm_srv in cmdline and ("server-" in cmdline and ".jar" in cmdline or "start-server.sh" in cmdline):
-                            seen.add(pid_val)
-                            result.append({"Id": pid_val, "Name": comm, "Source": "cmdline"})
-                except Exception:
-                    pass
+            for p in self.query_server_dir_processes_by_os(target_server_dir):
+                if p["Id"] not in seen:
+                    seen.add(p["Id"])
+                    result.append(p)
 
         return result
+
+    def detect_unowned_server_occupancy(
+        self,
+        target_server_dir: str,
+        allowed_pids: Optional[set[int]] = None,
+        lock_exists: bool = False,
+    ) -> Dict[str, Any]:
+        allow = set(allowed_pids or set())
+        allow.add(os.getpid())
+        unowned_procs: List[Dict[str, Any]] = []
+        seen_pids: set[int] = set()
+
+        # 1. If lock does NOT exist, even an orphan pidfile entry belongs to an unowned/legacy process
+        if not lock_exists:
+            meta = self.read_pid_meta(target_server_dir)
+            if meta:
+                for key, label in (("javaPid", "java"), ("wrapperPid", "wrapper")):
+                    try:
+                        pid_val = int(meta.get(key) or 0)
+                    except (ValueError, TypeError):
+                        pid_val = 0
+                    if pid_val > 0 and pid_val not in allow and pid_val not in seen_pids and is_process_alive(pid_val):
+                        seen_pids.add(pid_val)
+                        unowned_procs.append({"Id": pid_val, "Name": label, "Source": "orphan-pidfile"})
+
+        # 2. Alive processes pointing to target_server_dir via cmdline or cwd
+        for p in self.query_server_dir_processes_by_os(target_server_dir):
+            pid_val = int(p["Id"])
+            if pid_val not in allow and pid_val not in seen_pids:
+                seen_pids.add(pid_val)
+                unowned_procs.append(p)
+
+        # 3. Configured / server.properties gamePort & socketPort listeners not owned by allowed_pids
+        game_ports, sock_ports = self.get_effective_server_ports(target_server_dir)
+        occupied_ports: List[Dict[str, Any]] = []
+        for kind, ports in (("gamePort", game_ports), ("socketPort", sock_ports)):
+            for port_num in ports:
+                lpids = [pid for pid in get_port_listening_pids(port_num) if pid not in allow]
+                if lpids:
+                    occupied_ports.append({"kind": kind, "port": port_num, "pids": lpids})
+                else:
+                    # Fallback active probe when netstat/lsof could not map PID
+                    is_busy = (
+                        test_tcp_port_open(self.socket_host, port_num, 200)
+                        if kind == "socketPort"
+                        else test_udp_or_tcp_port_listening(port_num)
+                    )
+                    if is_busy and not allow.difference({os.getpid()}):
+                        occupied_ports.append({"kind": kind, "port": port_num, "pids": []})
+
+        return {
+            "occupied": bool(unowned_procs or occupied_ports),
+            "unownedProcesses": unowned_procs,
+            "occupiedPorts": occupied_ports,
+        }
+
+    def assert_no_unowned_server_occupancy(
+        self,
+        target_server_dir: str,
+        operation: str,
+        allowed_pids: Optional[set[int]] = None,
+        lock_exists: bool = False,
+    ) -> None:
+        occ = self.detect_unowned_server_occupancy(target_server_dir, allowed_pids=allowed_pids, lock_exists=lock_exists)
+        if not occ["occupied"]:
+            return
+        details: List[str] = []
+        if occ["unownedProcesses"]:
+            p_desc = ", ".join(f"{p['Name']}#{p['Id']}({p['Source']})" for p in occ["unownedProcesses"])
+            details.append(f"无锁/外部服务端进程=[{p_desc}]")
+        if occ["occupiedPorts"]:
+            port_desc = ", ".join(
+                f"{item['kind']}:{item['port']}(PID={','.join(str(x) for x in item['pids']) if item['pids'] else 'unknown'})"
+                for item in occ["occupiedPorts"]
+            )
+            details.append(f"占用端口=[{port_desc}]")
+        raise RuntimeError(
+            f"检测到无 .mdt-dev-lock.json 归属或非本工作树锁的运行中服务端/端口占用，"
+            f"已阻断 {operation}（未镜像任何脚本、未清缓存且未停止外部进程）：{target_server_dir} | "
+            f"{' ; '.join(details)}。请先确认归属并手动停止原服务端进程，或改用独立测试服目录与空闲端口。"
+        )
 
     def get_server_dir_lock_status(self, target_server_dir: str) -> Dict[str, Any]:
         lock_path = self.get_lock_file_path(target_server_dir)
@@ -1101,6 +1494,32 @@ class MdtDevApp:
 
             prev_wrap_pid = 0
             prev_java_pid = 0
+            allowed_pids: set[int] = set()
+            if st["Exists"] and st["IsSameWorktree"] and not st["IsStale"] and st["Lock"]:
+                prev_wrap_pid = int(st["Lock"].get("serverWrapperPid") or 0)
+                prev_java_pid = int(st["Lock"].get("serverJavaPid") or 0)
+                for p_val in (prev_wrap_pid, prev_java_pid):
+                    if p_val > 0 and is_process_alive(p_val):
+                        allowed_pids.add(p_val)
+                meta = self.read_pid_meta(target_server_dir)
+                if meta:
+                    for key in ("javaPid", "wrapperPid"):
+                        try:
+                            p_val = int(meta.get(key) or 0)
+                        except (ValueError, TypeError):
+                            p_val = 0
+                        if p_val > 0 and is_process_alive(p_val):
+                            allowed_pids.add(p_val)
+
+            # Bug 1 防护：即使没有 .mdt-dev-lock.json（或仅剩陈旧锁），在获取锁/镜像/清缓存/停服前
+            # 先拦截任何指向该目录的存活旧服务端进程或未知端口占用，绝不覆盖脚本或误杀外部进程。
+            self.assert_no_unowned_server_occupancy(
+                target_server_dir,
+                operation,
+                allowed_pids=allowed_pids,
+                lock_exists=(st["Exists"] and not st["IsStale"]),
+            )
+
             if st["IsStale"]:
                 print(f"[Lock] 清理已失效陈旧锁：{self.format_lock_holder_summary(st)}")
                 try:
@@ -1112,9 +1531,6 @@ class MdtDevApp:
                 except OSError:
                     pass
             elif st["Exists"] and st["IsSameWorktree"] and not st["OwnerAlive"]:
-                if st["Lock"]:
-                    prev_wrap_pid = int(st["Lock"].get("serverWrapperPid") or 0)
-                    prev_java_pid = int(st["Lock"].get("serverJavaPid") or 0)
                 try:
                     lock_path.unlink(missing_ok=True)
                 except OSError:
@@ -1219,10 +1635,55 @@ class MdtDevApp:
             raise RuntimeError(
                 f"拒绝停服：本工作区仍有活动 mdt-dev 进程持有占用锁：{target_server_dir} | {self.format_lock_holder_summary(st)}"
             )
+        allowed_pids: set[int] = set()
+        if st["Exists"] and st["IsSameWorktree"] and st["Lock"]:
+            for key in ("serverJavaPid", "serverWrapperPid"):
+                try:
+                    p_val = int(st["Lock"].get(key) or 0)
+                except (ValueError, TypeError):
+                    p_val = 0
+                if p_val > 0 and is_process_alive(p_val):
+                    allowed_pids.add(p_val)
+            meta = self.read_pid_meta(target_server_dir)
+            if meta:
+                for key in ("javaPid", "wrapperPid"):
+                    try:
+                        p_val = int(meta.get(key) or 0)
+                    except (ValueError, TypeError):
+                        p_val = 0
+                    if p_val > 0 and is_process_alive(p_val):
+                        allowed_pids.add(p_val)
+        self.assert_no_unowned_server_occupancy(
+            target_server_dir,
+            "stop",
+            allowed_pids=allowed_pids,
+            lock_exists=(st["Exists"] and not st["IsStale"]),
+        )
 
     # ---------- Script mirroring (pure Python, cross-platform) ----------
-    def sync_repo_scripts_to_server(self, target_server_dir: str) -> None:
+    def sync_repo_scripts_to_server(self, target_server_dir: str, lock_held: bool = False) -> None:
         self.assert_safe_server_dir(target_server_dir, "SyncToServer")
+        if not lock_held:
+            st = self.get_server_dir_lock_status(target_server_dir)
+            if st["IsForeignActive"]:
+                raise RuntimeError(
+                    f"拒绝镜像脚本：目标测试服正被其他工作树占用：{target_server_dir} | {self.format_lock_holder_summary(st)}"
+                )
+            allowed_pids: set[int] = set()
+            if st["Exists"] and st["IsSameWorktree"] and st["Lock"]:
+                for key in ("serverJavaPid", "serverWrapperPid"):
+                    try:
+                        p_val = int(st["Lock"].get(key) or 0)
+                    except (ValueError, TypeError):
+                        p_val = 0
+                    if p_val > 0:
+                        allowed_pids.add(p_val)
+            self.assert_no_unowned_server_occupancy(
+                target_server_dir,
+                "SyncToServer",
+                allowed_pids=allowed_pids,
+                lock_exists=(st["Exists"] and not st["IsStale"]),
+            )
         dst_scripts = Path(target_server_dir) / "config" / "scripts"
         if normalize_path_key(str(SCRIPTS_SOURCE_DIR)) == normalize_path_key(str(dst_scripts)):
             return
@@ -1297,6 +1758,7 @@ class MdtDevApp:
         metrics: Optional[Dict[str, Any]] = None,
         untested: Optional[List[str]] = None,
         failure: Optional[Dict[str, Any]] = None,
+        scripts_verification: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         finished_at = datetime.datetime.now().astimezone()
         duration_sec = round((finished_at - self.start_time).total_seconds(), 1)
@@ -1345,7 +1807,7 @@ class MdtDevApp:
         if os_note not in untested_list:
             untested_list.append(os_note)
 
-        return {
+        summary_obj: Dict[str, Any] = {
             "schemaVersion": 1,
             "action": action_name,
             "scope": scope,
@@ -1361,6 +1823,9 @@ class MdtDevApp:
             "untested": untested_list,
             "failure": failure,
         }
+        if scripts_verification is not None:
+            summary_obj["scriptsVerification"] = scripts_verification
+        return summary_obj
 
     @staticmethod
     def write_verification_summary(summary: Dict[str, Any], summary_json_path: str = "") -> None:
@@ -1397,6 +1862,15 @@ class MdtDevApp:
                 else (" | 清缓存=true" if cd.get("clearCacheEffective") else "")
             )
             print(f"  核心库检 : base={base_label} -> {kt_desc}{cache_desc}")
+
+        sv = summary.get("scriptsVerification")
+        if sv:
+            wt_d = str(sv.get("worktreeScriptsDigest") or "")[:12] or "N/A"
+            srv_d = str(sv.get("serverScriptsDigest") or "")[:12] or "N/A"
+            print(
+                f"  脚本一致 : match={sv.get('scriptsContentMatch')} | syncedFromWorktree={sv.get('syncedFromWorktree')} | "
+                f"worktree={wt_d} | server={srv_d}"
+            )
 
         m = summary.get("metrics") or {}
         parts: List[str] = []
@@ -1912,6 +2386,7 @@ class MdtDevApp:
         lock_handle: Optional[Dict[str, Any]] = None,
         run_report: Optional[Dict[str, Any]] = None,
         force_restart_override: bool = False,
+        require_scripts_match: bool = False,
     ) -> bool:
         srv_dir = self.get_effective_server_dir()
         self.assert_safe_server_dir(srv_dir, "start")
@@ -1971,9 +2446,7 @@ class MdtDevApp:
             run_report["failure"] = {"stage": stage, "firstError": message, "logs": log_map}
 
         try:
-            if bool(getattr(self.args, "sync_to_server", False)):
-                self.sync_repo_scripts_to_server(srv_dir)
-
+            # 先处理既有托管进程与端口冲突，再镜像脚本，避免在冲突/停服前覆盖运行中脚本
             existing = self.get_server_managed_processes(srv_dir)
             port_busy = test_udp_or_tcp_port_listening(self.game_port) or test_tcp_port_open(self.socket_host, self.socket_port, 250)
             force_restart = bool(getattr(self.args, "force_restart", False)) or force_restart_override
@@ -1988,6 +2461,14 @@ class MdtDevApp:
                     msg = f"端口 {self.game_port}/{self.socket_port} 已被占用或已有开发服在运行。可先执行 stop，或传入 --force-restart。"
                     set_start_failure("pre-start", msg)
                     raise RuntimeError(msg)
+
+            dst_scripts_path = Path(srv_dir) / "config" / "scripts"
+            same_scripts_dir = normalize_path_key(str(SCRIPTS_SOURCE_DIR)) == normalize_path_key(str(dst_scripts_path))
+            did_sync = False
+            if bool(getattr(self.args, "sync_to_server", False)):
+                self.sync_repo_scripts_to_server(srv_dir, lock_held=True)
+                did_sync = True
+            synced_from_worktree = did_sync or same_scripts_dir
 
             if use_clear_cache and cache_dir.is_dir():
                 print(f"[Start] 清空编译缓存: {cache_dir}")
@@ -2275,6 +2756,20 @@ class MdtDevApp:
                     fail_reasons.append(f"sa listFailed / scriptdiag failed 报告存在故障脚本：{list_failed_err}")
 
             elapsed_sec = round(time.monotonic() - t0, 1)
+
+            # Bug 2 证明：计算当前候选工作树 scripts/ 与受测服务端 config/scripts 的确定性 SHA256 摘要
+            wt_digest = compute_managed_scripts_digest(SCRIPTS_SOURCE_DIR)
+            srv_digest = compute_managed_scripts_digest(Path(srv_dir) / "config" / "scripts")
+            scripts_match = bool(wt_digest) and bool(srv_digest) and (wt_digest == srv_digest)
+            scripts_verification = {
+                "syncedFromWorktree": synced_from_worktree,
+                "worktreeScriptsDigest": wt_digest,
+                "serverScriptsDigest": srv_digest,
+                "scriptsContentMatch": scripts_match,
+            }
+            if run_report is not None:
+                run_report["scriptsVerification"] = scripts_verification
+
             if fail_reasons:
                 first_reason = fail_reasons[0]
                 first_log_err = get_first_log_error_line([
@@ -2287,10 +2782,23 @@ class MdtDevApp:
                 set_start_failure("cold-start-diagnostics", first_reason)
                 return False
 
+            if not scripts_match:
+                mismatch_msg = (
+                    f"受测服务端 config/scripts 与当前工作树 scripts/ 内容不一致"
+                    f"（worktree={wt_digest[:12] or 'empty'} vs server={srv_digest[:12] or 'empty'}, syncedFromWorktree={synced_from_worktree}）。"
+                    f"请传入 --sync-to-server 重新运行，拒绝将旧脚本冷启冒充为当前候选通过。"
+                )
+                if require_scripts_match:
+                    print(f"[Start] 源码一致性门禁 FAIL（{elapsed_sec}s）：{mismatch_msg}")
+                    set_start_failure("scripts-verification", mismatch_msg)
+                    return False
+                print(f"[WARN] {mismatch_msg}", file=sys.stderr)
+
             j_pid = int(meta.get("javaPid") or 0) if meta else 0
             print(
                 f"[Start] 冷启动三项硬证据全部通过（{elapsed_sec}s | PID={j_pid} | {banner_line} | "
-                f"scriptdiag 失败0/根指令={root_commands} | sa listFailed=空(已确认执行)）"
+                f"scriptdiag 失败0/根指令={root_commands} | sa listFailed=空(已确认执行) | "
+                f"scriptsMatch={scripts_match}）"
             )
             passed = True
             return True
@@ -2341,7 +2849,7 @@ class MdtDevApp:
         lock_handle = self.enter_server_dir_lock(srv_dir, "reload", wait_lock_sec)
         try:
             if bool(getattr(self.args, "sync_to_server", False)):
-                self.sync_repo_scripts_to_server(srv_dir)
+                self.sync_repo_scripts_to_server(srv_dir, lock_held=True)
 
             if not test_tcp_port_open(self.socket_host, self.socket_port, 500):
                 msg = f"开发服控制台 Socket ({self.socket_host}:{self.socket_port}) 未监听，请先运行 start。"
@@ -2445,7 +2953,13 @@ class MdtDevApp:
         if srv_dir and Path(srv_dir).is_dir():
             lock_st = self.get_server_dir_lock_status(srv_dir)
             if not lock_st["Exists"]:
-                lock_desc = "空闲（无锁）"
+                occ = self.detect_unowned_server_occupancy(srv_dir, allowed_pids=set(), lock_exists=False)
+                if occ["occupied"]:
+                    p_str = ", ".join(f"{p['Name']}#{p['Id']}" for p in occ["unownedProcesses"])
+                    port_str = ", ".join(f"{x['kind']}:{x['port']}" for x in occ["occupiedPorts"])
+                    lock_desc = f"无锁但被旧/外部服务占用（进程={p_str or '无'} | 端口={port_str or '无'}）"
+                else:
+                    lock_desc = "空闲（无锁）"
             elif lock_st["IsForeignActive"]:
                 lock_desc = "被其他工作树占用 -> " + self.format_lock_holder_summary(lock_st)
             elif lock_st["IsActive"]:
@@ -2645,7 +3159,17 @@ class MdtDevApp:
                 run_report["failure"] = {"stage": "start", "firstError": str(exc), "logs": {}}
 
         untested = ["静态预检（check）", "Web 门户冒烟（smoke-web）", "邮件服务冒烟（smoke-email）", "菜单可视化预览（menu-preview）", "真实客户端联机交互"]
-        summary = self.new_verification_summary("start", scope, ok, srv_dir, core_diff, run_report["metrics"], untested, run_report["failure"])
+        summary = self.new_verification_summary(
+            "start",
+            scope,
+            ok,
+            srv_dir,
+            core_diff,
+            run_report["metrics"],
+            untested,
+            run_report["failure"],
+            scripts_verification=run_report.get("scriptsVerification"),
+        )
         self.write_verification_summary(summary, getattr(self.args, "summary_json", "") or "")
         return 0 if ok else 1
 
@@ -2790,6 +3314,7 @@ class MdtDevApp:
                             lock_handle=lock_handle,
                             run_report=run_report,
                             force_restart_override=True,
+                            require_scripts_match=True,
                         )
                 finally:
                     if started_server and not keep_running:
@@ -2815,9 +3340,976 @@ class MdtDevApp:
                 "菜单可视化预览（menu-preview）",
                 "真实客户端联机交互",
             ]
-        summary = self.new_verification_summary("verify", scope, ok_final, srv_dir, core_diff, run_report["metrics"], untested, run_report["failure"])
+        summary = self.new_verification_summary(
+            "verify",
+            scope,
+            ok_final,
+            srv_dir,
+            core_diff,
+            run_report["metrics"],
+            untested,
+            run_report["failure"],
+            scripts_verification=run_report.get("scriptsVerification"),
+        )
         self.write_verification_summary(summary, getattr(self.args, "summary_json", "") or "")
         return 0 if ok_final else 1
+
+    # ---------- 6. Environment Doctor, Setup, Context & Smoke-Biz ----------
+    def build_doctor_report(self, target_server_dir: Optional[str] = None) -> Dict[str, Any]:
+        srv_dir = target_server_dir if target_server_dir is not None else self.get_effective_server_dir(required=False)
+        props = read_server_properties(srv_dir) if srv_dir else {}
+        env_info = self.get_environment_summary(srv_dir)
+        git_ctx = get_git_context()
+        plat_caps = get_platform_capabilities()
+
+        srv_path = Path(srv_dir) if srv_dir else None
+        srv_exists = bool(srv_path and srv_path.is_dir())
+        has_ps1 = bool(srv_exists and (srv_path / "start-server.ps1").is_file())
+        has_sh = bool(srv_exists and (srv_path / "start-server.sh").is_file())
+        has_props = bool(srv_exists and (srv_path / "server.properties").is_file())
+
+        libs_dir = (srv_path / "libs") if srv_path else None
+        libs_exists = bool(libs_dir and libs_dir.is_dir())
+        libs_is_link = bool(libs_dir and (libs_dir.is_symlink() or (get_os_family() == "windows" and libs_exists and bool(os.lstat(libs_dir).st_file_attributes & 0x400)))) if libs_dir and libs_dir.exists() else False
+        libs_jar_count = len(list(libs_dir.glob("*.jar"))) if libs_exists else 0
+
+        sock_enabled = bool(re.match(r"^(true|1|yes|on)$", get_server_prop_value(props, ["socketInput"], "false"), re.IGNORECASE))
+        sock_addr = get_server_prop_value(props, ["socketInputAddress"], "")
+        prop_game_port = get_server_prop_value(props, ["port"], "")
+        prop_sock_port = get_server_prop_value(props, ["socketInputPort"], "")
+        ports_consistent = True
+        if prop_game_port.isdigit() and int(prop_game_port) != self.game_port:
+            ports_consistent = False
+        if prop_sock_port.isdigit() and int(prop_sock_port) != self.socket_port:
+            ports_consistent = False
+
+        # Tool versions
+        git_exe = shutil.which("git")
+        git_ver = "missing"
+        if git_exe:
+            try:
+                cp = subprocess.run([git_exe, "--version"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=5, check=False)
+                git_ver = cp.stdout.strip() or "available"
+            except Exception:
+                git_ver = "available"
+
+        node_exe = shutil.which("node")
+        node_ver = "missing"
+        if node_exe:
+            try:
+                cp = subprocess.run([node_exe, "--version"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=5, check=False)
+                node_ver = cp.stdout.strip() or "available"
+            except Exception:
+                node_ver = "available"
+
+        pwsh_exe = shutil.which("pwsh")
+        winps_exe = shutil.which("powershell.exe") if get_os_family() == "windows" else None
+
+        java_major = parse_java_major(env_info["java"])
+        java_ok = bool(java_major is not None and java_major >= 17)
+        jar_name = str(env_info["serverJar"])
+        jar_tag = extract_jar_build_tag(jar_name)
+        sa_name = str(env_info["scriptAgentJar"])
+
+        # Menu preview assets status
+        render_script = TOOL_DIR / "menu-preview" / "render.mjs"
+        assets_cfg = str(self.local_cfg.get("mindustryAssetsDir", "")).strip()
+        bundled_assets = TOOL_DIR / "menu-preview" / ".assets"
+        if assets_cfg and Path(assets_cfg).is_dir():
+            menu_assets_status = f"official-assets ({assets_cfg})"
+        elif bundled_assets.is_dir() and any(bundled_assets.iterdir()):
+            menu_assets_status = "official-assets (tools/menu-preview/.assets)"
+        else:
+            menu_assets_status = "builtin-fallback (内置倒角+SVG降级可用)"
+
+        issues: List[str] = []
+        warnings_list: List[str] = []
+        missing_packages: List[Dict[str, str]] = []
+        srv_display = srv_dir or "<isolated-server-dir>"
+
+        if not java_ok:
+            issues.append(f"Java 版本不满足要求（当前: {env_info['java']}，需 Java 17+，推荐 Java 21+）")
+        elif java_major is not None and java_major < 21:
+            warnings_list.append(f"当前 Java 主版本为 {java_major}（可用，推荐升级至 Java 21+）")
+
+        if not srv_dir:
+            issues.append("未配置本地隔离测试服目录（运行 python tools/mdt-dev.py setup --server-dir <路径> 初始化）")
+        elif not srv_exists:
+            issues.append(f"配置的测试服目录不存在: {srv_dir}")
+
+        if not srv_exists or jar_name == "N/A":
+            issues.append(f"缺少 MindustryX 服务端核心 JAR（期望放入 {srv_display}/server-2026.11.28.B513.jar）")
+            missing_packages.append({
+                "name": "MindustryX 服务端核心 JAR",
+                "expectedFileName": "server-2026.11.28.B513.jar",
+                "baselineVersion": "MindustryX B513 (v160.7 生产基线；本地亦可暂用 server-2026.10.10.B509.jar 并在摘要标注)",
+                "targetPath": str(Path(srv_display) / "server-2026.11.28.B513.jar"),
+                "note": "外部私有/非开源仓分发包，请从维护者提供包获取，勿自行下载旧版或不兼容构建",
+            })
+        elif "B513" not in jar_name:
+            warnings_list.append(f"本地服务端 JAR 为 {jar_name}（{jar_tag}，非生产基线 B513），验收摘要将自动标注未测 B513")
+
+        if not srv_exists or sa_name == "N/A":
+            issues.append(f"缺少 ScriptAgent 3.4.0 插件 JAR（期望放入 {srv_display}/config/mods/ScriptAgent4MindustryExt-3.4.0-allInOne.jar）")
+            missing_packages.append({
+                "name": "ScriptAgent 3.4.0 插件 JAR",
+                "expectedFileName": "ScriptAgent4MindustryExt-3.4.0-allInOne.jar",
+                "baselineVersion": "ScriptAgent 3.4.0（维护者竞态修复版 allInOne）",
+                "targetPath": str(Path(srv_display) / "config" / "mods" / "ScriptAgent4MindustryExt-3.4.0-allInOne.jar"),
+                "note": "必须使用维护者竞态修复版 3.4.0，勿替换为未修复上游旧包",
+            })
+
+        if not srv_exists or not libs_exists or libs_jar_count == 0:
+            warnings_list.append(f"测试服 libs/ 目录缺失或为空（{srv_display}/libs/，冷启动可能需额外联网拉取依赖或缺少 H2/Exposed 驱动）")
+            missing_packages.append({
+                "name": "服务端运行时依赖库 libs/",
+                "expectedFileName": "libs/*.jar（含 h2-2.0.206.jar 等运行库）",
+                "baselineVersion": "配套 MindustryX + ScriptAgent 3.4.0 运行依赖",
+                "targetPath": str(Path(srv_display) / "libs"),
+                "note": "建议用 setup --libs-dir 通过 Windows Junction / POSIX symlink 只读共享本机已有 libs/",
+            })
+
+        if srv_exists:
+            if get_os_family() == "windows" and not has_ps1:
+                issues.append("缺少 start-server.ps1（运行 setup 自动从 tools/server-launchers/ 复制）")
+            if get_os_family() != "windows" and not has_sh:
+                issues.append("缺少 start-server.sh（运行 setup 自动从 tools/server-launchers/ 复制）")
+            if not has_props:
+                issues.append("缺少 server.properties（运行 setup 自动从 server.properties.example 生成）")
+            else:
+                if not sock_enabled:
+                    issues.append("server.properties 未开启 socketInput=true（冷启动诊断必需）")
+                if sock_addr and sock_addr.lower() not in ("127.0.0.1", "localhost"):
+                    warnings_list.append(f"server.properties socketInputAddress={sock_addr}（强烈建议限定 127.0.0.1）")
+                if not ports_consistent:
+                    warnings_list.append(
+                        f"端口不一致：工具配置 gamePort={self.game_port}/socketPort={self.socket_port}，"
+                        f"但 server.properties 为 port={prop_game_port or '?'}/socketInputPort={prop_sock_port or '?'}"
+                    )
+
+        ready_cold = bool(
+            java_ok
+            and srv_exists
+            and jar_name != "N/A"
+            and sa_name != "N/A"
+            and has_props
+            and sock_enabled
+            and (has_ps1 if get_os_family() == "windows" else has_sh)
+        )
+
+        capabilities = [
+            {"name": "独立工作树开发", "available": bool(git_exe), "detail": git_ver},
+            {"name": "静态预检 (check)", "available": True, "detail": f"Python {platform.python_version()}"},
+            {
+                "name": "插件冷启动 (verify)",
+                "available": ready_cold,
+                "detail": f"{jar_tag} + {sa_name} + {env_info['database']}" if ready_cold else "缺少测试服依赖或配置",
+            },
+            {
+                "name": "轻量业务回归 (smoke-biz)",
+                "available": ready_cold,
+                "detail": "基于控制台 Socket 命令与主分服边界断言" if ready_cold else "依赖就绪的隔离测试服",
+            },
+            {
+                "name": "菜单预览 (menu-preview)",
+                "available": bool(node_exe and render_script.is_file()),
+                "detail": f"Node {node_ver} | {menu_assets_status}" if node_exe else "缺少 Node.js",
+            },
+            {
+                "name": "主分服比较 (diff-subserver)",
+                "available": (TOOL_DIR / "subserver-diff.py").is_file(),
+                "detail": "tools/subserver-diff.py",
+            },
+            {
+                "name": "统一整合验收 (mdt-integrate)",
+                "available": (TOOL_DIR / "mdt-integrate.py").is_file(),
+                "detail": "tools/mdt-integrate.py",
+            },
+            {
+                "name": "Windows Web/邮件冒烟 (smoke-web / smoke-email)",
+                "available": bool(get_os_family() == "windows" and (pwsh_exe or winps_exe)),
+                "detail": "Windows PowerShell HttpListener" if get_os_family() == "windows" else "仅 Windows 支持",
+            },
+        ]
+
+        return {
+            "schemaVersion": 1,
+            "action": "doctor",
+            "checkedAt": now_local_iso(),
+            "readyForColdVerify": ready_cold,
+            "git": git_ctx,
+            "environment": env_info,
+            "tools": {
+                "git": git_ver,
+                "python": platform.python_version(),
+                "java": env_info["java"],
+                "javaMajor": java_major,
+                "javaOk": java_ok,
+                "node": node_ver,
+                "pwsh": bool(pwsh_exe),
+                "windowsPowerShell": bool(winps_exe),
+            },
+            "localConfig": {
+                "path": str(LOCAL_CONFIG_PATH),
+                "exists": LOCAL_CONFIG_PATH.is_file(),
+                "serverDir": str(self.local_cfg.get("serverDir", "")).strip(),
+                "gamePort": self.game_port,
+                "socketHost": self.socket_host,
+                "socketPort": self.socket_port,
+            },
+            "server": {
+                "configured": bool(srv_dir),
+                "exists": srv_exists,
+                "path": srv_dir or None,
+                "serverJar": jar_name,
+                "serverJarBuild": jar_tag,
+                "isProductionBaselineB513": "B513" in jar_name,
+                "scriptAgentJar": sa_name,
+                "libsExists": libs_exists,
+                "libsIsLink": libs_is_link,
+                "libsJarCount": libs_jar_count,
+                "hasStartServerPs1": has_ps1,
+                "hasStartServerSh": has_sh,
+                "hasServerProperties": has_props,
+                "socketInputEnabled": sock_enabled,
+                "socketInputAddress": sock_addr or "N/A",
+                "portsConsistent": ports_consistent,
+                "database": env_info["database"],
+            },
+            "menuPreview": {
+                "renderScript": render_script.is_file(),
+                "assetsStatus": menu_assets_status,
+            },
+            "capabilities": capabilities,
+            "missingExternalPackages": missing_packages,
+            "platformCapabilities": plat_caps,
+            "issues": issues,
+            "warnings": warnings_list,
+        }
+
+    @staticmethod
+    def print_doctor_report(rep: Dict[str, Any]) -> None:
+        t = rep["tools"]
+        s = rep["server"]
+        print("=== MDT DO 开发环境诊断（doctor）===")
+        print(f"  平台/工具  : OS={rep['environment']['osFamily']} | Git={t['git']} | Python={t['python']} | Node={t['node']} | pwsh={t['pwsh']} | WinPS={t['windowsPowerShell']}")
+        print(f"  Java       : {t['java']} (major={t['javaMajor']}, ok={t['javaOk']})")
+        print(f"  本地配置   : {rep['localConfig']['path']} (exists={rep['localConfig']['exists']})")
+        print(f"  测试服目录 : {s['path'] or '(未配置)'} (exists={s['exists']})")
+        print(
+            f"  核心运行包 : JAR={s['serverJar']} ({s['serverJarBuild']}) | SA={s['scriptAgentJar']} | "
+            f"libs={s['libsJarCount']} jars (link={s['libsIsLink']}) | DB={s['database']}"
+        )
+        print(
+            f"  启动器/配置: start.ps1={s['hasStartServerPs1']} | start.sh={s['hasStartServerSh']} | "
+            f"server.properties={s['hasServerProperties']} | socketInput={s['socketInputEnabled']} ({s['socketInputAddress']}) | portsOk={s['portsConsistent']}"
+        )
+        print(f"  菜单预览   : render.mjs={rep['menuPreview']['renderScript']} | {rep['menuPreview']['assetsStatus']}")
+        print("  能力清单   :")
+        for cap in rep["capabilities"]:
+            mark = "OK  " if cap["available"] else "MISS"
+            print(f"    [{mark}] {cap['name']} — {cap['detail']}")
+        if rep["missingExternalPackages"]:
+            print("  缺失外部包（非开源仓分发，请按精确文件名与路径放置）:")
+            for pkg in rep["missingExternalPackages"]:
+                print(f"    - {pkg['name']}: {pkg['expectedFileName']} | 基线={pkg['baselineVersion']} | 路径={pkg['targetPath']}")
+        if rep["issues"]:
+            print("  阻断问题   :")
+            for iss in rep["issues"]:
+                print(f"    [ERR]  {iss}")
+        if rep["warnings"]:
+            print("  提醒       :")
+            for w in rep["warnings"]:
+                print(f"    [WARN] {w}")
+        print(f"  冷启动就绪 : {'YES' if rep['readyForColdVerify'] else 'NO'}")
+
+    def cmd_doctor(self) -> int:
+        rep = self.build_doctor_report()
+        if bool(getattr(self.args, "json", False)):
+            print(json.dumps(rep, ensure_ascii=False, indent=2))
+        else:
+            self.print_doctor_report(rep)
+        return 0
+
+    def cmd_setup(self) -> int:
+        non_interactive = bool(getattr(self.args, "non_interactive", False))
+        as_json = bool(getattr(self.args, "json", False))
+        raw_srv = getattr(self.args, "server_dir", "") or str(self.local_cfg.get("serverDir", "")).strip()
+        if not raw_srv and not non_interactive and sys.stdin.isatty():
+            raw_srv = input("请输入隔离测试服目录路径（必须位于仓库外，不可含 .git）: ").strip()
+        if not raw_srv:
+            msg = "请通过 --server-dir <路径> 指定隔离测试服目录（放在仓库外或 .scratch 隔离目录）。"
+            if as_json:
+                print(json.dumps({"ok": False, "error": msg}, ensure_ascii=False, indent=2))
+            else:
+                print(f"[Setup] FAIL: {msg}", file=sys.stderr)
+            return 1
+
+        srv_abs = os.path.abspath(raw_srv)
+        try:
+            self.assert_safe_server_dir(srv_abs, "setup", require_existing_markers=False)
+        except Exception as exc:
+            if as_json:
+                print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
+            else:
+                print(f"[Setup] FAIL: {exc}", file=sys.stderr)
+            return 1
+
+        srv_path = Path(srv_abs)
+        actions: List[str] = []
+        # 1. Create directory skeleton idempotently (never touches config/scripts/data or secrets)
+        for sub_dir in (
+            srv_path,
+            srv_path / "config" / "mods",
+            srv_path / "config" / "scripts",
+            srv_path / "config" / "logs",
+        ):
+            if not sub_dir.exists():
+                sub_dir.mkdir(parents=True, exist_ok=True)
+                actions.append(f"mkdir:{sub_dir}")
+
+        # 2. Copy launchers from tools/server-launchers/
+        launchers_src = TOOL_DIR / "server-launchers"
+        for lname in ("start-server.ps1", "start-server.sh"):
+            src_f = launchers_src / lname
+            dst_f = srv_path / lname
+            if src_f.is_file():
+                need_cp = (not dst_f.is_file()) or (src_f.read_bytes() != dst_f.read_bytes())
+                if need_cp:
+                    shutil.copy2(src_f, dst_f)
+                    if lname.endswith(".sh") and get_os_family() != "windows":
+                        try:
+                            os.chmod(dst_f, 0o755)
+                        except OSError:
+                            pass
+                    actions.append(f"copy:{lname}")
+
+        # 3. Generate or idempotently patch server.properties (never overwrite unrelated keys/secrets)
+        prop_path = srv_path / "server.properties"
+        tpl_path = launchers_src / "server.properties.example"
+        desired_props = {
+            "port": str(self.game_port),
+            "socketInput": "true",
+            "socketInputAddress": "127.0.0.1",
+            "socketInputPort": str(self.socket_port),
+        }
+        if not prop_path.is_file():
+            base_lines = tpl_path.read_text(encoding="utf-8-sig").splitlines() if tpl_path.is_file() else []
+            out_lines: List[str] = []
+            seen_keys: set[str] = set()
+            for ln in base_lines:
+                stripped = ln.strip()
+                if stripped and not stripped.startswith("#") and "=" in stripped:
+                    k = stripped.split("=", 1)[0].strip()
+                    if k in desired_props:
+                        out_lines.append(f"{k}={desired_props[k]}")
+                        seen_keys.add(k)
+                        continue
+                out_lines.append(ln)
+            for k, v in desired_props.items():
+                if k not in seen_keys:
+                    out_lines.append(f"{k}={v}")
+            prop_path.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+            actions.append("create:server.properties")
+        else:
+            existing_lines = prop_path.read_text(encoding="utf-8-sig", errors="replace").splitlines()
+            out_lines = []
+            seen_keys = set()
+            changed_props = False
+            for ln in existing_lines:
+                stripped = ln.strip()
+                if stripped and not stripped.startswith("#") and "=" in stripped:
+                    k, old_v = stripped.split("=", 1)
+                    k = k.strip()
+                    old_v = old_v.strip()
+                    if k in desired_props:
+                        seen_keys.add(k)
+                        if old_v != desired_props[k]:
+                            out_lines.append(f"{k}={desired_props[k]}")
+                            changed_props = True
+                            continue
+                out_lines.append(ln)
+            for k, v in desired_props.items():
+                if k not in seen_keys:
+                    out_lines.append(f"{k}={v}")
+                    changed_props = True
+            if changed_props:
+                prop_path.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+                actions.append("update:server.properties(ports/socketInput)")
+
+        # 4. Copy/link provided external packages (--server-jar, --sa-jar, --libs-dir)
+        src_server_jar = getattr(self.args, "server_jar", "") or ""
+        if src_server_jar:
+            sp = Path(src_server_jar).resolve()
+            if not sp.is_file():
+                msg = f"指定的 --server-jar 不存在: {src_server_jar}"
+                if as_json:
+                    print(json.dumps({"ok": False, "error": msg}, ensure_ascii=False, indent=2))
+                else:
+                    print(f"[Setup] FAIL: {msg}", file=sys.stderr)
+                return 1
+            dst_jar = srv_path / sp.name
+            if normalize_path_key(str(sp)) != normalize_path_key(str(dst_jar)):
+                if not dst_jar.is_file() or dst_jar.stat().st_size != sp.stat().st_size:
+                    shutil.copy2(sp, dst_jar)
+                    actions.append(f"copy:serverJar={sp.name}")
+
+        src_sa_jar = getattr(self.args, "sa_jar", "") or ""
+        if src_sa_jar:
+            sp = Path(src_sa_jar).resolve()
+            if not sp.is_file():
+                msg = f"指定的 --sa-jar 不存在: {src_sa_jar}"
+                if as_json:
+                    print(json.dumps({"ok": False, "error": msg}, ensure_ascii=False, indent=2))
+                else:
+                    print(f"[Setup] FAIL: {msg}", file=sys.stderr)
+                return 1
+            dst_sa = srv_path / "config" / "mods" / sp.name
+            if normalize_path_key(str(sp)) != normalize_path_key(str(dst_sa)):
+                if not dst_sa.is_file() or dst_sa.stat().st_size != sp.stat().st_size:
+                    shutil.copy2(sp, dst_sa)
+                    actions.append(f"copy:saJar={sp.name}")
+
+        src_libs = getattr(self.args, "libs_dir", "") or ""
+        if src_libs:
+            sp = Path(src_libs).resolve()
+            if not sp.is_dir():
+                msg = f"指定的 --libs-dir 不存在: {src_libs}"
+                if as_json:
+                    print(json.dumps({"ok": False, "error": msg}, ensure_ascii=False, indent=2))
+                else:
+                    print(f"[Setup] FAIL: {msg}", file=sys.stderr)
+                return 1
+            dst_libs = srv_path / "libs"
+            if normalize_path_key(str(sp)) != normalize_path_key(str(dst_libs)):
+                if not dst_libs.exists():
+                    linked = False
+                    if get_os_family() == "windows":
+                        cp = subprocess.run(
+                            ["cmd", "/c", "mklink", "/J", str(dst_libs), str(sp)],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            check=False,
+                        )
+                        linked = cp.returncode == 0 and dst_libs.exists()
+                        if linked:
+                            actions.append(f"junction:libs->{sp}")
+                    else:
+                        try:
+                            os.symlink(str(sp), str(dst_libs), target_is_directory=True)
+                            linked = True
+                            actions.append(f"symlink:libs->{sp}")
+                        except OSError:
+                            linked = False
+                    if not linked:
+                        shutil.copytree(sp, dst_libs)
+                        actions.append(f"copytree:libs<-{sp}")
+
+        # 5. Write gitignored tools/dev-local.json (preserve optional user keys)
+        new_cfg = dict(self.local_cfg)
+        new_cfg["serverDir"] = srv_abs
+        new_cfg["socketHost"] = self.socket_host or "127.0.0.1"
+        new_cfg["socketPort"] = self.socket_port
+        new_cfg["gamePort"] = self.game_port
+        new_cfg.setdefault("serverJar", "")
+        new_cfg.setdefault("databaseType", "")
+        new_cfg.setdefault("mindustryAssetsDir", "")
+        new_cfg.setdefault("browserPath", "")
+        LOCAL_CONFIG_PATH.write_text(json.dumps(new_cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        actions.append("write:tools/dev-local.json")
+
+        # Reload local config & clear override so doctor inspects serverDir directly
+        self.local_cfg = new_cfg
+        self.server_jar_override = str(new_cfg.get("serverJar", "")).strip()
+        doctor_rep = self.build_doctor_report(srv_abs)
+        result = {
+            "ok": True,
+            "serverDir": srv_abs,
+            "localConfigPath": str(LOCAL_CONFIG_PATH),
+            "actions": actions,
+            "missingPackages": doctor_rep["missingExternalPackages"],
+            "readyForColdVerify": doctor_rep["readyForColdVerify"],
+            "doctor": doctor_rep,
+        }
+        if as_json:
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+        else:
+            print(f"=== MDT DO 隔离测试服初始化完成（setup）===")
+            print(f"  测试服目录 : {srv_abs}")
+            print(f"  配置文件   : {LOCAL_CONFIG_PATH}（已 .gitignore）")
+            print(f"  执行步骤   : {', '.join(actions) if actions else '已就绪（幂等无变更）'}")
+            print()
+            self.print_doctor_report(doctor_rep)
+        return 0
+
+    def cmd_context(self) -> int:
+        git_ctx = get_git_context()
+        srv_dir = self.get_effective_server_dir(required=False)
+        doc_rep = self.build_doctor_report(srv_dir)
+
+        # 1. Offline remote/baseline alignment
+        align: Dict[str, Any] = {"ref": "", "ahead": 0, "behind": 0, "summary": "无本地远端基准"}
+        if (REPO_ROOT / ".git").exists():
+            ref_candidates: List[str] = []
+            rc_u, u_lines = run_git_capture(["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"])
+            if rc_u == 0 and u_lines and u_lines[0].strip():
+                ref_candidates.append(u_lines[0].strip())
+            if git_ctx["branch"].lower() == "mdc-do" or git_ctx["branch"].startswith("mdc-"):
+                ref_candidates.extend(["origin/mdc-do", "mdc-do", "origin/main", "main"])
+            else:
+                ref_candidates.extend(["origin/main", "main"])
+            for cand in ref_candidates:
+                rc_v, _ = run_git_capture(["rev-parse", "--verify", f"{cand}^{{commit}}"])
+                if rc_v == 0:
+                    rc_cnt, cnt_lines = run_git_capture(["rev-list", "--left-right", "--count", f"{cand}...HEAD"])
+                    if rc_cnt == 0 and cnt_lines:
+                        parts = cnt_lines[0].strip().split()
+                        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                            behind, ahead = int(parts[0]), int(parts[1])
+                            align = {
+                                "ref": cand,
+                                "ahead": ahead,
+                                "behind": behind,
+                                "summary": f"与 {cand} 对齐" if (ahead == 0 and behind == 0) else f"相对 {cand} 领先 {ahead} / 落后 {behind}",
+                            }
+                            break
+
+        # 2. Parallel tasks (git worktree list + <git-common-dir>/mdt-tasks/)
+        parallel: Dict[str, Any] = {
+            "worktreeCount": 1,
+            "markedReadyCount": 0,
+            "markedBranches": [],
+            "unregisteredWithCommitsCount": 0,
+            "unregisteredWithCommits": [],
+        }
+        if (REPO_ROOT / ".git").exists():
+            rc_cd, cd_lines = run_git_capture(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+            common_dir = Path(cd_lines[0].strip()) if rc_cd == 0 and cd_lines else None
+            tasks_dir = (common_dir / "mdt-tasks") if common_dir else None
+            markers: Dict[str, Dict[str, Any]] = {}
+            if tasks_dir and tasks_dir.is_dir():
+                for mf in sorted(tasks_dir.glob("*.json")):
+                    data = read_json_file_safe(mf)
+                    if data and data.get("branch"):
+                        markers[str(data["branch"])] = data
+            parallel["markedReadyCount"] = len(markers)
+            parallel["markedBranches"] = sorted(markers.keys())
+
+            base_ref = ""
+            for bc in ("origin/main", "main"):
+                rc_b, b_lines = run_git_capture(["rev-parse", "--verify", f"{bc}^{{commit}}"])
+                if rc_b == 0 and b_lines:
+                    base_ref = b_lines[0].strip()
+                    break
+
+            wt_rc, wt_raw = run_git_capture(["worktree", "list", "--porcelain"])
+            worktree_entries: List[Tuple[str, str]] = []
+            if wt_rc == 0:
+                cur_wt = ""
+                cur_br = ""
+                is_bare = False
+                for ln in wt_raw + [""]:
+                    if not ln.strip():
+                        if cur_wt and not is_bare:
+                            worktree_entries.append((cur_br, cur_wt))
+                        cur_wt, cur_br, is_bare = "", "", False
+                        continue
+                    if ln.startswith("worktree "):
+                        cur_wt = ln[9:].strip()
+                    elif ln.startswith("branch "):
+                        cur_br = ln[7:].strip().removeprefix("refs/heads/")
+                    elif ln.strip() == "bare":
+                        is_bare = True
+            parallel["worktreeCount"] = len(worktree_entries) if worktree_entries else 1
+
+            unreg: List[Dict[str, Any]] = []
+            for br, wt_path in worktree_entries:
+                if not br or br in ("main", "mdc-do") or br in markers:
+                    continue
+                if base_ref:
+                    rc_a, a_lines = run_git_capture(["rev-list", "--count", f"{base_ref}..refs/heads/{br}"])
+                    ahead_n = int(a_lines[0].strip()) if rc_a == 0 and a_lines and a_lines[0].strip().isdigit() else 0
+                    if ahead_n > 0:
+                        unreg.append({"branch": br, "worktree": wt_path, "commitsAhead": ahead_n})
+            parallel["unregisteredWithCommitsCount"] = len(unreg)
+            parallel["unregisteredWithCommits"] = unreg
+
+        # 3. Test server occupancy status
+        srv_status: Dict[str, Any] = {"state": "unconfigured", "summary": "未配置", "serverDir": srv_dir or None}
+        if srv_dir and Path(srv_dir).is_dir():
+            lock_st = self.get_server_dir_lock_status(srv_dir)
+            if lock_st["IsForeignActive"]:
+                l = lock_st["Lock"] or {}
+                srv_status = {
+                    "state": "occupied",
+                    "summary": f"占用（其他工作树={l.get('worktreePath', '?')}, PID={lock_st['OwnerPid']}/java={l.get('serverJavaPid', 0)}）",
+                    "serverDir": srv_dir,
+                }
+            elif lock_st["Exists"] and lock_st["IsActive"]:
+                l = lock_st["Lock"] or {}
+                srv_status = {
+                    "state": "occupied_self",
+                    "summary": f"占用（本工作区, PID={lock_st['OwnerPid']}/java={l.get('serverJavaPid', 0)}）",
+                    "serverDir": srv_dir,
+                }
+            else:
+                occ = self.detect_unowned_server_occupancy(srv_dir, allowed_pids=set(), lock_exists=False)
+                if occ["occupied"]:
+                    pids = sorted({p["Id"] for p in occ["unownedProcesses"]} | {pid for x in occ["occupiedPorts"] for pid in x.get("pids", [])})
+                    ports = [f"{x['kind']}:{x['port']}" for x in occ["occupiedPorts"]]
+                    srv_status = {
+                        "state": "occupied_lockless",
+                        "summary": f"占用（无锁旧/外部进程, PID={pids or 'unknown'}, 端口={ports or '无'}）",
+                        "serverDir": srv_dir,
+                    }
+                elif lock_st["IsStale"]:
+                    srv_status = {"state": "idle", "summary": "空闲（含陈旧锁，下次自动清理）", "serverDir": srv_dir}
+                else:
+                    srv_status = {"state": "idle", "summary": "空闲", "serverDir": srv_dir}
+
+        # 4. Subserver diff status (read-only via tools/subserver-diff.py if local mdc-do ref exists)
+        sub_status: Dict[str, Any] = {"available": False, "summary": "未检测到本地 mdc-do 引用"}
+        subdiff_path = TOOL_DIR / "subserver-diff.py"
+        if (REPO_ROOT / ".git").exists() and subdiff_path.is_file():
+            main_ref = ""
+            sub_ref = ""
+            for mr in ("origin/main", "main"):
+                if run_git_capture(["rev-parse", "--verify", f"{mr}^{{commit}}"])[0] == 0:
+                    main_ref = mr
+                    break
+            for sr in ("origin/mdc-do", "mdc-do"):
+                if run_git_capture(["rev-parse", "--verify", f"{sr}^{{commit}}"])[0] == 0:
+                    sub_ref = sr
+                    break
+            if main_ref and sub_ref:
+                try:
+                    mod = runpy.run_path(str(subdiff_path))
+                    diff_res = mod["classify_diff"](REPO_ROOT, main_ref, sub_ref)
+                    cnts = diff_res.get("counts", {})
+                    p_cnt = int(cnts.get("pendingSync", 0))
+                    u_cnt = int(cnts.get("unknown", 0))
+                    m_cnt = int(cnts.get("mainOnly", 0))
+                    d_cnt = int(cnts.get("dualCustom", 0))
+                    sum_txt = (
+                        f"仅存在预期定制差异（主服独有 {m_cnt} / 两服定制 {d_cnt}）"
+                        if (p_cnt == 0 and u_cnt == 0)
+                        else f"待同步 {p_cnt} 项 / 未知 {u_cnt} 项（主服独有 {m_cnt} / 两服定制 {d_cnt}）"
+                    )
+                    sub_status = {
+                        "available": True,
+                        "mainRef": main_ref,
+                        "subRef": sub_ref,
+                        "counts": cnts,
+                        "summary": sum_txt,
+                    }
+                except Exception as exc:
+                    sub_status = {"available": False, "summary": f"分服比对失败: {exc}"}
+
+        # 5. Capabilities & Notices
+        avail_caps = [c["name"] for c in doc_rep["capabilities"] if c["available"]]
+        notices: List[str] = []
+        if git_ctx["branch"] in ("main", "mdc-do"):
+            notices.append(f"当前位于主干分支 {git_ctx['branch']}，请先新建独立 git worktree 与任务分支再改动代码")
+        if git_ctx["dirty"]:
+            notices.append(f"当前工作树有 {git_ctx['dirtyCount']} 个未提交改动")
+        if parallel["unregisteredWithCommitsCount"] > 0:
+            brs = ", ".join(x["branch"] for x in parallel["unregisteredWithCommits"][:5])
+            notices.append(f"有 {parallel['unregisteredWithCommitsCount']} 个未在 mdt-tasks 登记但含独立提交的工作树（{brs}）")
+        if srv_status["state"].startswith("occupied"):
+            notices.append(f"测试服当前处于{srv_status['summary']}")
+        elif srv_status["state"] == "unconfigured":
+            notices.append("尚未配置隔离测试服（可运行 python tools/mdt-dev.py setup 初始化）")
+        if doc_rep["missingExternalPackages"]:
+            names = ", ".join(p["expectedFileName"] for p in doc_rep["missingExternalPackages"])
+            notices.append(f"测试服缺少外部运行包: {names}（运行 doctor 查看精确路径）")
+        elif doc_rep["server"]["serverJar"] != "N/A" and not doc_rep["server"]["isProductionBaselineB513"]:
+            notices.append(f"本地服务端 JAR 为 {doc_rep['server']['serverJar']}（非生产基线 B513）")
+        if doc_rep["server"]["database"] == "H2":
+            notices.append("本地数据库为 H2（非生产 PostgreSQL，涉及 DB 改动需标注未测 PostgreSQL）")
+        if sub_status.get("available"):
+            sc = sub_status.get("counts") or {}
+            if int(sc.get("pendingSync", 0)) > 0 or int(sc.get("unknown", 0)) > 0:
+                notices.append(f"分服存在待同步/未知差异：{sub_status['summary']}")
+
+        payload = {
+            "schemaVersion": 1,
+            "action": "context",
+            "project": "MDT DO",
+            "repoLayout": REPO_LAYOUT,
+            "git": {
+                "branch": git_ctx["branch"],
+                "headShort": git_ctx["headShort"],
+                "headCommit": git_ctx["headCommit"],
+                "dirty": git_ctx["dirty"],
+                "dirtyCount": git_ctx["dirtyCount"],
+                "alignment": align,
+            },
+            "environment": {
+                "osFamily": doc_rep["environment"]["osFamily"],
+                "os": doc_rep["environment"]["os"],
+                "java": doc_rep["tools"]["java"],
+                "serverJar": doc_rep["server"]["serverJar"],
+                "serverJarBuild": doc_rep["server"]["serverJarBuild"],
+                "scriptAgentJar": doc_rep["server"]["scriptAgentJar"],
+                "database": doc_rep["server"]["database"],
+            },
+            "parallelTasks": parallel,
+            "testServer": srv_status,
+            "subserver": sub_status,
+            "capabilities": avail_caps,
+            "notices": notices,
+        }
+
+        if bool(getattr(self.args, "json", False)):
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        else:
+            wt_txt = "干净" if not git_ctx["dirty"] else f"{git_ctx['dirtyCount']} 个未提交改动"
+            print(f"=== MDT DO 开发上下文（{REPO_LAYOUT}）===")
+            print(f"  当前分支 : {git_ctx['branch'] or 'DETACHED'} {git_ctx['headShort'] or 'N/A'}（{align['summary']}）")
+            print(f"  工作树   : {wt_txt}")
+            print(
+                f"  运行环境 : OS={doc_rep['environment']['osFamily']} | Java={doc_rep['tools']['javaMajor'] or 'missing'} | "
+                f"JAR={doc_rep['server']['serverJarBuild']} ({doc_rep['server']['serverJar']}) | "
+                f"SA={doc_rep['server']['scriptAgentJar']} | DB={doc_rep['server']['database']}"
+            )
+            print(
+                f"  并行任务 : 工作树={parallel['worktreeCount']} | 已标记完成={parallel['markedReadyCount']} | "
+                f"未登记且含独立提交={parallel['unregisteredWithCommitsCount']}"
+            )
+            print(f"  测试服   : {srv_status['summary']}")
+            print(f"  分服状态 : {sub_status['summary']}")
+            print(f"  可用能力 : {' / '.join(avail_caps)}")
+            if notices:
+                print("  需要注意 :")
+                for n in notices:
+                    print(f"    - {n}")
+            else:
+                print("  需要注意 : 无")
+        return 0
+
+    def cmd_smoke_biz(self) -> int:
+        mode = getattr(self.args, "mode", "main") or "main"
+        auto_start = bool(getattr(self.args, "auto_start", False))
+        with_menu = bool(getattr(self.args, "with_menu_preview", False))
+        keep_running = bool(getattr(self.args, "keep_running", False))
+        as_json = bool(getattr(self.args, "json", False))
+
+        srv_dir = self.get_effective_server_dir(required=auto_start or with_menu)
+        started_by_us = False
+        lock_handle: Optional[Dict[str, Any]] = None
+
+        core_commands = [
+            "register", "login", "mail", "signin", "shop",
+            "titleshop", "skillshop", "skill", "lottery", "playerinfo", "help",
+        ]
+        manual_required = [
+            "正式数据库账号 (id>0) 的 MDC 扣减与到账事务一致性（商店/称号/抽奖）",
+            "每日签到跨日判定与同日重复领奖幂等防护",
+            "游戏邮件附件领奖并发核销与已读/过期状态更新",
+            "真实客户端注册/登录/QQ邮箱绑定验证码与真实发信闭环",
+            "PostgreSQL 17 生产数据库路径与 MindustryX B513 生产基线实机回归",
+        ]
+
+        checks: List[Dict[str, Any]] = []
+        fatal_err = ""
+
+        def query_exact_root_command(cmd_name: str) -> Tuple[bool, str]:
+            last_out = ""
+            for attempt in range(3):
+                if attempt > 0:
+                    time.sleep(0.25)
+                out = clean_text_no_ansi(
+                    invoke_console_socket_command(f"scriptdiag commands {cmd_name}", self.socket_host, self.socket_port, 3000, 550)
+                )
+                last_out = out
+                m_hdr = re.search(r"根指令匹配\s*'[^']+'\s*：(\d+)", out)
+                expected_n = int(m_hdr.group(1)) if m_hdr else -1
+                names: set[str] = set()
+                body_lines = 0
+                for raw_ln in out.splitlines():
+                    ln = raw_ln.strip()
+                    if not ln or ln.startswith("根指令") or ln.startswith("…"):
+                        continue
+                    body_lines += 1
+                    head = ln.split("(", 1)[0].strip().lower()
+                    if head:
+                        names.add(head)
+                if cmd_name.lower() in names:
+                    return True, re.sub(r"\r?\n", " | ", out).strip()
+                # If header says 0 matches, no need to retry; if header missing or truncated, retry
+                if expected_n == 0 or (expected_n > 0 and body_lines >= min(expected_n, 60)):
+                    return False, re.sub(r"\r?\n", " | ", out).strip()
+            return False, re.sub(r"\r?\n", " | ", last_out).strip()
+
+        try:
+            sock_open = test_tcp_port_open(self.socket_host, self.socket_port, 350)
+            if not sock_open:
+                if not auto_start:
+                    raise RuntimeError(
+                        f"开发服控制台 Socket ({self.socket_host}:{self.socket_port}) 未监听。请先启动测试服，或追加 --auto-start。"
+                    )
+                wait_lock_sec = int(getattr(self.args, "wait_lock_sec", 0) or 0)
+                redir = contextlib.redirect_stdout(sys.stderr) if as_json else contextlib.nullcontext()
+                with redir:
+                    lock_handle = self.enter_server_dir_lock(srv_dir, "smoke-biz", wait_lock_sec)
+                    ok_start = self.start_dev_server_internal(lock_handle=lock_handle)
+                if not ok_start:
+                    raise RuntimeError("自动启动隔离测试服失败，无法执行 smoke-biz。")
+                started_by_us = True
+
+            # 1. scriptdiag count
+            diag_out = clean_text_no_ansi(
+                invoke_console_socket_command("scriptdiag count", self.socket_host, self.socket_port, 3000, 450)
+            )
+            m_cnt = re.search(r"脚本统计：共(\d+)\s+加载(\d+)\s+启用(\d+)\s+失败(\d+)", diag_out)
+            m_root = re.search(r"根指令注册数=(\d+)", diag_out)
+            diag_ok = bool(m_cnt and m_root and int(m_cnt.group(4)) == 0 and int(m_root.group(1)) > 0)
+            checks.append({
+                "id": "scriptdiag_count",
+                "name": "scriptdiag count 失败 0 且根指令 > 0",
+                "passed": diag_ok,
+                "detail": re.sub(r"\r?\n", " | ", diag_out).strip(),
+            })
+
+            # 2. sa listFailed
+            lf_res = invoke_console_socket_list_failed_verified(self.socket_host, self.socket_port)
+            lf_ok = bool(lf_res["SaListOk"] and lf_res["SentinelReceived"] and not lf_res["ListFailedItems"] and lf_res["ScriptDiagFailed"] == 0)
+            checks.append({
+                "id": "sa_list_failed",
+                "name": "sa listFailed 空（哨兵已确认执行）",
+                "passed": lf_ok,
+                "detail": "空（已确认执行）" if lf_ok else str(lf_res["Error"]),
+            })
+
+            # 3. Core business commands registration
+            missing_cmds: List[str] = []
+            present_cmds: List[str] = []
+            for cname in core_commands:
+                exists_cmd, _ = query_exact_root_command(cname)
+                if exists_cmd:
+                    present_cmds.append(cname)
+                else:
+                    missing_cmds.append(cname)
+            checks.append({
+                "id": "core_commands",
+                "name": f"核心业务命令注册完整（{len(core_commands)} 项）",
+                "passed": len(missing_cmds) == 0,
+                "detail": f"已注册 {len(present_cmds)}/{len(core_commands)}" + (f" | 缺失: {', '.join(missing_cmds)}" if missing_cmds else ""),
+                "present": present_cmds,
+                "missing": missing_cmds,
+            })
+
+            # 4. Main vs subserver boundary assertion
+            bindemail_exists, _ = query_exact_root_command("bindemail")
+            if mode == "main":
+                eb_state = ""
+                for attempt in range(3):
+                    if attempt > 0:
+                        time.sleep(0.25)
+                    eb_state = clean_text_no_ansi(
+                        invoke_console_socket_command("scriptdiag state wayzer/user/emailBind", self.socket_host, self.socket_port, 3000, 600)
+                    )
+                    if "failReason=" in eb_state or "未找到脚本" in eb_state:
+                        break
+                eb_enabled = ("Enabled" in eb_state) and ("failReason=无" in eb_state)
+                boundary_ok = bindemail_exists and eb_enabled
+                boundary_detail = f"bindemail={bindemail_exists} | emailBindEnabled={eb_enabled}"
+            else:
+                req_sub_ok = all(c in present_cmds for c in ("register", "mail", "signin"))
+                boundary_ok = (not bindemail_exists) and req_sub_ok
+                boundary_detail = f"bindemail={bindemail_exists}(期望False) | register/mail/signin={req_sub_ok}"
+            checks.append({
+                "id": "mode_boundary",
+                "name": f"主分服注册边界断言（mode={mode}）",
+                "passed": boundary_ok,
+                "detail": boundary_detail,
+            })
+
+            # 5. Optional menu-preview navigation: 个人中心 (/playerinfo) -> 每日签到
+            if with_menu:
+                mp_status = clean_text_no_ansi(
+                    invoke_console_socket_command("menupreview status", self.socket_host, self.socket_port, 3000, 450)
+                )
+                if "MENUPREVIEW_STATUS ready=true" not in mp_status or "netServer=true" not in mp_status:
+                    checks.append({
+                        "id": "menu_preview_nav",
+                        "name": "个人中心 -> 每日签到导航回归",
+                        "passed": False,
+                        "detail": f"menupreview 未就绪: {mp_status}",
+                    })
+                else:
+                    stage_rel = f"config/menu-preview/smoke-biz-{os.getpid()}"
+                    stage_cap_rel = f"{stage_rel}/capture.json"
+                    stage_dir_abs = Path(srv_dir) / stage_rel
+                    stage_cap_abs = Path(srv_dir) / stage_cap_rel
+                    try:
+                        if stage_dir_abs.exists():
+                            shutil.rmtree(stage_dir_abs, ignore_errors=True)
+                        mp_cmd = f"menupreview out={stage_cap_rel} role=admin4 mobile=false wait=2500 clicks=text:自己,id:self_signin -- /playerinfo"
+                        mp_resp = clean_text_no_ansi(
+                            invoke_console_socket_command(mp_cmd, self.socket_host, self.socket_port, 15000, 1800)
+                        )
+                        deadline = time.monotonic() + 8.0
+                        while not stage_cap_abs.is_file() and time.monotonic() < deadline:
+                            time.sleep(0.15)
+                        nav_ok = (
+                            "MENUPREVIEW_OK" in mp_resp
+                            and "clickFailed=0" in mp_resp
+                            and stage_cap_abs.is_file()
+                        )
+                        frame_cnt = 0
+                        if stage_cap_abs.is_file():
+                            cap_data = read_json_file_safe(stage_cap_abs) or {}
+                            frame_cnt = len(cap_data.get("frames") or [])
+                            if frame_cnt < 3:
+                                nav_ok = False
+                        checks.append({
+                            "id": "menu_preview_nav",
+                            "name": "个人中心 -> 每日签到导航回归",
+                            "passed": nav_ok,
+                            "detail": f"frames={frame_cnt} | {re.sub(r'\\r?\\n', ' | ', mp_resp).strip()}",
+                        })
+                    finally:
+                        shutil.rmtree(stage_dir_abs, ignore_errors=True)
+        except Exception as exc:
+            fatal_err = str(exc)
+        finally:
+            redir = contextlib.redirect_stdout(sys.stderr) if as_json else contextlib.nullcontext()
+            with redir:
+                if started_by_us and not keep_running and srv_dir:
+                    self.stop_dev_server_internal(srv_dir, wait_sec=20, skip_lock_check=True)
+                if lock_handle is not None:
+                    self.exit_server_dir_lock(lock_handle, keep_if_server_running=(keep_running and started_by_us))
+
+        all_passed = (not fatal_err) and bool(checks) and all(c["passed"] for c in checks)
+        env_info = self.get_environment_summary(srv_dir)
+        report = {
+            "schemaVersion": 1,
+            "action": "smoke-biz",
+            "mode": mode,
+            "result": "PASS" if all_passed else "FAIL",
+            "finishedAt": now_local_iso(),
+            "environment": env_info,
+            "automatedChecks": checks,
+            "manualVerificationRequired": manual_required,
+            "error": fatal_err or None,
+        }
+
+        if as_json:
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+        else:
+            print(f"=== MDT DO 轻量业务接线回归（smoke-biz | mode={mode} | {report['result']}）===")
+            print(f"  运行环境 : OS={env_info['osFamily']} | JAR={env_info['serverJar']} | DB={env_info['database']}")
+            if fatal_err:
+                print(f"  执行错误 : {fatal_err}")
+            print("  已自动化验证项 :")
+            for c in checks:
+                mark = "PASS" if c["passed"] else "FAIL"
+                print(f"    [{mark}] {c['name']} -> {c['detail']}")
+            print("  仍需人工/正式库验证项 :")
+            for item in manual_required:
+                print(f"    - {item}")
+        return 0 if all_passed else 1
 
     def cmd_subserver(self, action: str) -> int:
         subdiff = TOOL_DIR / "subserver-diff.py"
@@ -2862,6 +4354,35 @@ def build_parser() -> argparse.ArgumentParser:
         description="MDT DO 跨平台标准化开发调试与验收工具（Windows / macOS / Linux，纯标准库）",
     )
     sub = parser.add_subparsers(dest="action")
+
+    # context
+    p_ctx = sub.add_parser("context", help="一键输出确定性项目上下文（分支/工作树/并行任务/测试服/分服/能力/提醒）")
+    add_common_server_args(p_ctx)
+    p_ctx.add_argument("--json", action="store_true", help="输出标准 JSON 格式")
+
+    # doctor
+    p_doc = sub.add_parser("doctor", help="全面诊断开发工具、测试服运行包、端口一致性与能力可用性")
+    add_common_server_args(p_doc)
+    p_doc.add_argument("--json", action="store_true", help="输出标准 JSON 格式")
+
+    # setup
+    p_setup = sub.add_parser("setup", help="幂等初始化隔离测试服骨架、启动器、server.properties 与 tools/dev-local.json")
+    add_common_server_args(p_setup)
+    p_setup.add_argument("--sa-jar", default="", help="可选：本机 ScriptAgent 3.4.0 JAR 路径")
+    p_setup.add_argument("--libs-dir", default="", help="可选：本机 libs/ 目录路径（Windows Junction / POSIX symlink 共享）")
+    p_setup.add_argument("--non-interactive", action="store_true", help="非交互模式（缺少必要参数直接报错退出）")
+    p_setup.add_argument("--json", action="store_true", help="输出标准 JSON 格式")
+
+    # smoke-biz
+    p_sbiz = sub.add_parser("smoke-biz", help="通过控制台 Socket 轻量回归核心业务命令接线与主分服注册边界")
+    add_common_server_args(p_sbiz)
+    p_sbiz.add_argument("--mode", choices=["main", "subserver"], default="main", help="业务边界模式（main 或 subserver）")
+    p_sbiz.add_argument("--auto-start", action="store_true", help="测试服未运行时自动启停")
+    p_sbiz.add_argument("--with-menu-preview", action="store_true", help="串联个人中心 -> 每日签到导航回归")
+    p_sbiz.add_argument("--sync-to-server", action="store_true", help="配合 --auto-start 启动前镜像脚本")
+    p_sbiz.add_argument("--keep-running", action="store_true", help="配合 --auto-start 回归后保持测试服运行")
+    p_sbiz.add_argument("--wait-lock-sec", type=int, default=0, help="遇锁排队等待秒数")
+    p_sbiz.add_argument("--json", action="store_true", help="输出标准 JSON 格式")
 
     # status
     p_st = sub.add_parser("status", help="查看测试服目录锁、进程、端口与在线诊断状态")
@@ -2986,6 +4507,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 2
 
     app = MdtDevApp(args)
+    if args.action == "context":
+        return app.cmd_context()
+    if args.action == "doctor":
+        return app.cmd_doctor()
+    if args.action == "setup":
+        return app.cmd_setup()
+    if args.action == "smoke-biz":
+        return app.cmd_smoke_biz()
     if args.action == "status":
         return app.cmd_status()
     if args.action == "env-check":
