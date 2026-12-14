@@ -5,7 +5,8 @@
 
 ## Unreleased
 
-- **社区合规加固、权限收拢与反变相交易治理**：默认关闭玩家间 MDC 转账/个人红包与邮件资产交换接口，永久下线 `facephd` 对赌玩法，将每日签到改造为纯正向零扣分模式（稳妥/幸运波动），为商店抽奖补齐概率公示并清理高敏技能文案；将 `/js`、`/trustpoint` 写操作、`/setlevel`、`/setadmin`、`/accountqq`、`/setpassword`、`/deleteaccount` 及游戏内邮件发奖收拢为控制台管控，取消 4 级无限点赞上限，并补齐注册前隐私告知、内置锁定合规 Wiki 与门户免责声明，详见 `docs/compliance-rules.md`。
+- **务实合规治理、`4-` 常务管理隔离、统一 18+ 扩展玩法协议与门户反代模板**：新增 `4-` 常务管理等级（保留日常高权、非 4 级账号改密、自设 MDC 与无限点赞，硬禁 `/js`、改等级、`scriptAgent.*`、改他人 MDC、改 4 级账号与邮件发奖）；新增 `trustPointReward.kts` 被赞方每日获赞 MDC 上限（默认 `500`、可配置）；新增统一模块 `wayzer/user/riskAgreement.kts`（`/agreement`）为高波动签到、抽奖大厅、商店随机抽奖/终极随机、高考技能等提供首次进入 18+ 确认并落库；保留高波动/久留美签到与社区技能原名，柔和化涉赌台词并默认关闭高波动全服广播；将 `facephd` 改造为纯荣誉无转币预言对决，默认关闭 `/pay`、个人 `/redpacket` 与邮件计次互换；补齐进服公告、锁定合规 Wiki、门户 `rules.html`、`CF-Connecting-IP` 识别及 Cloudflare Tunnel 无 443 端口 HTTPS 反代模板与文档，详见 `docs/compliance-rules.md`。
+
 - **封禁系统与原版 `settings.bin` 联动及防误封拦截**：拦截游戏内原版玩家列表「封禁」按钮误触发的永久+IP连坐封禁，打通 `/banlist`、`/banips`、`/unbanX`、`/unbanip` 与 `/security check` 对原版 `settings.bin` UUID/IP/网段封禁的展示、校验与同步解除。
 - **服务端运行基线升级至 MindustryX B513（v160.8）**：主服（MDT DO）与分服（MDC DO）服务端 JAR 基线同步跟进至 `server-2026.11.28.B513.jar`（Mindustry v160.8 / `prerelease-2026.11.28.B513`），门户展示标签与兼容/架构/部署文档同步更新。
 - **每日/每周签到系统（#46）**：新增 `wayzer/user/signIn.kts`（`/signin`、`/签到`）、`MdtSignInDaily`/`MdtSignInWeekly` 表及 `DatabaseFeature.SignIn`（`/signintoggle`、`/signinadmin`），按信任等级发放基础 MDC 与 `3++`/`4` 级自然周工资，提供稳妥（`×1`）、赌狗（`-2.5x~+2.5x`）与 2 级资历解锁的 `[pink]久留美`（`-100x~+80x`）模式（负倍率最低扣至 `0` 且不扣累计 MDC）、3 秒两段式全服广播及「今日排行榜」Top 10 子菜单，详见 `docs/trust-system.md`。

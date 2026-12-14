@@ -1,0 +1,28 @@
+# Cloudflare Tunnel (cloudflared) 反代模板 —— 适用于无公网 443 端口的 VPS
+#
+# 使用方式（参考 docs/web-portal.md 的 Cloudflare Tunnel 章节）：
+# 1. 在 Cloudflare Zero Trust -> Networks -> Tunnels 创建隧道，或本地执行 `cloudflared tunnel create mdtdo-portal`
+# 2. 复制本文件为实际运行配置（勿提交真实 tunnel ID 与凭据文件进仓库），替换下方占位符
+# 3. 将 stats-web 的 web-config.json 改回仅监听 127.0.0.1（见同目录 web-config.tunnel.example.json）
+# 4. 在 VPS 防火墙关闭原 40148 / 6569 端口对公网直连，只保留 cloudflared 出站连接
+
+tunnel: <YOUR-TUNNEL-UUID>
+credentials-file: C:\ProgramData\cloudflared\<YOUR-TUNNEL-UUID>.json
+
+ingress:
+  # 主服门户（stats-web 监听 127.0.0.1:40148）
+  - hostname: portal.example.com
+    service: http://127.0.0.1:40148
+    originRequest:
+      connectTimeout: 10s
+      noHappyEyeballs: true
+
+  # 如同一台机器或独立隧道挂分服门户（stats-web 监听 127.0.0.1:6569），按需保留或删掉本段
+  - hostname: sub-portal.example.com
+    service: http://127.0.0.1:6569
+    originRequest:
+      connectTimeout: 10s
+      noHappyEyeballs: true
+
+  # 兜底拒绝所有未匹配域名
+  - service: http_status:404

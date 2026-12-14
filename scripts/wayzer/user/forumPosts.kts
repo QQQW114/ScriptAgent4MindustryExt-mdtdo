@@ -274,7 +274,7 @@ private fun canManageForum(player: Player): Boolean =
     with(trustLevel) { hasTrustLevel(player, "3+") }
 
 private fun canAdminForum(player: Player): Boolean =
-    with(trustLevel) { isTrustAdmin(player) }
+    with(trustLevel) { isSeniorAdminOrHigher(player) }
 
 private fun canEditForumPost(player: Player, post: MdtStorage.ForumPostRecord, isProtected: Boolean = false): Boolean =
     (!isProtected || canAdminForum(player)) && (canManageForum(player) || playerUid(player) == post.authorUid)

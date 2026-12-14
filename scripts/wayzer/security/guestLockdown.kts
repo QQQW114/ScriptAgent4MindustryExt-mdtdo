@@ -50,7 +50,7 @@ private fun isGuest(player: Player): Boolean =
 
 private fun canManageLockdown(operator: Player?): Boolean {
     if (operator == null) return true
-    return with(trustLevel) { isTrustAdmin(operator) || isPluginAdmin(operator) }
+    return with(trustLevel) { isPluginAdminOrHigher(operator) }
 }
 
 private fun commandNameOf(text: String): String? {

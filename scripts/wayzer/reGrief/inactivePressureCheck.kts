@@ -90,7 +90,7 @@ private fun hasValidMailStaffCredential(player: Player): Boolean {
         val enabled = methods.getEnabled.invoke(record) as? Boolean == true
         val credUsid = methods.getUsid.invoke(record) as? String
         val levelCode = methods.getLevelCode.invoke(record) as? String
-        enabled && credUsid == usid && (levelCode == "3++" || levelCode == "4")
+        enabled && credUsid == usid && (levelCode == "3++" || levelCode == "4-" || levelCode == "4")
     }.getOrDefault(false)
 }
 

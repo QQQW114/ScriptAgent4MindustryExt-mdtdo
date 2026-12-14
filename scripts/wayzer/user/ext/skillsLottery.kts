@@ -3,6 +3,7 @@
 @file:Depends("coreLibrary/db", "保底与全服共振进度持久化")
 @file:Depends("wayzer/user/trustLevel", "双因子身份鉴权（支持核验通过的 staff:<uuid> 使用邮件券与 MDC 抽奖）")
 @file:Depends("wayzer/user/trustPoint", "MDC 扣除、奖励发放与全服共振系统红包")
+@file:Depends("wayzer/user/riskAgreement", "扩展玩法18+授权协议")
 @file:Depends("wayzer/user/ext/skills", "资历等级校验与技能主菜单入口")
 @file:Depends("wayzer/user/skillShop", "11 项传说/超越协议技能互通解锁")
 @file:Depends("wayzer/user/ext/skillsLotteryUnits", "分级模块化特殊单位、World Markers 引擎与即时特效")
@@ -88,6 +89,7 @@ name = "抽奖系统"
 private val skillsCore = contextScript<Skills>()
 private val trustLevel = contextScript<wayzer.user.TrustLevel>()
 private val trustPoint = contextScript<wayzer.user.TrustPoint>()
+private val riskAgreement = contextScript<wayzer.user.RiskAgreement>()
 private val skillShop = contextScript<SkillShop>()
 private val unitEngine = contextScript<SkillsLotteryUnits>()
 
@@ -2038,6 +2040,9 @@ private suspend fun performDraw(player: Player, count: Int, isFreeDraw: Boolean 
         player.sendMessage("[yellow]未登录游客无法参与抽奖，请先使用 [gold]/login[] 登录或 [gold]/register[] 注册账号。")
         return
     }
+    if (!identity.isStaffTemp && !with(riskAgreement) { ensureRiskAgreementAccepted(player, "抽奖大厅") }) {
+        return
+    }
     val drawEpoch = lotteryRoundEpoch.get()
     val uid = identity.subjectUid
     val actualCount = if (isFreeDraw) 1 else count
@@ -2446,10 +2451,14 @@ private suspend fun openLotteryLobby(player: Player) {
         player.sendMessage(err)
         return
     }
-    val uid = resolveLotteryIdentity(player)?.subjectUid ?: run {
+    val identity = resolveLotteryIdentity(player) ?: run {
         player.sendMessage("[yellow]未登录游客无法参与抽奖，请先使用 [gold]/login[] 登录或 [gold]/register[] 注册账号。")
         return
     }
+    if (!identity.isStaffTemp && !with(riskAgreement) { ensureRiskAgreementAccepted(player, "抽奖大厅") }) {
+        return
+    }
+    val uid = identity.subjectUid
     val lobbyEpoch = lotteryRoundEpoch.get()
     var lobbyMenuRef: MenuV4? = null
     try {

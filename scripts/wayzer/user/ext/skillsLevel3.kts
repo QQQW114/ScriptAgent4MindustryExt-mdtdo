@@ -1,4 +1,5 @@
 @file:Depends("wayzer/user/ext/skills", "技能系统核心")
+@file:Depends("wayzer/user/riskAgreement", "扩展玩法18+授权协议")
 @file:Depends("wayzer/ext/soundEffectMenu", "服务器小音效菜单")
 
 package wayzer.user.ext
@@ -78,6 +79,7 @@ import kotlin.time.Duration.Companion.seconds
 
 private val skillsCore = contextScript<Skills>()
 private val soundEffects = contextScript<wayzer.ext.SoundEffectMenu>()
+private val riskAgreement = contextScript<wayzer.user.RiskAgreement>()
 private fun levelError(player: Player, required: String): String? = skillsCore.levelError(player, required)
 private fun spendSkillCost(player: Player, cost: Int, code: String): Boolean = skillsCore.spendSkillCost(player, cost, code)
 private val trustPoint get() = skillsCore.trustPoint
@@ -733,6 +735,7 @@ command("gaokao", "3级技能：参加高考".with(), commands = SkillCommands) 
     attr(ClientOnly)
     skillBody {
         levelError(player, "3")?.let { returnReply("[red]$it".with()) }
+        if (!with(riskAgreement) { ensureRiskAgreementAccepted(player, "随机积分技能（参加高考）") }) return@skillBody
         val uid = PlayerData[player].id
         val today = LocalDate.now().toString()
         val key = "skill.gaokao.$uid.lastDate"
@@ -745,9 +748,10 @@ command("gaokao", "3级技能：参加高考".with(), commands = SkillCommands) 
         val score = Random.nextInt(0, 751)
         val reward = gaokaoReward(score)
         if (score < 400) {
+            with(trustPoint) { addTrustPoints(uid, -reward, "Skill:gaokao") }
             broadcast(
-                "[yellow]{player.name}[white]参加了模拟高考并取得了[accent]{score}分[white]，再接再厉！（无额外扣除 MDC）"
-                    .with("player" to player, "score" to score),
+                "[yellow]{player.name}[white]参加了高考并取得了[accent]{score}分[white]的傲人成绩！ta获得了：[gold]扣除{reward}MDC[white]的奖励！"
+                    .with("player" to player, "score" to score, "reward" to reward),
                 quite = true
             )
             return@skillBody

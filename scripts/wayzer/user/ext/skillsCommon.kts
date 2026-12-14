@@ -76,13 +76,13 @@ private fun clearNearbyFires(player: Player, radiusTiles: Int = 10): Int = skill
 private fun coreOrReply(player: Player): mindustry.gen.Building? = player.team().core()
 
 // 通用技能：均受 noskill/PVP 影响，无消耗，统一120秒冷却。
-command("clearSelf", "通用技能：快速重生".with(), commands = SkillCommands) {
-    aliases = listOf("快速重生", "重置机体")
+command("clearSelf", "通用技能：紫砂".with(), commands = SkillCommands) {
+    aliases = listOf("紫砂")
     attr(SkillPrecheck); attr(SkillNoPvp); attr(SkillCooldown(120_000))
     skillBody {
         val unit = player.unit() ?: returnReply("[red]无法获取当前单位".with())
         unit.kill()
-        broadcastSkill("快速重生")
+        broadcastSkill("紫砂")
     }
 }
 
@@ -99,8 +99,8 @@ command("kill", "通用技能：自爆".with(), commands = SkillCommands) {
     }
 }
 
-command("cola", "通用技能：应急过载".with(), commands = SkillCommands) {
-    aliases = listOf("应急过载", "生可乐")
+command("cola", "通用技能：紫薇".with(), commands = SkillCommands) {
+    aliases = listOf("紫薇", "生可乐")
     attr(SkillPrecheck); attr(SkillNoPvp); attr(SkillCooldown(120_000))
     skillBody {
         val unit = player.unit() ?: returnReply("[red]无法获取当前单位".with())
@@ -109,7 +109,7 @@ command("cola", "通用技能：应急过载".with(), commands = SkillCommands) 
         unit.apply(StatusEffects.overclock, duration)
         unit.apply(StatusEffects.shielded, duration)
         unit.apply(StatusEffects.fast, duration)
-        broadcastSkill("应急过载")
+        broadcastSkill("紫薇")
     }
 }
 
