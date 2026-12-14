@@ -55,7 +55,15 @@ private val MAIL_MENU_TIMEOUT_MILLIS = 30 * 60_000
 private val MAIL_INPUT_TIMEOUT_MILLIS = 15 * 60_000
 private val MAIL_MAX_TITLE_LENGTH = 48
 private val MAIL_MAX_BODY_LENGTH = 2400
-private val MAIL_MAX_TICKET_AMOUNT = 99
+private val MAIL_MAX_TICKET_AMOUNT = 10
+private val allowInGameAdminMailReward by config.key(
+    false,
+    "是否允许游戏内 4 级管理员通过 /mail admin 附带发放 MDC 或抽奖券（合规风控默认关闭，游戏内仅发纯文本通知邮件）"
+)
+private val countableExchangeEnabled by config.key(
+    false,
+    "是否启用计数型资产单向划转/双边互换后端接口（合规风控默认关闭，切断变相资产转移路径）"
+)
 private val MAIL_ADMIN_PAGE_SIZE = 5
 private val MAIL_INBOX_PAGE_SIZE = 5
 private val MAIL_COL_DESKTOP = 780f
@@ -523,6 +531,9 @@ private fun validateDraftForSend(
     }
     if (draft.mdcAmount < 0 || draft.lotteryTickets < 0) {
         return "奖励数量不能为负数。"
+    }
+    if (!allowInGameAdminMailReward && (draft.mdcAmount > 0 || draft.lotteryTickets > 0)) {
+        return "合规风控限制：当前禁止游戏内通过 /mail admin 附带发放 MDC 或抽奖券，仅可发送纯文本通知邮件。"
     }
     val validationCtx = MailRewardValidationContext(
         actor = identity,
@@ -1149,6 +1160,10 @@ private suspend fun openMailComposer(player: Player) {
                 selfMenu.refresh()
             }
             val setMdcAct = action("draft_set_mdc") {
+                if (!allowInGameAdminMailReward) {
+                    MenuV4Toast.warn(player, '!', "合规风控已关闭游戏内邮件附带发放 MDC，仅支持发送纯文本通知。")
+                    return@action
+                }
                 val input = askMailText(
                     player,
                     promptTitle = "设置每人单人 MDC 面额",
@@ -1168,6 +1183,10 @@ private suspend fun openMailComposer(player: Player) {
                 selfMenu.refresh()
             }
             val setTicketAct = action("draft_set_tickets") {
+                if (!allowInGameAdminMailReward) {
+                    MenuV4Toast.warn(player, '!', "合规风控已关闭游戏内邮件附带发放抽奖券，仅支持发送纯文本通知。")
+                    return@action
+                }
                 val input = askMailText(
                     player,
                     promptTitle = "设置单抽免费券数量",
@@ -2226,6 +2245,9 @@ private suspend fun executeExchangeInternal(
     amount: Int,
     reason: String,
 ): MdtStorage.MailAssetExchangeResult {
+    if (!countableExchangeEnabled) {
+        return MdtStorage.MailAssetExchangeResult(false, "compliance_disabled", "合规风控限制：计数型资产划转接口已关闭。")
+    }
     if (!isDatabaseFeatureEnabled(DatabaseFeature.Mail)) {
         return MdtStorage.MailAssetExchangeResult(false, "feature_disabled", "游戏内邮件及资产交换功能已被管理员暂停。")
     }
@@ -2279,6 +2301,9 @@ private suspend fun executeSwapInternal(
     amountB: Int,
     reason: String,
 ): MdtStorage.MailAssetSwapResult {
+    if (!countableExchangeEnabled) {
+        return MdtStorage.MailAssetSwapResult(false, "compliance_disabled", "合规风控限制：计数型资产双边互换接口已关闭。")
+    }
     if (!isDatabaseFeatureEnabled(DatabaseFeature.Mail)) {
         return MdtStorage.MailAssetSwapResult(false, "feature_disabled", "游戏内邮件及资产交换功能已被管理员暂停。")
     }

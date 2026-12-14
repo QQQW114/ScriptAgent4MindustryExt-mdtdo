@@ -347,8 +347,14 @@ private fun resolveLevelTarget(text: String): LevelTarget {
     return LevelTarget(uid, name, data?.player)
 }
 
+private val restrictHighPrivilegeCommandsToConsole by config.key(
+    true,
+    "是否将 /setlevel、/locklevel、/setadmin、/mailstaffbind、/mailstaffunbind 收拢为仅控制台可执行（合规收权默认开启）"
+)
+
 private fun canSetLevel(operator: Player?): Boolean {
     if (operator == null) return true // 控制台
+    if (restrictHighPrivilegeCommandsToConsole) return false
     return isTrustAdmin(operator)
 }
 
@@ -386,10 +392,9 @@ private fun setNativeAdmin(target: Player, admin: Boolean): Boolean {
     return changed || oldNative != admin
 }
 
-// 4级玩家会在权限事件中加入 @admin。这里补齐 @admin 的通配权限，避免部分管理指令
-// 只设置了 permission/requirePermission 但没有单独 registerDefault 时，4级仍无法使用。
+// 4级玩家会在权限事件中加入 @admin。这里仅保留常规脚本命名空间权限，
+// 不再授予 scriptAgent.* 通配权（防止游戏内热重载/操控脚本引擎）。
 PermissionApi.registerDefault(
-    "scriptAgent.*",
     "coreLibrary.*",
     "coreMindustry.*",
     "wayzer.*",
@@ -452,7 +457,7 @@ command("setlevel", "管理指令：设置玩家信任等级") {
     permission = "wayzer.admin.trustLevel"
     body {
         if (!canSetLevel(player)) {
-            returnReply("[red]权限不足：只有4级用户或admin可以修改玩家等级".with())
+            returnReply("[red]权限不足：为防止权限越权扩散，该指令已收拢为仅服务器控制台可执行。".with())
         }
         if (arg.size < 2) replyUsage()
 
@@ -491,7 +496,7 @@ command("locklevel", "管理指令：锁定/解除玩家信任等级自动调整
     permission = "wayzer.admin.trustLevel"
     body {
         if (!canSetLevel(player)) {
-            returnReply("[red]权限不足：只有4级用户或admin可以锁定玩家等级".with())
+            returnReply("[red]权限不足：为防止权限越权扩散，该指令已收拢为仅服务器控制台可执行。".with())
         }
         if (arg.isEmpty()) replyUsage()
 
@@ -523,7 +528,7 @@ command("setadmin", "管理指令：设置/取消玩家原生管理员") {
     permission = "wayzer.admin.trustLevel"
     body {
         if (!canSetLevel(player)) {
-            returnReply("[red]权限不足：只有4级用户或admin可以设置原生管理员".with())
+            returnReply("[red]权限不足：为防止权限越权扩散，该指令已收拢为仅服务器控制台可执行。".with())
         }
         if (arg.isEmpty()) replyUsage()
 
@@ -567,7 +572,7 @@ command("mailstaffbind", "管理指令：为未注册3++/4级管理员绑定邮�
     permission = "wayzer.admin.trustLevel"
     body {
         if (!canSetLevel(player)) {
-            returnReply("[red]权限不足：只有4级用户或控制台可以绑定邮件双因子凭证".with())
+            returnReply("[red]权限不足：为防止权限越权扩散，该指令已收拢为仅服务器控制台可执行。".with())
         }
         if (arg.isEmpty()) replyUsage()
         val target = resolveOnlineLevelTarget(arg[0])
@@ -601,7 +606,7 @@ command("mailstaffunbind", "管理指令：解除未注册管理员邮件双因�
     permission = "wayzer.admin.trustLevel"
     body {
         if (!canSetLevel(player)) {
-            returnReply("[red]权限不足：只有4级用户或控制台可以解绑邮件双因子凭证".with())
+            returnReply("[red]权限不足：为防止权限越权扩散，该指令已收拢为仅服务器控制台可执行。".with())
         }
         if (arg.isEmpty()) replyUsage()
         val targetUuid = resolveOnlineLevelTarget(arg[0])?.uuid() ?: arg[0].trim()

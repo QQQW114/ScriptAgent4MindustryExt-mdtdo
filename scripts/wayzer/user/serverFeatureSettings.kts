@@ -301,7 +301,7 @@ private fun databaseFeatureDescription(feature: DatabaseFeature): String = when 
     DatabaseFeature.Leaderboard -> "全服玩家数据排行榜统计与展示"
     DatabaseFeature.PlayerProfileStats -> "玩家信息面板中的数据库战绩与统计展示"
     DatabaseFeature.Mail -> "游戏内邮件发送、领取与登录补发功能"
-    DatabaseFeature.SignIn -> "每日签到（稳妥/赌狗/久留美）与3++/4级每周工资"
+    DatabaseFeature.SignIn -> "每日正向签到（稳妥/幸运波动）与3++/4级每周工资"
 }
 
 private suspend fun confirmDefaultLevelChange(player: Player, levelCode: String): Boolean {

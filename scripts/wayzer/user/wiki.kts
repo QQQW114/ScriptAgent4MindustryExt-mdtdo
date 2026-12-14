@@ -47,6 +47,7 @@ private val trustLevel = contextScript<TrustLevel>()
 private val textInput = contextScript<coreMindustry.UtilTextInput>()
 
 private val WIKI_SEEDED_KEY = "wiki.seeded.v1"
+private val WIKI_COMPLIANCE_SEEDED_KEY = "wiki.compliance.seeded.v1"
 private val WIKI_LIST_PAGE_SIZE = 8
 private val WIKI_MANAGE_PAGE_SIZE = 6
 // 双断点 responsiveListColumn 会序列化正文 2 份；单页同时限制字符与 UTF-8 字节数（5500B * 2 = 11000B），远离 32768B 解压上限。
@@ -2241,16 +2242,73 @@ private suspend fun openWikiTrashPageMenu(player: Player, id: String, trashPage:
     applyWikiModalOutcome(player, null, outcome)
 }
 
+private data class ComplianceWikiSeed(
+    val id: String,
+    val title: String,
+    val body: String,
+)
+
+private val complianceWikiSeeds: List<ComplianceWikiSeed> = listOf(
+    ComplianceWikiSeed(
+        id = "compliance-disclaimer",
+        title = "[gold]非盈利社区声明与免责说明",
+        body = """
+            |# 非盈利社区声明与免责说明
+            |1. 本服务器为个人兴趣驱动的 Mindustry 开源联机社区，全部服务器与运维成本由维护者自负，不以营利为目的。
+            |2. 本服务器不提供任何形式的人民币充值、赞助收费、会员售卖、提现、回购或现实交易担保服务。
+            |3. 本服与任何第三方社区无隶属关系；规则中引用的外部友善社区准则仅作氛围参考。
+            |4. 玩家在游戏内聊天、帖子、称号及投稿中的言行由发布者自行负责，严禁发布违法违规、色情低俗、涉赌涉毒、侵权及诈骗引流内容。
+            |5. 注册时收集的 QQ 号与邮箱（主服）仅用于账号唯一标识、登录验证与反刷风控，你可随时通过 `/deleteownaccount` 自助注销账号与关联数据。
+        """.trimMargin(),
+    ),
+    ComplianceWikiSeed(
+        id = "mdc-policy",
+        title = "[gold]MDC 虚拟积分合规管理规定",
+        body = """
+            |# MDC 虚拟积分合规管理规定
+            |1. MDC（MDT DO Credit）仅为本服局内成长与娱乐积分，不具备任何法定货币、数字货币或现实财产价值。
+            |2. 本服务器采用单向闭环积分机制：已关闭玩家间转账、个人红包与对赌玩法，仅限账号本人在局内按规则消耗。
+            |3. 严禁以人民币、礼品卡、实物或任何现实经济利益买卖、代充、担保或变相交易 MDC 与账号。
+            |4. 严禁利用游戏结果、随机玩法或积分输赢在服内外组织、参与任何形式的现实财物赌博。
+            |5. 所有管理人员不得利用权限修改他人积分、参与私下交易或牟利；违规行为一经核实立即封禁账号并留存必要日志配合依法处置。
+        """.trimMargin(),
+    ),
+    ComplianceWikiSeed(
+        id = "minor-protection",
+        title = "[gold]未成年人保护与监护人反馈指引",
+        body = """
+            |# 未成年人保护与监护人反馈指引
+            |1. 本服务器为非盈利兴趣联机社区，不向任何用户收取费用，亦不提供充值或现实货币交易渠道。
+            |2. 未成年人应在法定监护人知情、同意及监督下合理安排学习与休息时间，遵守国家关于未成年人网络保护与合理游戏的相关要求。
+            |3. 如监护人发现未成年人存在过度游戏、未经允许使用账号、私下交易或遭遇不友善言行，请通过服务器公告或管理组公示的联系方式与服主取得联系。
+            |4. 核实必要监护关系后，管理组将及时协助采取账号限制、封禁访问或注销账号并清除相关数据等措施。
+        """.trimMargin(),
+    ),
+)
+
 private fun seedInitialWikiIfNeeded() {
     if (!wikiEnabled()) return
-    if (MdtStorage.getSetting(WIKI_SEEDED_KEY) == "true") return
-    if (!wikiEnabled()) return
-    if (MdtStorage.getWikiPageRecord(initialWikiId) == null && MdtStorage.isWikiEmpty()) {
+    if (MdtStorage.getSetting(WIKI_SEEDED_KEY) != "true") {
         if (!wikiEnabled()) return
-        saveWikiPage(initialWikiId, initialWikiTitle, initialWikiBody, null)
+        if (MdtStorage.getWikiPageRecord(initialWikiId) == null && MdtStorage.isWikiEmpty()) {
+            if (!wikiEnabled()) return
+            saveWikiPage(initialWikiId, initialWikiTitle, initialWikiBody, null)
+        }
+        if (!wikiEnabled()) return
+        MdtStorage.setSetting(WIKI_SEEDED_KEY, "true")
     }
-    if (!wikiEnabled()) return
-    MdtStorage.setSetting(WIKI_SEEDED_KEY, "true")
+    if (MdtStorage.getSetting(WIKI_COMPLIANCE_SEEDED_KEY) != "true") {
+        if (!wikiEnabled()) return
+        complianceWikiSeeds.forEach { seed ->
+            if (!wikiEnabled()) return
+            if (MdtStorage.getWikiPageRecord(seed.id) == null) {
+                saveWikiPage(seed.id, seed.title, seed.body, null, action = "初始化")
+                setWikiProtected(seed.id, true)
+            }
+        }
+        if (!wikiEnabled()) return
+        MdtStorage.setSetting(WIKI_COMPLIANCE_SEEDED_KEY, "true")
+    }
 }
 
 onEnable {

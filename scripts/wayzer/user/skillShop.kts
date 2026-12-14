@@ -128,6 +128,7 @@ private data class SkillShopDefinition(
     val pvpDisabled: Boolean = true,
     val allowDead: Boolean = false,
     val protocolTier: ProtocolTier = ProtocolTier.NONE,
+    val retired: Boolean = false,
 )
 
 private val shopList = contextScript<wayzer.user.ShopList>()
@@ -153,13 +154,13 @@ private val skillDefinitions = listOf(
     SkillShopDefinition("10", "rain", "唤雨", "让当前地图下雨60秒", buyPrice = 10, useCost = 0, cooldownMillis = 240_000, ignoreNoSkills = true, pvpDisabled = false),
     SkillShopDefinition("11", "kickmebutoct", "踢自己送oct", "踢出自己并为本队召唤oct", buyPrice = 60, useCost = 10, oncePerGame = true),
     SkillShopDefinition("12", "imcute", "我很可爱", "为自己添加2 MDC", buyPrice = 1, useCost = 0, oncePerGame = true, ignoreNoSkills = true, pvpDisabled = false, allowDead = true),
-    SkillShopDefinition("13", "lottery", "抽奖", "随机获得少量或大量MDC", buyPrice = 20, useCost = 5, oncePerGame = true, ignoreNoSkills = true, pvpDisabled = false, allowDead = true),
+    SkillShopDefinition("13", "lottery", "趣味抽奖", "随机获得1/2/5/10/99 MDC（概率：47.6%/23.8%/14.3%/12.4%/1.9%）", buyPrice = 20, useCost = 5, oncePerGame = true, ignoreNoSkills = true, pvpDisabled = false, allowDead = true),
     SkillShopDefinition("14", "randomunit", "随机单位", "从所有可召唤单位中抽一个", buyPrice = 60, useCost = 10, oncePerGame = true),
     SkillShopDefinition("15", "ultirandom", "[purple]终极随机", "谁知道会出现什么呢？", buyPrice = 200, useCost = 66, cooldownMillis = 20_000),
     SkillShopDefinition("16", "missilestorm", "导弹风暴", "5秒内持续召唤随机创伤导弹", buyPrice = 100, useCost = 20, cooldownMillis = 300_000),
     SkillShopDefinition("17", "fishonlyyou", "此生只属鱼你", "召唤一只只属于你的飞行 risso 鱼鱼，会试图跟随你（释放消耗2 MDC）", buyPrice = 10, useCost = 2, requiredLevelCode = "2"),
     SkillShopDefinition("18", "missileburst", "导弹连射", "从当前单位朝向连续发射40个合金创伤分裂小导弹", buyPrice = 100, useCost = 10),
-    SkillShopDefinition("19", "facephd", "[gold]对面对面读博", "双方下注猜胜负；PVP赌胜队，非PVP赌本局正常完成或失败/换图；发起者额外支付10%手续费", buyPrice = 200, useCost = 0, oncePerGame = true, ignoreNoSkills = true, pvpDisabled = false, allowDead = true),
+    SkillShopDefinition("19", "facephd", "[gray]已下线互动技能[]", "因社区合规与反变相交易规定已下线停用", buyPrice = 200, useCost = 0, oncePerGame = true, ignoreNoSkills = true, pvpDisabled = false, allowDead = true, retired = true),
     // 20-30 为抽奖互通协议技能（传说 5 项 + 超越 6 项，商店高价直购，抽奖可免费抽中）
     SkillShopDefinition("20", "proto_full_battery", "[gold]能源满充协议", "充满当前队伍所有电池储备", buyPrice = 5000, useCost = 45, requiredLevelCode = "2", oncePerGame = true, protocolTier = ProtocolTier.LEGENDARY),
     SkillShopDefinition("21", "proto_overdrive600", "[gold]过充超速协议", "脚下己方建筑获得600%效率120秒", buyPrice = 5000, useCost = 25, requiredLevelCode = "2", cooldownMillis = 500_000, protocolTier = ProtocolTier.LEGENDARY),
@@ -285,13 +286,13 @@ private fun compactShopDescription(def: SkillShopDefinition): String = when (def
     "rain" -> "当前地图下雨60秒"
     "kickmebutoct" -> "自踢并召唤oct"
     "imcute" -> "给自己+2MDC"
-    "lottery" -> "随机抽取MDC"
+    "lottery" -> "随机抽MDC(概率已公示)"
     "randomunit" -> "抽取一个随机单位"
     "ultirandom" -> "随机触发强力效果"
     "missilestorm" -> "5秒随机导弹风暴"
     "fishonlyyou" -> "召唤专属跟随鱼鱼"
     "missileburst" -> "朝向连射40发小导弹"
-    "facephd" -> "下注猜胜负，发起者付手续费"
+    "facephd" -> "已合规下线停用"
     "proto_full_battery" -> "充满本队全部电池储备"
     "proto_overdrive600" -> "脚下建筑600%效率120s"
     "proto_last_breath" -> "核心120秒无敌保护罩"
@@ -373,6 +374,10 @@ private class ShopSkillPrecheck(private val def: SkillShopDefinition) : CommandH
 private val skillPurchasesInProgress = ConcurrentHashMap.newKeySet<Pair<String, String>>()
 
 private suspend fun buySkill(player: Player, def: SkillShopDefinition): Boolean {
+    if (def.retired) {
+        player.sendMessage("[yellow]该技能因社区合规要求已下线停用，不可购买。")
+        return false
+    }
     if (!PlayerData[player].authed) {
         player.sendMessage("[yellow]未登录游客无法购买技能，请先使用 [gold]/login[] 登录或 [gold]/register[] 注册。")
         return false
@@ -480,9 +485,9 @@ private suspend fun prepareSkillShopTab(ctx: ShopTabContext) {
     ctx.tabState[SkillShopConfig.SUB_TAB_KEY] = subTab
 
     val rawPage = (ctx.tabState[SkillShopConfig.PAGE_KEY] as? Number)?.toInt() ?: 1
-    val regularItems = sortedSkillItems().filter { it.protocolTier == ProtocolTier.NONE }
+    val regularItems = sortedSkillItems().filter { !it.retired && it.protocolTier == ProtocolTier.NONE }
     val protocolItems = sortedSkillItems()
-        .filter { it.protocolTier != ProtocolTier.NONE }
+        .filter { !it.retired && it.protocolTier != ProtocolTier.NONE }
         .sortedWith(
             compareByDescending<SkillShopDefinition> { it.protocolTier.ordinal }
                 .thenBy { it.id.toIntOrNull() ?: Int.MAX_VALUE }
@@ -2490,7 +2495,7 @@ onEnable {
             render = { ctx -> renderSkillShopTab(ctx) },
         )
     }
-    skillDefinitions.forEach { def ->
+    skillDefinitions.filterNot { it.retired }.forEach { def ->
         SkillMenuRegistry.register(
             SkillMenuEntry(
                 code = def.code,
@@ -2881,13 +2886,11 @@ command("missileburst", "商店技能：导弹连射".with(), commands = SkillCo
     }
 }
 
-command("facephd", "商店技能：[gold]对面对面读博".with(), commands = SkillCommands) {
-    aliases = listOf("对面对面读博", "面对面读博", "读博", "赌博", "faceDoctor")
-    val def = skillByCode.getValue("facephd")
+command("facephd", "商店技能：已合规下线".with(), commands = SkillCommands) {
+    aliases = listOf("对面对面读博", "面对面读博", "faceDoctor")
     attr(ClientOnly)
     skillBody {
-        useRequirementError(player, def)?.let { returnReply("[red]无法使用技能：$it".with()) }
-        openFaceDoctorWagerMenu(player)
+        returnReply("[yellow]该互动对赌玩法因服务器合规与反变相交易规定已永久下线停用。".with())
     }
 }
 
@@ -2969,7 +2972,7 @@ command("ultirandom", "商店技能：[purple]终极随机".with(), commands = S
             }
             6 -> {
                 val count = replaceLogicDisplaysWithSolarPanels()
-                broadcast("[purple]{player.name}[white]激活了[purple]终极随机[white]：涩图禁令！已将[accent]{count}[white]个逻辑显示单元替换为太阳能板！".with("player" to player, "count" to count), quite = true)
+                broadcast("[purple]{player.name}[white]激活了[purple]终极随机[white]：画板清理令！已将[accent]{count}[white]个逻辑显示单元替换为太阳能板！".with("player" to player, "count" to count), quite = true)
             }
             7 -> {
                 val result = openAllTechLimitsByUltimate()

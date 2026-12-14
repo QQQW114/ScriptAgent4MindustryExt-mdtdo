@@ -60,14 +60,13 @@ private val voteMutex = Mutex()
 private var prunedDailyDate: String? = null
 
 private fun likeLimits(level: Int): VoteLimits = when {
-    level >= 4 -> VoteLimits(null, null)
+    // 4级与3级共享相同每日上限，杜绝无限点赞刷MDC。
     level >= 3 -> VoteLimits(perTargetPerDay = 8, totalPerDay = 50)
     level >= 2 -> VoteLimits(perTargetPerDay = 5, totalPerDay = 25)
     else -> VoteLimits(perTargetPerDay = 3, totalPerDay = 10)
 }
 
 private fun dislikeLimits(level: Int): VoteLimits = when {
-    level >= 4 -> VoteLimits(null, null)
     level >= 3 -> VoteLimits(perTargetPerDay = 5, totalPerDay = 12)
     level >= 2 -> VoteLimits(perTargetPerDay = 3, totalPerDay = 8)
     else -> VoteLimits(perTargetPerDay = 2, totalPerDay = 5)

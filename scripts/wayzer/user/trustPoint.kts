@@ -46,6 +46,14 @@ private val MAX_RED_PACKET_TOTAL = 500
 private val GUEST_MDC_REQUIRED_MSG =
     "[yellow]未登录游客无法使用 MDC 经济，请先使用 [gold]/login[] 登录或 [gold]/register[] 注册。"
 private val notifyMdcChange by config.key(true, "MDC变化时是否给在线玩家发送简短提示")
+private val allowPlayerTransferAndRedPacket by config.key(
+    false,
+    "是否允许玩家间 MDC 转账与个人红包（合规风控默认关闭，切断点对点转移路径）"
+)
+private val allowInGameAdminMdcModify by config.key(
+    false,
+    "是否允许游戏内 4 级管理员使用 /trustpoint 修改玩家 MDC（合规风控默认关闭，仅控制台可改）"
+)
 
 private fun credit(amount: Int): String = "$amount $CREDIT_SHORT_NAME"
 private fun creditName(): String = "$CREDIT_SHORT_NAME（$CREDIT_FULL_NAME）"
@@ -58,10 +66,10 @@ private val totalPointCache: Cache<String, Int> = CacheBuilder.newBuilder()
     .build()
 
 private fun mdcTransferEnabled(): Boolean =
-    isDatabaseFeatureEnabled(DatabaseFeature.MdcTransferAndRedPacket)
+    allowPlayerTransferAndRedPacket && isDatabaseFeatureEnabled(DatabaseFeature.MdcTransferAndRedPacket)
 
 private fun mdcTransferDisabledMessage(): String =
-    "[yellow]MDC转账与红包功能已被管理员关闭，请联系管理员。"
+    "[yellow]根据社区合规与反变相交易规定，玩家间 MDC 转账与个人红包功能已关闭（MDC 仅限本账号局内使用，严禁现实货币交易）。"
 
 /**
  * 仅已认证账号主体（account:<id>）可持有、获取、展示与流转 MDC。
@@ -198,8 +206,9 @@ private fun mdcChangeReason(desc: String, amount: Int): String {
         fixed.startsWith("RedPacket:return") -> "红包退回"
         fixed == "SignIn:weekly" -> "每周工资签到"
         fixed.startsWith("SignIn:safe") -> "稳妥签到"
-        fixed.startsWith("SignIn:gamble") -> if (amount >= 0) "赌狗签到收获" else "赌狗签到亏损"
-        fixed.startsWith("SignIn:kurumi") -> if (amount >= 0) "久留美签到收获" else "久留美签到亏损"
+        fixed.startsWith("SignIn:lucky") -> "幸运波动签到"
+        fixed.startsWith("SignIn:gamble") -> if (amount >= 0) "历史签到收获" else "历史签到调整"
+        fixed.startsWith("SignIn:kurumi") -> if (amount >= 0) "历史签到收获" else "历史签到调整"
         fixed.startsWith("Mail:exchange") -> if (amount >= 0) "资产交换转入" else "资产交换转出"
         fixed.startsWith("Mail:") -> if (amount >= 0) "邮件奖励" else "邮件系统消耗"
         else -> fixed.take(24)
@@ -541,7 +550,7 @@ command("points", "查看自己的MDC余额") {
         val transactionText = if (mdcTransferEnabled()) {
             "[gray]转账：/pay <玩家3位ID> <数量> [留言]\n[gray]红包：/redpacket <总MDC> <份数> [留言]；/grab <红包ID>"
         } else {
-            "[yellow]当前MDC转账与红包功能已关闭。"
+            "[gray]MDC 为本服非盈利内部娱乐积分，仅限本人局内消耗，已关闭玩家间转账与个人红包。"
         }
         reply(
             """
@@ -1246,6 +1255,9 @@ command("trustpoint", "管理指令：查看/修改玩家MDC") {
             )
         }
         if (arg.size < 3) replyUsage()
+        if (player != null && !allowInGameAdminMdcModify) {
+            returnReply("[red]合规风控限制：修改玩家 MDC（set/add/spend/totalSet/totalAdd）已收拢为仅服务器控制台可执行；游戏内仅保留只读查询。".with())
+        }
         val op = arg[1].lowercase()
         val value = arg[2].toIntOrNull() ?: replyUsage()
         if (op in setOf("spend", "消费", "扣") && value <= 0) {

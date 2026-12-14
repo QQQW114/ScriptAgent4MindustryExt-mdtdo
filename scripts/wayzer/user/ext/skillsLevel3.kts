@@ -745,10 +745,9 @@ command("gaokao", "3级技能：参加高考".with(), commands = SkillCommands) 
         val score = Random.nextInt(0, 751)
         val reward = gaokaoReward(score)
         if (score < 400) {
-            with(trustPoint) { addTrustPoints(uid, -reward, "Skill:gaokao") }
             broadcast(
-                "[yellow]{player.name}[white]参加了高考并取得了[accent]{score}分[white]的傲人成绩！ta获得了：[gold]扣除{reward}MDC[white]的奖励！"
-                    .with("player" to player, "score" to score, "reward" to reward),
+                "[yellow]{player.name}[white]参加了模拟高考并取得了[accent]{score}分[white]，再接再厉！（无额外扣除 MDC）"
+                    .with("player" to player, "score" to score),
                 quite = true
             )
             return@skillBody

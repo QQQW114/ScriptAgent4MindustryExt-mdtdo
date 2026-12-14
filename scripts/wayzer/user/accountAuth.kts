@@ -50,6 +50,10 @@ private val REGISTER_ONLINE_HOURS_KEY = "serverFeatures.registrationOnlineRequir
 
 private val minPasswordLength by config.key(6, "账号密码最小长度")
 private val sessionOnlineCacheMaxEntries by config.key(5_000, "本次启动注册在线时长缓存最大离线UUID数")
+private val restrictAccountAdminToConsole by config.key(
+    true,
+    "是否将 /accountqq、/setpassword、/deleteaccount 收拢为仅控制台可执行（保护玩家隐私与账号安全，默认开启）"
+)
 
 private data class LoginFailState(
     var count: Int = 0,
@@ -83,11 +87,18 @@ private fun registrationOnlineRequirementMillis(hours: Int): Long =
 private fun defaultBoundTrustLevelCode(): String =
     ServerFeatureSettings.getOrNull()?.defaultBoundTrustLevelCode()?.takeIf { it in setOf("1", "2", "3") } ?: "1"
 
-private suspend fun canManageAccount(operator: Player?): Boolean =
-    operator == null || operator.hasPermission("wayzer.admin.account")
+private suspend fun canManageAccount(operator: Player?): Boolean {
+    if (operator == null) return true
+    if (restrictAccountAdminToConsole) return false
+    return operator.hasPermission("wayzer.admin.account")
+}
 
 private fun denyAccountAdmin(operator: Player?): Boolean {
-    val message = "[red]权限不足：需要账号管理权限 wayzer.admin.account"
+    val message = if (operator != null && restrictAccountAdminToConsole) {
+        "[red]权限与隐私保护限制：该账号管理指令已收拢为仅服务器控制台可执行。"
+    } else {
+        "[red]权限不足：需要账号管理权限 wayzer.admin.account"
+    }
     operator?.sendMessage(message) ?: logger.warning(message)
     return false
 }
@@ -1048,6 +1059,24 @@ suspend fun registerFlow(player: Player) {
         }
         if (!with(ipGuard) { allowAccountRegister(player) }) return
         registrationOnlineRequirementError(player)?.let { player.sendMessage(it); return }
+        val consentAccepted = MenuV4.confirm(
+            player = player,
+            title = "非盈利社区注册与隐私告知",
+            message = """
+                |[gold]注册前请阅读并确认以下社区规则：[]
+                |[white]1. 本服为个人兴趣驱动的非盈利开源游戏社区，不提供充值、提现或现实货币交易服务。
+                |2. MDC 仅为局内娱乐积分，无任何现实价值，严禁买卖、代充或用于现实财物赌博。
+                |3. 注册收集的 QQ 号与 QQ 邮箱仅用于账号区分、登录验证与反刷风控，你可随时输入 [gold]/deleteownaccount[] 自助注销账号与数据。
+                |4. 未成年人请在监护人知情同意下合理安排游戏时间；监护人可通过 [gold]/wiki[] 中的联系渠道申请协助管控或注销账号。
+            """.trimMargin(),
+            confirmText = "[green]同意并继续注册[]",
+            cancelText = "[lightgray]取消[]",
+            timeout = 120.seconds,
+        )
+        if (consentAccepted != true) {
+            player.sendMessage("[yellow]已取消账号注册。")
+            return
+        }
         val password = askNewPasswordTwice(player, "注册账号") ?: return
         val (qq, email) = with(emailBind) { verifyEmailForRegistration(player) } ?: return
         if (!Groups.player.contains(player) || player.con == null) return
@@ -1905,7 +1934,10 @@ command("setpassword", "管理指令：重置玩家账号密码") {
     permission = "wayzer.admin.account"
     aliases = listOf("resetpassword", "账号改密", "重置密码")
     body {
-        if (!canManageAccount(player)) returnReply("[red]权限不足：需要账号管理权限".with())
+        if (!canManageAccount(player)) {
+            denyAccountAdmin(player)
+            return@body
+        }
         if (arg.isEmpty()) replyUsage()
         val qq = normalizeQq(arg[0]) ?: returnReply("[red]QQ号格式不正确，需要 ${QQ_MIN_LENGTH}-${QQ_MAX_LENGTH} 位数字".with())
         val operator = player
@@ -1929,7 +1961,10 @@ command("deleteaccount", "管理指令：删除玩家账号") {
     permission = "wayzer.admin.account"
     aliases = listOf("delaccount", "账号删除", "删除账号")
     body {
-        if (!canManageAccount(player)) returnReply("[red]权限不足：需要账号管理权限".with())
+        if (!canManageAccount(player)) {
+            denyAccountAdmin(player)
+            return@body
+        }
         if (arg.isEmpty()) replyUsage()
         val target = arg[0]
         if (SelectorSyntax.isSelectorToken(target)) {
@@ -1949,7 +1984,10 @@ command("accountqq", "管理指令：查询玩家对应QQ账号") {
     permission = "wayzer.admin.account"
     aliases = listOf("qqof", "查qq", "查询qq", "账号查询", "queryqq")
     body {
-        if (!canManageAccount(player)) returnReply("[red]权限不足：需要账号管理权限".with())
+        if (!canManageAccount(player)) {
+            denyAccountAdmin(player)
+            return@body
+        }
         if (arg.isEmpty()) replyUsage()
         val lookup = withContext(Dispatchers.IO) { resolveAccountRef(arg[0]) }
             ?: returnReply("[red]未找到账号：{input}，可使用玩家3位ID、完整UUID、account:<id> 或 QQ账号".with("input" to arg[0]))

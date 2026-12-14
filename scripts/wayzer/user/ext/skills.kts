@@ -1308,9 +1308,9 @@ listen<EventType.ResetEvent> {
 
 onEnable {
     listOf(
-        SkillMenuEntry("clearself", "紫砂", SkillMenuCategory.Common, "杀死自己；消耗0 MDC，冷却120秒", "/skill clearSelf"),
+        SkillMenuEntry("clearself", "快速重生", SkillMenuCategory.Common, "销毁当前单位并重新部署；消耗0 MDC，冷却120秒", "/skill clearSelf"),
         SkillMenuEntry("kill", "自爆", SkillMenuCategory.Common, "杀死自己，并伤害周围敌方单位/建筑；消耗0 MDC，冷却120秒"),
-        SkillMenuEntry("cola", "紫薇", SkillMenuCategory.Common, "以10%最大生命换取超频/护盾/加速；消耗0 MDC，冷却120秒"),
+        SkillMenuEntry("cola", "应急过载", SkillMenuCategory.Common, "以10%最大生命换取超频/护盾/加速；消耗0 MDC，冷却120秒"),
         SkillMenuEntry("heal", "自疗", SkillMenuCategory.Common, "治疗当前附身单位；消耗0 MDC，冷却120秒"),
         SkillMenuEntry("copper", "生锈的铜", SkillMenuCategory.Common, "给当前队伍核心添加114铜；消耗0 MDC，冷却120秒"),
         SkillMenuEntry("summonpoly", "召唤poly", SkillMenuCategory.Common, "召唤一只建造机 poly；消耗0 MDC，冷却120秒", "/skill summonpoly"),
@@ -1326,7 +1326,7 @@ onEnable {
         SkillMenuEntry("monomother", "递归mono", SkillMenuCategory.Level2, "召唤可短时间生成 mono 的递归 mono；消耗2 MDC，冷却300秒", "/skill monoMother"),
         SkillMenuEntry("lowwallkiller", "墙壁粉碎者", SkillMenuCategory.Level2, "粉碎脚下一格墙壁/天然墙；消耗0 MDC，冷却120秒", "/skill lowwallKiller"),
         SkillMenuEntry("sourcelottery", "欧皇物品源", SkillMenuCategory.Level2, "脚下空地抽取方块，1%为物品源，否则分类器；消耗2 MDC，冷却120秒", "/skill sourcelottery"),
-        SkillMenuEntry("coreshard", "小伙子,来点读品？", SkillMenuCategory.Level2, "在脚下放置一个处理器；消耗2 MDC，冷却120秒"),
+        SkillMenuEntry("coreshard", "便携处理器", SkillMenuCategory.Level2, "在脚下放置一个微处理器；消耗2 MDC，冷却120秒"),
         SkillMenuEntry("corezone", "核心区", SkillMenuCategory.Level2, "生成3x3核心区地板；消耗2 MDC，冷却120秒", "/skill coreZone"),
         SkillMenuEntry("flying", "飞起", SkillMenuCategory.Level2, "让当前单位切换为飞行状态；消耗2 MDC，冷却120秒"),
         SkillMenuEntry("landing", "坠机", SkillMenuCategory.Level2, "让当前单位切换为降落/地面状态；消耗10 MDC，冷却120秒"),
