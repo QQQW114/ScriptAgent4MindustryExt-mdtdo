@@ -1,4 +1,5 @@
 @file:Depends("wayzer/mdtDatabase", "MDT数据库持久化")
+@file:Depends("coreLibrary/db", "扩展玩法协议签署记录独立数据表")
 @file:Depends("wayzer/user/trustLevel", "MDT信任等级")
 @file:Depends("coreMindustry/menu", "授权协议 MenuV4 界面")
 
@@ -6,6 +7,7 @@ package wayzer.user
 
 import com.google.common.cache.Cache
 import com.google.common.cache.CacheBuilder
+import coreLib.db.DBApi
 import coreLibrary.lib.with
 import coreMindustry.lib.MenuV4
 import coreMindustry.lib.MenuV4Layer
@@ -18,6 +20,12 @@ import coreMindustry.lib.responsiveListColumn
 import coreMindustry.lib.responsiveModal
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import org.jetbrains.exposed.sql.SqlExpressionBuilder.eq
+import org.jetbrains.exposed.sql.Table
+import org.jetbrains.exposed.sql.deleteWhere
+import org.jetbrains.exposed.sql.insert
+import org.jetbrains.exposed.sql.selectAll
+import org.jetbrains.exposed.sql.update
 import wayzer.lib.MdtStorage
 import wayzer.lib.PlayerData
 import java.time.Duration
@@ -42,10 +50,20 @@ private val guardianContact by config.key(
     "监护人协助限制账号与合规反馈渠道（展示在协议页与弹窗中）"
 )
 
-private val AGREEMENT_KEY_PREFIX = "risk_agree:"
 private val AGREEMENT_TIME_FMT = DateTimeFormatter
     .ofPattern("yyyy-MM-dd HH:mm")
     .withZone(MdtStorage.SHANGHAI_ZONE)
+
+private object MdtRiskAgreements : Table("MdtRiskAgreements") {
+    val uid = varchar("uid", 64)
+    val version = varchar("version", 32).default("v1")
+    val agreedAtMs = long("agreedAtMs").default(0L)
+    val playerName = varchar("playerName", 64).default("")
+    val featureName = varchar("featureName", 64).default("")
+    override val primaryKey = PrimaryKey(uid)
+}
+
+DBApi.registerTable(MdtRiskAgreements)
 
 data class RiskAgreementRecord(
     val uid: String,
@@ -61,52 +79,41 @@ private val recordCache: Cache<String, RiskAgreementRecord> = CacheBuilder.newBu
     .build()
 private val missingMarker = RiskAgreementRecord("", "", 0L, "", "")
 
-private fun settingKeyFor(uid: String): String = "$AGREEMENT_KEY_PREFIX$uid"
-
 private fun currentVersion(): String = agreementVersion.trim().ifBlank { "v1" }
 
 private fun sanitizeField(raw: String, maxLen: Int): String =
     MenuV4Theme.stripColorMarkup(raw)
-        .replace('|', ' ')
         .replace('\n', ' ')
         .replace('\r', ' ')
         .trim()
         .take(maxLen)
 
-private fun serializeRecord(record: RiskAgreementRecord): String =
-    listOf(
-        sanitizeField(record.version, 16),
-        record.agreedAtMs.toString(),
-        sanitizeField(record.playerName, 40),
-        sanitizeField(record.featureName, 40),
-    ).joinToString("|")
-
-private fun deserializeRecord(uid: String, raw: String?): RiskAgreementRecord? {
-    if (raw.isNullOrBlank()) return null
-    val parts = raw.split('|')
-    if (parts.size < 2) return null
-    val ver = parts[0].trim()
-    val ts = parts[1].toLongOrNull() ?: 0L
-    if (ver.isEmpty() || ts <= 0L) return null
-    return RiskAgreementRecord(
-        uid = uid,
-        version = ver,
-        agreedAtMs = ts,
-        playerName = parts.getOrNull(2).orEmpty(),
-        featureName = parts.getOrNull(3).orEmpty(),
-    )
-}
-
 fun currentAgreementVersion(): String = currentVersion()
 
 fun guardianContactText(): String = guardianContact.trim().ifBlank { "服主 QQ：3571850781" }
+
+private fun loadAgreementRecordFromDb(uid: String): RiskAgreementRecord? = MdtStorage.inTransaction {
+    val row = MdtRiskAgreements.selectAll()
+        .where { MdtRiskAgreements.uid eq uid }
+        .firstOrNull() ?: return@inTransaction null
+    val ver = row[MdtRiskAgreements.version].trim()
+    val ts = row[MdtRiskAgreements.agreedAtMs]
+    if (ver.isEmpty() || ts <= 0L) return@inTransaction null
+    RiskAgreementRecord(
+        uid = uid,
+        version = ver,
+        agreedAtMs = ts,
+        playerName = row[MdtRiskAgreements.playerName],
+        featureName = row[MdtRiskAgreements.featureName],
+    )
+}
 
 fun getAgreementRecord(uid: String): RiskAgreementRecord? {
     if (!MdtStorage.isPersistentAccountUid(uid)) return null
     recordCache.getIfPresent(uid)?.let { cached ->
         return cached.takeIf { it.uid.isNotEmpty() }
     }
-    val loaded = deserializeRecord(uid, MdtStorage.getSetting(settingKeyFor(uid)))
+    val loaded = loadAgreementRecordFromDb(uid)
     recordCache.put(uid, loaded ?: missingMarker)
     return loaded
 }
@@ -128,13 +135,29 @@ private suspend fun saveAgreement(player: Player, featureName: String): RiskAgre
     val uid = PlayerData[player].id
     val record = RiskAgreementRecord(
         uid = uid,
-        version = currentVersion(),
+        version = sanitizeField(currentVersion(), 32).ifEmpty { "v1" },
         agreedAtMs = System.currentTimeMillis(),
-        playerName = sanitizeField(player.plainName(), 40),
-        featureName = sanitizeField(featureName, 40),
+        playerName = sanitizeField(player.plainName(), 64),
+        featureName = sanitizeField(featureName, 64),
     )
     withContext(Dispatchers.IO) {
-        MdtStorage.setSetting(settingKeyFor(uid), serializeRecord(record))
+        MdtStorage.inTransaction {
+            val updated = MdtRiskAgreements.update({ MdtRiskAgreements.uid eq uid }) {
+                it[MdtRiskAgreements.version] = record.version
+                it[MdtRiskAgreements.agreedAtMs] = record.agreedAtMs
+                it[MdtRiskAgreements.playerName] = record.playerName
+                it[MdtRiskAgreements.featureName] = record.featureName
+            }
+            if (updated == 0) {
+                MdtRiskAgreements.insert {
+                    it[MdtRiskAgreements.uid] = record.uid
+                    it[MdtRiskAgreements.version] = record.version
+                    it[MdtRiskAgreements.agreedAtMs] = record.agreedAtMs
+                    it[MdtRiskAgreements.playerName] = record.playerName
+                    it[MdtRiskAgreements.featureName] = record.featureName
+                }
+            }
+        }
     }
     recordCache.put(uid, record)
     return record
@@ -142,7 +165,9 @@ private suspend fun saveAgreement(player: Player, featureName: String): RiskAgre
 
 private suspend fun revokeAgreement(uid: String) {
     withContext(Dispatchers.IO) {
-        MdtStorage.setSetting(settingKeyFor(uid), null)
+        MdtStorage.inTransaction {
+            MdtRiskAgreements.deleteWhere { MdtRiskAgreements.uid eq uid }
+        }
     }
     recordCache.put(uid, missingMarker)
 }
@@ -154,7 +179,7 @@ private fun formatAgreedTime(tsMs: Long): String =
  * 统一的扩展玩法进入前授权确认入口。
  *
  * 适用于所有带有较强随机性 MDC 增减、抽奖或虚拟模拟盘性质的系统（如高波动签到、抽奖大厅、
- * 商店随机技能、高考随机技能、股票模拟盘等）：
+ * 商店随机技能、股票模拟盘等）：
  * - 已同意当前版本协议时直接返回 true，不重复弹窗；
  * - 未登录游客提示登录/注册并返回 false；
  * - 首次进入时弹出简洁清晰的非盈利与 18+ 确认页，同意后落库留痕并返回 true。

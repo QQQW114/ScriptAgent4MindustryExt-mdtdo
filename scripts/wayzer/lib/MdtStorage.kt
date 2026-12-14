@@ -5236,14 +5236,8 @@ object MdtStorage {
         getDailyMailMdcUsedInTx(senderUid, reference)
     }
 
-    fun getDailyMailMdcRemaining(
-        senderUid: String,
-        reference: Instant = now(),
-        dailyMdcLimit: Int = 0,
-    ): Int {
-        if (dailyMdcLimit <= 0) return Int.MAX_VALUE
-        return (dailyMdcLimit - getDailyMailMdcUsed(senderUid, reference)).coerceAtLeast(0)
-    }
+    fun getDailyMailMdcRemaining(senderUid: String, reference: Instant = now()): Int =
+        (DAILY_MAIL_MDC_LIMIT - getDailyMailMdcUsed(senderUid, reference)).coerceAtLeast(0)
 
     private fun appendMailAuditInTx(
         action: String,
@@ -5589,7 +5583,6 @@ object MdtStorage {
         rewards: List<MailRewardSpec>,
         backfillPolicy: String,
         claimDeadline: Instant?,
-        dailyMdcLimit: Int = 0,
     ): MailCreateResult {
         val cleanTitle = title.trim().take(128)
         val cleanBody = body.trim()
@@ -5603,11 +5596,10 @@ object MdtStorage {
             return MailCreateResult(false, "invalid_sender", "发送者主体无效，未通过账号或双因子核验。")
         }
         if (!senderLevel.trim().equals("4", ignoreCase = true)) {
-            return MailCreateResult(false, "forbidden", "权限不足：仅核心 4 级管理员可以发送游戏内邮件。")
+            return MailCreateResult(false, "forbidden", "权限不足：仅 4 级管理员可以发送游戏内邮件。")
         }
-        if (perPersonMdc < 0 || (dailyMdcLimit > 0 && perPersonMdc > dailyMdcLimit)) {
-            val maxText = if (dailyMdcLimit > 0) dailyMdcLimit.toString() else "无上限"
-            return MailCreateResult(false, "invalid_mdc", "单人单次 MDC 额度无效（允许范围：0~$maxText）。")
+        if (perPersonMdc < 0 || perPersonMdc > DAILY_MAIL_MDC_LIMIT) {
+            return MailCreateResult(false, "invalid_mdc", "单人单次 MDC 额度必须在 0~${DAILY_MAIL_MDC_LIMIT} 之间。")
         }
         if (backfillPolicy !in setOf("NONE", "ALLOWED")) {
             return MailCreateResult(false, "invalid_backfill", "无效的补发策略。")
@@ -5646,7 +5638,7 @@ object MdtStorage {
                     it[updatedAt] = ts
                 }
                 val usedToday = getDailyMailMdcUsedInTx(senderUid, ts)
-                if (dailyMdcLimit > 0 && perPersonMdc > 0 && usedToday.toLong() + perPersonMdc.toLong() > dailyMdcLimit.toLong()) {
+                if (perPersonMdc > 0 && usedToday + perPersonMdc > DAILY_MAIL_MDC_LIMIT) {
                     return@transaction -1
                 }
                 val mailId = MailMessages.insertAndGetId {
@@ -5684,11 +5676,11 @@ object MdtStorage {
         }
 
         if (createdMailId == -1) {
-            val remaining = getDailyMailMdcRemaining(senderUid, dailyMdcLimit = dailyMdcLimit)
+            val remaining = getDailyMailMdcRemaining(senderUid)
             return MailCreateResult(
                 false,
                 "quota_exceeded",
-                "每人今日单人发信 MDC 额度不足（剩余 $remaining / $dailyMdcLimit，本次单人需要 $perPersonMdc）。",
+                "每人今日单人发信 MDC 额度不足（剩余 $remaining / $DAILY_MAIL_MDC_LIMIT，本次单人需要 $perPersonMdc）。",
             )
         }
         if (createdMailId <= 0) {

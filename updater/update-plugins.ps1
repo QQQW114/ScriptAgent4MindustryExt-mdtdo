@@ -3,7 +3,7 @@
     MDT 更新器：严格镜像更新服务器插件脚本（仓库 scripts/** → config.json 的 serverScriptsPath）。
 
 .DESCRIPTION
-    流程：版本检查（GitHub API，失败不阻塞）→ 下载仓库 zip → 解压校验 →
+    流程：锁定提交→ 下载仓库 zip → 解压校验 →
           严格镜像对比 → 备份 → 应用（新增/覆盖 + 删除仓库中已不存在的文件）→ 变更报告。
     停服要求与运行中热更新（console socket + 脚本加载日志）：
       * 服务器未运行：按停服流程更新，退出码 0，脚本在下次启动服务器时加载；
@@ -22,7 +22,7 @@
       * 服务器运行中但热重载不可用/关闭：按 config.json 的 requireServerStopped 回退
         （true=拒绝执行退出码 2；false=旧行为在线更新，不推荐）。
     默认保护目录：data、external-cp、cache（不复制、不备份、不删除）；受保护文件可在 config.json 配置。
-    其中 cache 是脚本编译缓存：普通更新不会碰它，需要清缓存请用 update-plugins-clear-cache。
+    其中 cache 是脚本编译缓存：遇到 .kt 差异会在停服后清理 .ktc 缓存。
     本脚本不会启动/重启服务器。
 
     退出码：0 = 成功/已是最新/预览完成；1 = 失败（目标未被破坏）；2 = 拒绝执行（未停服、含 .kt/非 .kts 变更、
@@ -71,9 +71,14 @@
 .PARAMETER Repo
     覆盖仓库（默认 QQQW114/ScriptAgent4MindustryExt-mdtdo）。
 
+.PARAMETER Commit
+    锁定目标分支上的提交 SHA 或 ref，默认锁定分支头。
+
+.PARAMETER SourceRepo
+    离线使用本地 Git 仓库，按锁定 SHA 导出归档。
+
 .PARAMETER SourceZip
-    离线/测试用：直接使用本地仓库 zip（结构与 GitHub zip 相同，根目录含 scripts/、stats-web/），
-    跳过下载与远端版本检查。
+    可信的 git archive zip，必须含提交 SHA。指定 -Commit 时须提供匹配的完整 SHA。
 
 .PARAMETER KeepTemp
     保留本次下载解压的临时目录（排障用）。
@@ -118,6 +123,8 @@ param(
     [int]$KeepBackups = 0,
     [string]$Branch = '',
     [string]$Repo = '',
+    [ValidateNotNullOrEmpty()][string]$Commit,
+    [string]$SourceRepo = '',
     [string]$SourceZip = '',
     [switch]$KeepTemp,
     [switch]$NoHotReload,
@@ -143,6 +150,8 @@ $cli = @{
     KeepBackups = $KeepBackups
     Branch      = $Branch
     Repo        = $Repo
+    Commit      = $Commit
+    SourceRepo  = $SourceRepo
     SourceZip   = $SourceZip
     KeepTemp    = [bool]$KeepTemp
     NoHotReload = [bool]$NoHotReload

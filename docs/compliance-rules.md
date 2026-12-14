@@ -33,7 +33,7 @@
 ## 3. 统一扩展玩法 18+ 授权协议模块（`riskAgreement.kts`）
 
 - **脚本路径**：`scripts/wayzer/user/riskAgreement.kts`（命令 `/agreement`、`/协议`、`/授权协议`）。
-- **设计目标**：为具有较强随机 MDC 增减、抽奖或模拟波动性质的扩展玩法提供统一的前置知晓与 **18 周岁自愿确认** 门槛，首次同意后写入数据库（`MdtSettings`，键 `risk_agree:<uid>`，记录版本号、签署时间戳与触发入口），后续不重复打扰；玩家也可随时在 `/agreement` 页面重看或自行撤销同意，4-/4/控制台可通过 `/agreement check <目标>` 核查签署记录。默认监护人反馈渠道为 `服主 QQ：3571850781（或官方 QQ 群管理员）`。
+- **设计目标**：为具有较强随机 MDC 增减、抽奖或模拟波动性质的扩展玩法提供统一的前置知晓与 **18 周岁自愿确认** 门槛，首次同意后写入独立数据表 `MdtRiskAgreements`（记录账号主体、版本号、签署时间戳、玩家名与触发入口），后续不重复打扰；玩家也可随时在 `/agreement` 页面重看或自行撤销同意，4-/4/控制台可通过 `/agreement check <目标>` 核查签署记录。默认监护人反馈渠道为 `服主 QQ：3571850781（或官方 QQ 群管理员）`。
 - **当前已接入系统**：
   1. `signIn.kts`：保留 `稳妥签到`、`运气波动`（`-2.5x ~ +2.5x`）与 `久留美`（`-100x ~ +80x`）全部趣味模式与 3 秒全服广播（`broadcastHighVolatilityResult = true`，可配置），柔和化易被曲解为鼓励赌博的台词；首次进入高波动模式须先确认协议，未确认仍可随时使用稳妥签到。
   2. `skillsLottery.kts`：首次进入 `/lottery` 抽奖大厅或发起抽奖前确认协议。
@@ -50,7 +50,7 @@
 |---|---|---|
 | 玩家间转账与个人红包 | `scripts/wayzer/user/trustPoint.kts` | `allowPlayerTransferAndRedPacket` 默认 `false`，关闭 `/pay` 与个人 `/redpacket`（保留系统抽奖共振红包） |
 | 面对面读博（`facephd`） | `scripts/wayzer/user/skillShop.kts` | 保留原技能与局势预言对决玩法，改造为**纯荣誉对决（不扣除、不转移任何 MDC）**，移除 `"赌博"` 别名，启动时自动退还历史遗留未结下注 |
-| 邮件发奖与资产互换 | `scripts/wayzer/user/mailSystem.kts`、`MdtStorage.kt` | `/mail admin` 严格限定**仅核心 4 级**（`4-` 不可发信），单封抽奖券上限保持 `99` 张，每日单人 MDC 面额上限 `dailyMailMdcLimit` 默认 `0`（**无上限**，可配置）；跨账号计数型资产互换 `countableExchangeEnabled` 默认 `false` |
+| 邮件发奖与资产互换 | `scripts/wayzer/user/mailSystem.kts` | `/mail admin` 严格限定**仅核心 4 级**（`4-` 不可发信），单封抽奖券上限保持 `99` 张，每日单人 MDC 面额维持 `MdtStorage.DAILY_MAIL_MDC_LIMIT`（`500` MDC）；跨账号计数型资产互换 `countableExchangeEnabled` 默认 `false` |
 | 被赞方每日获赞 MDC 上限 | `scripts/wayzer/user/trustPointReward.kts` | `dailyReceivedLikeMdcCap` 默认 `500` MDC（可配置，`0` 为不限），基于 `MdtKvExpirable` 跨重启持久化；超上限后口碑点赞仍正常累计，不再加币 |
 
 ---
