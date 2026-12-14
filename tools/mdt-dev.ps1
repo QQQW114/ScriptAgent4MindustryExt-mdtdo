@@ -9,7 +9,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet("help", "check", "start", "stop", "status", "cmd", "reload", "verify", "logs", "smoke-web", "smoke-email", "menu-preview", "diff-subserver", "sync-subserver")]
+    [ValidateSet("help", "context", "doctor", "setup", "smoke-biz", "check", "start", "stop", "status", "cmd", "reload", "verify", "logs", "smoke-web", "smoke-email", "menu-preview", "diff-subserver", "sync-subserver")]
     [string]$Action = "help",
 
     [Parameter(Position = 1)]
@@ -17,9 +17,14 @@ param(
 
     [string]$Command = "",
     [string[]]$Scripts = @(),
-    [ValidateSet("cold", "hot")]
+    [ValidateSet("cold", "hot", "main", "subserver")]
     [string]$Mode = "cold",
     [string]$ServerDir = "",
+    [string]$ServerJar = "",
+    [string]$SaJar = "",
+    [string]$LibsDir = "",
+    [switch]$NonInteractive,
+    [switch]$WithMenuPreview,
     [switch]$ClearCache,
     [switch]$SyncToServer,
     [switch]$ForceRestart,
@@ -60,7 +65,9 @@ param(
     [string]$SubRef = "mdc-do",
     [string]$MainBase = "",
     [string]$CandidateDir = "",
-    [switch]$Json
+    [switch]$Json,
+    [Parameter(ValueFromRemainingArguments = $true)]
+    [string[]]$ExtraArgs = @()
 )
 
 $ErrorActionPreference = "Stop"
@@ -580,6 +587,233 @@ function Test-ServerPortConsistency {
     }
 }
 
+function Get-EffectiveServerPorts {
+    param([string]$TargetServerDir)
+    $gamePorts = New-Object System.Collections.Generic.List[int]
+    $sockPorts = New-Object System.Collections.Generic.List[int]
+    $gamePorts.Add($GamePort)
+    $sockPorts.Add($SocketPort)
+    $props = Get-ServerPropertiesMap -TargetServerDir $TargetServerDir
+    if ($props.Count -gt 0) {
+        $pGame = 0
+        if ([int]::TryParse((Get-ServerPropValue -Props $props -Names @("port") -Default ""), [ref]$pGame) -and $pGame -gt 0 -and (-not $gamePorts.Contains($pGame))) {
+            $gamePorts.Add($pGame)
+        }
+        $pSock = 0
+        if ([int]::TryParse((Get-ServerPropValue -Props $props -Names @("socketInputPort") -Default ""), [ref]$pSock) -and $pSock -gt 0 -and (-not $sockPorts.Contains($pSock))) {
+            $sockPorts.Add($pSock)
+        }
+    }
+    return [pscustomobject]@{
+        GamePorts   = @($gamePorts.ToArray())
+        SocketPorts = @($sockPorts.ToArray())
+    }
+}
+
+function Get-PortListeningPids {
+    param([int]$PortNum)
+    $pids = New-Object System.Collections.Generic.List[int]
+    $seen = New-Object System.Collections.Generic.HashSet[int]
+    if ($PortNum -le 0) { return @() }
+    try {
+        $lines = (& netstat -ano 2>$null)
+        foreach ($line in $lines) {
+            if ($line -match "[:\]]${PortNum}\s+" -and ($line -match "\bLISTENING\b" -or $line -match "^\s*UDP\b")) {
+                $parts = ($line.Trim() -split '\s+')
+                $lastTok = if ($parts.Count -gt 0) { $parts[$parts.Count - 1] } else { "" }
+                $pidVal = 0
+                if ([int]::TryParse($lastTok, [ref]$pidVal) -and $pidVal -gt 0 -and $seen.Add($pidVal)) {
+                    $pids.Add($pidVal)
+                }
+            }
+        }
+    } catch { }
+    return @($pids.ToArray())
+}
+
+function Get-ServerDirCmdlineProcesses {
+    param([string]$TargetServerDir)
+    $found = New-Object System.Collections.Generic.List[object]
+    $seen = New-Object System.Collections.Generic.HashSet[int]
+    if ([string]::IsNullOrWhiteSpace($TargetServerDir)) { return @() }
+    $normSrv = Get-NormalizedPathKey $TargetServerDir
+    $normSlash = $normSrv.Replace('\', '/')
+    try {
+        $allProcs = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)
+        $ppidMap = @{}
+        foreach ($row in $allProcs) { $ppidMap[[int]$row.ProcessId] = [int]$row.ParentProcessId }
+        $ancestors = New-Object System.Collections.Generic.HashSet[int]
+        [void]$ancestors.Add($PID)
+        $cur = $PID
+        for ($i = 0; $i -lt 12; $i++) {
+            if (-not $ppidMap.ContainsKey($cur)) { break }
+            $nxt = $ppidMap[$cur]
+            if ($nxt -le 0 -or (-not $ancestors.Add($nxt))) { break }
+            $cur = $nxt
+        }
+        foreach ($proc in $allProcs) {
+            $pidVal = [int]$proc.ProcessId
+            if ($pidVal -le 0 -or $ancestors.Contains($pidVal) -or $seen.Contains($pidVal)) { continue }
+            $pName = [string]$proc.Name
+            if ($pName -notmatch '^(?i)(java|javaw|powershell|pwsh|cmd)\.exe$') { continue }
+            $cmdLine = [string]$proc.CommandLine
+            if ([string]::IsNullOrWhiteSpace($cmdLine)) { continue }
+            $cmdLow = $cmdLine.ToLowerInvariant()
+            if ($cmdLow.Contains("mdt-dev.ps1") -or $cmdLow.Contains("mdt-dev.py") -or $cmdLow.Contains("mdt-integrate.py")) { continue }
+            $cmdSlash = $cmdLow.Replace('\', '/')
+            $isServerCmd = ($cmdLow -match 'server-.*\.jar') -or $cmdLow.Contains("start-server.ps1") -or $cmdLow.Contains("start-server.sh")
+            if (($cmdLow.Contains($normSrv) -or $cmdSlash.Contains($normSlash)) -and ($isServerCmd -or $pName -match '^(?i)(java|javaw)\.exe$')) {
+                [void]$seen.Add($pidVal)
+                $found.Add([pscustomobject]@{ Id = $pidVal; Name = $pName; Source = "cmdline" })
+            }
+        }
+    } catch { }
+    return @($found.ToArray())
+}
+
+function Get-UnownedServerOccupancy {
+    param(
+        [Parameter(Mandatory = $true)][string]$TargetServerDir,
+        [int[]]$AllowedPids = @(),
+        [bool]$LockExists = $false
+    )
+    $allow = New-Object System.Collections.Generic.HashSet[int]
+    [void]$allow.Add($PID)
+    foreach ($ap in $AllowedPids) {
+        if ($ap -gt 0) { [void]$allow.Add($ap) }
+    }
+    $unownedProcs = New-Object System.Collections.Generic.List[object]
+    $seenPids = New-Object System.Collections.Generic.HashSet[int]
+
+    if (-not $LockExists) {
+        $meta = Read-PidMeta -TargetServerDir $TargetServerDir
+        if ($null -ne $meta) {
+            foreach ($pair in @(@("javaPid", "java"), @("wrapperPid", "wrapper"))) {
+                $pidVal = if ($meta.PSObject.Properties[$pair[0]]) { [int]$meta.($pair[0]) } else { 0 }
+                if ($pidVal -gt 0 -and (-not $allow.Contains($pidVal)) -and $seenPids.Add($pidVal) -and (Test-ProcessAlive -ProcessId $pidVal)) {
+                    $unownedProcs.Add([pscustomobject]@{ Id = $pidVal; Name = $pair[1]; Source = "orphan-pidfile" })
+                }
+            }
+        }
+    }
+
+    foreach ($p in (Get-ServerDirCmdlineProcesses -TargetServerDir $TargetServerDir)) {
+        if ((-not $allow.Contains([int]$p.Id)) -and $seenPids.Add([int]$p.Id)) {
+            $unownedProcs.Add($p)
+        }
+    }
+
+    $portsInfo = Get-EffectiveServerPorts -TargetServerDir $TargetServerDir
+    $occupiedPorts = New-Object System.Collections.Generic.List[object]
+    foreach ($entry in @(@("gamePort", $portsInfo.GamePorts), @("socketPort", $portsInfo.SocketPorts))) {
+        $kind = $entry[0]
+        foreach ($portNum in $entry[1]) {
+            $lpids = @(Get-PortListeningPids -PortNum $portNum | Where-Object { -not $allow.Contains($_) })
+            if ($lpids.Count -gt 0) {
+                $occupiedPorts.Add([pscustomobject]@{ Kind = $kind; Port = $portNum; Pids = $lpids })
+            } else {
+                $isBusy = if ($kind -eq "socketPort") {
+                    Test-TcpPortOpen -HostName $SocketHost -PortNum $portNum -TimeoutMs 200
+                } else {
+                    Test-UdpOrTcpPortListening -PortNum $portNum
+                }
+                if ($isBusy -and $allow.Count -le 1) {
+                    $occupiedPorts.Add([pscustomobject]@{ Kind = $kind; Port = $portNum; Pids = @() })
+                }
+            }
+        }
+    }
+
+    return [pscustomobject]@{
+        Occupied         = ($unownedProcs.Count -gt 0 -or $occupiedPorts.Count -gt 0)
+        UnownedProcesses = @($unownedProcs.ToArray())
+        OccupiedPorts    = @($occupiedPorts.ToArray())
+    }
+}
+
+function Assert-NoUnownedServerOccupancy {
+    param(
+        [Parameter(Mandatory = $true)][string]$TargetServerDir,
+        [Parameter(Mandatory = $true)][string]$Operation,
+        [int[]]$AllowedPids = @(),
+        [bool]$LockExists = $false
+    )
+    $occ = Get-UnownedServerOccupancy -TargetServerDir $TargetServerDir -AllowedPids $AllowedPids -LockExists $LockExists
+    if (-not $occ.Occupied) { return }
+    $details = New-Object System.Collections.Generic.List[string]
+    if ($occ.UnownedProcesses.Count -gt 0) {
+        $pStr = ($occ.UnownedProcesses | ForEach-Object { "$($_.Name)#$($_.Id)($($_.Source))" }) -join ", "
+        $details.Add("无锁/外部服务端进程=[$pStr]")
+    }
+    if ($occ.OccupiedPorts.Count -gt 0) {
+        $ptStr = ($occ.OccupiedPorts | ForEach-Object {
+            $pidTxt = if ($_.Pids.Count -gt 0) { ($_.Pids -join ",") } else { "unknown" }
+            "$($_.Kind):$($_.Port)(PID=$pidTxt)"
+        }) -join ", "
+        $details.Add("占用端口=[$ptStr]")
+    }
+    throw ("检测到无 .mdt-dev-lock.json 归属或非本工作树锁的运行中服务端/端口占用，已阻断 {0}（未镜像任何脚本、未清缓存且未停止外部进程）：{1} | {2}。请先确认归属并手动停止原服务端进程，或改用独立测试服目录与空闲端口。" -f $Operation, $TargetServerDir, ($details -join " ; "))
+}
+
+function Compute-ManagedScriptsDigest {
+    param([string]$ScriptsDir)
+    if ([string]::IsNullOrWhiteSpace($ScriptsDir) -or (-not (Test-Path -LiteralPath $ScriptsDir -PathType Container))) {
+        return ""
+    }
+    $rootFull = (Resolve-Path -LiteralPath $ScriptsDir).Path.TrimEnd('\', '/')
+    $excludedDirs = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($d in @("cache", "data", "external-cp")) { [void]$excludedDirs.Add($d) }
+    $entries = New-Object 'System.Collections.Generic.List[object]'
+
+    $stack = New-Object 'System.Collections.Generic.Stack[System.IO.DirectoryInfo]'
+    $stack.Push((New-Object System.IO.DirectoryInfo($rootFull)))
+    while ($stack.Count -gt 0) {
+        $curDir = $stack.Pop()
+        foreach ($sub in $curDir.GetDirectories()) {
+            if (-not $excludedDirs.Contains($sub.Name)) {
+                $stack.Push($sub)
+            }
+        }
+        foreach ($fi in $curDir.GetFiles()) {
+            $low = $fi.Name.ToLowerInvariant()
+            if ($low -eq ".gitkeep" -or $low.EndsWith(".ktc") -or $low.EndsWith(".db") -or $low.EndsWith(".log")) {
+                continue
+            }
+            $rel = $fi.FullName.Substring($rootFull.Length + 1).Replace('\', '/')
+            $entries.Add([pscustomobject]@{ Rel = $rel; FullName = $fi.FullName })
+        }
+    }
+    if ($entries.Count -eq 0) { return "" }
+
+    $arr = $entries.ToArray()
+    [System.Array]::Sort($arr, [System.Comparison[object]]{
+        param($a, $b)
+        [System.StringComparer]::Ordinal.Compare($a.Rel, $b.Rel)
+    })
+
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    $ms = New-Object System.IO.MemoryStream
+    try {
+        foreach ($item in $arr) {
+            $fs = [System.IO.File]::OpenRead($item.FullName)
+            try {
+                $fHashBytes = $sha.ComputeHash($fs)
+            } finally {
+                $fs.Dispose()
+            }
+            $fHex = ([System.BitConverter]::ToString($fHashBytes).Replace("-", "")).ToLowerInvariant()
+            $lineBytes = $Utf8NoBom.GetBytes(("{0}`0{1}`n" -f $item.Rel, $fHex))
+            $ms.Write($lineBytes, 0, $lineBytes.Length)
+        }
+        $ms.Position = 0
+        $aggBytes = $sha.ComputeHash($ms)
+        return ([System.BitConverter]::ToString($aggBytes).Replace("-", "")).ToLowerInvariant()
+    } finally {
+        $ms.Dispose()
+        $sha.Dispose()
+    }
+}
+
 function Get-ServerLockFilePath {
     param([string]$TargetServerDir)
     return (Join-Path $TargetServerDir ".mdt-dev-lock.json")
@@ -700,6 +934,25 @@ function Enter-ServerDirLock {
 
         $prevWrapPid = 0
         $prevJavaPid = 0
+        $allowedPids = New-Object System.Collections.Generic.List[int]
+        if ($st.Exists -and $st.IsSameWorktree -and (-not $st.IsStale) -and $null -ne $st.Lock) {
+            if ($st.Lock.serverWrapperPid) { $prevWrapPid = [int]$st.Lock.serverWrapperPid }
+            if ($st.Lock.serverJavaPid) { $prevJavaPid = [int]$st.Lock.serverJavaPid }
+            foreach ($pv in @($prevWrapPid, $prevJavaPid)) {
+                if ($pv -gt 0 -and (Test-ProcessAlive -ProcessId $pv)) { $allowedPids.Add($pv) }
+            }
+            $pidMeta = Read-PidMeta -TargetServerDir $TargetServerDir
+            if ($null -ne $pidMeta) {
+                foreach ($pv in @($pidMeta.javaPid, $pidMeta.wrapperPid)) {
+                    if ($pv -and [int]$pv -gt 0 -and (Test-ProcessAlive -ProcessId ([int]$pv))) { $allowedPids.Add([int]$pv) }
+                }
+            }
+        }
+
+        # Bug 1 防护：即使没有 .mdt-dev-lock.json（或仅剩陈旧锁），在获取锁/镜像/清缓存/停服前
+        # 先拦截任何指向该目录的存活旧服务端进程或未知端口占用，绝不覆盖脚本或误杀外部进程。
+        Assert-NoUnownedServerOccupancy -TargetServerDir $TargetServerDir -Operation $Operation -AllowedPids $allowedPids.ToArray() -LockExists ($st.Exists -and (-not $st.IsStale))
+
         if ($st.IsStale) {
             Write-Host ("[Lock] 清理已失效陈旧锁：{0}" -f (Format-LockHolderSummary $st)) -ForegroundColor DarkYellow
             Remove-Item -LiteralPath $lockPath -Force -ErrorAction SilentlyContinue
@@ -708,10 +961,6 @@ function Enter-ServerDirLock {
                 Remove-Item -LiteralPath $stalePidFile -Force -ErrorAction SilentlyContinue
             }
         } elseif ($st.Exists -and $st.IsSameWorktree -and (-not $st.OwnerAlive)) {
-            if ($null -ne $st.Lock) {
-                if ($st.Lock.serverWrapperPid) { $prevWrapPid = [int]$st.Lock.serverWrapperPid }
-                if ($st.Lock.serverJavaPid) { $prevJavaPid = [int]$st.Lock.serverJavaPid }
-            }
             Remove-Item -LiteralPath $lockPath -Force -ErrorAction SilentlyContinue
         }
 
@@ -817,6 +1066,19 @@ function Assert-ServerDirCanStop {
     if ($st.Exists -and $st.IsSameWorktree -and $st.OwnerAlive) {
         throw ("拒绝停服：本工作区仍有活动 mdt-dev 进程持有占用锁：{0} | {1}" -f $TargetServerDir, (Format-LockHolderSummary $st))
     }
+    $allowedPids = New-Object System.Collections.Generic.List[int]
+    if ($st.Exists -and $st.IsSameWorktree -and $null -ne $st.Lock) {
+        foreach ($pv in @($st.Lock.serverJavaPid, $st.Lock.serverWrapperPid)) {
+            if ($pv -and [int]$pv -gt 0 -and (Test-ProcessAlive -ProcessId ([int]$pv))) { $allowedPids.Add([int]$pv) }
+        }
+        $pidMeta = Read-PidMeta -TargetServerDir $TargetServerDir
+        if ($null -ne $pidMeta) {
+            foreach ($pv in @($pidMeta.javaPid, $pidMeta.wrapperPid)) {
+                if ($pv -and [int]$pv -gt 0 -and (Test-ProcessAlive -ProcessId ([int]$pv))) { $allowedPids.Add([int]$pv) }
+            }
+        }
+    }
+    Assert-NoUnownedServerOccupancy -TargetServerDir $TargetServerDir -Operation "stop" -AllowedPids $allowedPids.ToArray() -LockExists ($st.Exists -and (-not $st.IsStale))
 }
 
 function Test-TcpPortOpen {
@@ -1082,7 +1344,8 @@ function New-VerificationSummary {
         [hashtable]$CoreLibDiff = $null,
         [hashtable]$Metrics = $null,
         [string[]]$Untested = @(),
-        [hashtable]$Failure = $null
+        [hashtable]$Failure = $null,
+        $ScriptsVerification = $null
     )
 
     $finishedAt = Get-Date
@@ -1131,7 +1394,7 @@ function New-VerificationSummary {
     }
     if (-not $untestedList.Contains($osNote)) { $untestedList.Add($osNote) }
 
-    return [ordered]@{
+    $summaryObj = [ordered]@{
         schemaVersion        = 1
         action               = $ActionName
         scope                = $Scope
@@ -1147,6 +1410,10 @@ function New-VerificationSummary {
         untested             = @($untestedList.ToArray())
         failure              = $Failure
     }
+    if ($null -ne $ScriptsVerification) {
+        $summaryObj["scriptsVerification"] = $ScriptsVerification
+    }
+    return $summaryObj
 }
 
 function Write-VerificationSummary {
@@ -1185,6 +1452,13 @@ function Write-VerificationSummary {
         }
         $cacheDesc = if ($cd.clearCacheAutoUpgraded) { " | 已自动升级为清缓存" } elseif ($cd.clearCacheEffective) { " | 清缓存=true" } else { "" }
         Write-Host ("  核心库检 : base={0} -> {1}{2}" -f $baseLabel, $ktDesc, $cacheDesc)
+    }
+
+    if ($Summary.Contains("scriptsVerification") -and $null -ne $Summary.scriptsVerification) {
+        $sv = $Summary.scriptsVerification
+        $wtD = if ($sv.worktreeScriptsDigest) { ([string]$sv.worktreeScriptsDigest).Substring(0, [Math]::Min(12, ([string]$sv.worktreeScriptsDigest).Length)) } else { "N/A" }
+        $srvD = if ($sv.serverScriptsDigest) { ([string]$sv.serverScriptsDigest).Substring(0, [Math]::Min(12, ([string]$sv.serverScriptsDigest).Length)) } else { "N/A" }
+        Write-Host ("  脚本一致 : match={0} | syncedFromWorktree={1} | worktree={2} | server={3}" -f $sv.scriptsContentMatch, $sv.syncedFromWorktree, $wtD, $srvD)
     }
 
     $m = $Summary.metrics
@@ -1238,8 +1512,24 @@ function Write-VerificationSummary {
 }
 
 function Sync-RepoScriptsToServer {
-    param([string]$TargetServerDir)
+    param(
+        [string]$TargetServerDir,
+        [switch]$LockHeld
+    )
     Assert-SafeServerDir -TargetServerDir $TargetServerDir -Operation "SyncToServer"
+    if (-not $LockHeld) {
+        $st = Get-ServerDirLockStatus -TargetServerDir $TargetServerDir
+        if ($st.IsForeignActive) {
+            throw ("拒绝镜像脚本：目标测试服正被其他工作树占用：{0} | {1}" -f $TargetServerDir, (Format-LockHolderSummary $st))
+        }
+        $allowedPids = New-Object System.Collections.Generic.List[int]
+        if ($st.Exists -and $st.IsSameWorktree -and $null -ne $st.Lock) {
+            foreach ($pv in @($st.Lock.serverJavaPid, $st.Lock.serverWrapperPid)) {
+                if ($pv -and [int]$pv -gt 0) { $allowedPids.Add([int]$pv) }
+            }
+        }
+        Assert-NoUnownedServerOccupancy -TargetServerDir $TargetServerDir -Operation "SyncToServer" -AllowedPids $allowedPids.ToArray() -LockExists ($st.Exists -and (-not $st.IsStale))
+    }
     $dstScripts = Join-Path $TargetServerDir "config\scripts"
     if ([string]::Equals($ScriptsSourceDir.TrimEnd('\'), $dstScripts.TrimEnd('\'), [System.StringComparison]::OrdinalIgnoreCase)) {
         return
@@ -1932,7 +2222,8 @@ function Start-DevServerInternal {
         [switch]$EffectiveClearCache,
         [int]$EffectiveTimeoutSec = 0,
         [hashtable]$LockHandle = $null,
-        [hashtable]$RunReport = $null
+        [hashtable]$RunReport = $null,
+        [switch]$RequireScriptsMatch
     )
 
     $srvDir = Get-EffectiveServerDir
@@ -1998,10 +2289,7 @@ function Start-DevServerInternal {
     }
 
     try {
-        if ($SyncToServer) {
-            Sync-RepoScriptsToServer -TargetServerDir $srvDir
-        }
-
+        # 先检查并处理既有进程/端口，再镜像脚本，避免在冲突/停服前覆盖运行中脚本
         $existing = Get-ServerManagedProcesses -TargetServerDir $srvDir
         $portBusy = (Test-UdpOrTcpPortListening -PortNum $GamePort) -or (Test-TcpPortOpen -HostName $SocketHost -PortNum $SocketPort -TimeoutMs 250)
         if ($existing.Count -gt 0 -or $portBusy) {
@@ -2018,6 +2306,15 @@ function Start-DevServerInternal {
                 throw $msg
             }
         }
+
+        $dstScriptsDir = Join-Path $srvDir "config\scripts"
+        $sameScriptsDir = [string]::Equals((Get-NormalizedPathKey $ScriptsSourceDir), (Get-NormalizedPathKey $dstScriptsDir), [System.StringComparison]::OrdinalIgnoreCase)
+        $didSync = $false
+        if ($SyncToServer) {
+            Sync-RepoScriptsToServer -TargetServerDir $srvDir -LockHeld
+            $didSync = $true
+        }
+        $syncedFromWorktree = ($didSync -or $sameScriptsDir)
 
         if ($useClearCache) {
             $cacheDir = Join-Path $srvDir "config\scripts\cache"
@@ -2280,6 +2577,21 @@ function Start-DevServerInternal {
         }
 
         $elapsedSec = [Math]::Round($sw.Elapsed.TotalSeconds, 1)
+
+        # Bug 2 证明：计算当前候选工作树 scripts/ 与受测服务端 config/scripts 的确定性 SHA256 摘要
+        $wtDigest = Compute-ManagedScriptsDigest -ScriptsDir $ScriptsSourceDir
+        $srvDigest = Compute-ManagedScriptsDigest -ScriptsDir (Join-Path $srvDir "config\scripts")
+        $scriptsMatch = (-not [string]::IsNullOrWhiteSpace($wtDigest)) -and (-not [string]::IsNullOrWhiteSpace($srvDigest)) -and ($wtDigest -eq $srvDigest)
+        $scriptsVerification = [ordered]@{
+            syncedFromWorktree    = [bool]$syncedFromWorktree
+            worktreeScriptsDigest = $wtDigest
+            serverScriptsDigest   = $srvDigest
+            scriptsContentMatch   = $scriptsMatch
+        }
+        if ($null -ne $RunReport) {
+            $RunReport["scriptsVerification"] = $scriptsVerification
+        }
+
         if ($failReasons.Count -gt 0) {
             $firstReason = $failReasons[0]
             $firstLogErr = Get-FirstLogErrorLine -CandidatePaths @(
@@ -2294,8 +2606,20 @@ function Start-DevServerInternal {
             return $false
         }
 
-        Write-Host ("[Start] 冷启动三项硬证据全部通过（{0}s | PID={1} | {2} | scriptdiag 失败0/根指令={3} | sa listFailed=空(已确认执行)）" -f `
-            $elapsedSec, $(if ($null -ne $meta) { $meta.javaPid } else { 0 }), $bannerLine, $rootCommands) -ForegroundColor Green
+        if (-not $scriptsMatch) {
+            $wtShort = if ($wtDigest.Length -ge 12) { $wtDigest.Substring(0, 12) } elseif ($wtDigest) { $wtDigest } else { "empty" }
+            $srvShort = if ($srvDigest.Length -ge 12) { $srvDigest.Substring(0, 12) } elseif ($srvDigest) { $srvDigest } else { "empty" }
+            $mismatchMsg = "受测服务端 config/scripts 与当前工作树 scripts/ 内容不一致（worktree=$wtShort vs server=$srvShort, syncedFromWorktree=$syncedFromWorktree）。请传入 -SyncToServer 重新运行，拒绝将旧脚本冷启冒充为当前候选通过。"
+            if ($RequireScriptsMatch) {
+                Write-Host ("[Start] 源码一致性门禁 FAIL（{0}s）：{1}" -f $elapsedSec, $mismatchMsg) -ForegroundColor Red
+                Set-StartFailure -Stage "scripts-verification" -Message $mismatchMsg
+                return $false
+            }
+            Write-Warning $mismatchMsg
+        }
+
+        Write-Host ("[Start] 冷启动三项硬证据全部通过（{0}s | PID={1} | {2} | scriptdiag 失败0/根指令={3} | sa listFailed=空(已确认执行) | scriptsMatch={4}）" -f `
+            $elapsedSec, $(if ($null -ne $meta) { $meta.javaPid } else { 0 }), $bannerLine, $rootCommands, $scriptsMatch) -ForegroundColor Green
         $passed = $true
         return $true
     } finally {
@@ -2369,7 +2693,7 @@ function Invoke-HotReloadInternal {
     $lockHandle = Enter-ServerDirLock -TargetServerDir $srvDir -Operation "reload" -WaitSec $WaitLockSec
     try {
         if ($SyncToServer) {
-            Sync-RepoScriptsToServer -TargetServerDir $srvDir
+            Sync-RepoScriptsToServer -TargetServerDir $srvDir -LockHeld
         }
 
         if (-not (Test-TcpPortOpen -HostName $SocketHost -PortNum $SocketPort -TimeoutMs 500)) {
@@ -2948,7 +3272,14 @@ function Show-DevStatus {
     if ($srvDir -ne "(未配置)" -and (Test-Path -LiteralPath $srvDir -PathType Container)) {
         $lockSt = Get-ServerDirLockStatus -TargetServerDir $srvDir
         $lockDesc = if (-not $lockSt.Exists) {
-            "空闲（无锁）"
+            $occ = Get-UnownedServerOccupancy -TargetServerDir $srvDir -AllowedPids @() -LockExists $false
+            if ($occ.Occupied) {
+                $pStr = if ($occ.UnownedProcesses.Count -gt 0) { ($occ.UnownedProcesses | ForEach-Object { "$($_.Name)#$($_.Id)" }) -join ", " } else { "无" }
+                $ptStr = if ($occ.OccupiedPorts.Count -gt 0) { ($occ.OccupiedPorts | ForEach-Object { "$($_.Kind):$($_.Port)" }) -join ", " } else { "无" }
+                "无锁但被旧/外部服务占用（进程=$pStr | 端口=$ptStr）"
+            } else {
+                "空闲（无锁）"
+            }
         } elseif ($lockSt.IsForeignActive) {
             "被其他工作树占用 -> " + (Format-LockHolderSummary $lockSt)
         } elseif ($lockSt.IsActive) {
@@ -2991,7 +3322,50 @@ function Show-DevStatus {
     }
 }
 
-# ---------- 8. 主服 / 分服比较与候选生成 ----------
+# ---------- 8. 主服 / 分服比较与候选生成 & 轻量 Python CLI 薄转发 ----------
+function Invoke-PythonDevCli {
+    param(
+        [Parameter(Mandatory = $true)][string]$SubAction,
+        [hashtable]$BoundParams = @{}
+    )
+    $pyExe = $null
+    foreach ($cand in @("python", "python3")) {
+        $found = Get-Command $cand -ErrorAction SilentlyContinue
+        if ($null -ne $found) { $pyExe = $found.Source; break }
+    }
+    if ([string]::IsNullOrWhiteSpace($pyExe)) {
+        throw "未找到 Python 3，无法执行 $SubAction（请安装 Python 3 并确保在 PATH 中）。"
+    }
+    $pyArgs = New-Object System.Collections.Generic.List[string]
+    $pyArgs.Add("-X"); $pyArgs.Add("utf8")
+    $pyArgs.Add((Join-Path $ToolDir "mdt-dev.py"))
+    $pyArgs.Add($SubAction)
+    if ($BoundParams.ContainsKey("ServerDir") -and (-not [string]::IsNullOrWhiteSpace($ServerDir))) { $pyArgs.Add("--server-dir"); $pyArgs.Add($ServerDir) }
+    if ($BoundParams.ContainsKey("SocketHost") -and (-not [string]::IsNullOrWhiteSpace($SocketHost))) { $pyArgs.Add("--socket-host"); $pyArgs.Add($SocketHost) }
+    if ($BoundParams.ContainsKey("SocketPort") -and $SocketPort -gt 0) { $pyArgs.Add("--socket-port"); $pyArgs.Add("$SocketPort") }
+    if ($BoundParams.ContainsKey("GamePort") -and $GamePort -gt 0) { $pyArgs.Add("--game-port"); $pyArgs.Add("$GamePort") }
+    if ($BoundParams.ContainsKey("ServerJar") -and (-not [string]::IsNullOrWhiteSpace($ServerJar))) { $pyArgs.Add("--server-jar"); $pyArgs.Add($ServerJar) }
+    if ($SubAction -eq "setup") {
+        if ($BoundParams.ContainsKey("SaJar") -and (-not [string]::IsNullOrWhiteSpace($SaJar))) { $pyArgs.Add("--sa-jar"); $pyArgs.Add($SaJar) }
+        if ($BoundParams.ContainsKey("LibsDir") -and (-not [string]::IsNullOrWhiteSpace($LibsDir))) { $pyArgs.Add("--libs-dir"); $pyArgs.Add($LibsDir) }
+        if ($NonInteractive) { $pyArgs.Add("--non-interactive") }
+    }
+    if ($SubAction -eq "smoke-biz") {
+        if ($BoundParams.ContainsKey("Mode") -and ($Mode -in @("main", "subserver"))) { $pyArgs.Add("--mode"); $pyArgs.Add($Mode) }
+        if ($AutoStart) { $pyArgs.Add("--auto-start") }
+        if ($WithMenuPreview) { $pyArgs.Add("--with-menu-preview") }
+        if ($SyncToServer) { $pyArgs.Add("--sync-to-server") }
+        if ($KeepRunning) { $pyArgs.Add("--keep-running") }
+        if ($BoundParams.ContainsKey("WaitLockSec") -and $WaitLockSec -gt 0) { $pyArgs.Add("--wait-lock-sec"); $pyArgs.Add("$WaitLockSec") }
+    }
+    if ($Json) { $pyArgs.Add("--json") }
+    foreach ($ea in $ExtraArgs) {
+        if (-not [string]::IsNullOrWhiteSpace($ea)) { $pyArgs.Add($ea) }
+    }
+    & $pyExe @($pyArgs.ToArray())
+    exit $LASTEXITCODE
+}
+
 function Invoke-Subserver {
     $python = if ($IsLinux -or $IsMacOS) { "python3" } else { "python" }
     $options = @("--repo", $RepoRoot, "--main", $MainRef, "--sub", $SubRef)
@@ -3010,6 +3384,12 @@ function Show-Help {
 MDT DO 标准化开发调试与验收工具（tools/mdt-dev.ps1）
 
 常用命令：
+  context [-Json]                   一键输出确定性项目上下文（薄转发至 tools/mdt-dev.py context）
+  doctor [-Json]                    环境诊断、能力清单与缺失外部包说明（薄转发至 tools/mdt-dev.py doctor）
+  setup [-ServerDir ...] [-ServerJar ...] [-SaJar ...] [-LibsDir ...] [-GamePort ...] [-SocketPort ...] [-NonInteractive] [-Json]
+                                    幂等初始化隔离测试服骨架与 tools/dev-local.json（薄转发至 tools/mdt-dev.py setup）
+  smoke-biz [-Mode main|subserver] [-AutoStart] [-WithMenuPreview] [-Json]
+                                    轻量业务命令接线与主分服注册边界回归（薄转发至 tools/mdt-dev.py smoke-biz）
   check [-BaseRef <ref>] [-SummaryJson <path>]
                                     轻量快速静态预检（含基线..HEAD 已提交 .kt 核心库改动检测；不编译 Kotlin，不能替代 verify -Mode cold）
   start [-ClearCache] [-ForceRestart] [-SyncToServer] [-StartupTimeoutSec <n>] [-WaitLockSec <n>] [-SummaryJson <path>]
@@ -3047,6 +3427,10 @@ MDT DO 标准化开发调试与验收工具（tools/mdt-dev.ps1）
 # ---------- 路由执行 ----------
 switch ($Action) {
     "help" { Show-Help; exit 0 }
+    "context" { Invoke-PythonDevCli -SubAction "context" -BoundParams $PSBoundParameters }
+    "doctor" { Invoke-PythonDevCli -SubAction "doctor" -BoundParams $PSBoundParameters }
+    "setup" { Invoke-PythonDevCli -SubAction "setup" -BoundParams $PSBoundParameters }
+    "smoke-biz" { Invoke-PythonDevCli -SubAction "smoke-biz" -BoundParams $PSBoundParameters }
     "check" {
         $ok = Invoke-StaticChecks
         $coreDiff = Get-CoreLibDiffInfo
@@ -3095,7 +3479,7 @@ switch ($Action) {
             }
         }
         $untested = @("静态预检（check）", "Web 门户冒烟（smoke-web）", "邮件服务冒烟（smoke-email）", "菜单可视化预览（menu-preview）", "真实客户端联机交互")
-        $summary = New-VerificationSummary -ActionName "start" -Scope $scope -Passed $ok -TargetServerDir $srvDir -CoreLibDiff $coreDiff -Metrics $runReport["metrics"] -Untested $untested -Failure $runReport["failure"]
+        $summary = New-VerificationSummary -ActionName "start" -Scope $scope -Passed $ok -TargetServerDir $srvDir -CoreLibDiff $coreDiff -Metrics $runReport["metrics"] -Untested $untested -Failure $runReport["failure"] -ScriptsVerification $runReport["scriptsVerification"]
         Write-VerificationSummary -Summary $summary -SummaryJsonPath $SummaryJson
         if ($ok) { exit 0 } else { exit 1 }
     }
@@ -3243,7 +3627,7 @@ switch ($Action) {
                     } else {
                         $ForceRestart = $true
                         $startedServer = $true
-                        $okFinal = Start-DevServerInternal -EffectiveClearCache:$effectiveClearCache -LockHandle $lockHandle -RunReport $runReport
+                        $okFinal = Start-DevServerInternal -EffectiveClearCache:$effectiveClearCache -LockHandle $lockHandle -RunReport $runReport -RequireScriptsMatch
                     }
                 } finally {
                     if ($startedServer -and (-not $KeepRunning)) {
@@ -3264,7 +3648,7 @@ switch ($Action) {
         } else {
             @("Web 门户冒烟（smoke-web）", "邮件服务冒烟（smoke-email）", "菜单可视化预览（menu-preview）", "真实客户端联机交互")
         }
-        $summary = New-VerificationSummary -ActionName "verify" -Scope $scope -Passed $okFinal -TargetServerDir $srvDir -CoreLibDiff $coreDiff -Metrics $runReport["metrics"] -Untested $untested -Failure $runReport["failure"]
+        $summary = New-VerificationSummary -ActionName "verify" -Scope $scope -Passed $okFinal -TargetServerDir $srvDir -CoreLibDiff $coreDiff -Metrics $runReport["metrics"] -Untested $untested -Failure $runReport["failure"] -ScriptsVerification $runReport["scriptsVerification"]
         Write-VerificationSummary -Summary $summary -SummaryJsonPath $SummaryJson
         if ($okFinal) { exit 0 } else { exit 1 }
     }
