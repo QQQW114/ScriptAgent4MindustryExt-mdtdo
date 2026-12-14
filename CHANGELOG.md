@@ -5,6 +5,7 @@
 
 ## Unreleased
 
+- **核心 4 级邮件可配置无上限 MDC 发放（含 `.kt` 需停服清缓存更新）**：`MdtStorage.kt` 与 `mailSystem.kts` 新增可配置 `dailyMailMdcLimit`（默认 `0` 无上限，严格限定核心 `4` 级发信、`4-` 不可发信），单封抽奖券上限保持 `99` 张；详见 `docs/mail-system.md`。
 - **社区合规治理、`4-` 常务管理隔离、统一 18+ 扩展玩法协议与门户规则页**：新增 `4-` 常务管理等级（保留日常高权、手改资历、手发成就、神权菜单、非 4 级账号改密、自设 MDC 与无限点赞，硬禁 `/js`、改等级、删号、`scriptAgent.*`、改他人 MDC、改 4 级账号、锁定 Wiki 与邮件发奖）；新增 `trustPointReward.kts` 被赞方每日获赞 MDC 上限（默认 `500`、可配置）；新增独立表 `MdtRiskAgreements` 与统一模块 `wayzer/user/riskAgreement.kts`（`/agreement`）为高波动签到、抽奖大厅、商店抽奖/终极随机提供首次 18+ 确认并落库；保留高波动/久留美签到广播与社区技能原名，柔化易误解台词；将 `facephd` 改造为纯荣誉无转币预言对决，默认关闭 `/pay`、个人 `/redpacket` 与邮件计次互换；补齐进服公告、幂等规则 Tips 补种、锁定合规 Wiki、门户 `rules.html`、`CF-Connecting-IP` 识别及 Cloudflare Tunnel 备用模板，详见 `docs/compliance-rules.md`。
 - **生产更新器**：用 `-Commit` 锁定各组件的部署版本。脚本回滚按备份完整恢复，涉及 `.kt` 的更新和回滚必须停服，清理 `.ktc` 后手动冷启动。
 - **封禁系统与原版 `settings.bin` 联动及防误封拦截**：拦截游戏内原版玩家列表「封禁」按钮误触发的永久+IP连坐封禁，打通 `/banlist`、`/banips`、`/unbanX`、`/unbanip` 与 `/security check` 对原版 `settings.bin` UUID/IP/网段封禁的展示、校验与同步解除。
