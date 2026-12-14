@@ -1,7 +1,7 @@
 # MDT DO 系统架构与模块路由
 
 > 本文是新会话了解项目全貌与定位文件的**唯一总览入口**。  
-> 先查[设计原则与系统例外](#5-设计原则系统例外与实现参考)，再按[模块路由表](#4-模块与领域文档路由表)查阅领域文档与目标分支源码。
+> 先查[设计原则与系统例外](#5-设计原则系统例外与实现参考)，再按[面向需求的能力索引](#面向需求的能力索引按想法速查)与[模块路由表](#4-模块与领域文档路由表)查阅领域文档与目标分支源码。
 
 ---
 
@@ -16,7 +16,7 @@ MDT DO 是一套完整的 Mindustry 专服产品，统一维护游戏服务端�
 | `stats-web/` | `stats-web/` | 独立门户 Web（三页静态前端 + Windows PowerShell HttpListener 后端，默认 `127.0.0.1:8090`） |
 | `email-service/` | `email-service/` | 仅主服本地发信服务（`127.0.0.1:40150`，阿里云 DirectMail，只发 QQ 邮箱验证码） |
 | `updater/` | `updater/` | 生产自动更新器（主服 `main` / 分服 `mdc-do`、运行中热更新、自动备份与回滚） |
-| `tools/` | `tools/` | 跨平台检查与调试（`mdt-dev.ps1` / `mdt-dev.py`）、跨平台启动器模板（`server-launchers/`）、分服差异工具（`subserver-diff.py`）、菜单可视化预览（`menu-preview/`）、数据库离线迁移与核验（`db-migration/`） |
+| `tools/` | `tools/` | 跨平台开发与验收主入口（`mdt-dev.py`）、并行任务与整合验收（`mdt-integrate.py`）、Windows 后端与专属任务（`mdt-dev.ps1`）、跨平台启动器模板（`server-launchers/`）、分服差异与同步工具（`subserver-diff.py`）、菜单可视化预览（`menu-preview/`）、数据库离线迁移与核验（`db-migration/`） |
 | `docs/` | `docs/` | 现行架构、工作流、调试运维手册与各系统规范文档 |
 | `.scratch/` | `.scratch/` | 本地临时草稿箱（`.gitignore` 忽略，存放测试计划与排查笔记，永不入库） |
 
@@ -46,7 +46,20 @@ MDT DO 是一套完整的 Mindustry 专服产品，统一维护游戏服务端�
 
 ## 4. 模块与领域文档路由表
 
-> 按任务影响从本表定位相关模块、文档与源码。新增系统文档时必须同步登记到本表。
+> 按想法先查下方「面向需求的能力索引」快速定位入口与边界，再从详细模块路由表进入领域文档。新增系统文档时必须同步登记到本节。
+
+### 面向需求的能力索引（按想法速查）
+
+| 常见开发意图 | 入口脚本与核心位置 | 关键约束与避坑 | 权威文档 |
+|---|---|---|---|
+| **1. 发放奖励、扣除货币** | `scripts/wayzer/user/trustPoint.kts`（MDC 账户读写/转账）；`scripts/wayzer/user/mailSystem.kts` + `scripts/wayzer/lib/MdtStorage.kt`（游戏内邮件奖励与计数型资产交换）；`scripts/wayzer/user/signIn.kts`（签到扣至零特例） | MDC 余额可归零、不可负债；转账只改双方余额不增累计；商店购买必须全额扣款，绝不可套用签到扣至零特例 | [trust-system.md](trust-system.md) · [mail-system.md](mail-system.md) |
+| **2. 增加商品、技能** | `scripts/wayzer/user/shopList.kts`（`/shop` 页签 `registerShop`/`registerShopTab`）；`scripts/wayzer/user/shopCore.kts`（`completeShopPurchase`）；`scripts/wayzer/user/titleShop.kts`；`scripts/wayzer/user/skillShop.kts`；`scripts/wayzer/user/ext/skills.kts`；`scripts/wayzer/user/ext/skillsLottery.kts` | `titleShop.kts` 的 `presetItems` 仅空表预设不覆盖已有库表（线上改用 `/titleshopadmin set`）；协议技能须在 `skillShop.kts`（`protocolTier`）与 `skills.kts`（`proto_` 前缀）双处匹配；直购与 `/lottery` 共享 `MdtPlayerSkills` | [shop-system.md](shop-system.md) · [skill-system.md](skill-system.md) · [lottery-system.md](lottery-system.md) |
+| **3. 新增玩家身份限制** | `scripts/wayzer/user/accountAuth.kts`（登录态 `PlayerData[player].authed`、正式主体 `account:<id>`）；`scripts/wayzer/user/trustLevel.kts`（信任等级、`resolveMailActorIdentity`）；`scripts/wayzer/user/seniorityLevel.kts`（资历等级） | 常规经济/商店要求正式账号 `account:<id>`；双因子临时身份 `staff:<uuid>` 仅限游戏内邮件与 `/lottery`，严禁外推至商店等其他业务 | [account-system.md](account-system.md) · [trust-system.md](trust-system.md) |
+| **4. 新增玩家交互页面** | `scripts/coreMindustry/lib/menuV4.kt`（固定 `MAIN` / `MODAL` / `CONFIRM` 三层叠窗）；`scripts/coreMindustry/lib/menuNav.kt`（`MenuNav` 返回导航）；`scripts/wayzer/ext/playerInfoTripleTap.kts`（个人中心）；`scripts/coreMindustry/menu.kts`（`/help` `HelpEntryDef`） | 新页面统一使用 MenuV4，不新增旧管线菜单；凡改动文案、色标、布局、分页或跳转，交付前必跑 `tools/mdt-dev.ps1 menu-preview` 读图自检 | [custom-menu.md](custom-menu.md) · [help-menu.md](help-menu.md) |
+| **5. 增加可关闭的功能** | `scripts/wayzer/user/serverFeatureSettings.kts`（运行时运营开关）；`scripts/wayzer/user/databaseFeatureSettings.kts` + `scripts/wayzer/lib/DatabaseFeatureSettings.kt`（数据库总开关与 `DatabaseFeature` 分项开关） | 运行时开关与数据库业务开关按职责分层；`MdtSettings` 仅存系统标量开关，禁止塞入结构化集合 | [account-system.md](account-system.md) · [database-system.md](database-system.md) |
+| **6. 保存玩家状态** | `scripts/wayzer/lib/MdtStorage.kt`（独立业务表与索引，如 `MdtAccounts`、`MdtPlayerSkills`、`MdtPlayerTitles` 等） | 事务切 `Dispatchers.IO` + 主线程有界缓存；严禁在 `HeadlessApplication` 同步查写库，严禁把玩家状态集合塞进 `MdtSettings` | [database-system.md](database-system.md) |
+| **7. 新增全服玩法与地图事件** | SA 自定义事件用 `listenTo<T>`、原生事件用 `listen<T>`；地图标签见 `scripts/wayzer/map/mapDpTags.kts`（`@dp`/`@nodp`）与 `scripts/mapScript/tags/pure.kts`（`@pure`） | 在 `WorldLoadEvent` / `ResetEvent` / `onDisable` 回收对局状态、协程与 World Markers；自定义事件错用 `listen<T>` 会静默失效 | [map-scripts.md](map-scripts.md) · [map-dp-tags.md](map-dp-tags.md) |
+| **8. 增加管理功能** | `scripts/coreLibrary/lib/PermissionApi.kt`；`scripts/wayzer/user/trustLevel.kts`（权限组分配）；`scripts/wayzer/cmds/quickOps.kts`（`/quickops`）；`scripts/wayzer/security/securityGuard.kts`；`scripts/wayzer/ext/playerMute.kts`；`scripts/wayzer/ext/playerBuildBan.kts`；`scripts/wayzer/user/punishmentReport.kts`；`scripts/wayzer/ext/liveEventFeed.kts` | 严格区分 4 级 `@admin`、3++ 协管白名单与原生 `player.admin`（未登录原生 admin 会被剥离 `@admin`）；管理/惩罚操作按既有检举与实时事件流契约接入 | [punishment-system-design.md](punishment-system-design.md) · [live-events-feed.md](live-events-feed.md) |
 
 ### 核心流程与运维手册
 
@@ -127,6 +140,8 @@ MDT DO 是一套完整的 Mindustry 专服产品，统一维护游戏服务端�
 4. **游戏主线程零阻塞 IO**。禁止在 `HeadlessApplication` 同步读写数据库。数据库事务在 `Dispatchers.IO` 执行，主线程直接读取有界缓存，缓存未命中时异步回填。热路径禁止 `Groups.all` 全实体遍历。
 5. **数据与执行职责独立**。`MdtSettings` 只存系统标量配置，结构化业务数据使用独立表与索引。脚本与门户不接入外部遥测。性能清理、菜单导航、惩罚规则各自只保留一个权威执行者。
 6. **核心模块库与运行数据隔离**：`coreLibrary/db` 严禁暴露 H2 驱动（防与 `KVStore` 产生 `LinkageError`）；`data/`、`external-cp/`、`cache/`、`web-data/`、`config.json` 与源码严格分离。
+
+> 涉及服务器整体方向、经济宏观定位或跨系统新原则时，以维护者确认后补录为准，不得凭历史代码自行推断。
 
 ---
 

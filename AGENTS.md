@@ -1,106 +1,43 @@
-# AGENTS.md —— MDT DO 仓库 AI Agent 操作规范
+# AGENTS.md —— MDT DO / MDC DO 开发总入口
 
-适用范围：所有在本项目（主工作区 `server/mdtdo/` 或开源仓 `QQQW114/ScriptAgent4MindustryExt-mdtdo`）协作的 AI Agent。
+本项目统一维护 **MDT DO**（主服 `main`，含 QQ 邮箱验证与 `email-service`）与 **MDC DO**（分服 `mdc-do`，无邮箱验证，共享游戏内邮件与通用玩法）的服务端插件脚本、门户 Web、生产更新器与调试工具链。
 
-## 1. 接手任务
+## 1. 上手与查询顺序
 
-1. 先读本文件和 [协作规则](docs/workflow.md)，核对目标分支、当前提交和已有改动。接手 Issue 时先查进度和关联 PR，区分待合并内容与目标分支已有内容。
-2. 先查 [设计原则、系统例外与实现参考](docs/architecture.md#5-设计原则系统例外与实现参考)，再从 [模块路由表](docs/architecture.md#4-模块与领域文档路由表) 定位源码和领域文档，判断 [分服影响](docs/mdc-do-sync.md)。涉及本地启停或编译排障时查 [调试手册](docs/dev-and-debug.md)。
-3. 只做约定范围内的改动。按实际需要安排对话、拆分任务和交付，保留并行任务的工作。
+1. **查看上下文**：接到任务第一步运行 `python tools/mdt-dev.py context` 查看版本、环境、并行任务与分服状态；首次在本机克隆先运行 `python tools/mdt-dev.py doctor` / `setup`。
+2. **查规则与能力**：设计原则与例外看 [设计原则与例外](docs/architecture.md#5-设计原则系统例外与实现参考)；按想法查现有能力看 [面向需求的能力索引](docs/architecture.md#面向需求的能力索引按想法速查) 与 [模块路由表](docs/architecture.md#4-模块与领域文档路由表)；本地启停与编译排障看 [调试手册](docs/dev-and-debug.md)。
+3. **并行开发与收尾**：新任务用 `python tools/mdt-integrate.py start-task --name <任务名>` 创建隔离工作树，完成后按 §5 验收、本地提交并运行 `python tools/mdt-integrate.py mark-ready`；整合用 `python tools/mdt-integrate.py integrate --verify`；分服同步一律走 `python tools/subserver-diff.py`（见 [分服同步规范](docs/mdc-do-sync.md)，禁用旧式整目录覆盖分服）。
 
-## 2. 协作与交付
+## 2. 决定权与授权边界
 
-- 任务分级、决定权、文档归属与交付方式统一见 [协作规则](docs/workflow.md)。中大型改动先创建或关联 Issue。部分交付用 `Refs #N`，说明验收结果与剩余项。
-- 更新所有受影响的文档，只写长期有效的内容。测试计划、排查记录等临时材料放在本地 `.scratch/`，不入库。
-
----
+- **项目负责人决定**：全服方向、跨系统经济或权限规则变更；**当前需求方决定**：局部玩法存在实质取舍时；**Agent 自决**：同类入口、接口与技术实现，先查源码确认后直接落地。
+- **远端与生产授权**：本地提交、任务整合、远端写入（推送/PR/Issue/标签）与生产服操作（更新/回滚）彼此独立；写入远端与操作生产服分别须操作者明确授权，禁止擅自直推 `main` / `mdc-do`，详见 [合并与授权](docs/workflow.md#合并与授权)。
 
 ## 3. 硬性工程红线
 
-1. **环境与仓库边界**：
-   - 本地 `mdtserver/` 是开发测试服，可用 `tools/mdt-dev.ps1` 启停、清缓存和发送控制台命令。独立克隆使用隔离的测试目录，缺少本机配套时说明未验证项。
-   - 主工作区按 [双仓同步说明](docs/dev-and-debug.md) 使用 `tools/sync-repo.ps1` 镜像到嵌套仓，另行核对根目录文件和 GitHub 模板。不得擅自提交、打标签或直推 `main`、`mdc-do`。
-   - 遵守 [合并与授权](docs/workflow.md#合并与授权) 规则。Agent 整合任务、写入远端和操作生产服分别需要当前操作者明确授权。
-2. **核心库变更纪律**：
-   - 默认不修改 `scripts/wayzer/vote.lib.kt` 与 `scripts/wayzer/lib/*.kt`（包含全局单例与持久化层，热重载会导致类重复定义与双实例）；
-   - 确需修改时必须先开 Issue 说明原因，且**严禁热重载**，必须执行 `pwsh -File tools/mdt-dev.ps1 verify -Mode cold -ClearCache` 通过冷启动全量验收。
-3. **ScriptAgent 3.4.0 编译硬规则**：
-   - **块注释内禁止出现字面量 `/*`**（SA 3.4.0 编译管线会静默截断 `.ktc` 产物，导致脚本显示 Enabled 但指令丢失）；
-   - **SA 自定义事件必须用 `listenTo<T>`**（`listen<T>` 只挂 Arc 原生事件总线，监听自定义事件会静默失效）；
-   - **跨脚本调用 `contextScript<T>()` 必须声明对应 `@file:Depends(...)`**，否则冷启动编译失败。
-4. **Windows 脚本编码**：
-   - 所有 `.ps1` 必须保存为 **UTF-8 with BOM**，且禁止使用全角弯引号；
-   - 所有 `.bat`/`.cmd` 必须为 **纯 ASCII + CRLF**。
-5. **凭据与运行数据绝不入库**：
-   - 严禁提交或打印 `email-service/config.json`、`stats-web/web-config.json`（含真实凭据）、`mdtserver/server.properties`、`tools/dev-local.json`、`scripts/data/`、`scripts/cache/`、`scripts/external-cp/`、`stats-web/web-data/`、数据库文件与日志文件。
-6. **已明确否决的需求（勿再提议或顺手实现）**：
-   - 禁言拦截扩展到 `/r` 或私聊命令；
-   - `/vote text` / `/vote sc` 增加冷却或敏感词过滤；
-   - 玩家名规范化、同名冒充检测、或在投票文案追加 UUID/等级后缀；
-   - IP 风控增加复杂行为语义规则（互骂/刷屏/票滥用判定）；
-   - 自定义小音效切换至 Sound 通道或为此修改客户端；
-   - 将游戏控制台 6859 端口暴露到公网（仅允许本机回环监听）。
-7. **菜单改动必须可视化自检（AI Agent 专用）**：
-   - 人类维护者可以直接进游戏核对菜单，但 AI Agent 无法靠读 `.kts` 源码确认最终渲染效果；
-   - 凡新增或修改任何 `MenuBuilder` / `PagedMenuBuilder` / `MenuV2` / `MenuV3` 菜单的文案、颜色标记、按钮列数、宽/高、分页、滚动区或跨菜单跳转，交付前**必须**运行 `tools/mdt-dev.ps1 menu-preview` 渲染多视口 PNG 拼图并直接读图核对，同时复查 `lint.json`（视口越界、按钮文字裁切、无效颜色标签如 `[light_gray]`、叠窗残留等），详见 [tools/menu-preview/README.md](tools/menu-preview/README.md)。
-8. **数据库线程与表结构**：
-   - 游戏主线程 `HeadlessApplication` 禁止同步查库和写库。数据库操作切到 `Dispatchers.IO`，主线程只读取有界缓存，未命中时异步回填。
-   - `MdtSettings` 只存系统标量配置。玩家状态、业务记录和结构化集合必须用独立业务表与索引，详见 [docs/database-system.md](docs/database-system.md)。
+1. **凭据与运行数据绝不入库**：严禁提交或打印 `email-service/config.json`、`stats-web/web-config.json`、`mdtserver/server.properties`、`tools/dev-local.json`、`scripts/data/`、`scripts/cache/`、`scripts/external-cp/`、`stats-web/web-data/`、数据库与日志。
+2. **`.kt` 核心库禁热重载**：默认不改 `scripts/wayzer/vote.lib.kt` 与 `scripts/wayzer/lib/*.kt`；确需修改须先开 Issue，**严禁热重载**，必须清缓存冷启动全量验收。
+3. **SA 3.4.0 编译三规则**：块注释内禁止字面量 `/*`；SA 自定义事件必须用 `listenTo<T>`（`listen<T>` 只监听原生事件）；跨脚本 `contextScript<T>()` 必配 `@file:Depends(...)`。
+4. **主线程零阻塞 IO 与独立表**：`HeadlessApplication` 禁止同步查写库，数据库事务切 `Dispatchers.IO` + 主线程有界缓存；`MdtSettings` 仅存系统标量，玩家状态与结构化集合建独立业务表与索引（见 [数据库文档](docs/database-system.md)）。
+5. **菜单改动必须可视化自检**：凡新增或修改 `MenuV4` / `MenuBuilder` / `PagedMenuBuilder` / `MenuV2` 文案、色标、布局、分页或跳转，交付前必须运行 `tools/mdt-dev.ps1 menu-preview` 渲染多视口 PNG 拼图并直接读图核对，同时复查 `lint.json`（见 [tools/menu-preview/README.md](tools/menu-preview/README.md)）。
+6. **编码与已否决需求**：`.ps1` 须 UTF-8 with BOM（禁全角弯引号）；`.bat`/`.cmd` 须纯 ASCII + CRLF。以下 6 项已明确否决，勿再提议或实现：禁言扩至 `/r` 或私聊；`/vote text`/`/vote sc` 加冷却或敏感词过滤；玩家名规范化/同名冒充检测/投票追加 UUID 或等级；IP 风控加行为语义规则；自定义小音效切 Sound 通道或改客户端；将 6859 控制台端口暴露到公网。
 
----
-
-## 4. 长期文档防退化纪律（机器自动拦截）
+## 4. 文档防退化纪律（机器拦截）
 
 <!-- doc-lint-disable -->
-为保证任何后续模型都能直接读懂文档，以下规则由 `tools/mdt-dev.ps1 check` 自动检查，违规将直接阻断验收：
-
-1. **只写现行事实**：文档只描述当前生效的行为、配置、命令与代码位置；删掉旧逻辑时同步删掉旧描述，不要堆叠“历史追加记录”。
-2. **禁止写入会话与 Agent 黑话**：严禁出现子 Agent 角色名或内部会话代号（如 `Lead`、`punish-docs`、`docs-diag`、`task-N`、`第X批`、`方案 A/B/C`、`Q1/N1/D1`、`已闭环基线`、`待某某回写`、`本轮实测`）。
-3. **禁止新建过程文档**：禁止在 `docs/` 下创建 `*-test-plan.md`、`*-audit.md`、`*-report.md`、`temp-*.md`、`doc-sync-*.md`、`*-changelog.md`、`scripts-maintenance.md` 等文件；临时内容放 `.scratch/`。
-4. **禁止写入本机绝对路径**：文档一律使用仓库相对路径，禁写 `C:\Users\...`、旧归档目录 `.agents/` 等。
-5. **保持精简与登记**：`docs/backlog.md` 仅留未完成项（完成后直接删除，禁留 `✅`）；新增系统文档必须同步登记到 `docs/architecture.md` 的模块路由表；单篇文档建议不超过 400 行。
+文档只写现行事实，删旧逻辑同步删旧描述；严禁写入会话/Agent 黑话（`Lead`、`task-N`、`第X批`、`方案 A/B/C`、`本轮实测`、`已闭环基线`）、本机绝对路径（`C:\Users\...`、`.agents/`）及过程文档（`*-test-plan.md`、`*-audit.md`、`*-report.md`、`temp-*.md`，临时内容放 `.scratch/`）；`docs/backlog.md` 仅留未完成项；新增系统文档须登记到 `docs/architecture.md` 路由表，单篇建议 ≤ 400 行（超 450 行告警）。
 <!-- doc-lint-enable -->
 
----
+## 5. 强制验收矩阵
 
-## 5. 按改动范围执行强制验收
+> **`check` 仅做秒级文本/路径预检，不编译 Kotlin 也不启动 JVM，绝不可替代服务端冷启动验收。**
 
-> **核心定位（必读）**：`tools/mdt-dev.ps1 check` **只是一个轻量化、秒级、只做文本/正则扫描的快速预检小工具**（查 KDoc `/*`、`listen<T>`、`@file:Depends`、编码、文档卫生、敏感文件与双仓漂移），**完全不运行 Kotlin / ScriptAgent 编译器，也不启动 JVM / 服务端**。
-> 语法错误、类型/签名不匹配、缺 import、`onEnable` 初始化崩溃、H2 迁移报错或 `.kt` 核心库导致的旧 `.ktc` 缓存不兼容，`check` **一律查不出来**——哪怕写错语法，`check` 仍可能输出 `PASS`。**绝对禁止用 `check PASS` 替代服务端冷启动验收。**
-
-### 按改动类型的强制验收矩阵
-
-同批并行任务可在最终候选上合做一次必要的冷启动。仅复用干净提交上文件树和运行环境相同、范围覆盖所需检查的通过记录，独立准备合入的功能仍须独立验收。
-
-| 本次改动范围 | 必跑验收命令 | 交付前必须贴出的实测证据 |
+| 改动范围 | 必跑验收命令（主入口 `python tools/mdt-dev.py`，Windows 后端亦可用 `tools/mdt-dev.ps1`） | 交付实测证据 |
 |---|---|---|
-| **任意 `.kts` 脚本改动** | `check` + **`verify -Mode cold`** | 真实冷启动输出的 `启动汇总`（`出错0`）、`scriptdiag count`（`失败0`）、`sa listFailed`（空） |
-| **`.kt` 核心库改动**（`wayzer/lib/*.kt`、`vote.lib.kt`） | `check` + **`verify -Mode cold -ClearCache`** | 同上 + 明确已清缓存全量重编（严禁热重载） |
-| **菜单 UI 改动** | 以上脚本冷启动验收 + **`menu-preview`** | 输出目录路径、直接读图核对结论与 `lint.json` 复查结果 |
-| **`stats-web` / `email-service` 改动** | `check` + **`smoke-web` / `smoke-email`** | 隔离冒烟 `PASS` 结果 |
-| **纯文档 / 纯 `tools/` 非脚本工具 / 仅同步已冷启动验收的代码** | `check` | **必须在交付说明中显式写明**：本次未改动任何 `.kts`/`.kt`，豁免冷启动 |
+| **任意 `.kts` 脚本** | `check` + **`verify --mode cold`**（或 `mdt-dev.ps1 verify -Mode cold`） | 启动汇总 `出错0`、`scriptdiag count` `失败0`、`sa listFailed` 空 |
+| **`.kt` 核心库** | `check` + **`verify --mode cold --clear-cache`**（严禁热重载） | 同上 + 注明已清缓存全量重编 |
+| **菜单 UI** | 以上冷启动验收 + **`tools/mdt-dev.ps1 menu-preview`** | 输出目录、直接读图核对结论与 `lint.json` 复查结果 |
+| **`stats-web` / `email-service`** | `check` + **`tools/mdt-dev.ps1 smoke-web` / `smoke-email`** | 隔离冒烟 `PASS` 结果 |
+| **纯文档 / 纯 `tools/` 非脚本工具** | `check`（`mdt-dev.py check` 与 `mdt-dev.ps1 check`） | 显式声明未改 `.kts`/`.kt`，豁免冷启动 |
 
-> **双仓注意**：若在嵌套开源仓 `ScriptAgent4MindustryExt-mdtdo/` 内改动了 `scripts/`，不能只在该仓跑 `check` 了事；必须切回主工作区 `server/mdtdo/` 执行 `verify -Mode cold`（或配置 `tools/dev-local.json` 后加 `-SyncToServer`），确保真实服务端冷启动通过。
-
-```powershell
-# 1. 轻量静态预检（仅快速排查文本/规范问题，不编译 Kotlin，不可替代冷启动）
-pwsh -NoProfile -File tools\mdt-dev.ps1 check
-
-# 2. 脚本改动最终必跑：标准冷启动全量验收（编译出错0 + scriptdiag失败0 + listFailed空 + 自动停服）
-pwsh -NoProfile -File tools\mdt-dev.ps1 verify -Mode cold
-#    如改了 .kt 核心库，必须加 -ClearCache；协作者独立克隆仓库请加 -SyncToServer
-
-# 3. 调试中途改纯 .kts 可用热重载加速（交付前仍须补跑一次 verify -Mode cold）：
-pwsh -NoProfile -File tools\mdt-dev.ps1 reload -Scripts wayzer/cmds/xxx
-
-# 4. Web / 邮件服务改动跑隔离冒烟：
-pwsh -NoProfile -File tools\mdt-dev.ps1 smoke-web
-pwsh -NoProfile -File tools\mdt-dev.ps1 smoke-email
-
-# 5. 菜单改动（AI Agent 视觉自检必跑；输出 PNG 拼图与 lint.json 到 .scratch/menu-preview/）：
-pwsh -NoProfile -File tools\mdt-dev.ps1 menu-preview -Command "/posts" -DebugOverlay -AutoStart
-#    支持 -Clicks "text:玩家指令,next"、-Role guest|level1|admin4、-Mobile、-Suite core|v3|v2、
-#    以及离线无服务端模式 -InputFile .scratch\draft.msui（详见 tools/menu-preview/README.md）
-```
-
-完整协作流程、PR 规范与分服同步规则见 [docs/workflow.md](docs/workflow.md) 与 [CONTRIBUTING.md](CONTRIBUTING.md)。
+双仓注意：嵌套开源仓改动 `scripts/` 后，须切回主工作区或配置 `tools/dev-local.json` 并加 `--sync-to-server`（`-SyncToServer`）跑真实冷启动。完整协作细则见 [docs/workflow.md](docs/workflow.md) 与 [CONTRIBUTING.md](CONTRIBUTING.md)。
