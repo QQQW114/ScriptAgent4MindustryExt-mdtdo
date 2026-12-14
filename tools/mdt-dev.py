@@ -3442,7 +3442,7 @@ class MdtDevApp:
             missing_packages.append({
                 "name": "MindustryX 服务端核心 JAR",
                 "expectedFileName": "server-2026.11.28.B513.jar",
-                "baselineVersion": "MindustryX B513 (v160.7 生产基线；本地亦可暂用 server-2026.10.10.B509.jar 并在摘要标注)",
+                "baselineVersion": "MindustryX B513 (v160.8 生产基线；本地亦可暂用 server-2026.10.10.B509.jar 并在摘要标注)",
                 "targetPath": str(Path(srv_display) / "server-2026.11.28.B513.jar"),
                 "note": "外部私有/非开源仓分发包，请从维护者提供包获取，勿自行下载旧版或不兼容构建",
             })
@@ -3896,11 +3896,16 @@ class MdtDevApp:
             parallel["markedBranches"] = sorted(markers.keys())
 
             base_ref = ""
-            for bc in ("origin/main", "main"):
-                rc_b, b_lines = run_git_capture(["rev-parse", "--verify", f"{bc}^{{commit}}"])
-                if rc_b == 0 and b_lines:
-                    base_ref = b_lines[0].strip()
-                    break
+            rc_local_m, local_m = run_git_capture(["rev-parse", "--verify", "refs/heads/main^{commit}"])
+            rc_remote_m, remote_m = run_git_capture(["rev-parse", "--verify", "refs/remotes/origin/main^{commit}"])
+            local_sha = local_m[0].strip() if rc_local_m == 0 and local_m else ""
+            remote_sha = remote_m[0].strip() if rc_remote_m == 0 and remote_m else ""
+            if local_sha and remote_sha:
+                rc_mb, mb_lines = run_git_capture(["merge-base", local_sha, remote_sha])
+                mb = mb_lines[0].strip() if rc_mb == 0 and mb_lines else ""
+                base_ref = local_sha if mb == remote_sha else remote_sha
+            else:
+                base_ref = remote_sha or local_sha
 
             wt_rc, wt_raw = run_git_capture(["worktree", "list", "--porcelain"])
             worktree_entries: List[Tuple[str, str]] = []

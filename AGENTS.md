@@ -4,7 +4,7 @@
 
 ## 1. 上手与查询顺序
 
-1. **查看上下文**：接到任务第一步运行 `python tools/mdt-dev.py context` 查看版本、环境、并行任务与分服状态；首次在本机克隆先运行 `python tools/mdt-dev.py doctor` / `setup`。
+1. **查看上下文**：接到任务第一步运行 `python tools/mdt-dev.py context`（已汇总当前分支、运行环境、并行任务与分服状态，无需为摸底重复运行 `diff-subserver` 或 `discover`）；首次在本机克隆先运行 `python tools/mdt-dev.py doctor` / `setup`。
 2. **查规则与能力**：设计原则与例外看 [设计原则与例外](docs/architecture.md#5-设计原则系统例外与实现参考)；按想法查现有能力看 [面向需求的能力索引](docs/architecture.md#面向需求的能力索引按想法速查) 与 [模块路由表](docs/architecture.md#4-模块与领域文档路由表)；本地启停与编译排障看 [调试手册](docs/dev-and-debug.md)。
 3. **并行开发与收尾**：新任务用 `python tools/mdt-integrate.py start-task --name <任务名>` 创建隔离工作树，完成后按 §5 验收、本地提交并运行 `python tools/mdt-integrate.py mark-ready`；整合用 `python tools/mdt-integrate.py integrate --verify`；分服同步一律走 `python tools/subserver-diff.py`（见 [分服同步规范](docs/mdc-do-sync.md)，禁用旧式整目录覆盖分服）。
 
