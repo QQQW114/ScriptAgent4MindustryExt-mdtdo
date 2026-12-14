@@ -3,7 +3,7 @@
     MDT 更新器：严格镜像更新服务器门户 Web（仓库 stats-web/** → config.json 的 statsWebPath）。
 
 .DESCRIPTION
-    流程：版本检查（GitHub API，失败不阻塞）→ 下载仓库 zip → 解压校验 →
+    流程：锁定提交→ 下载仓库 zip → 解压校验 →
           严格镜像对比 → 备份 → 应用（新增/覆盖 + 删除仓库中已不存在的文件）→ 变更报告。
     默认保护目录：web-data（不复制、不备份、不删除）；默认保护文件：web-config.json、web-config.ps1
     （仓库里的是默认配置，绝不能覆盖生产配置）。仓库里没有 web-data，因此不会带入运行数据。
@@ -45,8 +45,14 @@
 .PARAMETER Repo
     覆盖仓库（默认 QQQW114/ScriptAgent4MindustryExt-mdtdo）。
 
+.PARAMETER Commit
+    锁定目标分支上的提交 SHA 或 ref，默认锁定分支头。
+
+.PARAMETER SourceRepo
+    离线使用本地 Git 仓库，按锁定 SHA 导出归档。
+
 .PARAMETER SourceZip
-    离线/测试用：直接使用本地仓库 zip（根目录含 stats-web/），跳过下载与远端版本检查。
+    可信的 git archive zip，必须含提交 SHA。指定 -Commit 时须提供匹配的完整 SHA。
 
 .PARAMETER KeepTemp
     保留本次下载解压的临时目录（排障用）。
@@ -79,6 +85,8 @@ param(
     [int]$KeepBackups = 0,
     [string]$Branch = '',
     [string]$Repo = '',
+    [ValidateNotNullOrEmpty()][string]$Commit,
+    [string]$SourceRepo = '',
     [string]$SourceZip = '',
     [switch]$KeepTemp
 )
@@ -101,6 +109,8 @@ $cli = @{
     KeepBackups = $KeepBackups
     Branch      = $Branch
     Repo        = $Repo
+    Commit      = $Commit
+    SourceRepo  = $SourceRepo
     SourceZip   = $SourceZip
     KeepTemp    = [bool]$KeepTemp
 }

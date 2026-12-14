@@ -1,53 +1,106 @@
 # 本地开发、调试与排障手册
 
-> 面向所有开发与协作 Agent（Windows PowerShell 5.1 / PowerShell 7+）。  
-> 核心原则：**所有检查、冷启动、热重载、控制台交互与冒烟验证均通过 `tools/mdt-dev.ps1` 完成，不要手写临时启动脚本或粗暴杀全机 Java 进程。**
+> 面向所有 Windows 与 macOS 维护者及协作 Agent。
+> 核心原则：**统一主入口为跨平台 `python tools/mdt-dev.py`（覆盖 `context` / `doctor` / `setup` / `check` / `verify` / `smoke-biz` 等全流程）；`tools/mdt-dev.ps1` 定位为 Windows 后端与专属任务入口（`smoke-web` / `smoke-email` / `menu-preview` 抓包，并对 `context` / `doctor` / `setup` / `smoke-biz` 提供薄转发）。所有检查、冷启动、热重载与控制台交互均通过统一入口完成，不要手写临时启动脚本或粗暴杀全机 Java 进程。**
 
 ---
 
-## 1. 环境准备
+## 1. 跨平台环境准备与依赖清单
 
-### 情况 A：本机主开发工作区（`server/mdtdo/`）
+### 1.1 运行依赖清单（Windows 与 macOS）
+
+| 依赖项 | Windows | macOS | 用途与来源 |
+|---|---|---|---|
+| **Java 21+** | 必装（`java` 在 `PATH` 或在 `server.properties` 指定） | 必装（`java` 在 `PATH` 或在 `server.properties` 指定） | 运行 MindustryX 服务端与 ScriptAgent 编译 |
+| **MindustryX 服务端 JAR** | 放入隔离测试服根目录（如 `server-*.jar`，生产基线 B513） | 同左 | 服务端核心，启动器自动探测最新 `server-*.jar` 或由 `serverJar` 指定 |
+| **ScriptAgent 3.4.0 JAR** | 放入测试服 `config/mods/ScriptAgent4MindustryExt-3.4.0-allInOne.jar` | 同左 | 插件加载与编译引擎（维护者竞态修复构建） |
+| **服务端 `libs/` 依赖目录** | 测试服根目录 `libs/`（可用目录联接只读共享） | 测试服根目录 `libs/`（可用符号链接只读共享） | H2 / Exposed / 驱动等运行时库，避免冷启动重复联网拉取 |
+| **Python 3（标准库）** | 推荐（运行 `tools/mdt-dev.py` 与 `tools/subserver-diff.py`） | 必装（`python3` 运行 `tools/mdt-dev.py` 与 `tools/subserver-diff.py`） | 跨平台静态检查、冷启动验收、环境自检与分服差异工具 |
+| **PowerShell 5.1 / `pwsh`** | 必装（运行 `tools/mdt-dev.ps1` 及 Windows 专属冒烟） | 不需要（纯 Python 入口不依赖 `pwsh`） | Windows 主入口、Web 门户与邮件服务冒烟 |
+| **Node.js 22+** | 可选（改菜单时必装） | 可选（改菜单时必装） | `tools/menu-preview/` 菜单可视化渲染与自动体检 |
+
+### 1.2 平台能力对照（生产目标仍为 Windows）
+
+| 能力类别 | 涵盖范围 | Windows | macOS / Linux |
+|---|---|---|---|
+| **跨平台核心开发与验收** | `context`、`doctor`、`setup`、`check`、`env-check`、`status`、`start`、`stop`、`cmd`、`reload`、`verify`、`smoke-biz`、`logs`、`diff-subserver`、`sync-subserver`、`menu-preview` | 支持（`mdt-dev.py` 主入口；`mdt-dev.ps1` 为 Windows 后端/薄转发） | 支持（`mdt-dev.py` + `start-server.sh`） |
+| **数据库路径标注** | H2 文件库 vs PostgreSQL 17（工具自动识别 `config.conf` 并在摘要中区分） | 支持 | 支持 |
+| **Windows 专属能力** | `smoke-web`（`stats-web/server/*.ps1` HttpListener）、`smoke-email`（`email-service/server.ps1` HttpListener）、`updater/*.ps1` 自动更新器、`wayzer/reGrief/trafficMonitor.kts`（依赖 Windows `netstat -e` 网卡采样） | 支持 | 不支持（摘要明确标注为未覆盖的 Windows 专属项） |
+
+> 验收口径红线：未在对应平台或数据库上实测的项目，摘要 JSON 与交付说明必须诚实标出未测项（例如 Windows 下运行会标注未在 macOS 实测，H2 环境会标注未测 PostgreSQL，非 B513 JAR 会标注未测 B513 基线）。
+
+### 1.3 干净克隆准备步骤
+
+#### 情况 A：本机主开发工作区（`server/mdtdo/`，Windows）
 目录已自带 `mdtserver/`、`stats-web/`、`email-service/`、`updater/` 与 `tools/`，**零配置直接使用**：
 
 ```powershell
 cd server\mdtdo
-pwsh -NoProfile -File tools\mdt-dev.ps1 status
+python tools\mdt-dev.py context
 ```
 
-### 情况 B：协作者独立克隆开源仓库（`ScriptAgent4MindustryExt-mdtdo/`）
-1. **无服务端环境**：直接运行 `tools\mdt-dev.ps1 check` 即可完成全部静态代码、依赖、编码与文档卫生体检。
-2. **有本地测试服**：复制 `tools/dev-local.example.json` 为 `tools/dev-local.json`（已 `.gitignore`，不入库），填入本机 `mdtserver` 绝对路径：
-   ```json
-   {
-     "serverDir": "D:\\mdtserver",
-     "socketHost": "127.0.0.1",
-     "socketPort": 6859,
-     "gamePort": 6567
-   }
-   ```
-   确保本机测试服 `server.properties` 已开启 `socketInput=true`（仅绑定 `localhost`），并使用本仓库新版 `mdtserver/start-server.ps1`（含 `-Once` / `-Headless` / `-PidFile` 支持）。随后执行带 `-SyncToServer` 的命令即可自动同步 `scripts/`（自动保护 `data/`、`external-cp/`、`cache/`）并跑完整验收。
-3. **AI Agent 菜单可视化预览（`menu-preview`）**：零外部依赖、克隆即用（无官方 Mindustry 资产时自动启用内置倒角按钮 + SVG 图标降级模式，布局与自动体检一致；如需升级为官方 `font.woff` + `icon.ttf` + 九宫格贴图，可运行 `node tools/menu-preview/sync-assets.mjs --download` 或在 `tools/dev-local.json` 填写 `mindustryAssetsDir`）。无本地测试服时亦可用 `-InputFile draft.msui` 离线渲染，详见 [../tools/menu-preview/README.md](../tools/menu-preview/README.md)。
+#### 情况 B：独立克隆开源仓库（Windows 或 macOS）
+1. **一键获取项目上下文与环境诊断**：
+   - 运行 `python tools/mdt-dev.py context`（或 `--json`）秒级获取当前分支、远端对齐、并行任务、测试服占用、分服状态与提醒；
+   - 运行 `python tools/mdt-dev.py doctor`（或 `--json`）查看能力可用性以及缺失外部包（`server-2026.11.28.B513.jar`、`ScriptAgent4MindustryExt-3.4.0-allInOne.jar`、`libs/`）的精确文件名与放置路径；
+   - 无服务端环境可直接运行静态预检：`python tools/mdt-dev.py check`。
+2. **幂等初始化独立隔离测试服（推荐用 `setup`）**（放在仓库外，绝不放在 `.git` 源码树内，也不复制真实生产凭据或生产 `config/scripts/data/`）：
+   - 运行一键初始化命令（自动创建目录骨架、复制 `tools/server-launchers/start-server.ps1` 与 `start-server.sh`、按 `server.properties.example` 生成 `server.properties` 并强制 `socketInput=true` / `socketInputAddress=127.0.0.1`、写出已 `.gitignore` 的 `tools/dev-local.json` 并自动调用 `doctor`）：
+     ```bash
+     python tools/mdt-dev.py setup --server-dir /path/to/isolated-mdtserver \
+       --server-jar /path/to/server-2026.11.28.B513.jar \
+       --sa-jar /path/to/ScriptAgent4MindustryExt-3.4.0-allInOne.jar \
+       --libs-dir /path/to/libs --game-port 6567 --socket-port 6859 --non-interactive
+     ```
+     - Windows 下 `--libs-dir` 默认通过 Junction 只读共享（macOS/Linux 使用 symlink）；未提供运行包时不会崩溃，而是建好骨架并精确列出仍缺失的包名与目标路径；
+     - 也可手动复制 `tools/dev-local.example.json` 为 `tools/dev-local.json` 并配置 `serverDir` / `socketPort` / `gamePort`。
+   - 运行冷启动验收与轻量业务回归：
+     - 冷启动验收：`python tools/mdt-dev.py verify --mode cold --sync-to-server`；
+     - 轻量业务接线回归：`python tools/mdt-dev.py smoke-biz --mode main --auto-start`（分服使用 `--mode subserver`）。
+   - 注意：修改 `tools/dev-local.json` 的 `gamePort` / `socketPort` 仅改变探测端口，不会自动修改 `server.properties` 的实际监听端口（不一致时 `doctor` 与启停检查会明确预警）。
+3. **AI Agent 菜单可视化预览（`menu-preview`）**：零外部依赖、克隆即用（无官方 Mindustry 资产时自动启用内置倒角按钮 + SVG 图标降级模式；如需升级为官方资产，运行 `node tools/menu-preview/sync-assets.mjs --download` 或配置 `mindustryAssetsDir`），详见 [../tools/menu-preview/README.md](../tools/menu-preview/README.md)。
 
 ---
 
-## 2. 统一调试 CLI 速查（`tools/mdt-dev.ps1`）
+## 2. 统一调试 CLI 速查（主入口 `tools/mdt-dev.py`，Windows 后端 `tools/mdt-dev.ps1`）
 
-| 命令 | 适用场景 | 行为与验收标准 |
+`tools/mdt-dev.py` 为跨平台统一主入口，`tools/mdt-dev.ps1` 为 Windows 后端与专属任务入口（对 `context`/`doctor`/`setup`/`smoke-biz` 薄转发至 Python）。两套入口共享完全一致的锁文件（`<ServerDir>/.mdt-dev-lock.json`）、旧服无锁占用拦截、PID 记录（`<ServerDir>/.mdt-dev-server.pid`）、三项冷启动硬证据门禁、受管脚本一致性证明（`scriptsVerification`）与验收摘要 JSON（`schemaVersion: 1`）：
+
+| 命令（`mdt-dev.py` 主入口 / `mdt-dev.ps1` 等价） | 适用场景 | 行为与验收标准 |
 |---|---|---|
-| `mdt-dev.ps1 check` | 每次改完代码或文档的**轻量快速静态预检** | 7 项纯文本/正则扫描：KDoc 嵌套 `/*`、`listen<T>` 误用、`contextScript` ↔ `@file:Depends` 缺失、`.ps1` BOM / `.bat` ASCII+CRLF、文档防退化 Linter、敏感文件防泄漏、双仓漂移。**注意：不编译 Kotlin、不启动服务端，不能替代脚本改动后的 `verify -Mode cold`** |
-| `mdt-dev.ps1 start [-ClearCache] [-ForceRestart] [-SyncToServer]` | 启动后台无头开发服持续调试 | 检查端口 → 可选清缓存 → 调用 `start-server.ps1 -Once -Headless` → 等待新控制台日志出现 `共找到N/加载N/启用N/出错0` 与 `Server loaded.` → 自动经 6859 复核 `scriptdiag count` 与 `sa listFailed`；超时自动抓 `jstack` |
-| `mdt-dev.ps1 stop` | 停止开发服 | 仅按 PID 文件与本工作区命令行精准结束进程树（绝不误杀其他 Java 进程），等待 6567/6859 释放 |
-| `mdt-dev.ps1 status` | 查看本机服务状态 | 输出托管进程 PID、6567/6859/8090/40150 端口状态、在线 `scriptdiag count` / `sa listFailed` 与双仓差异 |
-| `mdt-dev.ps1 cmd "<指令>"` | 向运行中开发服发送控制台指令 | 严格 UTF-8 无 BOM 原始字节 + `\n` 发送，自动读取回显（例：`cmd "scriptdiag commands externalcp"`） |
-| `mdt-dev.ps1 reload -Scripts <id1,id2> [-Scan] [-SyncToServer]` | 调试纯 `.kts` 脚本快速热重载 | 先跑静态体检 → 拒绝 `.kt` 库热重载 → 逐个 `sa load` 并监听 `script-load/current.log` → 自动校验 `scriptdiag state` 为 `Enabled failReason=无` 与 `sa listFailed` 空 |
-| `mdt-dev.ps1 verify [-Mode cold\|hot] [-ClearCache] [-KeepRunning] [-SyncToServer]` | **提交 PR 前标准一键验收** | `cold`：静态体检 → 冷启动 → 全量校验 → 自动停服释放端口（除非 `-KeepRunning`）；`hot`：静态体检 → 热重载校验 |
-| `mdt-dev.ps1 logs [-Type console\|game\|script\|error] [-Tail 80]` | 快速排查最新日志 | 一键读取最新 `console-*.log`、`log-0.txt`、`script-load/current.log` 或 `script-load/last-error.log` |
-| `mdt-dev.ps1 smoke-web [-Port 18090]` | Web 门户改动冒烟 | 在独立临时目录与端口起实例，验证 `/api/health`、`/api/status`、`/api/events` 与三页面均 200 后自动清理 |
-| `mdt-dev.ps1 smoke-email [-Port 40159]` | 邮件服务改动冒烟 | 用临时 `mockSend=true` 配置验证 `/health`(200)、无 Token(401)、非 QQ 域名(400)、合法 mock 发信(200) 后自动清理 |
-| `mdt-dev.ps1 menu-preview [-Command "/posts"] [-Suite core] [-InputFile ...]` | 菜单可视化渲染与布局体检 | 控制台虚拟玩家抓取真实菜单（V1/V2/V3）或离线渲染 `.msui`/JSON，输出多视口 PNG、拼图与 `lint.json` 到 `.scratch/menu-preview/`（加 `-AutoStart` 自动启停开发服，详见 `tools/menu-preview/README.md`） |
+| `context [--json]` | **接手任务第一步**：秒级获取确定性项目上下文 | 离线汇总项目布局、当前分支与远端对齐、OS/Java/JAR/SA/DB、工作树改动数、并行任务（已标记 + 未登记但含独立提交工作树）、测试服占用状态、分服差异摘要、可用能力与提醒清单 |
+| `doctor [--json]` | 环境诊断与缺失包定位（兼容旧 `env-check`） | 检查 Git/Python/Java/Node/PowerShell、`tools/dev-local.json`、测试服 JAR（区分 B513/B509/缺失）、ScriptAgent、`libs/`、`server.properties` 端口与 `socketInput`、数据库类型与菜单预览资产，精确列出缺失外部包的文件名、基线版本与目标路径 |
+| `setup [--server-dir ...] [--server-jar ...] [--sa-jar ...] [--libs-dir ...] [--game-port ...] [--socket-port ...] [--non-interactive] [--json]` | 幂等初始化隔离测试服 | 创建隔离目录骨架（绝不覆盖 `config/scripts/data/` 或密钥配置），复制启动器、生成 `server.properties`、复制/链接外部包、写出 `tools/dev-local.json` 并自动执行 `doctor` |
+| `check`（`--base-ref` / `--summary-json`） | 每次改完代码或文档的**轻量快速静态预检** | 纯文本/正则/断链扫描：KDoc 嵌套 `/*`、`listen<T>` 误用、`contextScript` ↔ `@file:Depends` 缺失、`.ps1` BOM & 弯引号 / `.bat` ASCII+CRLF / `.sh` UTF-8 LF、文档防退化与路径校验（自动调用 `tools/subserver-diff.py --check-paths`）、敏感文件防泄漏、基线..`HEAD` 与工作区 `.kt` 核心库改动检测。**不编译 Kotlin、不启动服务端，不能替代脚本改动后的 `verify`** |
+| `start`（`--clear-cache` / `--force-restart` / `--sync-to-server` / `--startup-timeout-sec` / `--wait-lock-sec`） | 启动后台无头开发服持续调试 | 安全目录校验 + 目录占用锁与无锁旧服拦截 → 核对端口一致性 → 可选镜像与清缓存 → 调用 `start-server.ps1`（Windows）或 `start-server.sh`（macOS/Linux）→ 严格校验本次启动汇总 `出错0` + 可解析 `scriptdiag count` + 确认执行完成的 `sa listFailed` 空 + 计算 `scriptsVerification`；默认超时 180s（清缓存 300s），超时自动抓 `jstack` |
+| `stop` | 停止开发服 | 校验目录锁归属与无锁旧服防护（拒绝误杀其他工作树或无锁外部服务端进程）→ 仅按本锁 PID 精准停服 → 释放目录锁并等待端口释放 |
+| `status` | 查看本机服务状态 | 输出目录占用锁与无锁占用检测、托管进程 PID、端口状态与一致性预警、在线 `scriptdiag count` / `sa listFailed` |
+| `cmd "<指令>"` | 向运行中开发服发送控制台指令 | 严格 UTF-8 无 BOM 原始字节 + `\n` 发送，自动读取回显（例：`cmd "scriptdiag commands externalcp"`） |
+| `reload`（`--scripts` / `--scan` / `--sync-to-server`） | 调试纯 `.kts` 脚本快速热重载 | 检测基线..`HEAD` 与工作区 `.kt` 核心库改动（有改动即拒绝）→ 静态体检 → 目录锁与无锁旧服校验 → 逐个 `sa load` 并校验 `Enabled failReason=无`、`scriptdiag count` 与 `sa listFailed` |
+| `verify`（`--mode cold\|hot` / `--clear-cache` / `--keep-running` / `--sync-to-server` / `--base-ref` / `--summary-json`） | **提交 PR 前标准一键验收** | 仅执行 1 次静态预检；命中 `.kt` 核心库改动时拒绝 `hot`、`cold` 自动升级为清缓存（超时 300s）；`cold` 强制校验三项硬证据与 `scriptsVerification.scriptsContentMatch == true`（源码不一致直接判 FAIL），通过后默认自动停服并释放目录锁 |
+| `smoke-biz [--mode main\|subserver] [--auto-start] [--with-menu-preview] [--json]` | **轻量业务接线与主分服边界回归** | 通过控制台 Socket 校验 `scriptdiag count` 失败 0、`sa listFailed` 空、11 项核心业务命令注册完整、主分服 `bindemail` / `emailBind` 边界断言及可选个人中心→每日签到菜单导航回归，并明确列出仍需人工/正式库验证项 |
+| `logs`（`--type console\|game\|script\|error` / `--tail 80`） | 快速排查最新日志 | 一键读取最新 `console-*.log`、`log-0.txt`、`script-load/current.log` 或 `script-load/last-error.log` |
+| `smoke-web` / `smoke-email`（Windows 专属：`mdt-dev.ps1`） | Web 门户 / 邮件服务隔离冒烟 | 在独立临时目录与端口起 PowerShell HttpListener 实例验证契约后自动清理；非 Windows 平台明确拒绝并标注为 Windows 专属 |
+| `menu-preview`（`mdt-dev.ps1 menu-preview` 或直接 `node tools/menu-preview/render.mjs`） | 菜单可视化渲染与布局体检 | 虚拟玩家抓包或离线渲染 `.msui`/JSON，输出多视口 PNG、拼图与 `lint.json` 到 `.scratch/menu-preview/` |
+| `diff-subserver` / `sync-subserver` | 主/分服只读差异分类与候选合并 | 统一调用 `tools/subserver-diff.py`，两平台结果一致 |
 
-### 主工作区双仓同步（`tools/sync-repo.ps1`，仅主工作区使用）
+### 目录占用锁、旧服无锁防护与验收摘要（含 `scriptsVerification`）
+
+- **目标目录安全校验与双层占用防护**：执行同步、清缓存或启停前，两套工具均拒绝 `.git` 源码仓/工作树目录、与源码重叠路径、以及带 `.mdt-prod-lock` / `mdtDevForbid=true` 生产标记的目录。占用锁 `.mdt-dev-lock.json` 与 `.mdt-dev-server.pid` 落盘于目标测试服目录内并采用原子排他创建：
+  - **跨工作树/跨工具锁互操作**：当多个工作树指向同一隔离测试服时，无论双方使用 `mdt-dev.py` 还是 `mdt-dev.ps1`，后到方都会在镜像脚本与停服前被直接阻断（返回非零码）；可传入 `--wait-lock-sec` 排队等待；
+  - **无锁旧测试服占用拦截**：即使目标目录**不存在** `.mdt-dev-lock.json`（如旧启动器或手动启动的测试服），只要检测到命令行/工作目录指向目标测试服的存活 Java/服务端进程，或 `gamePort`/`socketPort` 已被非本锁进程监听，工具同样会在镜像脚本、清缓存与停服前直接拦截退出非零码，**绝不覆盖脚本、绝不误杀外部进程**；
+  - 持锁进程与对应 Java 进程均已退出且无端口占用时，陈旧死锁会在下次操作自动清理。
+- **严格冷启动三项硬证据与受管脚本一致性证明（`scriptsVerification`）**：冷启动仅读取本次 `wrapperPid` 写入的 `console-*.log` 与新于启动时间的 `log-0.txt`，必须同时取得 ① 本次启动汇总 `共找到N脚本,加载成功N,启用成功N,出错0` 与 `Server loaded.`、② 可解析的 `scriptdiag count`（`失败0` 且 `根指令注册数>0`）、③ `sa list` 正常且单连接哨兵确认执行完成的 `sa listFailed` 为空。诊断完成后，工具对工作树 `scripts/` 与受测 `<ServerDir>/config/scripts`（排除 `data/`、`external-cp/`、`cache/` 及 `*.ktc`、`*.db`、`*.log`、`.gitkeep`）计算确定性 SHA256，写入 Summary JSON v1 的 `scriptsVerification`（`syncedFromWorktree`、`worktreeScriptsDigest`、`serverScriptsDigest`、`scriptsContentMatch`）；`verify --mode cold` 若发现 `scriptsContentMatch == false`（如独立插件仓忘加 `--sync-to-server`），直接拒绝通过，杜绝拿旧脚本冷启冒充当前候选验收。
+- **统一验收摘要 JSON（`schemaVersion: 1`）**：两套工具输出同口径结构，明确记录 `git`（`branch` / `headCommit` / `treeSha` / `dirty`）、`environment`（`os` / `osFamily` / `runtime` / `tool` / `java` / `serverJar` / `scriptAgentJar` / `database` 区分 `H2` 与 `PostgreSQL`）、`platformCapabilities`、`coreLibDiff`、`scriptsVerification`、`metrics` 与 `untested`（诚实标注未实测的 OS / JAR 版本 / 数据库）。
+
+### 候选验收
+
+- 在仓库根目录执行 `python tools/mdt-integrate.py plan-verify --base origin/main --candidate HEAD --json`，查看两棵树的差异、必跑项、复用来源或失效原因和分服状态。可改用 `--sub-ref` 指定分服提交。成功整合后也会输出计划。
+- 用 `record-verify --summary-json .scratch/verify.json` 登记可信的本机摘要，须确认测试服已同步受测脚本。记录保存在 Git 共享目录的 `mdt-verify-cache/`。仅复用干净提交、同树、同系统和平台能力、同 Java 主版本、同 JAR、同数据库和运行时的通过项。清缓存冷启可覆盖普通冷启，实际跑过静态检查才覆盖 `check`。
+- 规划时用 `--server-dir` 指定隔离测试服，或用 `--env-os`、`--env-java`、`--env-jar`、`--env-agent`、`--env-db`、`--env-runtime` 指定目标环境。默认采用 Python 运行时，Windows 冒烟采用 pwsh。
+- 在干净候选工作树执行 `python tools/mdt-integrate.py verify-candidate --base origin/main --execute --server-dir <隔离测试服>`，或在整合时加 `--verify --server-dir <隔离测试服>`，执行缺失的自动检查并登记通过结果。冷启动会同步脚本。逐项完成 `pendingChecks` 与 `manualChecks`，包括读图和业务核对，另行报告分服验收情况。
+
+### 主工作区双仓同步（仅本机主维护工作区使用，独立克隆不含同步器）
 
 ```powershell
 # 查看 6 个同步域（scripts / docs / stats-web / updater / email-service / tools）差异

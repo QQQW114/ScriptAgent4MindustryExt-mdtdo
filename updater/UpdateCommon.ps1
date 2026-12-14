@@ -376,11 +376,14 @@ function Get-EffectiveConfig {
                 'string' { $config[$entry.Key] = [string]$value }
                 'int' { $config[$entry.Key] = [int]$value }
                 'bool' { $config[$entry.Key] = [bool]$value }
-                'stringArray' { $config[$entry.Key] = Get-StringArray -Value $value }
+                'stringArray' { $config[$entry.Key] = @($config[$entry.Key] + @(Get-StringArray -Value $value) | Select-Object -Unique) }
             }
         }
     }
 
+    if ($config.Branch -eq 'mdc-do' -and $Cli.Branch -eq 'main') {
+        throw 'REFUSED: 分服配置不能用于主服部署。'
+    }
     # 命令行覆盖（显式传入优先）
     if ($Cli.ContainsKey('Repo') -and -not [string]::IsNullOrWhiteSpace([string]$Cli.Repo)) { $config.Repo = [string]$Cli.Repo }
     if ($Cli.ContainsKey('Branch') -and -not [string]::IsNullOrWhiteSpace([string]$Cli.Branch)) { $config.Branch = [string]$Cli.Branch }
@@ -741,22 +744,65 @@ function Invoke-GitHubApi {
             $errors.Add(('[{0}] {1}' -f $candidate.Label, $_.Exception.Message)) | Out-Null
         }
     }
-    Write-Detail ('GitHub API 全部尝试失败：' + ($errors -join ' | '))
-    return $null
+    throw ('无法通过 GitHub API 锁定提交：' + ($errors -join ' | '))
 }
 
-function Get-RemoteCommitInfo {
-    param([Parameter(Mandatory = $true)]$Config)
-    $url = 'https://api.github.com/repos/{0}/commits/{1}' -f $Config.Repo, $Config.Branch
-    $response = Invoke-GitHubApi -Url $url -Config $Config
-    if ($null -eq $response) { return $null }
-    $sha = [string]$response.sha
-    if ([string]::IsNullOrWhiteSpace($sha)) { return $null }
+function Get-ArchiveCommit {
+    param([string]$Path)
+    # git archive --format=zip 把提交 SHA 存在 ZIP 末尾的 40 字节注释中。
+    $stream = [IO.File]::OpenRead($Path)
+    try {
+        $tail = New-Object byte[] 62
+        if ($stream.Length -ge 62) {
+            $null = $stream.Seek(-62, [IO.SeekOrigin]::End)
+            $null = $stream.Read($tail, 0, 62)
+        }
+        $sha = [Text.Encoding]::ASCII.GetString($tail, 22, 40)
+        if ([BitConverter]::ToUInt32($tail, 0) -ne 0x06054b50 -or [BitConverter]::ToUInt16($tail, 20) -ne 40 -or $sha -notmatch '^[a-f0-9]{40}$') {
+            throw '无法锁定本地 zip 的提交，请用 git archive --format=zip 导出完整提交。'
+        }
+        return $sha.ToLowerInvariant()
+    } finally { $stream.Dispose() }
+}
+
+function Resolve-UpdateCommit {
+    param($Config, [hashtable]$Cli)
+    $ref = if ($Cli.Commit) { $Cli.Commit } else { 'refs/heads/' + $Config.Branch }
     $date = ''
-    $message = ''
-    try { $date = [string]$response.commit.committer.date } catch { }
-    try { $message = (([string]$response.commit.message) -split "`n")[0].Trim() } catch { }
-    return [pscustomobject]@{ Sha = $sha.ToLowerInvariant(); Date = $date; Message = $message }
+    if ($Cli.SourceZip) {
+        Write-Log '离线 zip 只能核对归档提交号，请确认归档来自目标分支。' 'WARN'
+        $sha = Get-ArchiveCommit -Path $Cli.SourceZip
+        if ($Cli.Commit -and $Cli.Commit -ne $sha) { throw "本地 zip 提交 $sha 与指定提交 $($Cli.Commit) 不一致。" }
+        $source = 'local-zip'
+    } elseif ($Cli.SourceRepo) {
+        $sha = git -C $Cli.SourceRepo rev-parse --verify --end-of-options "$ref^{commit}"
+        if ($LASTEXITCODE -ne 0) { throw "无法锁定本地提交 $ref。" }
+        if ($Cli.Commit) {
+            git -C $Cli.SourceRepo merge-base --is-ancestor $sha ("refs/heads/" + $Config.Branch)
+            if ($LASTEXITCODE -ne 0) { throw "无法确认 $sha 属于分支 $($Config.Branch)。" }
+        }
+        $source = 'local-git'
+    } else {
+        $api = 'https://api.github.com/repos/' + $Config.Repo
+        if ($Cli.Commit) {
+            $response = Invoke-GitHubApi -Url ($api + '/commits/' + [uri]::EscapeDataString($ref)) -Config $Config
+        } else {
+            $branch = Invoke-GitHubApi -Url ($api + '/branches/' + [uri]::EscapeDataString($Config.Branch)) -Config $Config
+            $response = $branch.commit
+        }
+        $sha = [string]$response.sha
+        $date = [string]$response.commit.committer.date
+        $source = 'github'
+    }
+    if ($sha -notmatch '^[a-f0-9]{40}$' -or ($ref -match '^[a-f0-9]{40}$' -and $sha -ne $ref)) {
+        throw "无法锁定提交 $ref，已中止。"
+    }
+    if ($source -eq 'github' -and $Cli.Commit) {
+        $url = '{0}/compare/{1}...{2}?per_page=1' -f $api, $sha, [uri]::EscapeDataString($Config.Branch)
+        $comparison = Invoke-GitHubApi -Url $url -Config $Config
+        if ($comparison.status -notin @('identical', 'ahead')) { throw "无法确认 $sha 属于分支 $($Config.Branch)。" }
+    }
+    return [pscustomobject]@{ Sha = $sha.ToLowerInvariant(); Date = $date; Source = $source }
 }
 
 # ----------------------------------------------------------------------------
@@ -817,21 +863,15 @@ function Get-RepoSourceDir {
         [Parameter(Mandatory = $true)][string]$SourceSubdir,
         [switch]$AllowMissing
     )
-    $candidates = New-Object System.Collections.Generic.List[string]
+    # 仓库根下和 stats-web 下都可能有 assets，只允许单一外层归档目录。
+    $top = @(Get-ChildItem -LiteralPath $ExtractDir -Force)
+    if ($top.Count -eq 1 -and $top[0].PSIsContainer -and $top[0].Name -notin @('scripts', 'assets', 'stats-web', 'email-service')) {
+        $ExtractDir = $top[0].FullName
+    }
     $direct = Join-Path $ExtractDir $SourceSubdir
-    if (Test-Path -LiteralPath $direct -PathType Container) { $candidates.Add($direct) | Out-Null }
-    foreach ($top in (Get-ChildItem -LiteralPath $ExtractDir -Directory -ErrorAction SilentlyContinue)) {
-        $child = Join-Path $top.FullName $SourceSubdir
-        if (Test-Path -LiteralPath $child -PathType Container) { $candidates.Add($child) | Out-Null }
-    }
-    if ($candidates.Count -eq 0) {
-        if ($AllowMissing) { return '' }
-        throw ('zip 中没有找到 {0}\ 目录（解压目录：{1}）。已中止，目标目录没有任何改动。可能仓库/分支选错了。' -f $SourceSubdir, $ExtractDir)
-    }
-    if ($candidates.Count -gt 1) {
-        throw ('zip 中找到了多个 {0}\ 目录，无法确定使用哪个：{1}' -f $SourceSubdir, ($candidates -join '; '))
-    }
-    return $candidates[0]
+    if (Test-Path -LiteralPath $direct -PathType Container) { return $direct }
+    if ($AllowMissing) { return '' }
+    throw ('归档中缺少 {0} 目录，请检查仓库和提交。' -f $SourceSubdir)
 }
 
 function Assert-SourceContent {
@@ -984,7 +1024,7 @@ function Get-MirrorAnalysis {
 
     return [pscustomobject]@{
         SourceRoot            = (Get-Item -LiteralPath $SourceRoot).FullName
-        TargetRoot            = (Get-Item -LiteralPath $TargetRoot).FullName
+        TargetRoot            = $TargetRoot
         SourceMirrorCount     = $sourceMirror.Count
         TargetMirrorCount     = $targetMirror.Count
         SourceHash            = $sourceHash
@@ -1183,7 +1223,7 @@ function Assert-ServerStopped {
 #       返回退出码 3 并提示 sa load 或重启服务器。
 # ----------------------------------------------------------------------------
 
-# 命令发出后完全没有 [ScriptAgent] 日志行时的兜底等待（秒）：超过后按 no-op 完成处理。
+# 卸载未启用脚本时可能没有日志。加载必须等到启用标记。
 $script:NoOpGraceSeconds = 8
 
 function Get-ReloadLogLength {
@@ -1544,7 +1584,7 @@ function Get-HotReloadActionPlan {
 #   - 日志出现该 id 的完成标记（load → 启用脚本；unload → 卸载脚本）；
 #   - 之后连续 reloadSettleMillis 内没有新的 [ScriptAgent] 行（等依赖方级联重启写完）；
 #   - 超时 perScriptTimeoutSeconds → 失败（TimedOut）；
-#   - 命令发出后 noOpGraceSeconds 内完全没有 [ScriptAgent] 行 → 按 no-op 完成处理（NoOp）。
+#   - 仅 unload 在 noOpGraceSeconds 内完全没有 [ScriptAgent] 行时按 no-op 处理。
 function Wait-ScriptReloadComplete {
     param(
         [Parameter(Mandatory = $true)][string]$LogPath,
@@ -1604,7 +1644,7 @@ function Wait-ScriptReloadComplete {
                     AgentLines = @($agentLines.ToArray()); Offset = [long]$Offset
                 }
             }
-        } elseif (-not $sawAgentLine -and $now -gt $noOpDeadline) {
+        } elseif ($ActionKind -eq 'unload' -and -not $sawAgentLine -and $now -gt $noOpDeadline) {
             $watch.Stop()
             return [pscustomobject]@{
                 Ok = $true; NoOp = $true; TimedOut = $false; FailureLine = ''
@@ -2036,20 +2076,12 @@ function Initialize-HotReloadContext {
     if (-not $context.Supported) {
         $reason = '当前操作不支持运行中热重载（清缓存版会清空编译缓存，必须停服强制重新编译）'
         Write-Log ('{0}。{1}' -f $reason, $dryRunNote) 'WARN'
-        if (-not [bool]$Settings.RequireServerStopped) {
-            Write-Log '配置 requireServerStopped=false：继续执行（不推荐在服务器运行中更新文件！）' 'WARN'
-            $context.ForcedWhileRunning = $true
-            return $context
-        }
         if ($context.DryRun) {
             $context.RefusalReason = $reason
             Write-Log 'DryRun：正式执行将拒绝执行（退出码 2）。' 'WARN'
             return $context
         }
-        $hints = @(
-            ('{0}，且 config.json 的 requireServerStopped=true。' -f $reason),
-            '请先关闭服务器后重试；如果确实需要在运行中更新（不推荐），可临时设置 requireServerStopped=false。'
-        )
+        $hints = @($reason, '请先关闭服务器后重试。')
         throw ('REFUSED: ' + ((Get-ServerRunningMessage -State $state -Hints $hints) -join [Environment]::NewLine))
     }
 
@@ -2174,7 +2206,7 @@ function Show-HotReloadPreview {
     Write-Log '  ② 严格镜像（备份 → 写入/覆盖 → 删除仓库中已不存在的文件）'
     Write-Log ('  ③ 镜像后：{0}逐个 sa load（changed {1} 个 → added {2} 个）：{3}' -f $(if ($scanNeeded) { '先 sa scan（等 1.5 秒，清理已删脚本注册表/发现新脚本），然后' } else { '' }), $changedIds.Count, $addedIds.Count, $(if ($loadCommands.Count -gt 0) { $loadCommands -join ' → ' } else { '（无）' }))
     Write-Log '  ④ sa listFailed 收尾（阶段二失败/超时退出码 3；阶段一 unload 失败退出码 2 且目标零改动）'
-    Write-Log ('  每个脚本：等日志出现完成标记后，再等 {0} 毫秒静默才发下一条；单脚本超时 {1} 秒；完全没有日志行时 {2} 秒后按 no-op 继续。' -f $Context.ReloadSettleMillis, $Context.PerScriptTimeoutSeconds, $Context.NoOpGraceSeconds)
+    Write-Log ('  每个脚本：等日志出现完成标记后，再等 {0} 毫秒静默才发下一条；单脚本超时 {1} 秒；仅卸载时完全没有日志行可在 {2} 秒后继续。' -f $Context.ReloadSettleMillis, $Context.PerScriptTimeoutSeconds, $Context.NoOpGraceSeconds)
     Write-Log ('  console socket：{0}:{1}；脚本加载日志：{2}' -f [string]$Context.Socket.Host, [int]$Context.Socket.Port, [string]$Context.LogPath)
     if ([bool]$Context.AnnounceEnabled) {
         Write-Log '  正式执行前后会各发一条 say 服务端广播：开始「服务器插件即将热重载更新…」、结束「插件更新完成…/失败摘要」，玩家游戏内可见。'
@@ -2269,40 +2301,37 @@ function Assert-CachePathSafe {
     }
 }
 
-function Get-PathContentStats {
-    param([Parameter(Mandatory = $true)][string]$Path)
-    $files = 0
-    $bytes = 0
-    if (-not (Test-Path -LiteralPath $Path -PathType Container)) {
-        return [pscustomobject]@{ Exists = $false; Files = 0; Bytes = 0 }
+function Get-UpdateCachePath {
+    param($Config, $Settings, $Analysis, [bool]$DryRun)
+    if ($Settings.BackupKind -ne 'plugins') { return }
+    $changes = @($Analysis.Added) + @($Analysis.Modified) + @($Analysis.Deleted)
+    $libraries = @($changes -match '\.kt$')
+    if (-not $Settings.ClearCache -and $libraries.Count -eq 0) { return }
+
+    if ($libraries.Count) {
+        Write-FileList -Title '需停服的 .kt 模块库' -Files $libraries
     }
-    foreach ($item in (Get-ChildItem -LiteralPath $Path -Force -ErrorAction SilentlyContinue)) {
-        if ($item.PSIsContainer) {
-            foreach ($file in (Get-ChildItem -LiteralPath $item.FullName -Recurse -File -Force -ErrorAction SilentlyContinue)) {
-                $files++
-                $bytes += $file.Length
-            }
-        } else {
-            $files++
-            $bytes += $item.Length
-        }
+    $message = '必须先停服，再替换文件、清理 .ktc 缓存，最后手动冷启动验证。'
+    if ($script:HotReloadContext.ServerRunning -and -not $DryRun) {
+        throw ('REFUSED: 服务器运行中，禁止热更新或热回滚 .kt 模块库。' + $message)
     }
-    return [pscustomobject]@{ Exists = $true; Files = $files; Bytes = $bytes }
+    $path = Resolve-CachePath -Config $Config -Settings $Settings
+    Assert-CachePathSafe -CachePath $path -TargetPath $Settings.TargetPath -BackupPath $Config.BackupPath
+    Write-Log ($message + ' 缓存目录：' + $path) 'WARN'
+    return $path
 }
 
-function Clear-PathContents {
-    param([Parameter(Mandatory = $true)][string]$Path)
-    $stats = Get-PathContentStats -Path $Path
-    if (-not $stats.Exists) { return $stats }
-    foreach ($item in (Get-ChildItem -LiteralPath $Path -Force -ErrorAction Stop)) {
-        if ($item.PSIsContainer) {
-            Remove-Item -LiteralPath $item.FullName -Recurse -Force -ErrorAction Stop
-        } else {
-            if ($item.IsReadOnly) { $item.IsReadOnly = $false }
-            Remove-Item -LiteralPath $item.FullName -Force -ErrorAction Stop
+function Clear-CompiledScripts {
+    param([string]$Path)
+    $count = 0
+    if (Test-Path -LiteralPath $Path -PathType Container) {
+        foreach ($file in (Get-ChildItem -LiteralPath $Path -Recurse -File -Force -Filter '*.ktc' -ErrorAction Stop)) {
+            Remove-Item -LiteralPath $file.FullName -Force -ErrorAction Stop
+            $count++
         }
     }
-    return $stats
+    Write-Log ('已清理 {0} 个 .ktc 文件，请手动冷启动服务器并确认脚本加载正常。' -f $count) 'WARN'
+    return $count
 }
 
 # ----------------------------------------------------------------------------
@@ -2389,17 +2418,6 @@ function New-TargetBackup {
         FileCount  = $copied
         TotalBytes = $totalBytes
         Meta       = $meta
-    }
-}
-
-function Read-BackupMeta {
-    param([Parameter(Mandatory = $true)][string]$MetaPath)
-    if (-not (Test-Path -LiteralPath $MetaPath -PathType Leaf)) { return $null }
-    try {
-        return (Read-JsonFile -Path $MetaPath -What '备份元数据')
-    } catch {
-        Write-Log ('备份元数据损坏（将按无元数据处理）：{0}' -f $_.Exception.Message) 'WARN'
-        return $null
     }
 }
 
@@ -2544,7 +2562,8 @@ function Show-Preview {
         [Parameter(Mandatory = $true)]$Config,
         [Parameter(Mandatory = $true)]$Settings,
         [Parameter(Mandatory = $true)][hashtable]$Cli,
-        [AllowNull()]$Remote
+        [string]$CachePath,
+        $Remote
     )
     Write-Step '预览（-DryRun：不备份、不改目标文件、不清缓存、不写版本标记）'
     Write-Log ('严格镜像计划：新增 {0} / 修改 {1} / 删除 {2} / 未变 {3}' -f $Analysis.Added.Count, $Analysis.Modified.Count, $Analysis.Deleted.Count, $Analysis.UnchangedCount)
@@ -2552,12 +2571,6 @@ function Show-Preview {
         Write-Log '本次指定了 -NoBackup：正式执行时不会创建备份。'
     } else {
         Write-Log ('正式执行时会先备份到：{0}\<时间戳>\（保留 {1} 份）' -f $Settings.BackupRoot, $Config.KeepBackups)
-    }
-    if ($Settings.ClearCache) {
-        $cachePath = Resolve-CachePath -Config $Config -Settings $Settings
-        Assert-CachePathSafe -CachePath $cachePath -TargetPath $Settings.TargetPath -BackupPath ([string]$Config.BackupPath)
-        $stats = Get-PathContentStats -Path $cachePath
-        Write-Log ('缓存清理计划：将清空 {0}（当前 {1} 个文件，{2}）' -f $cachePath, $stats.Files, (Format-Bytes -Bytes $stats.Bytes))
     }
     if ($Settings.IsWeb) {
         foreach ($line in (Get-WebRunningHint -Config $Config)) { Write-Log $line }
@@ -2574,21 +2587,60 @@ function Show-Preview {
         }
         Write-Log '正式执行时会先备份邮件服务目录（受保护文件不备份），再新增/更新文件；不会重启邮件服务进程。'
         foreach ($line in (Get-EmailServiceRunningHint)) { Write-Log $line }
+    } elseif ($cachePath) {
+        Write-Log '正式执行须停服，完成后请手动冷启动验证。'
     } elseif ($null -ne $script:HotReloadContext -and [bool]$script:HotReloadContext.UseHotReload) {
         Write-Log '正式执行时不会重启服务器：脚本会在严格镜像后通过 console socket 逐个热重载（详见下方评估）。'
     } else {
         Write-Log '正式执行时不会自动启动/重启服务器；更新完成后请自行启动服务器验证。'
     }
-    if ($Settings.IsWeb -or $Settings.IsEmail -or $Settings.IsAssets) {
-        # Web / 邮件服务 / 静态资源不涉及运行中脚本热重载
-    } else {
+    if ($Settings.BackupKind -eq 'plugins' -and -not $cachePath) {
         Show-HotReloadPreview -Analysis $Analysis -Context $script:HotReloadContext
     }
-    $shaText = '（未知）'
-    if ($null -ne $Remote) { $shaText = $Remote.Sha }
-    Write-Log ('版本标记将写入：{0}（SHA {1}）' -f $Settings.MarkerPath, $shaText)
-    if ($null -ne $Remote) { Write-Log ('远端最新提交：{0}（{1}）' -f $Remote.Sha, $Remote.Date) }
+    Write-Log ('版本标记将写入：{0}（SHA {1}）' -f $Settings.MarkerPath, $Remote.Sha)
     Write-Log 'DryRun 完成：未做任何修改（下载/解压只在系统临时目录进行，结束后已清理）。'
+}
+
+function Complete-MirrorDeployment {
+    param($Config, $Settings, $Marker, $Analysis, [bool]$AnnounceEnd, [string]$Stage)
+    $context = $script:HotReloadContext
+    if ($Settings.BackupKind -ne 'plugins' -or -not $context.ServerRunning) {
+        $Marker.status = if ($Settings.BackupKind -eq 'plugins') { 'applied_stopped' } else { 'applied' }
+        Write-VersionMarker -Path $Settings.MarkerPath -Marker $Marker
+        return
+    }
+
+    # 重试时磁盘已没有差异，必须保留原加载清单。已删除的脚本只需重新 scan，不能再 unload。
+    if ($Analysis) {
+        $Marker.reloadPlan = @{
+            AddedPaths = @($Analysis.Added -match '\.kts$')
+            ChangedPaths = @($Analysis.Modified -match '\.kts$')
+            RemovedScriptCount = @($Analysis.Deleted -match '\.kts$').Count
+        }
+    }
+    if (-not $context.UseHotReload) { $Marker.reloadPlan = $null }
+    $plan = $Marker.reloadPlan
+    $Marker.status = 'pending_reload'
+    $Marker.reloadError = ''
+    Write-VersionMarker -Path $Settings.MarkerPath -Marker $Marker
+    try {
+        if (-not $context.UseHotReload) { throw '运行中仅同步了文件，未执行热重载，请停服后重新更新。' }
+        $info = Invoke-HotReloadPostLoad -Config $Config -Context $context -Stage $Stage -AnnounceEnd $AnnounceEnd `
+            -AddedPaths $plan.AddedPaths -ChangedPaths $plan.ChangedPaths -RemovedScriptCount $plan.RemovedScriptCount `
+            -CheckListFailed ($plan.RemovedScriptCount -gt 0 -or $plan.AddedPaths.Count -gt 0 -or $plan.ChangedPaths.Count -gt 0)
+    } catch {
+        $info = [pscustomobject]@{ ExitCode = 3; Summary = $_.Exception.Message }
+    }
+    if ($info.ExitCode -ne 0) {
+        $Marker.status = 'reload_failed'
+        $Marker.reloadError = $info.Summary
+        Write-Log ('文件已同步，热重载未生效：' + $info.Summary) 'ERROR'
+    } else {
+        $Marker.status = 'applied'
+        $Marker.reloadPlan = $null
+    }
+    Write-VersionMarker -Path $Settings.MarkerPath -Marker $Marker
+    return $info
 }
 
 function Invoke-UpdateFlow {
@@ -2599,39 +2651,32 @@ function Invoke-UpdateFlow {
         [Parameter(Mandatory = $true)][string]$UpdaterDir
     )
 
-    $remote = $null
     $localMarker = Read-VersionMarker -Path $Settings.MarkerPath
-    $useLocalZip = ($Cli.ContainsKey('SourceZip') -and -not [string]::IsNullOrWhiteSpace([string]$Cli.SourceZip))
     $force = [bool]$Cli.Force
-
-    # ---------- 1. 版本检查 ----------
-    Write-Step ('1/6 版本检查 / 确定更新来源' + $(if ($useLocalZip) { '（使用本地 zip）' } else { '（GitHub API，失败不阻塞）' }))
-    if (-not $useLocalZip) {
-        $remote = Get-RemoteCommitInfo -Config $Config
-    }
-    if ($null -ne $remote) {
-        Write-Log ('远端最新提交：{0}' -f $remote.Sha)
-        if (-not [string]::IsNullOrWhiteSpace($remote.Date)) { Write-Log ('提交时间：{0}' -f $remote.Date) }
-        if (-not [string]::IsNullOrWhiteSpace($remote.Message)) { Write-Log ('提交说明：{0}' -f $remote.Message) }
-    } elseif (-not $useLocalZip) {
-        Write-Log '版本检查不可用（网络 / 代理 / GitHub API 限流）。将继续下载 zip 做内容比对，不阻塞更新。' 'WARN'
-    }
+    $remote = $Cli.PinnedCommit
+    Write-Step ('1/6 已锁定提交：{0}（{1} / {2}）' -f $remote.Sha, $Config.Branch, $remote.Source)
     if ($null -ne $localMarker) {
-        Write-Log ('本地已部署版本：{0}（{1} 部署，分支 {2}）' -f $localMarker.sha, $localMarker.deployedAt, $localMarker.branch)
+        Write-Log ('本地文件版本：{0}（{1} 同步，分支 {2}，状态 {3}）' -f $localMarker.sha, $localMarker.deployedAt, $localMarker.branch, $localMarker.status)
     } else {
         Write-Log '本地没有版本标记（首次运行，或备份目录被清理过）。'
     }
 
-    $upToDate = $false
-    if ($null -ne $remote -and $null -ne $localMarker) {
-        $upToDate = (([string]$remote.Sha -ieq [string]$localMarker.sha) -and
+    $sameVersion = $false
+    # 旧标记可能记录了分支推进前的 SHA，首次升级必须实际比对。
+    if ($localMarker.schema -eq 2 -and $localMarker.targetPath -eq $Settings.TargetPath -and $localMarker.source -eq $remote.Source) {
+        $sameVersion = (([string]$remote.Sha -ieq [string]$localMarker.sha) -and
                      ([string]$localMarker.repo -ieq [string]$Config.Repo) -and
                      ([string]$localMarker.branch -ieq [string]$Config.Branch))
     }
+    $upToDate = $sameVersion -and $localMarker.status -in @('applied', 'applied_stopped')
+    $retry = $Settings.BackupKind -eq 'plugins' -and $localMarker.targetPath -eq $Settings.TargetPath -and
+        $localMarker.status -in @('pending_reload', 'reload_failed')
+    if ($retry) {
+        Write-Log ('上次热重载未确认生效：{0}。将重新核对文件和加载清单。' -f $localMarker.reloadError) 'WARN'
+    }
     if ($upToDate -and -not $force -and -not $Settings.ClearCache) {
-        Write-Log '远端提交与本地已部署版本一致，已是最新，跳过下载与更新。' 'OK'
-        Write-Log '如需强制重新镜像（例如目标目录被手改过），请加 -Force。'
-        return New-UpdateResult -ExitCode 0 -Summary ('已是最新版本（{0}），未做任何修改。' -f $remote.Sha)
+        Write-Log '已部署指定提交，跳过下载与更新。需要重新比对目录时请加 -Force。' 'OK'
+        return New-UpdateResult -ExitCode 0 -Summary ('已部署 {0}，未做任何修改。' -f $remote.Sha)
     }
     if ($upToDate -and $Settings.ClearCache) {
         Write-Log '版本没有变化，但本脚本仍会执行严格镜像并清理编译缓存（这正是 clear-cache 版的用途）。' 'INFO'
@@ -2640,17 +2685,15 @@ function Invoke-UpdateFlow {
     # ---------- 2. 取得 zip ----------
     Write-Step '2/6 获取仓库 zip'
     New-Directory -Path $script:TempDir
-    $zipPath = ''
-    if ($useLocalZip) {
-        $zipPath = Resolve-UserPath -Path ([string]$Cli.SourceZip) -BaseDir $UpdaterDir
-        if (-not (Test-Path -LiteralPath $zipPath -PathType Leaf)) {
-            throw ('指定的本地 zip 不存在：{0}' -f $zipPath)
-        }
-        Write-Log ('使用本地 zip：{0}（{1}）' -f $zipPath, (Format-Bytes -Bytes (Get-Item -LiteralPath $zipPath).Length))
+    $zipPath = Join-Path $script:TempDir ($remote.Sha + '.zip')
+    if ($Cli.SourceZip) {
+        Copy-Item -LiteralPath $Cli.SourceZip -Destination $zipPath
+        if ((Get-ArchiveCommit -Path $zipPath) -ne $remote.Sha) { throw '本地 zip 与锁定的提交不一致。' }
+    } elseif ($Cli.SourceRepo) {
+        git -C $Cli.SourceRepo archive --format=zip "--output=$zipPath" $remote.Sha
+        if ($LASTEXITCODE -ne 0) { throw ('无法导出锁定的提交：' + $remote.Sha) }
     } else {
-        $zipPath = Join-Path $script:TempDir ('repo-{0}.zip' -f (Get-Date -Format 'yyyyMMdd-HHmmss'))
-        $downloadUrl = 'https://codeload.github.com/{0}/zip/refs/heads/{1}' -f $Config.Repo, $Config.Branch
-        Write-Log ('仓库：{0}  分支：{1}' -f $Config.Repo, $Config.Branch)
+        $downloadUrl = 'https://codeload.github.com/{0}/zip/{1}' -f $Config.Repo, $remote.Sha
         Invoke-DownloadFile -Url $downloadUrl -OutFile $zipPath -Config $Config
     }
 
@@ -2658,6 +2701,11 @@ function Invoke-UpdateFlow {
     Write-Step '3/6 解压并校验仓库内容'
     $extractDir = Join-Path $script:TempDir 'extract'
     Expand-RepoZip -ZipPath $zipPath -Destination $extractDir
+    if ($remote.Source -eq 'github') {
+        $root = ($Config.Repo -split '/')[1] + '-' + $remote.Sha
+        $extractDir = Join-Path $extractDir $root
+        if (-not (Test-Path -LiteralPath $extractDir -PathType Container)) { throw '下载归档与锁定的提交不一致。' }
+    }
     $allowMissingSubdir = ($null -ne $Settings.AllowMissingSourceSubdir -and [bool]$Settings.AllowMissingSourceSubdir)
     $sourceDir = Get-RepoSourceDir -ExtractDir $extractDir -SourceSubdir $Settings.SourceSubdir -AllowMissing:$allowMissingSubdir
     if ([string]::IsNullOrWhiteSpace($sourceDir)) {
@@ -2666,6 +2714,13 @@ function Invoke-UpdateFlow {
     }
     Write-Log ('zip 内 {0}\ 目录：{1}' -f $Settings.SourceSubdir, $sourceDir)
     Assert-SourceContent -Settings $Settings -SourceDir $sourceDir
+    if ($Config.Branch -eq 'mdc-do' -and $Settings.BackupKind -eq 'plugins') {
+        foreach ($name in @('emailBind.kts', 'emailOnboarding.kts', 'accountMigrate.kts')) {
+            if (Test-Path -LiteralPath (Join-Path $sourceDir ('wayzer\user\' + $name))) {
+                throw ('REFUSED: 分服归档包含主服专用脚本 ' + $name)
+            }
+        }
+    }
     foreach ($ignored in @('docs', 'README.md', 'LICENSE.md', '.gitignore')) {
         Write-Detail ('忽略 zip 中与本次更新无关的内容：' + $ignored)
     }
@@ -2685,14 +2740,24 @@ function Invoke-UpdateFlow {
     }
     Write-MirrorReport -Analysis $analysis -Settings $Settings
 
+    $cachePath = Get-UpdateCachePath -Config $Config -Settings $Settings -Analysis $analysis -DryRun $Cli.DryRun
     if ($Cli.DryRun) {
-        Show-Preview -Analysis $analysis -Config $Config -Settings $Settings -Cli $Cli -Remote $remote
+        Show-Preview -Analysis $analysis -Config $Config -Settings $Settings -Cli $Cli -Remote $remote -CachePath $cachePath
         return New-UpdateResult -ExitCode 0 -Summary ('DryRun 预览完成：新增 {0} / 修改 {1} / 删除 {2} / 未变 {3}，未做任何修改。' -f $analysis.Added.Count, $analysis.Modified.Count, $analysis.Deleted.Count, $analysis.UnchangedCount)
     }
 
     # ---------- 4.1 运行中热重载：变更类型预检（必须在改动任何文件之前） ----------
     $hotReload = $script:HotReloadContext
     $hotReloadActive = ($null -ne $hotReload -and [bool]$hotReload.UseHotReload -and -not $Settings.IsWeb -and -not $Settings.IsEmail -and -not $Settings.IsAssets)
+    if ($hotReload.ServerRunning -and ($retry -or ($sameVersion -and -not $upToDate))) {
+        if (-not $sameVersion -or -not $localMarker.reloadPlan -or -not $hotReloadActive -or
+            $analysis.Added.Count -or $analysis.Modified.Count -or $analysis.Deleted.Count) {
+            throw 'REFUSED: 上次热重载未确认生效，无法按原清单重试，请停服后重新更新。'
+        }
+        Write-Log '文件与指定提交一致，按原清单重试热重载并检查 sa listFailed。'
+        $info = Complete-MirrorDeployment -Config $Config -Settings $Settings -Marker $localMarker -Stage '重试'
+        return New-UpdateResult -ExitCode $info.ExitCode -Summary $info.Summary
+    }
     if ($hotReloadActive) {
         $allChanges = @()
         $allChanges += @($analysis.Added)
@@ -2764,31 +2829,19 @@ function Invoke-UpdateFlow {
             $meta.plannedModified = @($analysis.Modified)
             $meta.plannedDeleted = @($analysis.Deleted)
             $meta.plannedUnchanged = $analysis.UnchangedCount
-            $meta.deployedCommitSha = $(if ($null -ne $remote) { [string]$remote.Sha } else { '' })
-            $meta.commitDate = $(if ($null -ne $remote) { [string]$remote.Date } else { '' })
+            $meta.deployedCommitSha = $remote.Sha
+            $meta.commitDate = $remote.Date
             $meta.status = 'applying'
             Save-JsonFile -Path $backup.MetaPath -Data $meta
         }
 
-        $cacheStats = $null
-        if ($Settings.ClearCache) {
-            Write-Step '5.1/6 清空脚本编译缓存'
-            $cachePath = Resolve-CachePath -Config $Config -Settings $Settings
-            Assert-CachePathSafe -CachePath $cachePath -TargetPath $Settings.TargetPath -BackupPath ([string]$Config.BackupPath)
-            Write-Log ('缓存目录：{0}' -f $cachePath)
-            $cacheStats = Clear-PathContents -Path $cachePath
-            if (-not $cacheStats.Exists) {
-                Write-Log '缓存目录不存在（无需清理）。' 'OK'
-            } else {
-                Write-Log ('缓存已清空：删除 {0} 个文件（{1}）。' -f $cacheStats.Files, (Format-Bytes -Bytes $cacheStats.Bytes)) 'OK'
-            }
-        }
-
+        $cacheCleared = 0
         # ---------- 6. 应用严格镜像 ----------
         Write-Step '6/6 应用严格镜像（新增/覆盖 + 删除仓库中不存在的文件）'
         $apply = $null
         try {
             $apply = Apply-Mirror -Analysis $analysis -Settings $Settings
+            if ($cachePath) { $cacheCleared = Clear-CompiledScripts -Path $cachePath }
         } catch {
             $applyError = $_.Exception.Message
             Write-Log ('应用更新失败：{0}' -f $applyError) 'ERROR'
@@ -2816,7 +2869,7 @@ function Invoke-UpdateFlow {
             $meta.appliedCopied = $apply.Copied
             $meta.appliedDeleted = $apply.Deleted
             $meta.appliedRemovedEmptyDirs = $apply.RemovedEmptyDirs
-            if ($null -ne $cacheStats) { $meta.cacheClearedFiles = $cacheStats.Files }
+            $meta.cacheClearedFiles = $cacheCleared
             $meta.finishedAt = (Get-LogTimestamp)
             Save-JsonFile -Path $backup.MetaPath -Data $meta
         }
@@ -2836,49 +2889,29 @@ function Invoke-UpdateFlow {
         throw $mirrorError
     }
     # ---------- 写版本标记 / 保留份数 ----------
-    $deployedSha = ''
-    if ($null -ne $remote) { $deployedSha = [string]$remote.Sha }
     $marker = [ordered]@{
-        schema       = 1
+        schema       = 2
+        targetPath   = $Settings.TargetPath
         kind         = $Settings.Kind
-        sha          = $deployedSha
-        commitDate   = $(if ($null -ne $remote) { [string]$remote.Date } else { '' })
+        sha          = $remote.Sha
+        commitDate   = $remote.Date
         deployedAt   = (Get-LogTimestamp)
         repo         = [string]$Config.Repo
         branch       = [string]$Config.Branch
-        source       = $(if ($useLocalZip) { 'local-zip' } else { 'github' })
+        source       = $remote.Source
         added        = $analysis.Added.Count
         modified     = $analysis.Modified.Count
         deleted      = $analysis.Deleted.Count
         unchanged    = $analysis.UnchangedCount
         backup       = $(if ($null -ne $backup) { $backup.Timestamp } else { '' })
-        cacheCleared = $(if ($null -ne $cacheStats) { $cacheStats.Files } else { 0 })
+        cacheCleared = $cacheCleared
     }
-    if ([string]::IsNullOrWhiteSpace($deployedSha) -and -not $useLocalZip) {
-        Write-Log '注意：版本检查不可用，本地版本标记的 SHA 为空；下次运行会重新下载比对（内容未变时不会改文件）。' 'WARN'
-    }
-    Write-VersionMarker -Path $Settings.MarkerPath -Marker $marker
-    Write-Log ('已写入本地版本标记：{0}' -f $Settings.MarkerPath)
-
+    $hotReloadInfo = Complete-MirrorDeployment -Config $Config -Settings $Settings -Marker $marker -Analysis $analysis -AnnounceEnd $doAnnounce -Stage '更新'
     if ($null -ne $backup) {
         Remove-OldBackups -BackupRoot $Settings.BackupRoot -Keep ([int]$Config.KeepBackups) -CurrentTimestamp $backup.Timestamp
     }
-
-    # ---------- 运行中热重载 · 阶段二：镜像后加载 changed/added（文件已更新；失败/超时退出码 3） ----------
-    $hotReloadInfo = $null
-    if ($hotReloadActive) {
-        $checkListFailed = (@($analysis.Added).Count -gt 0 -or @($analysis.Modified).Count -gt 0 -or ($null -ne $preUnloadInfo -and [bool]$preUnloadInfo.Attempted))
-        $removedScriptCount = @(Get-HotReloadScriptIds -RelPaths @($analysis.Deleted)).Count
-        $hotReloadInfo = Invoke-HotReloadPostLoad -Config $Config -Context $hotReload `
-            -AddedPaths @($analysis.Added) -ChangedPaths @($analysis.Modified) -RemovedScriptCount $removedScriptCount -CheckListFailed $checkListFailed -AnnounceEnd $doAnnounce -Stage '更新'
-        if ($hotReloadInfo.Done -and [int]$hotReloadInfo.ExitCode -ne 0) {
-            Write-Log ''
-            Write-Log ('严格镜像已完成（文件已更新），但运行中热重载未成功：{0}' -f $hotReloadInfo.Summary) 'ERROR'
-            Write-Log '文件状态说明：目标目录已是仓库最新版本，只是运行中的服务器可能没有成功加载新脚本。' 'WARN'
-            Write-Log '恢复建议：1) 在服务器控制台执行 sa listFailed / sa load；2) 修复失败脚本后再次运行本更新器（会重新比对，内容未变时不会重复下载/改动）；3) 仍不行就重启服务器。' 'WARN'
-            $summary = ('更新完成（文件已更新：新增 {0} / 修改 {1} / 删除 {2}），但 {3}' -f $analysis.Added.Count, $analysis.Modified.Count, $analysis.Deleted.Count, $hotReloadInfo.Summary)
-            return New-UpdateResult -ExitCode 3 -Summary $summary
-        }
+    if ($hotReloadInfo.ExitCode) {
+        return New-UpdateResult -ExitCode 3 -Summary $hotReloadInfo.Summary
     }
 
     # ---------- 收尾提示 ----------
@@ -2907,7 +2940,7 @@ function Invoke-UpdateFlow {
     } elseif ($null -ne $script:HotReloadContext -and [bool]$script:HotReloadContext.ServerRunning -and -not $Settings.ClearCache) {
         Write-Log '服务器保持运行中：本次没有需要热重载的 .kts 脚本变更，无需重启服务器。'
     } elseif ($Settings.ClearCache) {
-        Write-Log '缓存已清空：启动服务器时会重新编译全部脚本（首次启动会慢一些），这是预期行为。'
+        Write-Log '已清理 .ktc：启动服务器时会重新编译全部脚本（首次启动会慢一些），这是预期行为。'
         Write-Log '请启动服务器（运行 mdtserver\启动服务器.bat）后检查 config\logs\script-load\last-error.log 为空、脚本加载数量正常。'
     } else {
         Write-Log '更新器不会自动启动服务器。请自行启动服务器（运行 mdtserver\启动服务器.bat）验证脚本加载正常。'
@@ -2915,7 +2948,7 @@ function Invoke-UpdateFlow {
 
     $summaryExtra = ''
     if ($null -ne $backup) { $summaryExtra = '；备份 ' + $backup.Timestamp } else { $summaryExtra = '；未备份' }
-    if ($Settings.ClearCache -and $null -ne $cacheStats) { $summaryExtra += ('；缓存清理 ' + $cacheStats.Files + ' 个文件') }
+    if ($cachePath) { $summaryExtra += ('；清理 .ktc {0} 个，需手动冷启动验证' -f $cacheCleared) }
     if ($null -ne $preUnloadInfo -and [bool]$preUnloadInfo.Attempted) { $summaryExtra += ('；' + $preUnloadInfo.Summary) }
     if ($null -ne $hotReloadInfo -and [bool]$hotReloadInfo.Attempted) { $summaryExtra += ('；' + $hotReloadInfo.Summary) }
     if (@($analysis.SkippedDeletions).Count -gt 0) { $summaryExtra += ('；保留本地文件 ' + @($analysis.SkippedDeletions).Count + ' 个') }
@@ -2952,35 +2985,6 @@ function Resolve-RollbackBackup {
     return $latest[0]
 }
 
-# 回滚前计算：备份中与当前目标内容不一致（或目标缺失）的文件，用于热重载 changed 列表。
-# （备份里包含目标目录全部参与镜像的文件，不能全部 reload，只请求真正被回滚改动的脚本。）
-function Get-RollbackChangedRelPaths {
-    param(
-        [Parameter(Mandatory = $true)][string]$BackupDir,
-        [Parameter(Mandatory = $true)][string]$TargetRoot
-    )
-    $result = New-Object System.Collections.Generic.List[string]
-    $backupFull = (Get-Item -LiteralPath $BackupDir).FullName.TrimEnd('\')
-    $prefixLength = $backupFull.Length + 1
-    foreach ($file in (Get-ChildItem -LiteralPath $backupFull -Recurse -File -ErrorAction SilentlyContinue)) {
-        if ($file.FullName.Length -le $prefixLength) { continue }
-        $rel = $file.FullName.Substring($prefixLength)
-        $targetFile = Join-Path $TargetRoot $rel
-        if (-not (Test-Path -LiteralPath $targetFile -PathType Leaf)) {
-            $result.Add($rel) | Out-Null
-            continue
-        }
-        try {
-            $backupHash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256 -ErrorAction Stop).Hash
-            $targetHash = (Get-FileHash -LiteralPath $targetFile -Algorithm SHA256 -ErrorAction Stop).Hash
-            if ($backupHash -ne $targetHash) { $result.Add($rel) | Out-Null }
-        } catch {
-            $result.Add($rel) | Out-Null
-        }
-    }
-    return $result.ToArray()
-}
-
 function Invoke-RollbackFlow {
     param(
         [Parameter(Mandatory = $true)]$Config,
@@ -2992,88 +2996,58 @@ function Invoke-RollbackFlow {
     $rollbackTo = ''
     if ($Cli.ContainsKey('RollbackTo')) { $rollbackTo = [string]$Cli.RollbackTo }
     $backup = Resolve-RollbackBackup -BackupRoot $backupRoot -RollbackTo $rollbackTo
+    if ($backup.Parent.FullName -ne (Get-Item -LiteralPath $backupRoot).FullName -or $backup.Name -notmatch '^\d{8}-\d{6}$') {
+        throw 'REFUSED: 请指定当前组件备份目录下的时间戳备份。'
+    }
     $metaPath = Join-Path $backupRoot ('.meta-' + $backup.Name + '.json')
-    $meta = Read-BackupMeta -MetaPath $metaPath
-    $backupFiles = @(Get-ChildItem -LiteralPath $backup.FullName -Recurse -File -ErrorAction SilentlyContinue)
-    Write-Log ('目标备份：{0}' -f $backup.FullName)
-    Write-Log ('备份时间：{0}，备份文件数：{1}' -f $backup.Name, $backupFiles.Count)
-    if ($null -ne $meta) {
-        Write-Log ('备份元数据：状态={0}，部署版本={1}，更新前版本={2}，计划新增={3}，计划修改={4}，计划删除={5}' -f
-            (Get-JsonProp -Object $meta -Names @('status')),
-            (Get-JsonProp -Object $meta -Names @('deployedCommitSha')),
-            (Get-JsonProp -Object $meta -Names @('previousVersion')),
-            (@((Get-JsonProp -Object $meta -Names @('plannedAdded'))).Count),
-            (@((Get-JsonProp -Object $meta -Names @('plannedModified'))).Count),
-            (@((Get-JsonProp -Object $meta -Names @('plannedDeleted'))).Count))
-    } else {
-        Write-Log '该备份没有元数据（.meta-*.json），将只做目录文件恢复，不删除更新时新增的文件。' 'WARN'
+    $meta = Read-JsonFile -Path $metaPath -What '备份元数据'
+    $previous = $meta.previousVersion
+    if ($meta.branch -cne $Config.Branch -or $meta.repo -ne $Config.Repo -or $meta.targetPath -ne $Settings.TargetPath -or
+        ($previous -and ($previous.branch -cne $Config.Branch -or $previous.repo -ne $Config.Repo))) {
+        throw 'REFUSED: 备份与当前仓库、分支或目标路径不匹配。'
     }
-
-    $addedRelPaths = @()
-    if ($null -ne $meta) {
-        $plannedAdded = Get-JsonProp -Object $meta -Names @('plannedAdded')
-        if ($null -ne $plannedAdded) { $addedRelPaths = @($plannedAdded) }
+    Write-Log ('目标备份：{0}，恢复到提交：{1}' -f $backup.FullName, $previous.sha)
+    $analysis = Get-MirrorAnalysis -SourceRoot $backup.FullName -TargetRoot $Settings.TargetPath -ProtectedDirs $Settings.ProtectedDirs -ProtectedFiles $Settings.ProtectedFiles
+    if ($analysis.SourceMirrorCount + $analysis.SourceProtected.Count -ne $meta.backupFileCount) {
+        throw 'REFUSED: 备份文件数与元数据不符，无法执行回滚。'
     }
-    # 回滚实际会被删除的「更新新增」文件（当前目标里存在的），用于热重载 removed 列表
-    $rollbackRemovedRelPaths = New-Object System.Collections.Generic.List[string]
-    foreach ($rel in @($addedRelPaths)) {
-        if ([string]::IsNullOrWhiteSpace([string]$rel)) { continue }
-        if (Test-Path -LiteralPath (Join-Path $Settings.TargetPath ([string]$rel)) -PathType Leaf) {
-            $rollbackRemovedRelPaths.Add([string]$rel) | Out-Null
-        }
+    # 脚本目录按完整快照恢复。其他组件保留更新后用户另行添加的文件。
+    if ($Settings.BackupKind -ne 'plugins') {
+        $analysis.Deleted = @($analysis.Deleted | Where-Object { $_ -in $meta.plannedAdded })
     }
-
-    if ($backupFiles.Count -eq 0 -and -not [bool]$Cli.Force) {
+    if ($analysis.SourceMirrorCount -eq 0 -and -not [bool]$Cli.Force) {
         throw ('REFUSED: 备份是空的（{0}）：回滚会把目标目录恢复到空状态，风险过高已拒绝。确认要清空请加 -Force。' -f $backup.FullName)
     }
 
+    $rollbackChangedRelPaths = @($analysis.Added) + @($analysis.Modified)
+    $rollbackRemovedRelPaths = $analysis.Deleted
+    $cachePath = Get-UpdateCachePath -Config $Config -Settings $Settings -Analysis $analysis -DryRun $Cli.DryRun
     if ($Cli.DryRun) {
         Write-Step '回滚预览（-DryRun：不修改任何文件）'
-        Write-Log ('将恢复文件：{0} 个（备份目录 → {1}）' -f $backupFiles.Count, $Settings.TargetPath)
-        Write-Log ('将删除「该次更新新增、备份中不存在」的文件：{0} 个' -f @($addedRelPaths).Count)
-        Write-FileList -Title '将删除的文件' -Files $addedRelPaths
-        $rbContext = $script:HotReloadContext
-        if ($null -ne $rbContext -and [bool]$rbContext.ServerRunning -and -not $Settings.IsWeb) {
-            if ([bool]$rbContext.UseHotReload) {
-                $rollbackChangedPreview = @(Get-RollbackChangedRelPaths -BackupDir $backup.FullName -TargetRoot $Settings.TargetPath)
-                $changedIds = @(Get-HotReloadScriptIds -RelPaths $rollbackChangedPreview)
-                $removedIds = @(Get-HotReloadScriptIds -RelPaths $rollbackRemovedRelPaths.ToArray())
-                $nonScriptPreview = @(Get-NonScriptRelPaths -RelPaths (@($rollbackChangedPreview) + @($rollbackRemovedRelPaths.ToArray())))
-                Write-Log '正式回滚将按以下顺序执行（DryRun 不发命令、不改文件）：'
-                Write-Log ('  ① 恢复文件前：先逐个 sa unload 将被删除的新增脚本（文件还在时）：{0}' -f $(if ($removedIds.Count -gt 0) { ($removedIds | ForEach-Object { 'sa unload ' + $_ }) -join ' → ' } else { '（无）' }))
-                Write-Log ('  ② 恢复备份文件（{0} 个）并删除该次更新新增的文件' -f $backupFiles.Count)
-                Write-Log ('  ③ 恢复后：{0}逐个 sa load 被恢复的脚本（changed {1} 个）：{2}' -f $(if ($removedIds.Count -gt 0) { '先 sa scan（等 1.5 秒，清理已删脚本注册表），然后' } else { '' }), $changedIds.Count, $(if ($changedIds.Count -gt 0) { ($changedIds | ForEach-Object { 'sa load ' + $_ }) -join ' → ' } else { '（无）' }))
-                Write-Log '  ④ sa listFailed 收尾（失败/超时退出码 3；unload 失败退出码 2 且目标零改动）'
-                Write-Log ('  执行前后会各发一条 say 服务端广播（hotReloadAnnounce={0}）。' -f $rbContext.AnnounceEnabled)
-                if ($nonScriptPreview.Count -gt 0) {
-                    Write-Log ('注意：回滚涉及 {0} 个非 .kts 文件（.kt 库等），热重载无法处理，正式回滚后需要重启服务器才生效。' -f $nonScriptPreview.Count) 'WARN'
-                    Write-FileList -Title '需要重启才生效的非 .kts 文件' -Files $nonScriptPreview
-                }
-            } else {
-                Write-Log '服务器运行中但热重载不可用/关闭：正式回滚后需重启服务器（或 sa load）才会生效。' 'WARN'
-            }
-        } elseif ($null -ne $rbContext -and -not $Settings.IsWeb) {
-            Write-Log '服务器未运行：正式回滚按停服流程恢复文件，下次启动服务器时加载。'
+        Write-MirrorReport -Analysis $analysis -Settings $Settings
+        if ($Settings.BackupKind -eq 'plugins' -and -not $cachePath) {
+            Show-HotReloadPreview -Analysis $analysis -Context $script:HotReloadContext
         }
-        Write-Log 'DryRun：未修改任何文件。'
-        return New-UpdateResult -ExitCode 0 -Summary ('DryRun 回滚预览完成（备份 {0}：将恢复 {1} 个文件，删除 {2} 个新增文件）。' -f $backup.Name, $backupFiles.Count, @($addedRelPaths).Count)
+        return New-UpdateResult -ExitCode 0 -Summary ('DryRun 回滚预览完成（备份 {0}：将恢复 {1} 个文件，删除 {2} 个文件）。' -f $backup.Name, $rollbackChangedRelPaths.Count, $rollbackRemovedRelPaths.Count)
     }
 
-    $rollbackChangedRelPaths = @()
-    if ($null -ne $script:HotReloadContext -and [bool]$script:HotReloadContext.UseHotReload -and -not $Settings.IsWeb -and -not $Settings.IsEmail -and -not $Settings.IsAssets) {
-        $rollbackChangedRelPaths = @(Get-RollbackChangedRelPaths -BackupDir $backup.FullName -TargetRoot $Settings.TargetPath)
-    }
     # ---------- 运行中热重载 · 阶段一（回滚）：恢复前先卸载将被删除的新增脚本 ----------
     # 同更新流程：必须先 unload（文件还在）再删文件，避免 SA 事务卡住 console socket。
     $hotReloadCtx = $script:HotReloadContext
+    if ($hotReloadCtx.ServerRunning) {
+        $current = Read-VersionMarker -Path $Settings.MarkerPath
+        if ($current.status -in @('pending_reload', 'reload_failed')) {
+            throw 'REFUSED: 上次热重载未确认生效，请先停服再回滚。'
+        }
+    }
     $hotReloadActive = ($null -ne $hotReloadCtx -and [bool]$hotReloadCtx.UseHotReload -and -not $Settings.IsWeb -and -not $Settings.IsEmail -and -not $Settings.IsAssets)
     $preUnloadInfo = $null
     $doAnnounce = $false
     if ($hotReloadActive) {
         $announceEnabled = ($null -ne $Config.HotReloadAnnounce -and [bool]$Config.HotReloadAnnounce)
-        $rollbackAnnounceCount = (@(Get-HotReloadScriptIds -RelPaths (@($rollbackChangedRelPaths) + @($rollbackRemovedRelPaths.ToArray())))).Count
+        $rollbackAnnounceCount = (@(Get-HotReloadScriptIds -RelPaths (@($rollbackChangedRelPaths) + @($rollbackRemovedRelPaths)))).Count
         $doAnnounce = ($announceEnabled -and $rollbackAnnounceCount -gt 0)
-        $rollbackRemovedIds = @(Get-HotReloadScriptIds -RelPaths @($rollbackRemovedRelPaths.ToArray()))
+        $rollbackRemovedIds = @(Get-HotReloadScriptIds -RelPaths @($rollbackRemovedRelPaths))
         if ($doAnnounce) {
             Write-Log '提示：回滚热重载前后会通过 console say 广播提醒玩家（best-effort，失败不影响更新）。'
         }
@@ -3081,7 +3055,7 @@ function Invoke-RollbackFlow {
             Send-HotReloadStandaloneSay -Config $Config -Message $script:HotReloadSayStart | Out-Null
         }
         if ($rollbackRemovedIds.Count -gt 0) {
-            $preUnloadInfo = Invoke-HotReloadPreUnload -Config $Config -Context $hotReloadCtx -RemovedPaths @($rollbackRemovedRelPaths.ToArray()) `
+            $preUnloadInfo = Invoke-HotReloadPreUnload -Config $Config -Context $hotReloadCtx -RemovedPaths @($rollbackRemovedRelPaths) `
                 -StartAnnouncement $(if ($doAnnounce) { $script:HotReloadSayStart } else { '' }) `
                 -AbortAnnouncement $(if ($doAnnounce) { $script:HotReloadSayAbort } else { '' }) -Stage '回滚'
             if ([int]$preUnloadInfo.ExitCode -ne 0) {
@@ -3094,8 +3068,10 @@ function Invoke-RollbackFlow {
 
     Write-Step '回滚：恢复文件'
     try {
-        $restore = Restore-BackupFiles -BackupDir $backup.FullName -TargetRoot $Settings.TargetPath -AddedRelPaths $addedRelPaths
-        Write-Log ('已恢复 {0} 个文件，删除更新新增文件 {1} 个。' -f $restore.Restored, $restore.Deleted) 'OK'
+        $restore = Apply-Mirror -Analysis $analysis -Settings $Settings
+        $cacheCleared = 0
+        if ($cachePath) { $cacheCleared = Clear-CompiledScripts -Path $cachePath }
+        Write-Log ('已恢复 {0} 个文件，删除 {1} 个文件。' -f $restore.Copied, $restore.Deleted) 'OK'
     } catch {
         $restoreError = $_
         if ($doAnnounce) { Send-HotReloadStandaloneSay -Config $Config -Message $script:HotReloadSayAbort | Out-Null }
@@ -3103,36 +3079,22 @@ function Invoke-RollbackFlow {
     }
 
     # 版本标记回滚到「更新前版本」，避免下次版本检查误判
-    $previous = $null
-    if ($null -ne $meta) { $previous = Get-JsonProp -Object $meta -Names @('previousVersion') }
     $marker = [ordered]@{
-        schema        = 1
+        schema        = $previous.schema
+        targetPath    = $Settings.TargetPath
         kind          = $Settings.Kind
-        sha           = $(if ($null -ne $previous) { ([string](Get-JsonProp -Object $previous -Names @('sha'))).ToLowerInvariant() } else { '' })
-        commitDate    = $(if ($null -ne $previous) { [string](Get-JsonProp -Object $previous -Names @('commitDate')) } else { '' })
+        sha           = [string]$previous.sha
+        commitDate    = [string]$previous.commitDate
+        cacheCleared  = $cacheCleared
         deployedAt    = (Get-LogTimestamp)
         repo          = [string]$Config.Repo
         branch        = [string]$Config.Branch
         source        = 'rollback'
         rolledBackTo  = $backup.Name
     }
-    Write-VersionMarker -Path $Settings.MarkerPath -Marker $marker
-    Write-Log ('已更新本地版本标记（回滚后）：{0}' -f $Settings.MarkerPath)
-
-    # ---------- 运行中热重载 · 阶段二（回滚）：恢复后先 scan（若删了脚本）再逐个 load 被恢复的脚本 ----------
-    $hotReloadInfo = $null
-    if ($hotReloadActive) {
-        $checkListFailed = (@($rollbackChangedRelPaths).Count -gt 0 -or ($null -ne $preUnloadInfo -and [bool]$preUnloadInfo.Attempted))
-        $rollbackRemovedScriptCount = @(Get-HotReloadScriptIds -RelPaths @($rollbackRemovedRelPaths.ToArray())).Count
-        $hotReloadInfo = Invoke-HotReloadPostLoad -Config $Config -Context $hotReloadCtx `
-            -AddedPaths @() -ChangedPaths @($rollbackChangedRelPaths) -RemovedScriptCount $rollbackRemovedScriptCount -CheckListFailed $checkListFailed -AnnounceEnd $doAnnounce -Stage '回滚'
-        if ($hotReloadInfo.Done -and [int]$hotReloadInfo.ExitCode -ne 0) {
-            Write-Log ''
-            Write-Log ('回滚已恢复文件，但运行中热重载未成功：{0}' -f $hotReloadInfo.Summary) 'ERROR'
-            Write-Log '恢复建议：在服务器控制台执行 sa load / sa listFailed 排查失败脚本，或重启服务器。' 'WARN'
-            $summary = ('回滚完成（文件已恢复：{0} 个；删除更新新增 {1} 个），但 {2}' -f $restore.Restored, $restore.Deleted, $hotReloadInfo.Summary)
-            return New-UpdateResult -ExitCode 3 -Summary $summary
-        }
+    $hotReloadInfo = Complete-MirrorDeployment -Config $Config -Settings $Settings -Marker $marker -Analysis $analysis -AnnounceEnd $doAnnounce -Stage '回滚'
+    if ($hotReloadInfo.ExitCode) {
+        return New-UpdateResult -ExitCode 3 -Summary $hotReloadInfo.Summary
     }
 
     if ($Settings.IsWeb) {
@@ -3150,9 +3112,10 @@ function Invoke-RollbackFlow {
         Write-Log '回滚完成。请启动服务器验证；如需确认版本，可查看本日志与备份元数据。'
     }
     $summaryExtra = ''
+    if ($cachePath) { $summaryExtra += ('；清理 .ktc {0} 个，需手动冷启动验证' -f $cacheCleared) }
     if ($null -ne $preUnloadInfo -and [bool]$preUnloadInfo.Attempted) { $summaryExtra += '；' + $preUnloadInfo.Summary }
     if ($null -ne $hotReloadInfo -and [bool]$hotReloadInfo.Attempted) { $summaryExtra += '；' + $hotReloadInfo.Summary }
-    return New-UpdateResult -ExitCode 0 -Summary ('回滚完成（备份 {0}）：恢复 {1} 个文件，删除更新新增文件 {2} 个{3}。' -f $backup.Name, $restore.Restored, $restore.Deleted, $summaryExtra)
+    return New-UpdateResult -ExitCode 0 -Summary ('回滚完成（备份 {0}）：恢复 {1} 个文件，删除更新新增文件 {2} 个{3}。' -f $backup.Name, $restore.Copied, $restore.Deleted, $summaryExtra)
 }
 
 # ----------------------------------------------------------------------------
@@ -3230,7 +3193,8 @@ function Show-OptionsSummary {
     }
     if ($Cli.ContainsKey('HotReload') -and -not [string]::IsNullOrWhiteSpace([string]$Cli.HotReload)) { $flags.Add('HotReload=' + [string]$Cli.HotReload) | Out-Null }
     if ($Cli.ContainsKey('RollbackTo') -and -not [string]::IsNullOrWhiteSpace([string]$Cli.RollbackTo)) { $flags.Add('RollbackTo=' + [string]$Cli.RollbackTo) | Out-Null }
-    if ($Cli.ContainsKey('SourceZip') -and -not [string]::IsNullOrWhiteSpace([string]$Cli.SourceZip)) { $flags.Add('SourceZip') | Out-Null }
+    if ($Cli.SourceZip) { $flags.Add('SourceZip') | Out-Null }
+    if ($Cli.SourceRepo) { $flags.Add('SourceRepo') | Out-Null }
     if ($flags.Count -gt 0) { Write-Log ('命令行开关：{0}' -f ($flags -join ', ')) } else { Write-Log '命令行开关：无' }
 }
 
@@ -3331,13 +3295,14 @@ function Invoke-MdtUpdater {
     try {
         Set-ConsoleUtf8
         Repair-PSModulePath
-        $sourceZipInput = ''
-        if ($Cli.ContainsKey('SourceZip')) { $sourceZipInput = [string]$Cli.SourceZip }
-        if (-not [string]::IsNullOrWhiteSpace($sourceZipInput) -and [bool]$Cli.Rollback) {
-            throw '-Rollback 与 -SourceZip 不能同时使用。'
+        $isRollback = [bool]$Cli.Rollback -or [bool]$Cli.RollbackTo
+        if ($isRollback -and ($Cli.SourceZip -or $Cli.SourceRepo -or $Cli.Commit)) {
+            throw 'REFUSED: 回滚不能与 -SourceZip、-SourceRepo 或 -Commit 同时使用。'
         }
+        if ($Cli.SourceZip -and $Cli.SourceRepo) { throw 'REFUSED: 本地仓库和 zip 只能选择一种。' }
 
         $config = Get-EffectiveConfig -UpdaterDir $UpdaterDir -Cli $Cli
+        if ($Kind -eq 'email' -and $config.Branch -cne 'main') { throw 'REFUSED: 邮件服务只能使用主服 main 分支。' }
         $settings = Get-KindSettings -Kind $Kind -Config $config
 
         $logDir = [string]$config.LogDir
@@ -3359,6 +3324,14 @@ function Invoke-MdtUpdater {
 
         # 预检：目标目录
         Write-Step '预检'
+        # 同一次调用的各阶段共用参数表，只解析一次 ref。
+        if (-not $isRollback -and -not $Cli.PinnedCommit) {
+            if ($Cli.SourceZip) { $Cli.SourceZip = Resolve-UserPath -Path $Cli.SourceZip -BaseDir $UpdaterDir }
+            if ($Cli.SourceRepo) { $Cli.SourceRepo = Resolve-UserPath -Path $Cli.SourceRepo -BaseDir $UpdaterDir }
+            $Cli.PinnedCommit = Resolve-UpdateCommit -Config $config -Cli $Cli
+            $Cli.Repo = $config.Repo
+            $Cli.Branch = $config.Branch
+        }
         if ([string]::IsNullOrWhiteSpace([string]$settings.TargetPath)) {
             $hint = 'serverScriptsPath'
             if ($settings.IsWeb) { $hint = 'statsWebPath' }
@@ -3387,7 +3360,6 @@ function Invoke-MdtUpdater {
         # 预检：服务器运行状态 / 运行中热重载（console socket + 脚本加载日志）可用性
         # 优先级：服务器未运行 → 普通停服流程；运行中且热重载可用 → 镜像后热重载；
         #         热重载不可用/关闭 → 回退 requireServerStopped（true=拒绝2 / false=旧行为强制更新）。
-        $isRollback = ([bool]$Cli.Rollback -or ($Cli.ContainsKey('RollbackTo') -and -not [string]::IsNullOrWhiteSpace([string]$Cli.RollbackTo)))
         if (-not $settings.IsWeb -and -not $settings.IsEmail -and -not $settings.IsAssets) {
             $script:HotReloadContext = Initialize-HotReloadContext -Config $config -Settings $settings -Cli $Cli -IsRollback $isRollback
         } else {

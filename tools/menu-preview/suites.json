@@ -119,11 +119,11 @@
       },
       {
         "name": "maps-v4-detail",
-        "command": "/maps",
+        "command": "/maps @internal",
         "role": "admin4",
         "mobile": false,
         "clicks": "id:map_card_1",
-        "desc": "V4：/maps 地图详情 MODAL 叠窗"
+        "desc": "V4：/maps @internal 地图详情 MODAL 叠窗"
       },
       {
         "name": "maps-v4-internal",

@@ -1,17 +1,16 @@
 ﻿<#
 .SYNOPSIS
-    MDT 分服（MDC DO）快速同步：只同步插件 scripts（默认分服分支 mdc-do），不部署 email-service/账号系统。
+    MDT 分服（MDC DO）快速同步：只同步插件 scripts（默认分服分支 mdc-do），不部署 email-service。
 
 .DESCRIPTION
-    两个服的分支约定（由 Lead 统一维护分支，本脚本只按分支名下载 zip，不切/不改任何 git 分支）：
+    两个服的分支约定（按锁定的提交下载，不切换分支）：
       * 主服 MDT DO：仓库分支 main（含账号/邮箱验证系统），用 update-mainserver.bat 同步。
-      * 分服 MDC DO：仓库分支 mdc-do（当前 main 基线，保持原有、不含账号系统）——本脚本默认分支。
-        如 Lead 后续调整分服分支名，可在这里改默认值，或每次运行时用 -Branch <分支名> 覆盖。
+      * 分服 MDC DO：仓库分支 mdc-do（当前 main 基线，保持原有、不含邮箱绑定）——本脚本默认分支。
 
     行为与 update-plugins 相同：仓库 scripts/** → serverScriptsPath 严格镜像（新增/覆盖 +
     删除仓库中已不存在的文件），默认保护 data\、external-cp\、cache\（不复制、不备份、不删除）；
     服务器运行中且 console socket 可用时逐个 sa unload/load 热重载，否则按停服流程更新。
-    本脚本**不同步** email-service、不同步 stats-web、不部署账号/邮箱系统相关服务。
+    本脚本**不同步** email-service、不同步 stats-web、不部署邮箱绑定服务。
 
     停服要求：含 .kt 库/模块改动时必须停服（工具会在改动文件前拒绝并退出码 2）。
     退出码：0 = 成功/已是最新/预览完成；1 = 失败（目标未被破坏）；2 = 拒绝执行（目标未改动）；
@@ -21,7 +20,7 @@
     只下载、校验并显示将「新增/修改/删除」的文件清单与热重载计划，不备份、不改目标、不发 sa 命令。
 
 .PARAMETER Branch
-    覆盖同步使用的仓库分支（默认 mdc-do = 分服分支）。一般不要改成 main（会带入账号/邮箱系统）。
+    分服固定使用 mdc-do。
 
 .PARAMETER NoHotReload
     关闭运行中热重载（等同 -HotReload off）：服务器运行中时按 requireServerStopped 处理（默认拒绝，退出码 2）。
@@ -56,8 +55,14 @@
 .PARAMETER Repo
     覆盖仓库（默认 QQQW114/ScriptAgent4MindustryExt-mdtdo）。
 
+.PARAMETER Commit
+    锁定目标分支上的提交 SHA 或 ref，默认锁定分支头。
+
+.PARAMETER SourceRepo
+    离线使用本地 Git 仓库，按锁定 SHA 导出归档。
+
 .PARAMETER SourceZip
-    离线/测试用：直接使用本地仓库 zip（根目录含 scripts/），跳过下载与远端版本检查。
+    可信的 git archive zip，必须含提交 SHA。指定 -Commit 时须提供匹配的完整 SHA。
 
 .PARAMETER KeepTemp
     保留本次下载解压的临时目录（排障用）。
@@ -94,6 +99,8 @@ param(
     [int]$KeepBackups = 0,
     [string]$Branch = '',
     [string]$Repo = '',
+    [ValidateNotNullOrEmpty()][string]$Commit,
+    [string]$SourceRepo = '',
     [string]$SourceZip = '',
     [switch]$KeepTemp,
     [switch]$NoHotReload,
@@ -107,21 +114,14 @@ $ProgressPreference = 'SilentlyContinue'
 $UpdaterDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 . (Join-Path $UpdaterDir 'UpdateCommon.ps1')
 
-# 分服分支：默认 mdc-do（可用 -Branch 覆盖）
-$subBranch = $Branch
-if ([string]::IsNullOrWhiteSpace($subBranch)) { $subBranch = 'mdc-do' }
+if ($Branch -and $Branch -cne 'mdc-do') { Write-Host '分服只允许 mdc-do 分支。' -ForegroundColor Red; exit 2 }
+$subBranch = 'mdc-do'
 
 Write-Host ('=' * 78) -ForegroundColor Cyan
 Write-Host 'MDT 分服（MDC DO）快速同步：插件 scripts + 服务器资源 assets' -ForegroundColor Cyan
-Write-Host ('  分支：{0}（分服应使用不含账号系统的分支）{1}' -f $subBranch, $(if ($DryRun) { '    [DryRun 预览]' } else { '' }))
-Write-Host '  不部署 email-service / 账号系统；scripts 严格镜像（保护 data/external-cp/cache），assets 只新增/更新' -ForegroundColor DarkGray
+Write-Host ('  分支：{0}（分服应使用不含邮箱绑定的分支）{1}' -f $subBranch, $(if ($DryRun) { '    [DryRun 预览]' } else { '' }))
+Write-Host '  不部署 email-service / 邮箱绑定；scripts 严格镜像（保护 data/external-cp/cache），assets 只新增/更新' -ForegroundColor DarkGray
 Write-Host ('=' * 78) -ForegroundColor Cyan
-
-if ($subBranch -eq 'main' -or $subBranch -like 'release/*' -or $subBranch -like 'feat/account*') {
-    Write-Host ''
-    Write-Host ('警告：分服通常应使用 mdc-do 分支（保持原基线、不含账号/邮箱系统），当前指定的是 {0}。' -f $subBranch) -ForegroundColor Yellow
-    Write-Host '      如果这是有意为之（例如临时演练），请继续；否则请去掉 -Branch 参数（默认 mdc-do）。' -ForegroundColor Yellow
-}
 
 $cli = @{
     DryRun      = [bool]$DryRun
@@ -135,6 +135,8 @@ $cli = @{
     KeepBackups = $KeepBackups
     Branch      = $subBranch
     Repo        = $Repo
+    Commit      = $Commit
+    SourceRepo  = $SourceRepo
     SourceZip   = $SourceZip
     KeepTemp    = [bool]$KeepTemp
     NoHotReload = [bool]$NoHotReload

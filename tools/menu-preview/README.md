@@ -1,18 +1,18 @@
 # AI Agent 菜单可视化预览与自动布局体检工具（`tools/menu-preview/`）
 
 > **定位说明**：本工具**专门面向 AI Agent** 做菜单视觉自检与回归体检（人类维护者可直接打开游戏客户端实测）。
-> 凡涉及 `MenuBuilder` / `PagedMenuBuilder` / `MenuV2` / `MenuV3` 菜单的新增或修改，Agent 交付前均应通过本工具渲染 PNG 拼图并直接读图核对，不要仅凭 Kotlin 源码猜测实际排版。
+> 凡涉及 `MenuV4` / `MenuBuilder` / `PagedMenuBuilder` / `MenuV2` 菜单的新增或修改，Agent 交付前均应通过本工具渲染 PNG 拼图并直接读图核对，不要仅凭 Kotlin 源码猜测实际排版。
 
 ---
 
 ## 1. 为什么 Agent 必须用这个工具
 
-本服菜单横跨两套客户端渲染管线（旧式 `Call.menu` / `Call.followUpMenu` 400×50 固定框，以及新式 `MenuV3` `Call.menuBuilder` + `BaseDialog` + `UiTreeBuilder`），纯读源码无法肉眼确认：
+本服菜单横跨两套客户端渲染管线（旧式 `Call.menu` / `Call.followUpMenu` 400×50 固定框，以及现行 `MenuV4` 的 `Call.menuBuilder` + `BaseDialog` + `UiTreeBuilder` 含三层叠窗与局部更新），纯读源码无法肉眼确认：
 
 - 不同视口与 `Scl.scl` 下对话框是否溢出屏幕（如 720p 纵向挤出底部按钮、720 宽竖屏或高密手机横向越界）；
 - 定高 `50f` 按钮内长文案折成 3 行以上时是否被垂直裁切；
 - 颜色标签是否因大小写/下划线拼错（如 `[light_gray]`，正确应为 `[lightgray]`）而在真机上直接显示字面量；
-- `MenuV3` 页面与原版 `BaseDialog.addCloseButton()` 自带“返回”大按钮、独立滚动区 `pane(...)` 配合的实际视觉比例；
+- `MenuV4` 页面与原版 `BaseDialog.addCloseButton()` 自带“返回”大按钮、独立滚动区 `pane(...)` 配合的实际视觉比例；
 - 跨菜单跳转或翻页是否出现旧窗叠窗残留或旧 token 误路由关闭。
 
 ---
@@ -32,7 +32,7 @@ pwsh -NoProfile -File tools\mdt-dev.ps1 menu-preview -Command "/help" -Clicks "t
 pwsh -NoProfile -File tools\mdt-dev.ps1 menu-preview -Command "/posts" -Mobile -Viewports "mobile-portrait,mobile-hi" -DebugOverlay -AutoStart
 ```
 
-所有渲染产物默认输出到 `.scratch/menu-preview/<时间戳>/`（已 `.gitignore`，不污染 Git 仓库）。
+所有渲染产物默认输出到当前工作树的 `.scratch/menu-preview/<时间戳>/`（已 `.gitignore`，不污染 Git 仓库）。实时抓包时，服务端先落盘到测试服自身允许目录 `config/menu-preview/stage-*`，再由 `tools/mdt-dev.ps1` 自动取回快照与动态贴图到目标目录并清理暂存；独立克隆/worktree 指向外部测试服时无需修改服务端路径白名单。
 
 ---
 
@@ -76,14 +76,17 @@ node tools\menu-preview\sync-assets.mjs --from-source "D:\src\Mindustry"
 
 ---
 
-## 4. 全部 CLI 参数与回归套件
+## 4. 全部 CLI 参数、点击匹配与退出码约定
 
 ```powershell
-# 跑预设回归套件（core=8个核心V1/V2/V3菜单, v3=MenuV3专项, v2=旧管线专项）
+# 跑预设回归套件（core=8个核心菜单, v4=MenuV4地图专项, v3=历史套件键名：成就/Wiki/帖子/协管等MenuV4菜单专项, v2=旧管线专项）
 pwsh -NoProfile -File tools\mdt-dev.ps1 menu-preview -Suite core -DebugOverlay -AutoStart
 
-# 指定角色（guest / level1 / admin4）与多步点击（逗号分隔：下标 / text:关键字 / next / prev / id:opt_N / back）
-pwsh -NoProfile -File tools\mdt-dev.ps1 menu-preview -Command "/wiki" -Role admin4 -Clicks "0" -DebugOverlay -AutoStart
+# 在 -Suite 上显式覆盖移动端或角色（显式传入的 -Mobile / -Role / -Clicks / -Viewports 优先生效，不会被套件默认值覆盖）
+pwsh -NoProfile -File tools\mdt-dev.ps1 menu-preview -Suite v4 -Mobile -DebugOverlay -AutoStart
+
+# 指定角色（guest / level1 / admin4）与多步点击（逗号分隔：下标 / text:关键字 / next / prev / id:动作或控件ID / back）
+pwsh -NoProfile -File tools\mdt-dev.ps1 menu-preview -Command "/playerinfo" -Role level1 -Clicks "text:每日签到" -DebugOverlay -AutoStart
 
 # 只渲染最后一帧（适合多步翻页直达目标页）
 pwsh -NoProfile -File tools\mdt-dev.ps1 menu-preview -Command "/help" -Clicks "text:玩家指令,next,next" -Frame last -DebugOverlay -AutoStart
@@ -91,6 +94,27 @@ pwsh -NoProfile -File tools\mdt-dev.ps1 menu-preview -Command "/help" -Clicks "t
 # 自定义视口列表（支持预设名或 WxH@S）
 pwsh -NoProfile -File tools\mdt-dev.ps1 menu-preview -Command "/quickops" -Viewports "desktop-1080p,desktop-720p,desktop-1080p-125,1600x900@1.0" -AutoStart
 ```
+
+### 点击目标匹配规则与非零退出码
+
+- **MenuV4（`.msui` / `Call.menuBuilder`）按钮采集**：解析完整 `.msui` 节点树，递归收集 `button`、`imageButton`、`buttonTable` 内部任意嵌套 `table`/`stack` 中的全部 `label` 文案；`text:<关键字>` 匹配前会自动剥离颜色标签（`[gold]`、`[#e4e9f2]`、`[]`）与 PUA 图标字形并归一空白；`id:<标识>` 同时支持 `clicked` 动作 ID 与控件 `id`；若命中 `disabled: true` 按钮会明确报 `disabled`。
+- **失败必须返回非零退出码**：出现以下任一情况时，`render.mjs` 与 `tools/mdt-dev.ps1 menu-preview` 均返回非零退出码，并在终端摘要及 `lint.json`（`ok: false`、`failureReasons`、`clickResults`）中标明失败步骤与原因：
+  - 任意点击步骤失败（无活动菜单、目标未找到、下标越界、命中禁用按钮、或非关闭点击后无任何回包）；
+  - 服务端抓包报错（`MENUPREVIEW_ERR`）或命令执行抛异常（`command_exception`）；
+  - 可渲染菜单帧数为 `0`（含离线空帧或 `--frame` 下标越界）。
+
+### 虚拟预览身份边界（`guest` / `level1` / `admin4`）
+
+`menuPreviewCapture.kts` 构造虚拟玩家且**不向数据库写入真实账号记录**：
+
+| `-Role` | 虚拟主体 UID | `PlayerData.authed` | `isMdcAccountUid(id > 0)` | 可验证范围 |
+|---|---|---|---|---|
+| `guest` | 随机 `preview-guest-*` | `false` | `false` | 游客菜单排版、跳转与未登录提示 |
+| `level1` | 合成哨兵 `account:0` | `true` | `false` | 通用登录态 UI、个人中心入口跳转与布局 |
+| `admin4` | 合成哨兵 `account:0` + `admin=true` | `true` | `false` | 管理员权限菜单、管理按钮与排版 |
+
+- **关键边界**：凡依赖 `isMdcAccountUid(uid)`（要求 `account:<id>` 且 `id > 0`）的正式经济/签到业务（例如 `scripts/wayzer/user/signIn.kts`），会将虚拟 `account:0` 判定为非正式 MDC 账号，因此 `level1` / `admin4` 进入签到页仍显示游客提示页且领取按钮保持禁用，防止预览污染数据库。
+- **验收口径**：虚拟预览仅用于验证**菜单渲染、布局几何、入口跳转与权限视图**，**绝不能把虚拟预览下的游客提示页当作已经验证正式账号签到领奖或写库业务**；真实账号签到领奖与写库须通过正式认证会话、业务单测或实机客户端验证。`lint.json` 的 `previewIdentity` 与逐帧 `observedIdentityView` 字段会自动记录当前预览身份边界与是否检测到游客提示页。
 
 ### 内置视口预设
 
@@ -114,10 +138,11 @@ pwsh -NoProfile -File tools\mdt-dev.ps1 menu-preview -Command "/quickops" -Viewp
 | `missing_icon_or_region` | `error` | `option(icon=...)` 或 `image(region=...)` 不在原版图标与 UI 图集中 |
 | `capture_runtime_warning` | `error` | 实时抓包检测到的叠窗残留、翻页误关、命令抛异常或点击目标未命中 |
 | `button_text_clip` | `warn` | 按钮文案实际高度超过定高按钮可用空间（例如 `50f` 按钮内折成 3+ 行被垂直裁切） |
-| `v3_wrap_in_pane_pack` | `warn` | `MenuV3` 在 `fillScreen=false` 下仍使用默认 `wrapInPane=true` 导致多余滚动套壳与 24px 宽度损失 |
-| `v3_root_ignored_prop` | `warn` | `MenuV3` 根节点携带会被 `UiTreeBuilder` 静默丢弃的属性且子行未补设宽度 |
-| `v3_duplicate_close` | `info` | `MenuV3` 自定义了“关闭/返回”按钮，与原版 `BaseDialog` 强制自带的“返回”大按钮并存 |
+| `v3_wrap_in_pane_pack` | `warn` | （历史规则 ID）`MenuV4`（`Call.menuBuilder`）在 `fillScreen=false` 下仍使用默认 `wrapInPane=true` 导致多余滚动套壳与 24px 宽度损失 |
+| `v3_root_ignored_prop` | `warn` | （历史规则 ID）`MenuV4` 根节点携带会被 `UiTreeBuilder` 静默丢弃的属性且子行未补设宽度 |
+| `v3_duplicate_close` | `info` | （历史规则 ID）`MenuV4` 自定义了“关闭/返回”按钮，与原版 `BaseDialog` 强制自带的“返回”大按钮并存 |
 | `empty_padding_buttons` | `info` | 旧管线 `MenuV2` / `PagedMenuBuilder` 产生的空白可点击占位按钮计数 |
+| `preview_identity_guest_view` | `info` | `level1` / `admin4` 虚拟预览身份（`account:0`）在当前帧触发了游客/未登录提示页，明确提示仅代表 UI 跳转与排版验证，不等同于正式账号业务/领奖验证 |
 
 ---
 
