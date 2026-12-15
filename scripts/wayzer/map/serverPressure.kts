@@ -6,12 +6,16 @@
 package wayzer.map
 
 import arc.Core
+import mindustry.Vars
+import mindustry.content.Blocks
 import mindustry.game.EventType
 import mindustry.gen.Groups
 import mindustry.gen.Player
+import mindustry.type.UnitType
 import wayzer.lib.MdtStorage
 import wayzer.reGrief.TrafficMonitor
 import wayzer.user.TrustLevel
+import java.lang.management.ManagementFactory
 import java.time.Duration
 import kotlin.math.roundToInt
 
@@ -28,8 +32,10 @@ private val defaultTpsLevel2 by config.key(35, "压力等级2 TPS阈值")
 private val defaultTpsLevel3 by config.key(30, "实验性压力等级3 TPS阈值")
 private val defaultTpsLevel4 by config.key(25, "压力等级4 TPS阈值")
 private val defaultRecoverTps by config.key(55, "TPS恢复阈值")
+private val earlyLowTpsThreshold by config.key(15, "换图暖机期间提前触发TPS保护的均值阈值")
 private val recoverSamplesRequired by config.key(2, "退出压力需要连续恢复采样数")
 private val downgradeSamplesRequired by config.key(2, "压力降级需要连续稳定采样数")
+private val trafficUpgradeSamplesRequired by config.key(2, "游戏同步上行压力升档需要连续超限采样数")
 private val trafficWarnRatio by config.key(1.0, "上行压力等级1预算倍率")
 private val trafficLimitRatio by config.key(1.15, "上行压力等级2预算倍率")
 private val trafficCriticalRatio by config.key(1.40, "上行压力等级3预算倍率")
@@ -39,6 +45,7 @@ private val throttleMaxLevel by config.key(3, "上行超限同步限制最高等
 private val throttleRecoverSamplesRequired by config.key(1, "同步限制退出需要连续恢复采样数")
 private val throttleDowngradeSamplesRequired by config.key(1, "同步限制降级需要连续稳定采样数")
 private val throttleMinActiveMillis by config.key(5_000L, "同步限制启用后最短保持时间(ms)")
+private val throttleAnnounceMinIntervalMillis by config.key(180_000L, "跨地图同步限制广播最短间隔(ms)")
 private val TPS_THRESHOLDS_KEY = "serverPressure.tpsThresholds"
 
 private data class TpsThresholds(
@@ -47,6 +54,16 @@ private data class TpsThresholds(
     val level3: Int,
     val level4: Int,
     val recover: Int,
+)
+
+data class ThrottleAppliedSnapshot(
+    val snapshotIntervalMillis: Int = 200,
+    val baseIntervalMillis: Int = 200,
+    val blockSyncThrottled: Boolean = false,
+    val blockSyncIntervalSeconds: Int = 6,
+    val planPreviewIntervalMillis: Long = 500L,
+    val healthSyncIntervalMillis: Long = 500L,
+    val enabled: Boolean = false,
 )
 
 data class PressureSnapshot(
@@ -66,6 +83,9 @@ data class PressureSnapshot(
     val averageSyncTrafficMbps: Double = 0.0,
     val averageTransferTrafficMbps: Double = 0.0,
     val trafficBudgetMbps: Double = 18.0,
+    val perPlayerTrafficMbps: Double = 0.0,
+    val inTransferWindow: Boolean = false,
+    val transferWindowReason: String = "",
     val pendingJoins: Int = 0,
     val activeStreams: Int = 0,
     val oldestPendingJoinMillis: Long = 0L,
@@ -80,6 +100,7 @@ data class PressureSnapshot(
 
 private val tpsSamples = ArrayDeque<Int>()
 private var snapshot = PressureSnapshot()
+@Volatile private var throttleApplied = ThrottleAppliedSnapshot()
 private var throttleLevelState = 0
 private var trafficOverBudgetSamples = 0
 private var trafficRecoverSamples = 0
@@ -89,11 +110,36 @@ private var throttleActiveSinceMillis = 0L
 private var recoverSamples = 0
 private var downgradeCandidateLevel = -1
 private var downgradeSamples = 0
+private var trafficLevelState = 0
+private var trafficUpgradeCandidateLevel = 0
+private var trafficUpgradeSamples = 0
 private var tpsThresholdCache: TpsThresholds? = null
 private var lastUpdateErrorLogMillis = 0L
 private var lastThrottleAnnouncementErrorMillis = 0L
 private var lastPressureBroadcastErrorMillis = 0L
 private var localThrottleRestrictionAnnounced = false
+
+fun updateThrottleAppliedStatus(
+    snapshotIntervalMillis: Int,
+    baseIntervalMillis: Int,
+    blockSyncThrottled: Boolean,
+    blockSyncIntervalSeconds: Int,
+    planPreviewIntervalMillis: Long,
+    healthSyncIntervalMillis: Long,
+    enabled: Boolean,
+) {
+    throttleApplied = ThrottleAppliedSnapshot(
+        snapshotIntervalMillis = snapshotIntervalMillis,
+        baseIntervalMillis = baseIntervalMillis,
+        blockSyncThrottled = blockSyncThrottled,
+        blockSyncIntervalSeconds = blockSyncIntervalSeconds,
+        planPreviewIntervalMillis = planPreviewIntervalMillis,
+        healthSyncIntervalMillis = healthSyncIntervalMillis,
+        enabled = enabled,
+    )
+}
+
+fun currentThrottleApplied(): ThrottleAppliedSnapshot = throttleApplied
 
 private fun safePressureBroadcast(label: String, action: () -> Unit): Boolean {
     return runCatching {
@@ -119,12 +165,13 @@ private fun normalizeTpsThresholds(level1: Int, level2: Int, level3: Int, level4
         .zipWithNext()
         .all { (a, b) -> a > b }
     if (!ordered) return TpsThresholds(45, 35, 30, 25, 55)
+    val l1 = level1.coerceIn(1, 255)
     return TpsThresholds(
-        level1.coerceIn(1, 255),
+        l1,
         level2.coerceIn(1, 255),
         level3.coerceIn(1, 255),
         level4.coerceIn(1, 255),
-        recover.coerceIn(1, 255),
+        recover.coerceIn(l1, 255),
     )
 }
 
@@ -145,6 +192,7 @@ private fun saveTpsThresholds(thresholds: TpsThresholds?) {
     tpsSamples.clear()
     recoverSamples = 0
     resetDowngradeCandidate()
+    resetTrafficUpgradeState()
 }
 
 private fun thresholdText(thresholds: TpsThresholds = tpsThresholds()): String =
@@ -162,16 +210,48 @@ private fun averageTps(): Double {
     return tpsSamples.sum().toDouble() / tpsSamples.size
 }
 
-private fun tpsPressureLevel(mode: String, avg: Double): Int {
+private fun tpsPressureLevel(mode: String, avg: Double, previousTpsLevel: Int): Int {
     val thresholds = tpsThresholds()
     if (mode == "off") return 0
-    if (avg >= thresholds.level1) return 0
-    return when {
-        avg < thresholds.level4 -> 4
-        avg < thresholds.level3 -> 3
-        avg < thresholds.level2 -> 2
-        else -> 1
+    if (avg < thresholds.level4) return 4
+    if (avg < thresholds.level3) return 3
+    if (avg < thresholds.level2) return 2
+    if (avg < thresholds.level1) return 1
+    // 已进入 TPS 压力后，必须回升至 recover 恢复线以上才归零，避免在 L1 阈值附近频繁抖动。
+    return if (previousTpsLevel > 0 && avg < thresholds.recover) 1 else 0
+}
+
+private fun resetTrafficUpgradeState() {
+    trafficLevelState = 0
+    trafficUpgradeCandidateLevel = 0
+    trafficUpgradeSamples = 0
+}
+
+private fun stabilizeTrafficLevel(mode: String, rawTraffic: Int): Int {
+    if (mode == "off") {
+        resetTrafficUpgradeState()
+        return 0
     }
+    val required = trafficUpgradeSamplesRequired.coerceAtLeast(1)
+    if (rawTraffic <= trafficLevelState) {
+        trafficLevelState = rawTraffic
+        trafficUpgradeCandidateLevel = 0
+        trafficUpgradeSamples = 0
+        return trafficLevelState
+    }
+    // 升档需要连续多次采样确认，避免单次瞬时上行毛刺引发 L1/L2 横跳或误进 L3。
+    if (trafficUpgradeCandidateLevel != rawTraffic) {
+        trafficUpgradeCandidateLevel = rawTraffic
+        trafficUpgradeSamples = 1
+    } else {
+        trafficUpgradeSamples++
+    }
+    if (trafficUpgradeSamples >= required) {
+        trafficLevelState = rawTraffic
+        trafficUpgradeCandidateLevel = 0
+        trafficUpgradeSamples = 0
+    }
+    return trafficLevelState
 }
 
 private fun resetThrottleStability(clearActiveSince: Boolean = true) {
@@ -218,8 +298,7 @@ private fun stableThrottleLevel(rawTarget: Int, trafficAvg: Double, recoverMbps:
         return previous
     }
 
-    // 同步限制会反向降低估算上行；若一恢复就立刻解除，波次单位/快照又会把上行推回超限。
-    // 因此同步限制单独使用“最短保持时间 + 连续采样”滞回，避免 0/1/2 频繁启停和刷屏。
+    // 同步限制会反向降低估算上行；使用“最短保持时间 + 连续采样”滞回避免频繁启停。
     val minHold = throttleMinActiveMillis.coerceAtLeast(0L)
     if (throttleActiveSinceMillis > 0L && now - throttleActiveSinceMillis < minHold) {
         return previous
@@ -249,6 +328,9 @@ private fun stableThrottleLevel(rawTarget: Int, trafficAvg: Double, recoverMbps:
     }
     if (throttleDowngradeSamples >= throttleDowngradeSamplesRequired.coerceAtLeast(1)) {
         throttleLevelState = target
+        // 降档后同步收紧累计超限计数，避免下一轮又被历史计数立即顶回高档。
+        if (target < 2) trafficOverBudgetSamples = trafficOverBudgetSamples.coerceAtMost(5)
+        else if (target < 3) trafficOverBudgetSamples = trafficOverBudgetSamples.coerceAtMost(11)
         resetThrottleStability(clearActiveSince = false)
         return throttleLevelState
     }
@@ -263,9 +345,12 @@ private fun updateThrottleLevel(rawTarget: Int, trafficAvg: Double, budget: Doub
 
     val recoverMbps = with(trafficMonitor) { trafficRecoverMbps() }
     if (trafficAvg >= budget * trafficWarnRatio) {
-        trafficOverBudgetSamples++
+        trafficOverBudgetSamples = (trafficOverBudgetSamples + 1).coerceAtMost(24)
     } else if (trafficAvg <= recoverMbps) {
         trafficOverBudgetSamples = 0
+    } else {
+        // 位于 90%~100% 预算缓冲带时按轮温和衰减，避免历史计数锁死在高档位。
+        trafficOverBudgetSamples = (trafficOverBudgetSamples - 1).coerceAtLeast(0)
     }
 
     var target = rawTarget
@@ -328,8 +413,6 @@ private fun stablePressureLevel(rawLevel: Int): Int {
         return previous
     }
 
-    // TPS和游戏同步上行已分别计算原始等级；两者都恢复后即可连续采样退出。
-    // 不再用TPS>=55作为所有压力的共同恢复门槛，否则纯同步上行压力在TPS=50时永不退出。
     if (rawLevel == 0) {
         resetDowngradeCandidate()
         recoverSamples++
@@ -363,10 +446,19 @@ private fun updatePressureSnapshot() {
     val transferAvg = with(trafficMonitor) { averageTransferTrafficMbps() }
     val budget = with(trafficMonitor) { trafficBudgetMbps() }
     val network = with(trafficMonitor) { networkTransferSnapshot() }
+    val players = Groups.player.size()
+    val perPlayerMbps = if (players > 0) trafficAvg / players else 0.0
 
     val sampled = tpsSamples.size >= sampleSize.coerceAtLeast(1)
-    val tpsLevel = if (sampled) tpsPressureLevel(mode, avgTps) else 0
-    val trafficLevel = if (sampled) syncTrafficPressureLevel(mode, syncAvg, budget) else 0
+    // 换图暖机期内如前 2 个样本已出现极端低 TPS，允许提前介入 TPS 保护。
+    val earlyLowTps = !sampled && tpsSamples.size >= 2 && avgTps < earlyLowTpsThreshold.coerceAtLeast(1)
+    val tpsLevel = if (sampled || earlyLowTps) tpsPressureLevel(mode, avgTps, snapshot.tpsLevel) else 0
+
+    val rawTrafficLevel = if (sampled) syncTrafficPressureLevel(mode, syncAvg, budget) else 0
+    // 世界流/资产传输/重同步窗口内冻结游戏同步上行升档，防止把传输尖峰误判成单位过多。
+    val guardedTrafficLevel = if (network.inTransferWindow) minOf(rawTrafficLevel, trafficLevelState) else rawTrafficLevel
+    val trafficLevel = if (sampled) stabilizeTrafficLevel(mode, guardedTrafficLevel) else 0
+
     val networkLevel = networkPressureLevel(trafficAvg, budget)
     val throttleLevel = updateThrottleLevel(maxOf(trafficLevel.coerceAtMost(3), networkLevel), trafficAvg, budget)
     val rawLevel = if (mode == "off") 0 else maxOf(tpsLevel, trafficLevel)
@@ -374,8 +466,9 @@ private fun updatePressureSnapshot() {
     val level = if (mode == "off") {
         recoverSamples = 0
         resetDowngradeCandidate()
+        resetTrafficUpgradeState()
         0
-    } else if (!sampled) 0 else stablePressureLevel(rawLevel)
+    } else if (!sampled && !earlyLowTps) 0 else stablePressureLevel(rawLevel)
 
     val interval = if (throttleLevel <= 0) 0L
     else throttleBaseInterval + (throttleLevel - 1) * throttleStepInterval
@@ -396,22 +489,28 @@ private fun updatePressureSnapshot() {
         averageSyncTrafficMbps = syncAvg,
         averageTransferTrafficMbps = transferAvg,
         trafficBudgetMbps = budget,
+        perPlayerTrafficMbps = perPlayerMbps,
+        inTransferWindow = network.inTransferWindow,
+        transferWindowReason = network.transferWindowReason,
         pendingJoins = network.joiningConnections,
         activeStreams = network.activeStreams,
         oldestPendingJoinMillis = network.oldestJoiningMillis,
         tcpQueuedBytes = network.tcpQueuedBytes,
         congestedConnections = network.congestedConnections,
-        players = Groups.player.size(),
+        players = players,
         units = Groups.unit.size(),
         bullets = Groups.bullet.size(),
         syncEntities = Groups.sync.size(),
-        reason = if (mode == "off") "性能优化关闭" else if (!sampled) "采样中" else buildReason(tpsLevel, trafficLevel),
+        reason = when {
+            mode == "off" -> "性能优化关闭"
+            !sampled && !earlyLowTps -> "采样中"
+            else -> buildReason(tpsLevel, trafficLevel)
+        },
     )
 
-    // 玩家提示统一由 serverPressureActions 的"进入性能等级/恢复"广播负责，
-    // 本采样器只在等级发生变化时记日志，避免同一升档/恢复瞬间重复播报。
     if (snapshot.level != previousLevel) {
-        logger.info("[服务器压力] 性能等级 $previousLevel -> ${snapshot.level}：${snapshot.reason}，TPS=${snapshot.averageTps.roundToInt()}，同步上行=${"%.2f".format(snapshot.averageSyncTrafficMbps)}Mbps")
+        val windowTag = if (snapshot.inTransferWindow) "（传输窗口:${snapshot.transferWindowReason}）" else ""
+        logger.info("[服务器压力] 性能等级 $previousLevel -> ${snapshot.level}：${snapshot.reason}$windowTag，TPS=${snapshot.averageTps.roundToInt()}，同步上行=${"%.2f".format(snapshot.averageSyncTrafficMbps)}Mbps")
     }
 }
 
@@ -423,16 +522,19 @@ fun networkOverLimit(): Boolean = snapshot.networkLevel > 0
 fun throttleIntervalMillis(): Long = snapshot.throttleIntervalMillis
 
 /**
- * 在当前地图/回合首次真正需要同步限制时播报一次。
- *
- * 播报状态由 trafficMonitor 持有（serverPressure 另有本地 fail-safe），而不是
- * syncThrottle 自己持有，避免只热重载 serverPressure/syncThrottle 时重复弹窗；
- * 广播失败不消耗这次机会，下一轮仍会重试。
+ * 在当前地图/回合首次真正需要同步限制时播报一次；同时受跨地图最短冷却保护，
+ * 避免短局频繁换图或换图世界流尖峰反复刷屏。
  */
 fun announceThrottleRestrictionOnce(level: Int, detail: String? = null): Boolean {
     if (localThrottleRestrictionAnnounced) return false
+    val now = System.currentTimeMillis()
     val sharedAnnounced = runCatching {
-        with(trafficMonitor) { throttleRestrictionAnnouncementSent() }
+        with(trafficMonitor) {
+            if (throttleRestrictionAnnouncementSent()) return@with true
+            val lastAt = lastThrottleRestrictionAnnouncementMillis()
+            val minGap = throttleAnnounceMinIntervalMillis.coerceAtLeast(0L)
+            lastAt > 0L && now - lastAt < minGap
+        }
     }.getOrElse {
         logger.warning("读取同步限制播报状态失败，将使用本脚本保护状态：${it.message}")
         false
@@ -444,7 +546,7 @@ fun announceThrottleRestrictionOnce(level: Int, detail: String? = null): Boolean
     val suffix = detail?.takeIf { it.isNotBlank() }?.let { "；$it" } ?: ""
     val result = runCatching {
         broadcast(
-            "[yellow]服务器上行压力较高，将启用挂机检测与同步限制以保障流畅；若暂时无法正常游戏或操作延迟明显，请稍后重试。$suffix"
+            "[yellow]服务器上行压力较高，已启用无损节流与同步限制以保障流畅；若操作延迟明显，请稍后重试。$suffix"
                 .with()
         )
     }
@@ -455,7 +557,6 @@ fun announceThrottleRestrictionOnce(level: Int, detail: String? = null): Boolean
         }
         return true
     }
-    val now = System.currentTimeMillis()
     if (now - lastThrottleAnnouncementErrorMillis >= 30_000L) {
         lastThrottleAnnouncementErrorMillis = now
         logger.warning("同步限制启用广播失败，下一轮将重试：${result.exceptionOrNull()?.message}")
@@ -465,18 +566,80 @@ fun announceThrottleRestrictionOnce(level: Int, detail: String? = null): Boolean
 
 fun pressureStatusText(): String {
     val s = currentPressure()
+    val t = currentThrottleApplied()
     val sampleAgeMillis = (System.currentTimeMillis() - s.updatedAtMillis).coerceAtLeast(0L)
+    val transferTag = if (s.inTransferWindow) "[yellow]保护中(${s.transferWindowReason})" else "[green]正常"
+    val throttleDetail = if (!t.enabled) {
+        "[gray]未启用"
+    } else {
+        val bs = if (t.blockSyncThrottled) "${t.blockSyncIntervalSeconds}s" else "6s(原生)"
+        val pp = if (t.planPreviewIntervalMillis > 500L) "${"%.1f".format(t.planPreviewIntervalMillis / 1000.0)}s" else "0.5s"
+        val hs = if (t.healthSyncIntervalMillis > 500L) "${"%.1f".format(t.healthSyncIntervalMillis / 1000.0)}s" else "0.5s"
+        "[white]快照 ${t.snapshotIntervalMillis}ms(基准${t.baseIntervalMillis}ms) / 方块 $bs / 蓝图 $pp / 血量 $hs"
+    }
     return """
         |[cyan]性能模式：[white]${s.mode}
         |[cyan]性能等级：[white]${s.level}[]（TPS:${s.tpsLevel} / 游戏同步:${s.trafficLevel}）
-        |[cyan]网络保护：[white]${s.networkLevel}[] / 快照限制 ${s.throttleLevel}（${s.throttleIntervalMillis}ms）
-        |[cyan]TPS：[white]${s.currentTps}[] / 均值 [white]${s.averageTps.roundToInt()}
-        |[cyan]TPS阈值：[white]${thresholdText()}
-        |[cyan]总上行：[white]${"%.2f".format(s.averageTrafficMbps)} Mbps[] / 同步 [white]${"%.2f".format(s.averageSyncTrafficMbps)}[] / 世界流 [white]${"%.2f".format(s.averageTransferTrafficMbps)}
-        |[cyan]待加入/活动流/TCP拥塞：[white]${s.pendingJoins}/${s.activeStreams}/${s.congestedConnections}[]，最老等待 ${s.oldestPendingJoinMillis / 1000}s
+        |[cyan]网络保护：[white]${s.networkLevel}[] / 同步限制等级 [white]${s.throttleLevel}
+        |[cyan]无损节流：$throttleDetail
+        |[cyan]TPS：[white]${s.currentTps}[] / 均值 [white]${s.averageTps.roundToInt()}[]（${thresholdText()}）
+        |[cyan]上行：[white]${"%.2f".format(s.averageTrafficMbps)} Mbps[] / 预算 [white]${"%.2f".format(s.trafficBudgetMbps)} Mbps[]（人均 [white]${"%.2f".format(s.perPlayerTrafficMbps)} Mbps[]）
+        |[cyan]传输窗口：$transferTag[]，待加入/活动流/TCP拥塞 [white]${s.pendingJoins}/${s.activeStreams}/${s.congestedConnections}[]（最老 ${s.oldestPendingJoinMillis / 1000}s）
         |[cyan]玩家/单位/子弹/同步实体：[white]${s.players}/${s.units}/${s.bullets}/${s.syncEntities}
-        |[cyan]原因：[white]${s.reason}
-        |[cyan]最近采样：[white]${sampleAgeMillis / 1000}s 前
+        |[cyan]原因：[white]${s.reason}[]（最近采样 ${sampleAgeMillis / 1000}s 前）
+    """.trimMargin()
+}
+
+private fun formatBytes(bytes: Long): String = when {
+    bytes >= 1024L * 1024L -> "%.2f MB".format(bytes / 1024.0 / 1024.0)
+    bytes >= 1024L -> "%.1f KB".format(bytes / 1024.0)
+    else -> "$bytes B"
+}
+
+private fun pressureDiagText(): String {
+    val s = currentPressure()
+    val t = currentThrottleApplied()
+    val heap = ManagementFactory.getMemoryMXBean().heapMemoryUsage
+    val heapUsedMb = heap.used / (1024.0 * 1024.0)
+    val heapMaxMb = if (heap.max > 0L) heap.max / (1024.0 * 1024.0) else heap.committed / (1024.0 * 1024.0)
+    val heapPct = if (heapMaxMb > 0.0) (heapUsedMb / heapMaxMb * 100.0) else 0.0
+
+    val gcSummary = ManagementFactory.getGarbageCollectorMXBeans().joinToString(" | ") { gc ->
+        "${gc.name}: ${gc.collectionCount}次/${gc.collectionTime}ms"
+    }.ifBlank { "无" }
+
+    val unitCounts = HashMap<UnitType, Int>()
+    Groups.unit.each { u ->
+        val type = u.type()
+        unitCounts[type] = (unitCounts[type] ?: 0) + 1
+    }
+    val topUnits = unitCounts.entries
+        .sortedByDescending { it.value }
+        .take(5)
+        .joinToString("、") { "${it.key.localizedName}(${it.value})" }
+        .ifBlank { "无" }
+
+    var microCount = 0
+    var logicCount = 0
+    var hyperCount = 0
+    var worldProcCount = 0
+    Vars.state.teams.present.each { teamData ->
+        microCount += teamData.getBuildings(Blocks.microProcessor).size
+        logicCount += teamData.getBuildings(Blocks.logicProcessor).size
+        hyperCount += teamData.getBuildings(Blocks.hyperProcessor).size
+        worldProcCount += teamData.getBuildings(Blocks.worldProcessor).size
+    }
+
+    return """
+        |[cyan]=== 服务器性能深度诊断 ===
+        |[cyan]等级与状态：[white]L${s.level}[]（TPS:${s.tpsLevel} / 同步:${s.trafficLevel} / 网络:${s.networkLevel} / 限制:${s.throttleLevel}），TPS [white]${s.currentTps}/${s.averageTps.roundToInt()}
+        |[cyan]带宽与连接：[white]${"%.2f".format(s.averageTrafficMbps)} / ${"%.2f".format(s.trafficBudgetMbps)} Mbps[]（人均 [white]${"%.2f".format(s.perPlayerTrafficMbps)} Mbps[]），TCP待发 [white]${formatBytes(s.tcpQueuedBytes)}[]，拥塞 [white]${s.congestedConnections}
+        |[cyan]传输窗口：[white]${if (s.inTransferWindow) s.transferWindowReason else "无"}[]，待加入 [white]${s.pendingJoins}[]，活动流 [white]${s.activeStreams}
+        |[cyan]无损节流：[white]快照 ${t.snapshotIntervalMillis}ms / 方块 ${if (t.blockSyncThrottled) "${t.blockSyncIntervalSeconds}s" else "6s"} / 蓝图 ${t.planPreviewIntervalMillis}ms / 血量 ${t.healthSyncIntervalMillis}ms
+        |[cyan]JVM 堆内存：[white]${"%.0f".format(heapUsedMb)} / ${"%.0f".format(heapMaxMb)} MB (${"%.1f".format(heapPct)}%)
+        |[cyan]GC 累计：[white]$gcSummary
+        |[cyan]Top 5 单位：[white]$topUnits
+        |[cyan]逻辑处理器：[white]微 $microCount / 逻辑 $logicCount / 超 $hyperCount / 世界 $worldProcCount
     """.trimMargin()
 }
 
@@ -492,6 +655,7 @@ listen<EventType.WorldLoadEvent> {
     resetThrottleState()
     recoverSamples = 0
     resetDowngradeCandidate()
+    resetTrafficUpgradeState()
     localThrottleRestrictionAnnounced = false
     lastThrottleAnnouncementErrorMillis = 0L
 }
@@ -502,11 +666,17 @@ listen<EventType.ResetEvent> {
     resetThrottleState()
     recoverSamples = 0
     resetDowngradeCandidate()
+    resetTrafficUpgradeState()
     localThrottleRestrictionAnnounced = false
     lastThrottleAnnouncementErrorMillis = 0L
 }
 
+onDisable {
+    with(perfGuard) { registerStatusProvider(null) }
+}
+
 onEnable {
+    with(perfGuard) { registerStatusProvider { pressureStatusText() } }
     launch(Dispatchers.IO) {
         tpsThresholdCache = runCatching {
             parseTpsThresholds(MdtStorage.getSetting(TPS_THRESHOLDS_KEY))
@@ -532,17 +702,23 @@ onEnable {
 }
 
 command("pressure", "查看/管理服务器压力判断") {
-    usage = "[status|tps|tps <L1> <L2> <L3> <L4> [恢复]|tps reset]"
+    usage = "[status|diag|tps|tps <L1> <L2> <L3> <L4> [恢复]|tps reset]"
     aliases = listOf("服务器压力", "压力")
     body {
         when (arg.getOrNull(0)?.lowercase() ?: "status") {
             "status", "状态" -> reply(pressureStatusText().with())
+            "diag", "诊断", "top" -> {
+                if (!canManagePressure(player)) {
+                    returnReply("[red]权限不足：只有 3+级、4级/admin 或控制台可以查看性能诊断。".with())
+                }
+                reply(pressureDiagText().with())
+            }
             "tps", "threshold", "thresholds", "阈值", "tps阈值" -> {
                 val sub = arg.getOrNull(1)?.lowercase()
                 if (sub == null || sub == "status" || sub == "状态") {
                     returnReply(("[cyan]当前TPS压力阈值：[white]${thresholdText()}\n" +
-                            "[gray]用法：/pressure tps <L1> <L2> <L3> <L4> [恢复]\n" +
-                            "[gray]示例：/pressure tps 45 35 30 25 55").with())
+                        "[gray]用法：/pressure tps <L1> <L2> <L3> <L4> [恢复]\n" +
+                        "[gray]示例：/pressure tps 45 35 30 25 55").with())
                 }
                 if (!canManagePressure(player)) {
                     returnReply("[red]权限不足：只有 3+级、4级/admin 或控制台可以修改TPS压力阈值。".with())

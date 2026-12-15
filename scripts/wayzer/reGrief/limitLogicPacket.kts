@@ -5,65 +5,82 @@ import arc.util.Interval
 import arc.util.Time
 import mindustry.core.NetServer
 import mindustry.world.blocks.logic.LogicBlock
+import java.lang.reflect.Field
 
-try {
-    LogicBlock::class.java.getDeclaredField("running")
-} catch (e: Exception) {
+private val logicRunningField: Field? = runCatching {
+    LogicBlock::class.java.getDeclaredField("running").apply { isAccessible = true }
+}.getOrNull()
+
+if (logicRunningField == null) {
     logger.warning("当前版本没有 LogicBlock.running；官方端将禁用世界处理器发包速率统计，仅保留BuildHealthChanged保护。")
 }
 
-//带滑动平均的速率统计
+// 带滑动平均的速率统计（单位：每秒次数）
 class RateKeeper(val timeWindow: Double = 5.0) {
     private var lastTime = Time.time
     var avgCount = 0.0
     fun count(count: Int = 1) {
-        avgCount += count / timeWindow
-        val delta = Time.time - lastTime
-        if (delta > Time.toSeconds) {
-            avgCount *= (1 - delta / timeWindow * Time.toSeconds).coerceAtLeast(0.0)
+        val delta = (Time.time - lastTime).coerceAtLeast(0f)
+        if (delta >= Time.toSeconds) {
+            val seconds = delta / Time.toSeconds
+            avgCount *= (1.0 - seconds / timeWindow).coerceAtLeast(0.0)
             lastTime = Time.time
+        }
+        if (count > 0) {
+            avgCount += count / timeWindow
         }
     }
 }
 
-val list = mutableListOf<Class<*>>()
-val interval = Interval()
+private val packetCounts = mutableMapOf<Class<*>, Int>()
+private val interval = Interval()
 val packetRate = RateKeeper()
 private val sendPacketEventClass: Class<*>? = runCatching { Class.forName("mindustryX.events.SendPacketEvent") }.getOrNull()
+private val eventConField: Field? = sendPacketEventClass?.let { cls ->
+    runCatching { cls.getField("con") }.getOrNull()
+}
+private val eventPacketField: Field? = sendPacketEventClass?.let { cls ->
+    runCatching { cls.getField("packet") }.getOrNull()
+}
 
-private fun eventMember(event: Any, name: String): Any? =
-    runCatching { event.javaClass.getField(name).get(event) }.getOrNull()
-
-private fun logicBlockRunning(): Boolean =
-    runCatching {
-        LogicBlock::class.java.getDeclaredField("running").apply { isAccessible = true }.getBoolean(null)
-    }.getOrDefault(false)
+private fun logicBlockRunning(): Boolean {
+    val field = logicRunningField ?: return false
+    return runCatching { field.getBoolean(null) }.getOrDefault(false)
+}
 
 private fun handleSendPacketEvent(event: Any) {
-    if (eventMember(event, "con") == null && logicBlockRunning() && state.isGame) {
+    val conField = eventConField ?: return
+    val con = runCatching { conField.get(event) }.getOrNull()
+    if (con == null && logicBlockRunning() && state.isGame) {
         packetRate.count()
-        eventMember(event, "packet")?.let { list.add(it::class.java) }
+        val packet = eventPacketField?.let { runCatching { it.get(event) }.getOrNull() }
+        if (packet != null) {
+            val cls = packet::class.java
+            packetCounts[cls] = (packetCounts[cls] ?: 0) + 1
+        }
         if (packetRate.avgCount > 2000) {
             if (state.rules.disableWorldProcessors) return
             state.rules.disableWorldProcessors = true
-            broadcast("[red]世界处理器发包严重，禁用世界处理器。请联系地图地图作者优化.".with())
+            broadcast("[red]世界处理器发包严重，禁用世界处理器。请联系地图作者优化.".with())
         } else if (interval.get(30 * 60f)) {
             if (packetRate.avgCount > 1000) {
-                val list = list.groupBy { it }
-                    .map { it.key.simpleName to it.value.size }
-                    .sortedByDescending { it.second }
+                val top = packetCounts.entries
+                    .sortedByDescending { it.value }
+                    .take(10)
+                    .map { it.key.simpleName to it.value }
                 broadcast(
-                    "[red]世界处理器发包超限, 未来将被禁用，请联系地图地图作者优化。当前值: {avg}/s\n{list|joinLines}".with(
-                        "avg" to "%.2f".format(packetRate.avgCount), "list" to list
+                    "[red]世界处理器发包超限, 未来将被禁用，请联系地图作者优化。当前值: {avg}/s\n{list|joinLines}".with(
+                        "avg" to "%.2f".format(packetRate.avgCount),
+                        "list" to top,
                     )
                 )
             }
-            list.clear()
+            packetCounts.clear()
         }
     }
 }
 
-if (sendPacketEventClass != null) {
+if (sendPacketEventClass != null && eventConField != null) {
     listen<Any>(sendPacketEventClass) { event ->
         handleSendPacketEvent(event)
     }
@@ -79,21 +96,29 @@ listen(EventType.Trigger.update) {
     if (healthChanged.avgCount > 100_000) {
         if (state.rules.disableWorldProcessors) return@listen
         state.rules.disableWorldProcessors = true
-        broadcast("[red]世界处理器发包严重，禁用世界处理器。请联系地图地图作者优化.".with())
+        broadcast("[red]世界处理器发包严重，禁用世界处理器。请联系地图作者优化.".with())
         broadcast("BuildHealthChanged ${healthChanged.avgCount.toInt()}/s".asPlaceHoldString())
     }
 }
+
+listen<EventType.ResetEvent> {
+    packetCounts.clear()
+    packetRate.avgCount = 0.0
+    healthChanged.avgCount = 0.0
+}
+
 command("debugLogicPacket", "查看逻辑发包速率") {
     permission = dotId
     body {
-        val list = list.groupBy { it }
-            .map { it.key to it.value.size }
-            .sortedByDescending { it.second }
+        val top = packetCounts.entries
+            .sortedByDescending { it.value }
+            .take(15)
+            .map { it.key.simpleName to it.value }
         reply(
             """
             血量变化: ${healthChanged.avgCount.toInt()}/s
             当前发包速率: ${packetRate.avgCount.toInt()}/s
-            ${list}
+            $top
         """.trimIndent().asPlaceHoldString()
         )
     }
