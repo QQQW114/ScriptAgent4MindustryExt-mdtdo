@@ -3,16 +3,18 @@
 
 package wayzer.reGrief
 
-import mindustry.net.NetConnection
-import mindustry.gen.Groups
-import mindustry.gen.Player
-import wayzer.lib.MdtStorage
-import wayzer.user.TrustLevel
-import java.time.Duration
-import mindustry.game.EventType
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import mindustry.game.EventType
+import mindustry.gen.Groups
+import mindustry.gen.Player
+import mindustry.net.NetConnection
+import wayzer.lib.MdtStorage
+import wayzer.user.TrustLevel
+import java.lang.reflect.Field
+import java.lang.reflect.Method
+import java.time.Duration
 
 name = "上行流量统计"
 
@@ -20,13 +22,18 @@ private val trustLevel = contextScript<TrustLevel>()
 
 private val TRAFFIC_BUDGET_MBPS_KEY = "trafficMonitor.budgetMbps"
 private val defaultBudgetMbps by config.key(18.0, "实验性上行预算(Mbps)")
-private val sampleMillis by config.key(1_000L, "上行统计采样间隔(ms)")
+private val sampleMillis by config.key(2_000L, "上行统计采样间隔(ms)")
 private val historySamples by config.key(30, "上行统计保留采样数")
-private val averageSamples by config.key(5, "上行显示滑动平均采样数")
+private val averageSamples by config.key(3, "上行显示滑动平均采样数")
+private val worldLoadTransferWindowMillis by config.key(20_000L, "换图后世界流保护窗口时长(ms)")
+private val transferWindowTailMillis by config.key(8_000L, "入服或重同步结束后的传输尾波缓冲时长(ms)")
 
 // 上行统计来源：Windows 网卡累计 Sent 字节（netstat -e）。
 // 本系统仅支持 Windows（生产与开发均为 Windows，不支持 Linux）。
-private val NIC_COUNTER_COMMAND = "netstat -e"
+private val NIC_COUNTER_COMMAND = listOf("netstat", "-e")
+private val NIC_BYTES_LINE_REGEX = Regex("""^(\S+)\s+(\d+)\s+(\d+)\s*$""")
+private val UINT32_MODULO = 1L shl 32
+private val MAX_WRAP_DELTA_BYTES = 512L * 1024L * 1024L
 
 data class NetworkTransferSnapshot(
     val activeStreams: Int = 0,
@@ -35,6 +42,8 @@ data class NetworkTransferSnapshot(
     val tcpQueuedBytes: Long = 0L,
     val maxTcpQueuedBytes: Int = 0,
     val congestedConnections: Int = 0,
+    val inTransferWindow: Boolean = false,
+    val transferWindowReason: String = "",
 )
 
 data class ResyncCoordinatorSnapshot(
@@ -52,29 +61,54 @@ private data class TrafficSample(
     val mbps: Double get() = if (durationMillis <= 0) 0.0 else bytes * 8.0 / durationMillis / 1000.0
 }
 
+private data class TcpQueueAccessor(
+    val conClass: Class<*>,
+    val connectionField: Field,
+    val bufferSizeMethod: Method,
+)
+
 private val lock = Any()
 private val samples = ArrayDeque<TrafficSample>()
 private var lastNicSentBytes: Long = -1L
 private var lastSampleMillis = System.currentTimeMillis()
+private var lastTransferActivityMillis = 0L
+private var worldLoadTransferUntilMillis = 0L
 // 由 serverPressure 使用；放在较长期存活的流量监控脚本中，避免单独热重载
 // serverPressure/syncThrottle 在同一回合重复播报同步限制介入提示。
 private var throttleRestrictionAnnouncementSentState = false
+private var lastThrottleAnnouncementMillisState = 0L
 @Volatile private var resyncCoordinator = ResyncCoordinatorSnapshot()
+@Volatile private var cachedTcpQueueAccessor: TcpQueueAccessor? = null
 
 fun throttleRestrictionAnnouncementSent(): Boolean = synchronized(lock) {
     throttleRestrictionAnnouncementSentState
 }
 
+fun lastThrottleRestrictionAnnouncementMillis(): Long = synchronized(lock) {
+    lastThrottleAnnouncementMillisState
+}
+
 fun markThrottleRestrictionAnnouncementSent() = synchronized(lock) {
     throttleRestrictionAnnouncementSentState = true
+    lastThrottleAnnouncementMillisState = System.currentTimeMillis()
 }
 
 fun resetThrottleRestrictionAnnouncement() = synchronized(lock) {
     throttleRestrictionAnnouncementSentState = false
 }
 
-listen<EventType.WorldLoadEvent> { resetThrottleRestrictionAnnouncement() }
-listen<EventType.ResetEvent> { resetThrottleRestrictionAnnouncement() }
+listen<EventType.WorldLoadEvent> {
+    resetThrottleRestrictionAnnouncement()
+    val now = System.currentTimeMillis()
+    synchronized(lock) {
+        worldLoadTransferUntilMillis = now + worldLoadTransferWindowMillis.coerceAtLeast(0L)
+        lastTransferActivityMillis = maxOf(lastTransferActivityMillis, now)
+    }
+}
+
+listen<EventType.ResetEvent> {
+    resetThrottleRestrictionAnnouncement()
+}
 
 fun updateResyncCoordinatorStatus(
     activeReason: String?,
@@ -83,6 +117,11 @@ fun updateResyncCoordinatorStatus(
     enabled: Boolean,
 ) {
     resyncCoordinator = ResyncCoordinatorSnapshot(activeReason, queuedTasks, recoveryUntilMillis, enabled)
+    if (enabled && (activeReason != null || recoveryUntilMillis > System.currentTimeMillis())) {
+        synchronized(lock) {
+            lastTransferActivityMillis = maxOf(lastTransferActivityMillis, System.currentTimeMillis())
+        }
+    }
 }
 
 @Volatile private var trafficBudgetMbpsCache: Double? = null
@@ -131,11 +170,19 @@ fun pendingJoinCount(): Int = networkTransferSnapshot().joiningConnections
 fun oldestPendingJoinMillis(): Long = networkTransferSnapshot().oldestJoiningMillis
 fun tcpQueuedBytes(): Long = networkTransferSnapshot().tcpQueuedBytes
 fun congestedConnectionCount(): Int = networkTransferSnapshot().congestedConnections
+fun isInTransferWindow(): Boolean = networkTransferSnapshot().inTransferWindow
+
+fun perPlayerTrafficMbps(): Double {
+    val players = Groups.player.size()
+    if (players <= 0) return 0.0
+    return averageTrafficMbps() / players
+}
 
 fun trafficStatusText(): String {
     val budget = trafficBudgetMbps()
     val current = currentTrafficMbps()
     val avg = averageTrafficMbps()
+    val perPlayer = perPlayerTrafficMbps()
     val network = networkTransferSnapshot()
     val coordinator = resyncCoordinator
     val recoveryLeft = (coordinator.recoveryUntilMillis - System.currentTimeMillis()).coerceAtLeast(0L)
@@ -145,10 +192,15 @@ fun trafficStatusText(): String {
         recoveryLeft > 0L -> "[cyan]恢复间隔 [white]${(recoveryLeft + 999L) / 1000L}s"
         else -> "[green]空闲"
     }
+    val transferState = if (network.inTransferWindow) {
+        "[yellow]保护中(${network.transferWindowReason.ifBlank { "传输尖峰" }})"
+    } else {
+        "[green]正常"
+    }
     return """
-        |[cyan]网卡上行：[white]${formatMbps(current)} Mbps[]（${formatMbps(avg)} Mbps 平均）
+        |[cyan]网卡上行：[white]${formatMbps(current)} Mbps[]（${formatMbps(avg)} Mbps 平均，人均 [white]${formatMbps(perPlayer)} Mbps[]）
         |[cyan]上行预算：[white]${formatMbps(budget)} Mbps[] / 恢复线 [white]${formatMbps(trafficRecoverMbps())} Mbps
-        |[cyan]待加入连接：[white]${network.joiningConnections}[]，最老等待 [white]${network.oldestJoiningMillis / 1000}s
+        |[cyan]传输窗口：$transferState[]，活动流 [white]${network.activeStreams}[]，待加入 [white]${network.joiningConnections}[]（最老 [white]${network.oldestJoiningMillis / 1000}s[]）
         |[cyan]TCP待发：[white]${formatBytes(network.tcpQueuedBytes)}[]，最大单连接 [white]${formatBytes(network.maxTcpQueuedBytes.toLong())}[]，拥塞连接 [white]${network.congestedConnections}
         |[cyan]内部完整同步：$coordinatorState[]，队列 [white]${coordinator.queuedTasks}
     """.trimMargin()
@@ -159,38 +211,113 @@ fun trafficStatusText(): String {
  * 这里按结构取第一个「一个标签 + 两个整数」的行（即 Bytes 行），第二列整数为累计 Sent 字节。
  */
 private fun readNicSentBytes(): Long = runCatching {
-    val parts = NIC_COUNTER_COMMAND.split(Regex("\\s+")).filter { it.isNotEmpty() }
-    if (parts.isEmpty()) return 0L
-    val process = ProcessBuilder(parts).redirectErrorStream(true).start()
+    val process = ProcessBuilder(NIC_COUNTER_COMMAND).redirectErrorStream(true).start()
     val text = process.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
     process.waitFor()
     text.lineSequence()
         .map { it.trim() }
-        .mapNotNull { Regex("""^(\S+)\s+(\d+)\s+(\d+)\s*$""").find(it) }
+        .mapNotNull { NIC_BYTES_LINE_REGEX.find(it) }
         .firstOrNull()
         ?.let { it.groupValues[3].toLongOrNull() }
-        ?: 0L
-}.getOrDefault(0L)
+        ?: -1L
+}.getOrDefault(-1L)
+
+private fun computeDeltaBytes(previous: Long, current: Long): Long {
+    if (previous < 0L || current < 0L) return 0L
+    if (current >= previous) return current - previous
+    // Windows netstat -e 的字节计数器为 32 位无符号整型，约每 4GB 回绕一次。
+    if (previous < UINT32_MODULO && current < UINT32_MODULO) {
+        val wrapped = (UINT32_MODULO - previous) + current
+        if (wrapped in 0L..MAX_WRAP_DELTA_BYTES) return wrapped
+    }
+    return 0L
+}
+
+private fun resolveTcpQueueAccessor(con: NetConnection): TcpQueueAccessor? {
+    val cls = con.javaClass
+    cachedTcpQueueAccessor?.let { cached ->
+        if (cached.conClass === cls) return cached
+    }
+    val resolved = runCatching {
+        val field = cls.getField("connection")
+        val arcCon = field.get(con) ?: return null
+        val method = arcCon.javaClass.getMethod("getTcpWriteBufferSize")
+        TcpQueueAccessor(cls, field, method)
+    }.getOrNull() ?: return null
+    cachedTcpQueueAccessor = resolved
+    return resolved
+}
 
 private fun tcpQueueBytes(con: NetConnection): Int = runCatching {
-    val arcConnection = con.javaClass.getField("connection").get(con)
-    (arcConnection.javaClass.getMethod("getTcpWriteBufferSize").invoke(arcConnection) as Number).toInt()
+    val accessor = resolveTcpQueueAccessor(con) ?: return 0
+    val arcConnection = accessor.connectionField.get(con) ?: return 0
+    (accessor.bufferSizeMethod.invoke(arcConnection) as Number).toInt()
 }.getOrDefault(0)
 
 private fun liveNetworkSnapshot(): NetworkTransferSnapshot {
     val now = System.currentTimeMillis()
     val connections = net.connections.toList()
-    val queues = connections.map(::tcpQueueBytes)
-    val joining = connections.filter { it.hasBegunConnecting && !it.hasConnected && !it.hasDisconnected }
-    val oldest = joining.maxOfOrNull { (now - it.connectTime).coerceAtLeast(0L) } ?: 0L
+    var tcpTotal = 0L
+    var tcpMax = 0
+    var congested = 0
+    var joiningCount = 0
+    var oldestJoining = 0L
+    var assetStreams = 0
+
+    for (con in connections) {
+        val q = tcpQueueBytes(con)
+        tcpTotal += q.toLong()
+        if (q > tcpMax) tcpMax = q
+        // B477+ 服务端 TCP write buffer 默认 32768B，超过 24KB 视为明显积压。
+        if (q >= 24 * 1024) congested++
+        if (!con.hasDisconnected) {
+            if (con.hasBegunConnecting && !con.hasConnected) {
+                joiningCount++
+                val waitMs = (now - con.connectTime).coerceAtLeast(0L)
+                if (waitMs > oldestJoining) oldestJoining = waitMs
+            }
+            if (con.determiningAssets || con.receivingAssets) {
+                assetStreams++
+            }
+        }
+    }
+
+    val coordinator = resyncCoordinator
+    val resyncActive = coordinator.enabled &&
+        (coordinator.activeReason != null || now < coordinator.recoveryUntilMillis)
+    val activeStreams = assetStreams + if (resyncActive) 1 else 0
+
+    val worldLoadActive: Boolean
+    val tailActive: Boolean
+    synchronized(lock) {
+        if (joiningCount > 0 || activeStreams > 0) {
+            lastTransferActivityMillis = maxOf(lastTransferActivityMillis, now)
+        }
+        worldLoadActive = now < worldLoadTransferUntilMillis
+        val tailWindow = transferWindowTailMillis.coerceAtLeast(0L)
+        tailActive = tailWindow > 0L &&
+            lastTransferActivityMillis > 0L &&
+            now - lastTransferActivityMillis < tailWindow
+    }
+
+    val reason = when {
+        worldLoadActive -> "换图世界流"
+        resyncActive -> coordinator.activeReason?.let { "内部重同步:$it" } ?: "内部重同步恢复"
+        assetStreams > 0 -> "资产传输"
+        joiningCount > 0 -> "玩家入服世界流"
+        tailActive -> "传输尾波"
+        else -> ""
+    }
+
     return NetworkTransferSnapshot(
-        activeStreams = 0,
-        joiningConnections = joining.size,
-        oldestJoiningMillis = oldest,
-        tcpQueuedBytes = queues.sumOf { it.toLong() },
-        maxTcpQueuedBytes = queues.maxOrNull() ?: 0,
-        // B477 服务端 TCP write buffer 默认 32768B，超过 24KB 视为明显积压。
-        congestedConnections = queues.count { it >= 24 * 1024 },
+        activeStreams = activeStreams,
+        joiningConnections = joiningCount,
+        oldestJoiningMillis = oldestJoining,
+        tcpQueuedBytes = tcpTotal,
+        maxTcpQueuedBytes = tcpMax,
+        congestedConnections = congested,
+        inTransferWindow = reason.isNotEmpty(),
+        transferWindowReason = reason,
     )
 }
 
@@ -199,8 +326,8 @@ private suspend fun rotateSample() {
     val duration = (now - lastSampleMillis).coerceAtLeast(1L)
     val network = liveNetworkSnapshot()
     val sent = withContext(Dispatchers.IO) { readNicSentBytes() }
-    val bytes = if (lastNicSentBytes >= 0L && sent >= lastNicSentBytes) sent - lastNicSentBytes else 0L
-    lastNicSentBytes = sent
+    val bytes = computeDeltaBytes(lastNicSentBytes, sent)
+    if (sent >= 0L) lastNicSentBytes = sent
     synchronized(lock) {
         samples.addLast(TrafficSample(bytes, duration, network))
         while (samples.size > historySamples.coerceAtLeast(1)) samples.removeFirst()
@@ -228,16 +355,18 @@ registerVar("scoreboard.ext.traffic", "MDT总上行", DynamicVar {
 onEnable {
     lastSampleMillis = System.currentTimeMillis()
     lastNicSentBytes = -1L
+    lastTransferActivityMillis = 0L
+    worldLoadTransferUntilMillis = 0L
     launch(Dispatchers.IO) {
         val loaded = runCatching {
             MdtStorage.getSetting(TRAFFIC_BUDGET_MBPS_KEY)?.toDoubleOrNull()?.takeIf { it > 0.0 }
         }.getOrNull()
         trafficBudgetMbpsCache = loaded ?: defaultBudgetMbps
     }
-    logger.info("上行流量统计已启用：Windows 网卡累计字节（netstat -e），仅支持 Windows。")
+    logger.info("上行流量统计已启用：Windows 网卡累计字节（netstat -e，采样间隔 ${sampleMillis.coerceAtLeast(500L)}ms），仅支持 Windows。")
     launch(Dispatchers.game) {
         while (true) {
-            delay(Duration.ofMillis(sampleMillis.coerceAtLeast(250L)).toMillis())
+            delay(Duration.ofMillis(sampleMillis.coerceAtLeast(500L)).toMillis())
             rotateSample()
         }
     }
