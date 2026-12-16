@@ -29,7 +29,7 @@ wayzer/ext/mainThreadWatchdog.kts
 `trafficMonitor.kts` 通过 Windows `netstat -e` 读取网卡累计 Sent 字节（默认 2 秒采样，支持 32 位计数器回绕识别，**仅支持 Windows**），并缓存单连接 TCP 写缓冲反射与活动流统计：
 
 - 统计指标包含实时/滑动平均上行、人均上行、待加入连接、最老等待时间、活动流数（资产协商/下载 + 内部重同步）、TCP 待发字节与拥塞连接数。
-- **传输尖峰保护窗口**（`inTransferWindow`）：当存在换图后 20 秒内世界流、新玩家入服世界流、资产传输或内部重同步（及结束后 8 秒尾波）时开启。窗口内允许轻量网络保护与无损节流生效，但冻结游戏同步上行压力 `trafficLevel` 升档，并屏蔽严重上行/PPS 清理与换图首波刷屏播报。
+- **传输尖峰保护窗口**（`inTransferWindow`）：当存在换图后 20 秒内世界流、新玩家入服世界流（单连接仅在建立 25 秒内计入，防弱网半开僵尸连接长期锁死）、资产传输或内部重同步（及结束后 8 秒尾波）时开启。窗口内允许轻量网络保护与无损节流生效，但冻结游戏同步上行压力 `trafficLevel` 升档，并屏蔽严重上行/PPS 清理与换图首波刷屏播报。
 
 积分板显示：
 
@@ -42,17 +42,18 @@ wayzer/ext/mainThreadWatchdog.kts
 `serverPressure.kts` 每 5 秒采样，默认使用 6 个样本：
 
 - **TPS**：L1 `<45`、L2 `<35`、L3 `<30`、L4 `<25`，恢复线 `>=55`（已进入 TPS 压力后需回升至恢复线以上才归零）。换图暖机期内若前 2 个样本平均 TPS `<15`，允许提前介入 TPS 保护。
-- **游戏同步上行**：预算 `100% / 115% / 140%` 对应 L1/L2/L3，升档需连续 2 轮采样（10 秒）确认以消除边界抖动；传输尖峰窗口内冻结升档。
-- **网络保护**：总上行、TCP 拥塞连接与待加入耗时驱动 `networkLevel` 与 `throttleLevel`；预算 90%~100% 缓冲带内累计超限计数按轮衰减，降档时同步复位，避免锁死高档位。
+- **游戏同步上行**：预算 `100% / 115% / 140%` 对应 L1/L2/L3，连续 2 轮（10 秒）高于当前等级即按窗口内最低目标等级升档，既过滤毛刺又避免 L2/L3 交替卡死；传输尖峰窗口内冻结升档。
+- **网络保护**：总上行、TCP 拥塞连接与待加入耗时（仅在总上行过半或待加入 ≥ 3 人时计入，防单个慢连接空闲期误触发）驱动 `networkLevel` 与 `throttleLevel`；预算 90%~100% 缓冲带内累计超限计数按轮衰减，降档时同步复位，避免锁死高档位。
 - 最终性能等级取 TPS 与游戏同步上行中的较高值，非零降级与完全恢复均有连续采样滞回。
 
 ## 无损上行节流（`syncThrottle.kts`）
 
 `syncThrottle.kts` 使用 200ms 协程循环（不挂 60Hz `Trigger.update`）按压力快照平滑执行无损节流，不拦截、不篡改任何包可靠性，压力过期或脚本卸载时自动还原默认状态：
 
-1. **全局实体快照连续闭环调频**：
-   - 使用显式 `baseIntervalMillis`（默认 `200ms`）作为基准值，启动时若检测到 `settings.bin` 残留的高间隔（如重启前处于高压留下的 `320ms`）会自动自愈回 `200ms`。
-   - 压力下按上行占比与 `throttleLevel` 在 `200ms ~ 380ms`（可配置）之间以 10ms 步进连续调节，压力解除后归位 `200ms`。
+1. **全局实体快照两段式连续闭环调频**：
+   - 使用显式 `baseIntervalMillis`（默认 `200ms`）作为基准值，启动时若检测到 `settings.bin` 残留的高间隔会自动自愈回 `200ms`。
+   - 轻中压期（85%~125% 预算 / L1-L2）平滑压升至 `softMaxIntervalMillis`（默认 `440ms`，实体快照省约 55%）；高负载极限期（>125% 预算 / L3）可进一步压升至 `maxIntervalMillis`（默认 `800ms`，实体快照省约 75%，支持通过 `/syncthrottle max <ms>` 在 `200~1000ms` 间调整）。
+   - 采用 `20ms` 量化步长、升档 5 秒冷却与降档 12 秒冷却 + `40ms` 死区，消除小幅波动导致的 `settings.bin` 频繁写入与日志刷屏。
 2. **`blocksync` 动态降频**：上行压力达到 L1 或预算 80%（且人数 ≥ 10）时，将原版 6 秒全图 `BlockFlag.synced` 快照拉长至 30~45 秒按需放行一次（启动与卸载时恢复基准开关，防异常残留）。
 3. **同队蓝图预览限频（`planPreviewSyncTime`）**：压力期或多人高负载（人数 ≥ 14 且上行 ≥ 预算 70%）时，通过 `Timekeeper.reset()` 将 0.5 秒广播周期拉长至 2.5s / 4.5s / 10s，并截断超长预览队列（默认上限 64，不影响玩家实际建造）。
 4. **TCP 建筑血量更新合并（`healthSyncTime`）**：压力期将 0.5 秒周期拉长至 1.2s / 1.8s，利用原版 `IntSet` 自动合并同一建筑的重复血量变化，仍走可靠 TCP。
@@ -113,6 +114,7 @@ wayzer/ext/mainThreadWatchdog.kts
 /wavepause <on|off|status> | /vote wavepauseon | /vote wavepauseoff
 /traffic [status|budget <Mbps>|reset]
 /pressure [status|diag|tps|tps <L1> <L2> <L3> <L4> [恢复]|tps reset]
+/syncthrottle [status|soft <ms>|max <ms>|reset]
 /adaptiveplayerlimit [status|on|off|reset|base|max|threshold <Mbps|auto>|step|headroom|quiet]
 /tickwatchdog [status]
 /debugLogicPacket
