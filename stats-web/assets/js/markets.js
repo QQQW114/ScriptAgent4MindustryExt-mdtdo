@@ -1,5 +1,5 @@
 /* ============================================================================
- * MDT DO 服务器门户 - 股票市场纯只读 K 线大盘 (markets.html)
+ * MDT DO 服务器门户 - 社区生态模拟盘纯只读 K 线大盘 (markets.html)
  * ==========================================================================*/
 (function (global) {
   'use strict';
@@ -141,7 +141,7 @@
 
     if (newsEl) {
       if (!news.length) {
-        newsEl.innerHTML = '<div class="dim small">暂无财经快讯</div>';
+        newsEl.innerHTML = '<div class="dim small">暂无模拟盘快讯</div>';
       } else {
         newsEl.innerHTML = news.map(function (n) {
           var bps = Number(n.impactBps) || 0;
@@ -169,15 +169,15 @@
     if (d.marketStatus === 'HALTED_PVP') {
       notice.hidden = false;
       notice.className = 'notice notice-error rise';
-      notice.textContent = '当前地图为 PvP 对战模式：股市已强制休市停盘，暂停下单、强平与交易日计时。';
+      notice.textContent = '当前地图为 PvP 对战模式：社区模拟盘已强制休市停盘，暂停下单、强平与交易日计时。';
     } else if (d.marketStatus === 'HALTED_SANDBOX') {
       notice.hidden = false;
       notice.className = 'notice notice-warn rise';
-      notice.textContent = '当前地图为沙盒/编辑器/无限资源模式：股市休市停盘，禁止交易与基本面采集。';
+      notice.textContent = '当前地图为沙盒/编辑器/无限资源模式：社区模拟盘休市停盘，禁止交易与基本面采集。';
     } else if (d.marketStatus === 'CLOSED_ADMIN') {
       notice.hidden = false;
       notice.className = 'notice notice-warn rise';
-      notice.textContent = '股票交易市场当前已被管理员关闭（/stocktoggle）。';
+      notice.textContent = '社区生态模拟盘当前已被管理员关闭（/stocktoggle）。';
     } else {
       notice.hidden = true;
     }
@@ -213,13 +213,13 @@
     return Api.markets().then(function (d) {
       state.data = d;
       render();
-      if (manual && UI && UI.toast) UI.toast('已刷新最新股票行情', 'info');
+      if (manual && UI && UI.toast) UI.toast('已刷新最新模拟盘行情', 'info');
     }).catch(function (err) {
       var notice = el('mktNotice');
       if (notice) {
         notice.hidden = false;
         notice.className = 'notice notice-error';
-        notice.textContent = '获取股市行情失败：' + ((err && err.message) || '网络异常');
+        notice.textContent = '获取模拟盘行情失败：' + ((err && err.message) || '网络异常');
       }
     });
   }

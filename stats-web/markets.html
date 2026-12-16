@@ -4,8 +4,8 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <meta name="theme-color" content="#0c0e12">
-<meta name="description" content="MDT DO 服务器股票市场纯只读行情看板：综合指数、个股日线 K 线蜡烛图、买卖盘口、IPO 招股与财经快讯。">
-<title>股市行情 K 线 · MDT DO 服务器门户</title>
+<meta name="description" content="MDT DO 非盈利社区生态模拟盘纯只读行情看板：纯虚构娱乐积分、无现实价值；展示综合指数、模拟标的日线 K 线蜡烛图、买卖盘口、IPO 与快讯。高波动扩展玩法需年满 18 周岁并在游戏内同意 /agreement 协议，页面仅供只读查看、无资金写接口。">
+<title>社区模拟盘行情 K 线 · MDT DO 服务器门户</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%23ffd37f'/%3E%3Cstop offset='1' stop-color='%23e8a838'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='6' fill='%23161a22'/%3E%3Cpath d='M8 23V10l8 8 8-8v13' fill='none' stroke='url(%23g)' stroke-width='2.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="assets/css/portal.css?v=20261212a">
 </head>
@@ -23,16 +23,27 @@
   </a>
   <nav class="nav-links" aria-label="主导航">
     <a href="index.html">首页</a>
-    <a href="markets.html" class="active">股市行情</a>
+    <a href="markets.html" class="active">社区模拟盘</a>
     <a href="upload.html">投稿 DP / 地图</a>
+    <a href="rules.html">社区规则与协议</a>
     <a href="admin.html">管理后台</a>
   </nav>
 </header>
 
 <main class="wrap">
+  <div class="notice notice-warn rise" id="mktDisclaimer" style="margin-bottom:16px" role="note">
+    <div class="notice-title">非盈利社区生态模拟盘 · 纯虚构娱乐积分 · 无现实价值</div>
+    <div class="notice-hint">
+      本页面仅为社区生态模拟盘只读行情看板，全部标的、指数与快讯均为游戏内虚构娱乐内容，不涉及任何现实货币、证券或投资标的；高波动扩展玩法需年满 18 周岁并在游戏内同意 <code>/agreement</code> 协议；页面仅供只读查看，无资金写接口，所有划转、挂单、杠杆与 IPO 申购请在游戏内输入 <code>/stock</code> 操作。
+    </div>
+    <div class="notice-hint" style="margin-top:6px">
+      杠杆各档位本金上限：<b>1–10x 最多 5,000 MDC</b>、<b>11–100x 最多 500 MDC</b>、<b>101–500x 最多 100 MDC</b>、<b>501–1000x 最多 50 MDC</b>，逐仓零穿仓保护（亏损以本金为限，不负债、不倒扣主钱包）。
+    </div>
+  </div>
+
   <div class="section-head rise">
-    <h2 style="font-size:26px">股市行情 K 线大盘</h2>
-    <span class="sub">纯只读行情看板 · 游戏内输入 <code>/stock</code> 参与交易 · 整数 MDC 四舍五入结算</span>
+    <h2 style="font-size:26px">社区生态模拟盘行情 K 线</h2>
+    <span class="sub">非盈利社区生态模拟盘 · 纯虚构娱乐积分 · 无现实价值 · 只读行情看板 · 游戏内输入 <code>/stock</code> 参与 · 整数 MDC 四舍五入结算</span>
     <div class="right">
       <button type="button" class="btn small ghost" id="mktAutoBtn" aria-pressed="true">⏱ 自动刷新：开</button>
       <button type="button" class="btn small ghost" id="mktRefreshBtn">↻ 刷新行情</button>
@@ -127,19 +138,26 @@
 
     <div class="card">
       <div class="card-head">
-        <h3><span class="dot pink"></span>突发财经快讯</h3>
+        <h3><span class="dot pink"></span>模拟盘快讯</h3>
         <span class="right dim small">按对局事件平滑触发 · 影响锚定价值</span>
       </div>
       <div class="mkt-list" id="mktNews">
-        <div class="dim small">暂无财经快讯</div>
+        <div class="dim small">暂无模拟盘快讯</div>
       </div>
     </div>
   </section>
 
   <footer class="footer">
     <div class="dim">
-      行情数据源自游戏服定期原子导出的 <code>config/stats/stock-market.json</code>（仅含脱敏公开行情，不含账号与资金隐私）。<br>
-      Web 页面仅供只读查看 K 线与盘口，所有划转、挂单、杠杆与 IPO 申购请在游戏内输入 <code>/stock</code> 操作。
+      <b>非盈利社区生态模拟盘 · 纯虚构娱乐积分 · 无现实价值</b>：标的、指数与快讯均为游戏内虚构娱乐内容，不构成任何现实投资建议。<br>
+      高波动扩展玩法需年满 18 周岁并在游戏内同意 <code>/agreement</code> 协议；页面仅供只读查看，无资金写接口，所有划转、挂单、杠杆与 IPO 申购请在游戏内输入 <code>/stock</code> 操作。<br>
+      行情数据源自游戏服定期原子导出的 <code>config/stats/stock-market.json</code>（仅含脱敏公开行情，不含账号与资金隐私）。
+    </div>
+    <div class="links">
+      <a href="index.html">首页</a>
+      <a href="upload.html">投稿 DP / 地图</a>
+      <a href="rules.html">社区规则与协议</a>
+      <a href="admin.html">管理后台</a>
     </div>
   </footer>
 </main>

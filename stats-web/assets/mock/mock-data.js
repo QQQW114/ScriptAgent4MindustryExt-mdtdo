@@ -787,8 +787,8 @@
       }
       var specs = [
         { symbol: 'MDTIDX', name: 'MDT 综合指数', sector: '综合大盘', isIndex: true, base: 100000, shares: 0 },
-        { symbol: 'LOTT', name: '欧皇彩票集团', sector: '抽奖生态', isIndex: false, base: 120000, shares: 100000 },
-        { symbol: 'KRMI', name: '久留美博弈银行', sector: '签到金融', isIndex: false, base: 150000, shares: 100000 },
+        { symbol: 'LOTT', name: '幸运补给工坊', sector: '社区抽奖', isIndex: false, base: 120000, shares: 100000 },
+        { symbol: 'KRMI', name: '久留美签到驿站', sector: '社区签到', isIndex: false, base: 150000, shares: 100000 },
         { symbol: 'MILT', name: '星际军工重工', sector: '技能战备', isIndex: false, base: 200000, shares: 100000 },
         { symbol: 'MEDI', name: '社区文娱传媒', sector: '论坛口碑', isIndex: false, base: 100000, shares: 100000 },
         { symbol: 'INFRA', name: '基建能源资源', sector: '对局建设', isIndex: false, base: 180000, shares: 100000 }
@@ -819,7 +819,7 @@
         symbols: symbols,
         openIpos: [{ id: 1, symbol: 'AERO', name: '星际航空港务', sector: '航天基建', issuePriceMilli: 120000, offerShares: 2000, totalShares: 4000, startDay: 14, endDay: 15, status: 'OPEN', listedDay: 0, totalSubscribedMdc: 158000 }],
         recentNews: [
-          { id: 12, tradingDay: 14, symbol: 'LOTT', headline: '欧皇彩票开出超高稀有度大奖，板块热度骤升！', impactBps: 240, oldAnchorMilli: 120000, newAnchorMilli: 122880, source: 'AUTO', createdAtMs: now() - 180000 },
+          { id: 12, tradingDay: 14, symbol: 'LOTT', headline: '幸运补给工坊开出超高稀有度补给，社区抽奖热度骤升！', impactBps: 240, oldAnchorMilli: 120000, newAnchorMilli: 122880, source: 'AUTO', createdAtMs: now() - 180000 },
           { id: 11, tradingDay: 14, symbol: 'MILT', headline: '前线军工商店技能与战备采购需求旺盛！', impactBps: 200, oldAnchorMilli: 200000, newAnchorMilli: 204000, source: 'AUTO', createdAtMs: now() - 720000 }
         ],
         serverTime: fmtDateTime(now())

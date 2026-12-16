@@ -2898,7 +2898,7 @@ function Invoke-SmokeWeb {
         if ($leaderboard.available -ne $false -or $leaderboard.rows.Count -ne 0) {
             throw "PG 未启用时，公开排行榜应返回 available=false 和空列表。"
         }
-        foreach ($page in @("/", "/markets.html", "/upload.html", "/admin.html")) {
+        foreach ($page in @("/", "/markets.html", "/rules.html", "/upload.html", "/admin.html")) {
             $r = Invoke-WebRequest -Uri "$baseUrl$page" -UseBasicParsing -TimeoutSec 5
             if ($r.StatusCode -ne 200) { throw "页面 $page 返回 HTTP $($r.StatusCode)" }
         }
@@ -2912,7 +2912,7 @@ function Invoke-SmokeWeb {
         if (-not $logsRes.ok) { throw "/api/logs 返回 ok=false" }
         $logout = Invoke-RestMethod -Method Post -Uri "$baseUrl/api/logout" -Headers $authHdr -TimeoutSec 5
         if (-not $logout.ok) { throw "/api/logout 返回 ok=false" }
-        Write-Host "[Smoke-Web] PASS：公开接口、三页面及管理员登录/审核列表/日志/登出链路均正常。" -ForegroundColor Green
+        Write-Host "[Smoke-Web] PASS：公开接口、五页面及管理员登录/审核列表/日志/登出链路均正常。" -ForegroundColor Green
         return $true
     } finally {
         if ($null -ne $proc -and -not $proc.HasExited) { try { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue } catch { } }

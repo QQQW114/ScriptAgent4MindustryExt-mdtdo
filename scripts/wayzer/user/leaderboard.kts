@@ -142,10 +142,10 @@ private val rankCategories = listOf(
     RankCategory("redpacket_sent", "发红包排行", "历史累计发出个人 MDC 红包总额排行。", "MDC", MenuV4Theme.DANGER) {
         MdtStorage.topRedPacketSentAmount(RANK_LIMIT)
     },
-    RankCategory("stock_loss", "今日亏损排行", "今日股票净亏损，含持仓变动和费用。", "MDC", MenuV4Theme.DANGER) {
+    RankCategory("stock_loss", "今日模拟盘回撤排行", "社区生态模拟盘今日净回撤（纯虚构娱乐积分，含持仓变动和费用，无现实价值）。", "MDC", MenuV4Theme.DANGER) {
         MdtStorage.stockDayRanks(true, RANK_LIMIT)
     },
-    RankCategory("stock_gain", "今日浮盈排行", "当前持仓今天的净浮盈，已平仓部分不计。", "MDC", MenuV4Theme.SUCCESS) {
+    RankCategory("stock_gain", "今日模拟盘浮盈排行", "社区生态模拟盘当前持仓今日净浮盈（纯虚构娱乐积分，已平仓部分不计，无现实价值）。", "MDC", MenuV4Theme.SUCCESS) {
         MdtStorage.stockDayRanks(false, RANK_LIMIT)
     },
 )
