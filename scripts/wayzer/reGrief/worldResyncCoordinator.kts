@@ -43,14 +43,27 @@ private var sequence = 0L
 private var recoveryUntil = 0L
 private var enabled = true
 private var warnedNoAssetApi = false
+private var lastPublishedKey = ""
 
-private fun publishStatus() = with(trafficMonitor) {
-    updateResyncCoordinatorStatus(
-        activeReason = active?.task?.reason ?: reserved?.reason,
-        queuedTasks = queue.size,
-        recoveryUntilMillis = recoveryUntil,
-        enabled = enabled,
-    )
+private val sendWorldAndAssetsMethod = runCatching {
+    Vars.netServer.javaClass.methods.firstOrNull {
+        it.name == "sendWorldAndAssets" && it.parameterTypes.size == 1
+    }
+}.getOrNull()
+
+private fun publishStatus(force: Boolean = false) {
+    val activeReason = active?.task?.reason ?: reserved?.reason
+    val key = "$activeReason:${queue.size}:$recoveryUntil:$enabled"
+    if (!force && key == lastPublishedKey) return
+    lastPublishedKey = key
+    with(trafficMonitor) {
+        updateResyncCoordinatorStatus(
+            activeReason = activeReason,
+            queuedTasks = queue.size,
+            recoveryUntilMillis = recoveryUntil,
+            enabled = enabled,
+        )
+    }
 }
 
 private fun priorityFor(reason: String): Int = when {
@@ -63,16 +76,26 @@ private fun priorityFor(reason: String): Int = when {
 
 private fun cancelQueued(predicate: (QueueTask) -> Boolean) {
     val removed = queue.filter(predicate)
+    if (removed.isEmpty()) return
     queue.removeAll(removed.toSet())
     removed.forEach { it.gate.complete(false) }
 }
 
 private fun pumpQueue() {
-    publishStatus()
-    if (!enabled || active != null || reserved != null || queue.isEmpty()) return
-    if (System.currentTimeMillis() < recoveryUntil) return
+    if (!enabled || active != null || reserved != null || queue.isEmpty()) {
+        publishStatus()
+        return
+    }
+    if (System.currentTimeMillis() < recoveryUntil) {
+        publishStatus()
+        return
+    }
     cancelQueued { it.epoch != worldEpoch || !it.connection.isConnected || it.connection.hasDisconnected }
-    val next = queue.sortedWith(compareByDescending<QueueTask> { it.priority }.thenBy { it.sequence }).firstOrNull() ?: return
+    val next = queue.sortedWith(compareByDescending<QueueTask> { it.priority }.thenBy { it.sequence }).firstOrNull()
+    if (next == null) {
+        publishStatus()
+        return
+    }
     queue.remove(next)
     reserved = next
     next.gate.complete(true)
@@ -113,13 +136,10 @@ suspend fun resyncWorldAndAssets(
     reserved = null
     active = waiter
     publishStatus()
-    val method = Vars.netServer.javaClass.methods.firstOrNull {
-        it.name == "sendWorldAndAssets" && it.parameterTypes.size == 1
-    }
     try {
         Call.worldDataBegin(con)
-        if (method != null) {
-            method.invoke(Vars.netServer, player)
+        if (sendWorldAndAssetsMethod != null) {
+            sendWorldAndAssetsMethod.invoke(Vars.netServer, player)
         } else {
             if (!warnedNoAssetApi) {
                 warnedNoAssetApi = true
@@ -191,15 +211,27 @@ listen<EventType.WorldLoadEvent> {
     reserved = null
     cancelQueued { true }
     recoveryUntil = 0L
-    publishStatus()
+    publishStatus(force = true)
 }
-
-listen(EventType.Trigger.update) { pumpQueue() }
 
 onEnable {
     enabled = true
-    publishStatus()
+    lastPublishedKey = ""
+    publishStatus(force = true)
+    // 替代 60Hz Trigger.update 空转：仅在存在排队或恢复计时结束时低频唤醒。
+    launch(Dispatchers.game) {
+        while (true) {
+            delay(250L)
+            if (queue.isNotEmpty() || (recoveryUntil > 0L && System.currentTimeMillis() >= recoveryUntil)) {
+                if (recoveryUntil > 0L && System.currentTimeMillis() >= recoveryUntil) {
+                    recoveryUntil = 0L
+                }
+                pumpQueue()
+            }
+        }
+    }
 }
+
 onDisable {
     enabled = false
     active?.ready?.complete(false)
@@ -208,5 +240,5 @@ onDisable {
     reserved = null
     cancelQueued { true }
     recoveryUntil = 0L
-    publishStatus()
+    publishStatus(force = true)
 }

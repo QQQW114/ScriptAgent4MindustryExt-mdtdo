@@ -22,6 +22,7 @@ import wayzer.user.TrustLevel
 import java.lang.reflect.Field
 import java.lang.reflect.Method
 import java.time.Duration
+import kotlin.math.hypot
 import kotlin.time.Duration.Companion.milliseconds
 
 name = "上行超限挂机检测"
@@ -34,6 +35,8 @@ private val checkIntervalMillis by config.key(5_000L, "挂机检测轮询间隔(
 private val promptCooldownMillis by config.key(30 * 60 * 1000L, "上行超限挂机提示间隔(ms)")
 private val responseTimeoutMillis by config.key(90 * 1000L, "挂机检测响应超时(ms)")
 private val stalePressureMillis by config.key(30_000L, "压力快照过期后停止挂机检测(ms)")
+private val idleBeforePromptMillis by config.key(150_000L, "触发挂机弹窗前需连续无操作时长(ms)")
+private val joinGraceMillis by config.key(120_000L, "新玩家入服免挂机检测保护期(ms)")
 private val exemptStaffEnabled by config.key(true, "是否豁免已登录3++/4级及双因子协管(3++/4)的挂机检测")
 
 private data class PendingCheck(
@@ -43,6 +46,9 @@ private data class PendingCheck(
 )
 
 private val pending = mutableMapOf<String, PendingCheck>()
+private val lastActiveMillis = mutableMapOf<String, Long>()
+private val joinedAtMillis = mutableMapOf<String, Long>()
+private val lastPositions = mutableMapOf<String, Pair<Float, Float>>()
 private var lastPromptMillis = 0L
 
 private data class MailStaffRecordMethods(
@@ -104,6 +110,44 @@ private fun isExemptFromInactiveCheck(player: Player): Boolean {
     }
 }
 
+private fun touchPlayerActivity(player: Player?, now: Long = System.currentTimeMillis()) {
+    val p = player ?: return
+    val uuid = runCatching { p.uuid() }.getOrNull()?.takeIf { it.isNotBlank() } ?: return
+    lastActiveMillis[uuid] = now
+    joinedAtMillis.putIfAbsent(uuid, now)
+}
+
+private fun samplePlayerMovement(now: Long) {
+    val onlineUuids = HashSet<String>()
+    Groups.player.each { player ->
+        val uuid = runCatching { player.uuid() }.getOrNull()?.takeIf { it.isNotBlank() } ?: return@each
+        onlineUuids.add(uuid)
+        joinedAtMillis.putIfAbsent(uuid, now)
+        lastActiveMillis.putIfAbsent(uuid, now)
+        val x = player.x
+        val y = player.y
+        val prev = lastPositions[uuid]
+        if (prev != null && hypot((x - prev.first).toDouble(), (y - prev.second).toDouble()) >= 24.0) {
+            lastActiveMillis[uuid] = now
+        }
+        lastPositions[uuid] = x to y
+    }
+    // 清理已离线的陈旧键，防止长运行后 Map 膨胀。
+    if (lastActiveMillis.size > onlineUuids.size + 32) {
+        lastActiveMillis.keys.retainAll(onlineUuids)
+        joinedAtMillis.keys.retainAll(onlineUuids)
+        lastPositions.keys.retainAll(onlineUuids)
+    }
+}
+
+private fun isLikelyIdle(player: Player, now: Long): Boolean {
+    val uuid = runCatching { player.uuid() }.getOrNull() ?: return false
+    val joinedAt = joinedAtMillis[uuid] ?: now
+    if (now - joinedAt < joinGraceMillis.coerceAtLeast(0L)) return false
+    val lastAt = lastActiveMillis[uuid] ?: now
+    return now - lastAt >= idleBeforePromptMillis.coerceAtLeast(0L)
+}
+
 private fun clearPendingByUuid(uuid: String, player: Player? = null, closeModal: Boolean = true): Boolean {
     val removed = pending.remove(uuid) ?: return false
     val modal = removed.modal
@@ -132,6 +176,7 @@ private fun pruneExemptPendingPlayers() {
 }
 
 private fun playerActive(player: Player, reason: String = "互动") {
+    touchPlayerActivity(player)
     if (clearPendingByUuid(player.uuid(), player, closeModal = true)) {
         runCatching {
             player.sendMessage("[green][挂机检测] 已收到你的响应：$reason")
@@ -211,7 +256,6 @@ private fun sendCheck(player: Player, deadline: Long) {
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
         } catch (e: Throwable) {
-            // 菜单发送/玩家断线只影响本次提示，不能取消挂机检测主循环。
             logger.warning("挂机检测菜单发送失败(${player.name})：${e.message}")
         }
     }
@@ -226,29 +270,27 @@ private fun startPressureCheck(reason: String, requiredPlayers: Int) {
     if (players.size < requiredPlayers.coerceAtLeast(1)) return
     val targets = mutableListOf<Player>()
     var exemptCount = 0
+    var activeSkipped = 0
     players.forEach { player ->
-        if (isExemptFromInactiveCheck(player)) {
-            exemptCount++
-        } else {
-            targets += player
+        when {
+            isExemptFromInactiveCheck(player) -> exemptCount++
+            !isLikelyIdle(player, now) -> activeSkipped++
+            else -> targets += player
         }
     }
     if (targets.isEmpty()) {
-        // 全服在线玩家均已豁免时不广播提示，也不消耗冷却窗口。
+        // 全服均为活跃玩家或豁免管理时不弹打扰框，也不消耗冷却窗口。
         return
     }
-    // 只有真正发出本轮检测后才开始冷却；空服/人数不足/全员豁免或广播失败时不消耗冷却窗口。
     if (runCatching {
-            broadcast("[yellow][上行优化] $reason，已发送挂机确认；无响应玩家将被移出服务器。".with())
+            broadcast("[yellow][上行优化] $reason，已向 ${targets.size} 名疑似挂机玩家发送确认；无响应玩家将被移出服务器。".with())
         }.isFailure
     ) {
         logger.warning("发送挂机检测全服提示失败：$reason")
         return
     }
     lastPromptMillis = now
-    if (exemptCount > 0) {
-        logger.info("[挂机检测] 本轮发送 ${targets.size} 名玩家，静默豁免 $exemptCount 名 3++/4 级管理")
-    }
+    logger.info("[挂机检测] 本轮发送 ${targets.size} 名疑似挂机玩家（跳过活跃 $activeSkipped 名，静默豁免管理 $exemptCount 名）")
     targets.forEach { player ->
         runCatching { sendCheck(player, deadline) }.onFailure {
             logger.warning("创建挂机检测失败(${player.name})：${it.message}")
@@ -285,31 +327,48 @@ private fun expireChecks() {
 }
 
 private fun tickInactiveCheck() {
+    val now = System.currentTimeMillis()
+    samplePlayerMovement(now)
+
     val s = with(pressure) { currentPressure() }
     val playerCount = Groups.player.size()
     val requiredPlayers = with(adaptiveLimit) { initialPlayerLimit() } ?: run {
-        // 自适应人数脚本尚未完成启动接管时 fail-safe，不使用过小的固定人数误触发挂机检测。
         clearAllPending()
         return
     }
-    val pressureFresh = System.currentTimeMillis() - s.updatedAtMillis <= stalePressureMillis.coerceAtLeast(5_000L)
-    // 挂机检测跟随“同步限制”本身启用，并要求在线玩家达到自适应人数上限的初始/基础值才介入；
-    // 同步限制自带滞回、检测又有长冷却，短暂压力波动不会反复弹窗踢人。
-    // 压力采样过期时 fail-safe，不依据旧快照继续踢人。
+    val pressureFresh = now - s.updatedAtMillis <= stalePressureMillis.coerceAtLeast(5_000L)
     if (!pressureFresh || s.throttleLevel <= 0 || playerCount < requiredPlayers) {
         clearAllPending()
         return
     }
     pruneExemptPendingPlayers()
-    // 同步限制自身已经有最短保持时间和恢复滞回；不再额外等待连续样本，
-    // 满足“限制等级 + 人数”后本轮即可启用。
-    startPressureCheck("上行超限，同步限制等级 ${s.throttleLevel}", requiredPlayers)
+    // 换图或入服世界流传输尖峰窗口内暂不新发挂机弹窗，避免误打扰。
+    if (!s.inTransferWindow) {
+        startPressureCheck("上行超限，同步限制等级 ${s.throttleLevel}", requiredPlayers)
+    }
     expireChecks()
 }
 
+listen<EventType.PlayerJoin> {
+    val now = System.currentTimeMillis()
+    val uuid = runCatching { it.player.uuid() }.getOrNull() ?: return@listen
+    joinedAtMillis[uuid] = now
+    lastActiveMillis[uuid] = now
+    lastPositions[uuid] = it.player.x to it.player.y
+}
 listen<EventType.PlayerChatEvent> { playerActive(it.player, "聊天") }
 listen<EventType.TapEvent> { playerActive(it.player, "点击地图") }
-listen<EventType.PlayerLeave> { clearPendingByUuid(it.player.uuid(), it.player, closeModal = false) }
+listen<EventType.BlockBuildBeginEvent> { touchPlayerActivity(it.unit?.player) }
+listen<EventType.BlockBuildEndEvent> { touchPlayerActivity(it.unit?.player) }
+listen<EventType.ConfigEvent> { touchPlayerActivity(it.player) }
+listen<EventType.UnitChangeEvent> { touchPlayerActivity(it.player) }
+listen<EventType.PlayerLeave> {
+    val uuid = it.player.uuid()
+    clearPendingByUuid(uuid, it.player, closeModal = false)
+    lastActiveMillis.remove(uuid)
+    joinedAtMillis.remove(uuid)
+    lastPositions.remove(uuid)
+}
 listen<EventType.WorldLoadEvent> { clearAllPending() }
 listen<EventType.ResetEvent> { clearAllPending() }
 listenTo<TrustLevelChangedEvent> {
@@ -319,6 +378,13 @@ listenTo<TrustLevelChangedEvent> {
 }
 
 onEnable {
+    val now = System.currentTimeMillis()
+    Groups.player.each { player ->
+        val uuid = runCatching { player.uuid() }.getOrNull() ?: return@each
+        joinedAtMillis.putIfAbsent(uuid, now)
+        lastActiveMillis.putIfAbsent(uuid, now)
+        lastPositions[uuid] = player.x to player.y
+    }
     launch(Dispatchers.game) {
         while (true) {
             delay(Duration.ofMillis(checkIntervalMillis.coerceAtLeast(1000L)).toMillis())
@@ -327,7 +393,6 @@ onEnable {
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Throwable) {
-                // 挂机检测不能因一次菜单/玩家连接异常而永久停止。
                 logger.warning("挂机检测轮询异常，下一轮将继续：${e.message}")
             }
         }
@@ -336,4 +401,7 @@ onEnable {
 
 onDisable {
     clearAllPending()
+    lastActiveMillis.clear()
+    joinedAtMillis.clear()
+    lastPositions.clear()
 }

@@ -7,8 +7,10 @@
 
 package wayzer.map
 
-import mindustry.core.GameState
+import mindustry.Vars
+import mindustry.content.Blocks
 import mindustry.content.UnitTypes
+import mindustry.core.GameState
 import mindustry.game.EventType
 import mindustry.game.Team
 import mindustry.gen.BuildingTetherc
@@ -18,6 +20,7 @@ import mindustry.gen.Player
 import mindustry.gen.TimedKillc
 import mindustry.gen.Unit as MindustryUnit
 import mindustry.type.UnitType
+import mindustry.world.Block
 import mindustry.world.blocks.logic.LogicBlock
 import wayzer.MapManager
 import wayzer.MapRegistry
@@ -36,24 +39,31 @@ private val FORCE_MAP_BYPASS_KEY = "performanceGuard.experimental.forceChangingM
 private val DISABLED_LOGIC_POSITIONS_KEY = "performanceGuard.experimental.disabledLogicPositions"
 
 private val actionIntervalMillis by config.key(5_000L, "压力措施执行间隔(ms)")
+private val level1BulletThreshold by config.key(300, "压力等级1开始清理子弹的最小子弹数门槛")
+private val level2BulletThreshold by config.key(100, "压力等级2及以上开始清理子弹的最小子弹数门槛")
 private val level1RemovePerPass by config.key(30, "压力等级1每轮最多清理单位")
 private val level2RemovePerPass by config.key(80, "压力等级2每轮最多清理单位")
-private val level3RemovePerPass by config.key(240, "压力等级3每轮最多清理单位")
-private val level4RemovePerPass by config.key(400, "压力等级4每轮最多清理单位")
+private val level3RemovePerPass by config.key(200, "压力等级3每轮最多清理单位")
+private val level4RemovePerPass by config.key(320, "压力等级4每轮最多清理单位")
 private val level1MaxUnitTier by config.key(1, "压力等级1最高清理单位阶级")
 private val level2MaxUnitTier by config.key(2, "压力等级2最高清理单位阶级")
 private val level3MaxUnitTier by config.key(3, "压力等级3最高清理单位阶级")
 private val level4MaxUnitTier by config.key(5, "压力等级4最高清理单位阶级")
+private val unitKillBatchSize by config.key(18, "分帧清理每批最多击杀单位数")
+private val unitKillBatchIntervalMillis by config.key(100L, "分帧清理批次间隔(ms)")
 private val extremeLowTpsMillis by config.key(120_000L, "TPS持续低于5后多久才允许换图(ms)")
-private val ppsTrafficRatio by config.key(0.60, "实验性疑似PPS顶满检测上行预算倍率")
-private val ppsWindowMillis by config.key(2_000L, "实验性疑似PPS顶满退出检测窗口(ms)")
-private val ppsMinLeaves by config.key(2, "实验性疑似PPS顶满窗口内退出人数阈值")
-private val ppsContinuousLeaves by config.key(3, "实验性疑似PPS顶满连续退出人数阈值")
-private val ppsCleanupCooldownMillis by config.key(30_000L, "实验性疑似PPS顶满清理冷却(ms)")
-private val severeTrafficRatio by config.key(2.0, "实验性严重上行超预算清理倍率")
-private val severeTrafficCleanupCooldownMillis by config.key(30_000L, "实验性严重上行超预算清理冷却(ms)")
-private val level4TopUnitCleanupCooldownMillis by config.key(30_000L, "实验性压力等级4数量前三单位清理冷却(ms)")
-private val cleanupBroadcastCooldownMillis by config.key(30_000L, "普通压力清理广播聚合间隔(ms)")
+private val ppsTrafficRatio by config.key(0.90, "疑似PPS顶满检测上行预算倍率")
+private val ppsWindowMillis by config.key(2_000L, "疑似PPS顶满退出检测窗口(ms)")
+private val ppsMinLeaves by config.key(2, "疑似PPS顶满窗口内退出人数阈值")
+private val ppsContinuousLeaves by config.key(3, "疑似PPS顶满连续退出人数阈值")
+private val ppsCleanupCooldownMillis by config.key(30_000L, "疑似PPS顶满清理冷却(ms)")
+private val ppsMaxRemovePerPass by config.key(120, "疑似PPS顶满单次最多清理单位数")
+private val severeTrafficRatio by config.key(2.0, "严重上行超预算清理倍率")
+private val severeTrafficCleanupCooldownMillis by config.key(30_000L, "严重上行超预算清理冷却(ms)")
+private val severeTrafficMaxRemovePerPass by config.key(200, "严重上行超预算单次最多清理单位数")
+private val level4TopUnitCleanupCooldownMillis by config.key(30_000L, "压力等级4数量前三单位清理冷却(ms)")
+private val level4TopUnitMaxRemovePerPass by config.key(200, "压力等级4数量前三单位单次最多清理单位数")
+private val cleanupBroadcastCooldownMillis by config.key(30_000L, "普通压力清理日志聚合间隔(ms)")
 private val stalePressureSnapshotMillis by config.key(30_000L, "压力快照过期后停止自动措施(ms)")
 
 private data class RuleSnapshot(
@@ -70,6 +80,7 @@ private var snapshot: RuleSnapshot? = null
 private var activeLevel = 0
 private var announcedLevel = 0
 private var forceMapInProgress = false
+private var level3SustainedPasses = 0
 private var level4Samples = 0
 private var mayHaveDisabledLogicPositions = false
 private var disabledLogicPositionsCache: MutableSet<Int>? = null
@@ -93,10 +104,11 @@ private var severeTrafficCleanupAnnounced = false
 private var level4TopCleanupAnnounced = false
 // 压力系统出波暂停开关：仅内存运行态，不落盘；默认开启，L2及以上自动暂停出波。
 private var wavePauseEnabled = true
+// 分帧击杀队列：避免单帧瞬间击杀数百单位引发 unitDeath 可靠 TCP 风暴与二次雪崩。
+private val pendingKillQueue = ArrayDeque<MindustryUnit>()
+private val pendingKillIds = HashSet<Int>()
+private val MAX_PENDING_KILLS = 600
 
-/**
- * 广播属于提示链路，不能因为单次发送/格式化异常阻断规则恢复、单位清理或TPS措施循环。
- */
 private fun safePressureBroadcast(label: String, action: () -> Unit): Boolean {
     return runCatching {
         action()
@@ -114,6 +126,38 @@ private fun safePressureBroadcast(label: String, action: () -> Unit): Boolean {
 private fun canManagePause(operator: Player?): Boolean {
     if (operator == null) return true
     return with(trustLevel) { hasTrustLevel(operator, "3+") }
+}
+
+private fun clearPendingKills() {
+    pendingKillQueue.clear()
+    pendingKillIds.clear()
+}
+
+private fun enqueueUnitKills(units: List<MindustryUnit>): Int {
+    var queued = 0
+    for (unit in units) {
+        if (pendingKillQueue.size >= MAX_PENDING_KILLS) break
+        if (!isPressureUnitCandidate(unit)) continue
+        val id = unit.id()
+        if (pendingKillIds.add(id)) {
+            pendingKillQueue.addLast(unit)
+            queued++
+        }
+    }
+    return queued
+}
+
+private fun drainPendingKillsBatch() {
+    if (pendingKillQueue.isEmpty()) return
+    val batch = unitKillBatchSize.coerceIn(1, 100)
+    var processed = 0
+    while (processed < batch && pendingKillQueue.isNotEmpty()) {
+        val unit = pendingKillQueue.removeFirst()
+        pendingKillIds.remove(unit.id())
+        if (!unit.isValid || unit.dead() || unit.player != null || !unit.killable()) continue
+        runCatching { unit.kill() }
+        processed++
+    }
 }
 
 private fun ensureSnapshot() {
@@ -134,7 +178,6 @@ private fun syncBooleanRule(name: String, current: Boolean, target: Boolean, set
     setter(target)
     // 不使用 Call.setRules(state.rules)：它会把完整 Rules 发给客户端，并覆盖客户端本地只改显示用的 fog/staticFog 等字段。
     runCatching { Call.setRule(name, target.toString()) }.onFailure {
-        // 规则本地状态已经生效；单次广播失败不能中断整个压力执行循环。
         logger.warning("同步压力规则失败 $name=$target：${it.message}")
     }
     return true
@@ -167,14 +210,24 @@ private fun setDisableWorldProcessorsRule(value: Boolean) =
 private fun setUnitCapRule(value: Int) =
     syncIntRule("unitCap", state.rules.unitCap, value) { state.rules.unitCap = it }
 
-// 2026-09-12：**移除火焰清理**。原 Groups.fire 在 160 被上游移除（火焰改为按 tile 存储），
-// 替代写法是遍历 Groups.all 筛 Fire 实体——但那是"每次清理都全量扫实体"，
-// 实体多时开销随总数线性增长，属于明确要避免的热路径全量遍历。
-// 因此本措施不再清理火焰，相关计数与文案一并去掉。
+private fun clearBulletsForLevel(level: Int): Int {
+    val totalBullets = Groups.bullet.size()
+    val threshold = if (level <= 1) level1BulletThreshold.coerceAtLeast(0) else level2BulletThreshold.coerceAtLeast(0)
+    if (totalBullets < threshold) return 0
 
-private fun clearBullets(): Int {
-    val bullets = Groups.bullet.toList()
-    return bullets.count { runCatching { it.remove() }.isSuccess }
+    val playerTeams = if (level <= 1) playerTeams() else emptySet()
+    val targets = ArrayList<mindustry.gen.Bullet>(totalBullets)
+    Groups.bullet.each { b ->
+        // L1 仅优先清理非玩家队伍子弹，避免轻微上行波动打断玩家正常开火。
+        if (level >= 2 || b.team !in playerTeams) {
+            targets.add(b)
+        }
+    }
+    var removed = 0
+    for (b in targets) {
+        if (runCatching { b.remove() }.isSuccess) removed++
+    }
+    return removed
 }
 
 private fun disabledLogicPositions(): MutableSet<Int> {
@@ -195,21 +248,37 @@ private fun saveDisabledLogicPositions(positions: Set<Int>) {
     }
 }
 
-private fun disableLogicProcessors(): Int {
+private fun disableLogicBlocksOfTypes(targetBlocks: List<Block>): Int {
     val positions = disabledLogicPositions()
     var count = 0
-    Groups.build.toList().forEach { build ->
-        if (build is LogicBlock.LogicBuild && build.enabled) {
-            runCatching {
-                positions += build.tile.pos()
-                build.enabled = false
-                count++
+    // 使用 TeamData.getBuildings(Block) 精准定位逻辑方块，彻底消除全图 Groups.build 遍历拷贝。
+    Vars.state.teams.present.each { teamData ->
+        for (block in targetBlocks) {
+            val builds = teamData.getBuildings(block)
+            for (i in 0 until builds.size) {
+                val build = builds.get(i)
+                if (build is LogicBlock.LogicBuild && build.enabled) {
+                    runCatching {
+                        positions += build.tile.pos()
+                        build.enabled = false
+                        count++
+                    }
+                }
             }
         }
     }
-    // 压力持续期间每5秒都会检查一次；只有新关闭处理器时才落库，避免反复数据库IO拖低TPS。
     if (count > 0) saveDisabledLogicPositions(positions)
     return count
+}
+
+private fun disableLogicProcessorsForLevel(level: Int): Int {
+    // 按算力与发包风险梯度关闭：先超处理器 -> 持续高压再关逻辑处理器 -> L4 才关微处理器。
+    val targetBlocks = when {
+        level >= 4 -> listOf(Blocks.hyperProcessor, Blocks.logicProcessor, Blocks.microProcessor)
+        level3SustainedPasses >= 2 -> listOf(Blocks.hyperProcessor, Blocks.logicProcessor)
+        else -> listOf(Blocks.hyperProcessor)
+    }
+    return disableLogicBlocksOfTypes(targetBlocks)
 }
 
 private fun restoreLogicProcessors(): Int {
@@ -220,8 +289,10 @@ private fun restoreLogicProcessors(): Int {
         return 0
     }
     var count = 0
-    Groups.build.toList().forEach { build ->
-        if (build is LogicBlock.LogicBuild && build.tile.pos() in positions) {
+    // 直接通过 world.build(pos) 按坐标 O(1) 精准恢复，零全图建筑扫描。
+    for (pos in positions) {
+        val build = Vars.world.build(pos)
+        if (build is LogicBlock.LogicBuild && !build.enabled) {
             if (runCatching { build.enabled = true }.isSuccess) count++
         }
     }
@@ -231,10 +302,9 @@ private fun restoreLogicProcessors(): Int {
 
 private fun playerTeams(): Set<Team> = Groups.player.map { it.team() }.toSet()
 
-// PPS异常退出清理保留用户指定的低阶辅助线：mono、T2/T3陆辅pulsar/quasar、
-// T2/T3空辅poly/mega。它们也有战斗能力，但本清理规则按“辅助/挖矿用途”保护，
-// 不能被普通压力清理的战斗分类覆盖。
-private val ppsProtectedUnitNames = setOf("mono", "pulsar", "quasar", "poly", "mega")
+// 保护基础辅助/采矿/建造线：mono、T2/T3陆辅pulsar/quasar、T2/T3空辅poly/mega。
+private val protectedSupportUnitNames = setOf("mono", "pulsar", "quasar", "poly", "mega")
+// 高发包导弹单位在压力清理中排在最前。
 private val missileLauncherUnitNames = setOf("quell", "disrupt", "anthicus")
 
 private val knownUnitTiers: Map<UnitType, Int> = mapOf(
@@ -250,8 +320,7 @@ private val knownUnitTiers: Map<UnitType, Int> = mapOf(
     UnitTypes.reign to 5, UnitTypes.toxopid to 5, UnitTypes.corvus to 5, UnitTypes.eclipse to 5,
     UnitTypes.oct to 5, UnitTypes.omura to 5, UnitTypes.navanax to 5,
 
-    // Erekir trees. Do not compare these by raw health/cost with Serpulo units: Erekir low-tier
-    // units are intentionally heavy, and health-based sorting used to sacrifice Serpulo high-tier units first.
+    // Erekir trees
     UnitTypes.stell to 1, UnitTypes.merui to 1, UnitTypes.elude to 1, UnitTypes.evoke to 1,
     UnitTypes.locus to 2, UnitTypes.cleroi to 2, UnitTypes.avert to 2, UnitTypes.incite to 2,
     UnitTypes.precept to 3, UnitTypes.anthicus to 3, UnitTypes.obviate to 3, UnitTypes.emanate to 3,
@@ -271,57 +340,80 @@ private fun fallbackUnitTier(type: UnitType): Int = when {
 private fun unitTier(type: UnitType): Int = (knownUnitTiers[type] ?: fallbackUnitTier(type)).coerceIn(1, 5)
 
 private fun isPressureUnitCandidate(unit: MindustryUnit): Boolean =
-    unit.player == null &&
-            !unit.dead() &&
-            unit.killable() &&
-            !unit.spawnedByCore &&
-            unit !is TimedKillc &&
-            unit !is BuildingTetherc
+    unit.isValid &&
+        unit.player == null &&
+        !unit.dead() &&
+        unit.killable() &&
+        !unit.spawnedByCore &&
+        unit !is TimedKillc &&
+        unit !is BuildingTetherc &&
+        unit.id() !in pendingKillIds
 
-private fun unitPriority(unit: MindustryUnit, playerTeams: Set<Team>): Int = when {
+private fun unitTeamPriority(unit: MindustryUnit, playerTeams: Set<Team>): Int = when {
     unit.team() == state.rules.waveTeam -> 0
     unit.team() !in playerTeams -> 1
     state.rules.pvp -> 3
     else -> 2
 }
 
+private fun unitRolePriority(unit: MindustryUnit, isPlayerTeam: Boolean): Int {
+    val name = unit.type().name
+    return when {
+        name in missileLauncherUnitNames -> 0
+        isPlayerTeam && name in protectedSupportUnitNames -> 2
+        else -> 1
+    }
+}
+
 private fun removePressureUnits(maxRemove: Int, includePlayerTeams: Boolean = false, maxTier: Int = 1): Int {
     if (maxRemove <= 0) return 0
     val playerTeams = playerTeams()
     val tierLimit = maxTier.coerceIn(1, 5)
-    val candidates = Groups.unit.toList()
-        .asSequence()
-        .filter(::isPressureUnitCandidate)
-        .filter { includePlayerTeams || it.team() !in playerTeams || it.team() == state.rules.waveTeam }
-        .filter { unitTier(it.type()) <= tierLimit }
+    val pool = ArrayList<MindustryUnit>()
+    Groups.unit.each { unit ->
+        if (!isPressureUnitCandidate(unit)) return@each
+        val inPlayerTeam = unit.team() in playerTeams && unit.team() != state.rules.waveTeam
+        if (!includePlayerTeams && inPlayerTeam) return@each
+        if (unitTier(unit.type()) <= tierLimit) {
+            pool.add(unit)
+        }
+    }
+    if (pool.isEmpty()) return 0
+
+    val candidates = pool
         .sortedWith(
-            compareBy<MindustryUnit> { unitPriority(it, playerTeams) }
+            compareBy<MindustryUnit> { unitTeamPriority(it, playerTeams) }
+                .thenBy { unitRolePriority(it, it.team() in playerTeams && it.team() != state.rules.waveTeam) }
                 .thenBy { unitTier(it.type()) }
                 .thenBy { it.health }
                 .thenBy { it.type().hitSize }
                 .thenBy { it.id() }
         )
         .take(maxRemove)
-        .toList()
 
-    // 使用 kill() 而不是 remove()：kill() 会走原版 UnitDeath/UnitDestroy 同步链路；
-    // 直接 remove() 容易让处于同步限制中的客户端错过单位消失，形成幽灵单位/不同步。
-    return candidates.count { unit -> runCatching { unit.kill() }.isSuccess }
+    // 放入分帧击杀队列，走原版 kill() 同步链路同时平滑单帧 TCP 死亡包压力。
+    return enqueueUnitKills(candidates)
 }
 
-private fun killPressureUnitsWhere(predicate: (MindustryUnit) -> Boolean): Int {
-    val candidates = Groups.unit.toList()
-        .asSequence()
-        .filter(::isPressureUnitCandidate)
-        .filter(predicate)
-        .toList()
-    return candidates.count { unit -> runCatching { unit.kill() }.isSuccess }
-}
-
-private fun removeScatheTurrets(): Int {
-    val builds = Groups.build.toList()
-        .filter { it.block.name == "scathe" }
-    return builds.count { build -> runCatching { build.kill() }.isSuccess }
+private fun enqueuePressureUnitsWhere(maxRemove: Int, predicate: (MindustryUnit) -> Boolean): Int {
+    if (maxRemove <= 0) return 0
+    val playerTeams = playerTeams()
+    val pool = ArrayList<MindustryUnit>()
+    Groups.unit.each { unit ->
+        if (isPressureUnitCandidate(unit) && predicate(unit)) {
+            pool.add(unit)
+        }
+    }
+    if (pool.isEmpty()) return 0
+    val selected = pool
+        .sortedWith(
+            compareBy<MindustryUnit> { unitTeamPriority(it, playerTeams) }
+                .thenBy { unitRolePriority(it, it.team() in playerTeams && it.team() != state.rules.waveTeam) }
+                .thenBy { unitTier(it.type()) }
+                .thenBy { it.health }
+        )
+        .take(maxRemove)
+    return enqueueUnitKills(selected)
 }
 
 private fun trafficOverRatio(trafficMbps: Double, budgetMbps: Double, ratio: Double): Boolean =
@@ -332,39 +424,44 @@ private fun cleanupPpsOverload(now: Long, trafficMbps: Double, budgetMbps: Doubl
     recentLeaveTimes.clear()
     continuousLeaveCount = 0
 
-    val units = killPressureUnitsWhere { unit ->
+    // 不再拆毁玩家已建造的 scathe 炮台，仅对高发包导弹单位与非辅助 T1-T3 单位执行有上限分帧清理。
+    val units = enqueuePressureUnitsWhere(ppsMaxRemovePerPass.coerceAtLeast(1)) { unit ->
         val type = unit.type()
         val name = type.name
-        (unitTier(type) <= 3 && name !in ppsProtectedUnitNames) || name in missileLauncherUnitNames
+        (unitTier(type) <= 3 && name !in protectedSupportUnitNames) || name in missileLauncherUnitNames
     }
-    val turrets = removeScatheTurrets()
+    if (units <= 0) return
 
     if (!ppsCleanupAnnounced) {
         val announced = safePressureBroadcast("PPS清理") {
             broadcast(
-                "[yellow]服务器发包高负载，清理部分单位以缓解卡顿；若持续出现玩家超时情况，请适当减少单位数量。"
+                "[yellow]服务器发包高负载，正在分批清理高负载单位以缓解卡顿；若持续出现玩家超时情况，请适当减少单位数量。"
                     .with()
             )
         }
         if (announced) ppsCleanupAnnounced = true
     }
-    logger.info("[压力措施] 清理：单位 $units / scathe炮台 $turrets；上行 ${"%.2f".format(trafficMbps)} Mbps / 预算 ${"%.2f".format(budgetMbps)} Mbps")
+    logger.info("[压力措施] PPS分批清理：入队单位 $units；上行 ${"%.2f".format(trafficMbps)} Mbps / 预算 ${"%.2f".format(budgetMbps)} Mbps")
 }
 
-private fun cleanupSevereTrafficIfNeeded(trafficMbps: Double, budgetMbps: Double) {
+private fun cleanupSevereTrafficIfNeeded(trafficMbps: Double, budgetMbps: Double, inTransferWindow: Boolean) {
+    if (inTransferWindow) return
     if (!trafficOverRatio(trafficMbps, budgetMbps, severeTrafficRatio.coerceAtLeast(1.0))) return
     val now = System.currentTimeMillis()
     if (now - lastSevereTrafficCleanupAt < severeTrafficCleanupCooldownMillis.coerceAtLeast(1_000L)) return
 
     lastSevereTrafficCleanupAt = now
-    val units = killPressureUnitsWhere { unitTier(it.type()) <= 4 }
+    val units = enqueuePressureUnitsWhere(severeTrafficMaxRemovePerPass.coerceAtLeast(1)) { unit ->
+        unitTier(unit.type()) <= 4 && unit.type().name !in protectedSupportUnitNames
+    }
+    if (units <= 0) return
     if (!severeTrafficCleanupAnnounced) {
         val announced = safePressureBroadcast("严重上行清理") {
-            broadcast("[red]服务器上行压力过高，清理部分单位以保障流畅；如卡顿持续，请减少单位数量。".with())
+            broadcast("[red]服务器上行压力过高，正在分批清理部分单位以保障流畅；如卡顿持续，请减少单位数量。".with())
         }
         if (announced) severeTrafficCleanupAnnounced = true
     }
-    logger.info("[压力措施] 清理：单位 $units；上行 ${"%.2f".format(trafficMbps)} Mbps / 预算 ${"%.2f".format(budgetMbps)} Mbps")
+    logger.info("[压力措施] 严重上行分批清理：入队单位 $units；上行 ${"%.2f".format(trafficMbps)} Mbps / 预算 ${"%.2f".format(budgetMbps)} Mbps")
 }
 
 private fun cleanupTopUnitTypesIfNeeded(level: Int) {
@@ -372,7 +469,13 @@ private fun cleanupTopUnitTypesIfNeeded(level: Int) {
     val now = System.currentTimeMillis()
     if (now - lastLevel4TopUnitCleanupAt < level4TopUnitCleanupCooldownMillis.coerceAtLeast(1_000L)) return
 
-    val candidates = Groups.unit.toList().filter(::isPressureUnitCandidate)
+    val playerTeams = playerTeams()
+    val candidates = ArrayList<MindustryUnit>()
+    Groups.unit.each { unit ->
+        if (isPressureUnitCandidate(unit) && unit.type().name !in protectedSupportUnitNames) {
+            candidates.add(unit)
+        }
+    }
     val topTypes = candidates
         .groupBy { it.type() }
         .entries
@@ -382,31 +485,25 @@ private fun cleanupTopUnitTypesIfNeeded(level: Int) {
 
     lastLevel4TopUnitCleanupAt = now
     val topSet = topTypes.map { it.key }.toSet()
-    var removed = 0
-    candidates.filter { it.type() in topSet }.forEach { unit ->
-        if (runCatching { unit.kill() }.isSuccess) removed++
-    }
+    val toRemove = candidates
+        .filter { it.type() in topSet }
+        .sortedWith(compareBy<MindustryUnit> { unitTeamPriority(it, playerTeams) }.thenBy { it.health })
+        .take(level4TopUnitMaxRemovePerPass.coerceAtLeast(1))
+    val removed = enqueueUnitKills(toRemove)
+    if (removed <= 0) return
+
     val summary = topTypes.joinToString("、") { "${it.key.localizedName}(${it.value.size})" }
     if (!level4TopCleanupAnnounced) {
         val announced = safePressureBroadcast("等级4前三单位清理") {
-            broadcast("[yellow]已自动清理数量排名前三的单位；如卡顿持续，请减少单位数量。".with())
+            broadcast("[yellow]已分批清理数量排名前三的战斗单位；如卡顿持续，请减少单位数量。".with())
         }
         if (announced) level4TopCleanupAnnounced = true
     }
-    logger.info("[压力措施] 清理：$summary；移除 $removed 个")
+    logger.info("[压力措施] 清理：$summary；分批入队 $removed 个")
 }
 
-
 /**
- * 记录"由压力措施人为抬高"的 wavetime（单位：游戏刻）。
- *
- * 背景（2026-09-12 定位的 bug）：恢复时原本写的是
- * `if (state.wavetime > saved.wavetime && saved.wavetime > 0f) state.wavetime = saved.wavetime`。
- * 当快照里的 wavetime 是 0（合法的"马上就要出波"状态，`Logic` 在 wavetime<=0 时直接 runWave）
- * 或快照未建立时，该守卫**永不成立**，于是压力期间塞进去的巨大 wavetime 一直保留，
- * 表现为"性能保护把波次间隔改成很久、无法自动复原"。
- *
- * 改为哨兵判定：只有当 wavetime 仍等于我们塞进去的值（期间没有其它来源改过）才回写快照值。
+ * 记录由压力措施人为抬高的 wavetime（单位：游戏刻），恢复时按哨兵回退并允许轻微帧漂移。
  */
 private var artificialWaveTime: Float? = null
 
@@ -420,7 +517,8 @@ private fun pushWaveTimeFloor(floor: Float) {
 private fun restoreWaveTimeFrom(saved: Float) {
     val artificial = artificialWaveTime
     artificialWaveTime = null
-    if (artificial != null && state.wavetime >= artificial) {
+    // 允许 2 秒（120 刻）以内的帧递减误差，防止因切规则瞬间扣掉零点几刻导致不恢复。
+    if (artificial != null && state.wavetime >= artificial - 120f) {
         state.wavetime = saved.coerceAtLeast(0f)
     }
 }
@@ -432,6 +530,7 @@ private fun restoreMeasuresAbove(targetLevel: Int): Int {
     if (targetLevel < 3 && activeLevel >= 3) {
         restoredProcessors = restoreLogicProcessors()
         setDisableWorldProcessorsRule(saved.disableWorldProcessors)
+        level3SustainedPasses = 0
     }
 
     if (targetLevel < 2 && activeLevel >= 2) {
@@ -464,10 +563,9 @@ private fun flushPendingCleanup(force: Boolean = false): Boolean {
     val actions = mutableListOf<String>()
     if (pendingBulletCleanupCount > 0) actions += "清理子弹${pendingBulletCleanupCount}发"
     if (pendingUnitCleanupCount > 0) {
-        actions += "击杀清理T${maxTierForLevel(level)}及以下压力单位${pendingUnitCleanupCount}个"
+        actions += "分批清理T${maxTierForLevel(level)}及以下压力单位${pendingUnitCleanupCount}个"
     }
     if (pendingProcessorDisableCount > 0) actions += "关闭逻辑处理器${pendingProcessorDisableCount}个"
-    // 持续介入清理属于高频动作，不再反复向玩家广播，只保留日志，避免刷屏。
     logger.info("[压力措施] 普通压力清理：level=$level ${actions.joinToString("、")}")
     pendingBulletCleanupCount = 0
     pendingUnitCleanupCount = 0
@@ -511,30 +609,26 @@ private fun applyLevel(level: Int, reason: String) {
     var processors = 0
 
     if (level >= 1) {
-        // 保留"关闭火焰规则"（只改 state.rules.fire，O(1)，能阻止继续蔓延），
-        // 但不再遍历实体清理已存在的火焰（原因见上方"移除火焰清理"说明）。
         setFireRule(false)
-        bullets = clearBullets()
+        bullets = clearBulletsForLevel(level)
     }
     if (level >= 2) {
         if (wavePauseEnabled) {
             setWaveTimerRule(false)
             setWaveSendingRule(false)
-            // 压力期间把下一次出波推后（单位：游戏刻）。原来写死 60*60*10（=36000 刻 = 10 分钟）过长：
-            // 一旦恢复守卫不成立就再也退不回来，玩家会一直卡在"波次间隔很久"。
-            // 现收敛为 30 秒，并用哨兵记录我们塞进去的值，恢复时按哨兵精确回退（见 pushWaveTimeFloor）。
             pushWaveTimeFloor(60f * 30f)
         } else {
-            // 出波暂停被关闭时，恢复波次规则，避免压力期间一直卡住出波。
             restoreWaveRules()
         }
     }
     if (level >= 3) {
+        level3SustainedPasses++
         setDisableWorldProcessorsRule(true)
-        processors = disableLogicProcessors()
+        processors = disableLogicProcessorsForLevel(level)
+    } else {
+        level3SustainedPasses = 0
     }
-    // 每轮只使用当前等级的总清理预算；高等级的maxTier本身已包含低阶单位，
-    // 不再累加L1+L2+L3+L4导致等级4单轮最多误清750个单位。
+
     units = when (level) {
         1 -> removePressureUnits(level1RemovePerPass, includePlayerTeams = false, maxTier = level1MaxUnitTier)
         2 -> removePressureUnits(level2RemovePerPass, includePlayerTeams = false, maxTier = level2MaxUnitTier)
@@ -542,14 +636,12 @@ private fun applyLevel(level: Int, reason: String) {
         else -> removePressureUnits(level4RemovePerPass, includePlayerTeams = true, maxTier = level4MaxUnitTier)
     }
 
-    // L1-L3 保持每局每等级仅首次广播的去重；L4 为紧急等级，每次重新进入都播报一次。
     val reEnteringLevel4 = level >= 4 && previousLevel < 4
     if (reEnteringLevel4 || level > announcedLevel) {
-        // 播报前先补发上一段冷却窗口中累计的清理日志，避免吞掉清理数量。
         flushPendingCleanup(force = true)
         val broadcasted = safePressureBroadcast("进入等级$level") {
             broadcast(
-                ("[yellow]服务器负载过高（{reason}），已自动开启[white]{level}[yellow]性能保护：临时暂停部分玩法并清理压力单位，以缓解卡顿。请适当减少单位数量，帮助服务器恢复流畅。").with(
+                ("[yellow]服务器负载过高（{reason}），已自动开启[white]{level}[yellow]性能保护：临时暂停部分玩法并分批清理压力单位，以缓解卡顿。请适当减少单位数量，帮助服务器恢复流畅。").with(
                     "level" to pressureLevelName(level),
                     "reason" to reason,
                 )
@@ -558,7 +650,6 @@ private fun applyLevel(level: Int, reason: String) {
         if (broadcasted) {
             announcedLevel = level
         } else {
-            // 进入等级提示失败时保留本轮实际清理数量，下一轮重试时不会丢失事实。
             recordCleanup(level, bullets, units, processors)
         }
     } else {
@@ -566,7 +657,6 @@ private fun applyLevel(level: Int, reason: String) {
     }
 
     if (previousLevel > level) {
-        // 已播报等级标记保持单调：本局内重新进入已播报过的等级不再重复提示。
         if (restoredProcessors > 0) {
             safePressureBroadcast("降档恢复处理器") {
                 broadcast("[green]服务器压力降低，恢复部分处理器功能。".with())
@@ -588,6 +678,7 @@ private fun restoreWaveRules() {
 }
 
 private fun restorePressureRules(reason: String = "压力恢复", silent: Boolean = false) {
+    clearPendingKills()
     if (silent) clearPendingCleanup() else flushPendingCleanup(force = true)
     if (snapshot == null && activeLevel <= 0 && !mayHaveDisabledLogicPositions) return
     restoreLogicProcessors()
@@ -600,10 +691,11 @@ private fun restorePressureRules(reason: String = "压力恢复", silent: Boolea
     }
     snapshot = null
     activeLevel = 0
+    level3SustainedPasses = 0
     level4Samples = 0
+    lowTpsSinceMillis = 0L
     lastCleanupLogAt = 0L
     logger.info("[压力措施] 压力规则恢复：$reason")
-    // 每局只向玩家播报一次恢复，避免 L2↔0 抖动时反复刷屏。
     if (!silent && !roundRecoveryAnnounced) {
         val recovered = safePressureBroadcast("恢复") {
             broadcast("[green]服务器压力已恢复正常，性能保护已自动解除。".with())
@@ -689,8 +781,6 @@ private suspend fun handleLevel4() {
 }
 
 private fun updateExtremeTpsTimer(currentTps: Int, averageTps: Double) {
-    // “连续2分钟均低于5”按每次采样的当前TPS和滑动均值同时满足计算；
-    // 任一当前采样恢复到5及以上都立即清零，宁可晚换图，不能被低均值提前触发。
     if (currentTps < 5 && averageTps < 5.0) {
         if (lowTpsSinceMillis <= 0L) lowTpsSinceMillis = System.currentTimeMillis()
     } else {
@@ -710,7 +800,6 @@ private suspend fun tickActions() {
 
     val s = with(pressure) { currentPressure() }
     if (System.currentTimeMillis() - s.updatedAtMillis > stalePressureSnapshotMillis.coerceAtLeast(5_000L)) {
-        // 判断脚本数据过期时宁可恢复可逆措施，也不能依据旧的高压快照继续清理单位。
         restorePressureRules("压力判断快照已过期", silent = true)
         level4Samples = 0
         lowTpsSinceMillis = 0L
@@ -723,13 +812,14 @@ private suspend fun tickActions() {
         return
     }
 
-    // 世界流/音乐/CP同步不能触发清理，只用游戏同步上行判断。
     val trafficMbps = maxOf(s.currentSyncTrafficMbps, s.averageSyncTrafficMbps)
-    // 严重超量要求已进入游戏同步上行的最高压力级；避免压力采样尚未暖机时，
-    // 单个普通包尖峰就触发 T4 以下全场清理。世界/资产流仍不会进入该等级。
-    if (s.trafficLevel >= 3) cleanupSevereTrafficIfNeeded(trafficMbps, s.trafficBudgetMbps)
+    if (s.trafficLevel >= 3) {
+        cleanupSevereTrafficIfNeeded(trafficMbps, s.trafficBudgetMbps, s.inTransferWindow)
+    }
 
     if (s.level <= 0) {
+        lowTpsSinceMillis = 0L
+        level4Samples = 0
         restorePressureRules("TPS/游戏同步上行恢复")
         return
     }
@@ -752,7 +842,7 @@ private suspend fun startPauseVote(starter: Player, paused: Boolean): Boolean {
         extDesc = if (paused)
             "[yellow]通过后会将当前游戏状态切换为暂停。"
         else
-            "[yellow]通过后会从暂停状态恢复。常驻性能优化的标准兜底暂停也可用此投票解除。",
+            "[yellow]通过后会从暂停状态恢复。",
         supportSingle = true,
     )
     if (!event.awaitResult()) return false
@@ -810,9 +900,13 @@ listen<EventType.PlayerLeave> {
     if (now - lastPpsCleanupAt < ppsCleanupCooldownMillis.coerceAtLeast(1_000L)) return@listen
     val s = with(pressure) { currentPressure() }
     if (now - s.updatedAtMillis > stalePressureSnapshotMillis.coerceAtLeast(5_000L)) return@listen
-    // 玩家超时与断开不应因世界流瞬时上行触发单位清理。
+    // 传输窗口期内禁止因世界流或重同步触发 PPS 清理。
+    if (s.inTransferWindow) return@listen
     val trafficMbps = maxOf(s.currentSyncTrafficMbps, s.averageSyncTrafficMbps)
-    if (!trafficOverRatio(trafficMbps, s.trafficBudgetMbps, ppsTrafficRatio.coerceIn(0.0, 10.0))) return@listen
+    val ratio = ppsTrafficRatio.coerceIn(0.5, 10.0)
+    val trulyHighTraffic = trafficOverRatio(trafficMbps, s.trafficBudgetMbps, ratio) &&
+        (s.congestedConnections >= 1 || s.averageSyncTrafficMbps >= s.trafficBudgetMbps * ratio)
+    if (!trulyHighTraffic) return@listen
     if (recentLeaveTimes.size >= ppsMinLeaves.coerceAtLeast(1) ||
         continuousLeaveCount >= ppsContinuousLeaves.coerceAtLeast(1)
     ) {
@@ -820,10 +914,13 @@ listen<EventType.PlayerLeave> {
     }
 }
 
-listen<EventType.WorldLoadEvent> {
+private fun resetRoundState() {
+    clearPendingKills()
     snapshot = null
+    artificialWaveTime = null
     activeLevel = 0
     announcedLevel = 0
+    level3SustainedPasses = 0
     roundRecoveryAnnounced = false
     ppsCleanupAnnounced = false
     severeTrafficCleanupAnnounced = false
@@ -838,23 +935,8 @@ listen<EventType.WorldLoadEvent> {
     saveDisabledLogicPositions(emptySet())
 }
 
-listen<EventType.ResetEvent> {
-    snapshot = null
-    activeLevel = 0
-    announcedLevel = 0
-    roundRecoveryAnnounced = false
-    ppsCleanupAnnounced = false
-    severeTrafficCleanupAnnounced = false
-    level4TopCleanupAnnounced = false
-    level4Samples = 0
-    recentLeaveTimes.clear()
-    continuousLeaveCount = 0
-    lastLeaveAt = 0L
-    lowTpsSinceMillis = 0L
-    clearPendingCleanup()
-    lastCleanupLogAt = 0L
-    saveDisabledLogicPositions(emptySet())
-}
+listen<EventType.WorldLoadEvent> { resetRoundState() }
+listen<EventType.ResetEvent> { resetRoundState() }
 
 onDisable {
     restorePressureRules("脚本卸载", silent = true)
@@ -862,6 +944,7 @@ onDisable {
 
 onEnable {
     disabledLogicPositionsCache = null
+    clearPendingKills()
     launch(Dispatchers.IO) {
         val loaded = runCatching {
             MdtStorage.getSetting(DISABLED_LOGIC_POSITIONS_KEY)
@@ -880,6 +963,22 @@ onEnable {
         }
     }
 
+    // 分帧单位清理执行协程：将大批量击杀摊薄到多个短批次，避免 TCP unitDeath 包风暴。
+    launch(Dispatchers.game) {
+        while (true) {
+            delay(unitKillBatchIntervalMillis.coerceIn(50L, 1_000L))
+            if (pendingKillQueue.isNotEmpty()) {
+                try {
+                    drainPendingKillsBatch()
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    logger.warning("分帧清理单位异常：${e.message}")
+                }
+            }
+        }
+    }
+
     launch(Dispatchers.game) {
         while (true) {
             delay(Duration.ofMillis(actionIntervalMillis.coerceAtLeast(1000L)).toMillis())
@@ -888,7 +987,6 @@ onEnable {
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Throwable) {
-                // 单个实体、规则同步或数据库状态异常不能让TPS措施永久停止。
                 val now = System.currentTimeMillis()
                 if (now - lastActionErrorLogMillis >= 30_000L) {
                     lastActionErrorLogMillis = now
@@ -933,8 +1031,7 @@ command("gamepause", "暂停/继续当前游戏") {
     usage = "<on|off|status>"
     aliases = listOf("pausegame", "pause", "resume")
     body {
-        val op = arg.getOrNull(0)?.lowercase()
-            ?: if (state.isPaused) "status" else "status"
+        val op = arg.getOrNull(0)?.lowercase() ?: "status"
         when (op) {
             "status", "状态" -> reply(
                 (if (state.isPaused) "[yellow]当前游戏：已暂停" else "[green]当前游戏：运行中")

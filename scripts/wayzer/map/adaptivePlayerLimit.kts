@@ -11,7 +11,7 @@ name = "自适应人数上限"
 
 private val pressure = contextScript<ServerPressure>()
 
-// ScriptAgent 会先加载脚本，再解析启动参数中的原版 `playerlimit 18`。
+// ScriptAgent 会先加载脚本，再解析启动参数中的原版 `playerlimit`。
 // 因此不能在顶层立刻读取 playerLimit；需要延迟接管，避免覆盖启动参数。
 private var startupPlayerLimit = 0
 private var limitControlInitialized = false
@@ -23,14 +23,16 @@ var maxDynamicLimit by config.key(32, "自适应人数最高上限")
 var adjustStep by config.key(2, "每轮人数上限增减步长")
 var adjustIntervalMillis by config.key(60_000L, "人数上限调整周期(ms)")
 var expandHeadroom by config.key(2, "距离当前动态上限多少人以内即可尝试扩容")
-var pressurePollMillis by config.key(5_000L, "上行压力采样检查周期(ms)")
+var pressurePollMillis by config.key(5_000L, "压力采样检查周期(ms)")
 var startupInitDelayMillis by config.key(10_000L, "启动后延迟接管原生playerLimit(ms)")
-var trafficQuietMillis by config.key(5 * 60_000L, "允许扩容前需要连续无上行压力的时间(ms)")
-var expandTrafficMbps by config.key(16.0, "允许扩容的平均上行阈值(Mbps)")
+var trafficQuietMillis by config.key(5 * 60_000L, "允许扩容前需要连续无压力的时间(ms)")
+var expandTrafficMbps by config.key(0.0, "允许扩容的平均上行阈值(Mbps)；0表示自动跟随上行预算的85%")
+var pressureShrinkMillis by config.key(3 * 60_000L, "持续高压(L2+或同步限制>=2)超过该时长后主动回缩动态上限(ms)")
 var kickFullMessage by config.key("服务器已满，请稍后再试。", "玩家超过动态上限时的踢出提示")
 
 private var dynamicPlayerLimit = 0
-private var lastTrafficPressureAt = System.currentTimeMillis()
+private var lastPressureAt = System.currentTimeMillis()
+private var highPressureSinceAt = 0L
 private var lastAdjustAt = System.currentTimeMillis()
 private val pendingPlayers = mutableSetOf<String>()
 
@@ -49,9 +51,6 @@ private fun configuredBaseLimit(): Int {
 
 /**
  * 返回本脚本接管时使用的初始人数上限（基础值），而不是当前动态扩容后的上限。
- *
- * 在启动参数尚未被原版服务器解析完成前返回 null；依赖本值的保护逻辑应等待
- * `limitControlInitialized`，不能在脚本顶层读取 playerLimit。
  */
 fun initialPlayerLimit(): Int? =
     if (limitControlInitialized) configuredBaseLimit().coerceAtLeast(1) else null
@@ -62,6 +61,11 @@ private fun effectiveMaxLimit(): Int =
 private fun effectiveStep(): Int =
     adjustStep.coerceAtLeast(1)
 
+private fun effectiveExpandTrafficThreshold(budgetMbps: Double): Double {
+    if (expandTrafficMbps > 0.0) return expandTrafficMbps
+    return (budgetMbps * 0.85).coerceAtLeast(1.0)
+}
+
 private fun ensureDynamicLimit(): Int {
     val base = configuredBaseLimit().coerceAtLeast(1)
     val maxLimit = effectiveMaxLimit()
@@ -70,15 +74,9 @@ private fun ensureDynamicLimit(): Int {
     return dynamicPlayerLimit
 }
 
-// 入服不再经过额外的网络门控；这里只保留本脚本自己观察到的连接，
-// 避免世界/资产流异常时把所有新玩家卡在握手阶段。
 private fun pendingCount(): Int = pendingPlayers.size
 
-private fun nativeTargetLimit(): Int {
-    // 服务器列表显示的原生上限保持为当前动态上限；
-    // Mindustry 原生 admin（OP）会绕过原版 playerLimit 进入 PlayerConnect，并在下方获得满员放行。
-    return ensureDynamicLimit()
-}
+private fun nativeTargetLimit(): Int = ensureDynamicLimit()
 
 private fun refreshNativePlayerLimit(): Int {
     if (!limitControlInitialized) return Vars.netServer.admins.playerLimit
@@ -101,35 +99,48 @@ private fun initializeLimitControl(now: Long = System.currentTimeMillis()) {
     if (limitControlInitialized) return
     startupBaseLimit()
     dynamicPlayerLimit = configuredBaseLimit().coerceIn(1, effectiveMaxLimit())
-    // 启用后先观察一个完整安静窗口，避免刚热加载时没有5分钟历史却立刻扩容。
-    lastTrafficPressureAt = now
+    lastPressureAt = now
+    highPressureSinceAt = 0L
     lastAdjustAt = now
     limitControlInitialized = true
     refreshNativePlayerLimit()
     logger.info("[自适应人数] 已接管原生 playerLimit=$startupPlayerLimit，动态上限=$dynamicPlayerLimit")
 }
 
-private fun isTrafficPressure(trafficLevel: Int, throttleLevel: Int, level: Int, reason: String): Boolean =
-    trafficLevel > 0 || throttleLevel > 0 || (level > 0 && reason.contains("上行"))
+private fun isAnyPressure(s: ServerPressure.PressureSnapshot): Boolean =
+    s.tpsLevel > 0 || s.trafficLevel > 0 || s.throttleLevel > 0 || s.level > 0
 
-private fun observeTrafficPressure(
-    trafficLevel: Int,
-    throttleLevel: Int,
-    level: Int,
-    reason: String,
-    now: Long = System.currentTimeMillis()
-) {
-    if (isTrafficPressure(trafficLevel, throttleLevel, level, reason)) lastTrafficPressureAt = now
+private fun isHighPressure(s: ServerPressure.PressureSnapshot): Boolean =
+    s.level >= 2 || s.throttleLevel >= 2
+
+private fun observePressure(s: ServerPressure.PressureSnapshot, now: Long = System.currentTimeMillis()) {
+    if (isAnyPressure(s)) {
+        lastPressureAt = now
+    }
+    if (isHighPressure(s)) {
+        if (highPressureSinceAt <= 0L) highPressureSinceAt = now
+    } else {
+        highPressureSinceAt = 0L
+    }
 }
 
-private fun trafficQuietFor(now: Long = System.currentTimeMillis()): Long =
-    (now - lastTrafficPressureAt).coerceAtLeast(0L)
+private fun quietFor(now: Long = System.currentTimeMillis()): Long =
+    (now - lastPressureAt).coerceAtLeast(0L)
 
-private fun trafficQuietEnough(now: Long = System.currentTimeMillis()): Boolean =
-    trafficQuietFor(now) >= trafficQuietMillis.coerceAtLeast(0L)
+private fun quietEnough(now: Long = System.currentTimeMillis()): Boolean =
+    quietFor(now) >= trafficQuietMillis.coerceAtLeast(0L)
 
-private fun canExpandByTraffic(averageTrafficMbps: Double, now: Long = System.currentTimeMillis()): Boolean =
-    trafficQuietEnough(now) && averageTrafficMbps < expandTrafficMbps
+private fun canExpand(s: ServerPressure.PressureSnapshot, now: Long = System.currentTimeMillis()): Boolean {
+    if (!quietEnough(now)) return false
+    if (s.inTransferWindow) return false
+    return s.averageTrafficMbps < effectiveExpandTrafficThreshold(s.trafficBudgetMbps)
+}
+
+private fun shouldShrinkByPressure(before: Int, base: Int, now: Long): Boolean {
+    if (before <= base) return false
+    val shrinkDelay = pressureShrinkMillis.coerceAtLeast(30_000L)
+    return highPressureSinceAt > 0L && now - highPressureSinceAt >= shrinkDelay
+}
 
 private fun adjustDynamicLimit(now: Long = System.currentTimeMillis()) {
     if (!adaptiveLimitEnabled) {
@@ -138,7 +149,7 @@ private fun adjustDynamicLimit(now: Long = System.currentTimeMillis()) {
     }
 
     val s = with(pressure) { currentPressure() }
-    observeTrafficPressure(s.trafficLevel, s.throttleLevel, s.level, s.reason, now)
+    observePressure(s, now)
 
     val before = ensureDynamicLimit()
     val current = Groups.player.size() + pendingCount()
@@ -146,14 +157,23 @@ private fun adjustDynamicLimit(now: Long = System.currentTimeMillis()) {
     val maxLimit = effectiveMaxLimit()
     val step = effectiveStep()
 
+    var reasonTag = ""
     dynamicPlayerLimit = when {
-        current >= before - expandHeadroom.coerceAtLeast(0) && before < maxLimit && canExpandByTraffic(s.averageTrafficMbps, now) ->
-            (before + step).coerceAtMost(maxLimit)
-
-        // 扩容从“快满”开始触发后，回收也要留出同样的缓冲，避免 18 上限、16 人扩到 20 后
-        // 下一轮因 16 < 20 被立刻回收，导致人数上限在 18/20 间抖动。
-        current < before - expandHeadroom.coerceAtLeast(0) - step ->
+        shouldShrinkByPressure(before, base, now) -> {
+            reasonTag = "持续高压回缩"
+            highPressureSinceAt = now
             (before - step).coerceAtLeast(base)
+        }
+
+        current >= before - expandHeadroom.coerceAtLeast(0) && before < maxLimit && canExpand(s, now) -> {
+            reasonTag = "扩容"
+            (before + step).coerceAtMost(maxLimit)
+        }
+
+        current < before - expandHeadroom.coerceAtLeast(0) - step -> {
+            reasonTag = "空闲回收"
+            (before - step).coerceAtLeast(base)
+        }
 
         else -> before
     }.coerceIn(base, maxLimit)
@@ -162,10 +182,10 @@ private fun adjustDynamicLimit(now: Long = System.currentTimeMillis()) {
     lastAdjustAt = now
 
     if (dynamicPlayerLimit != before) {
-        val direction = if (dynamicPlayerLimit > before) "扩容" else "回收"
         logger.info(
-            "[自适应人数] $direction: $before -> $dynamicPlayerLimit, " +
-                    "online=$current, native=$native, avgTraffic=${formatMbps(s.averageTrafficMbps)}Mbps"
+            "[自适应人数] $reasonTag: $before -> $dynamicPlayerLimit, " +
+                "online=$current, native=$native, tps=${s.currentTps}, " +
+                "avgTraffic=${formatMbps(s.averageTrafficMbps)}/${formatMbps(s.trafficBudgetMbps)}Mbps"
         )
     }
 }
@@ -178,7 +198,7 @@ private fun tickLimitControl() {
         return
     }
     val s = with(pressure) { currentPressure() }
-    observeTrafficPressure(s.trafficLevel, s.throttleLevel, s.level, s.reason, now)
+    observePressure(s, now)
     if (now - lastAdjustAt >= adjustIntervalMillis.coerceAtLeast(5_000L)) {
         adjustDynamicLimit(now)
     } else {
@@ -219,18 +239,20 @@ private fun statusText(): String {
     val native = Vars.netServer.admins.playerLimit
     val current = Groups.player.size()
     val pending = pendingCount()
-    val quietFor = trafficQuietFor(now)
+    val quiet = quietFor(now)
     val quietNeed = trafficQuietMillis.coerceAtLeast(0L)
-    val quietLeft = (quietNeed - quietFor).coerceAtLeast(0L)
+    val quietLeft = (quietNeed - quiet).coerceAtLeast(0L)
     val nextAdjust = (adjustIntervalMillis.coerceAtLeast(5_000L) - (now - lastAdjustAt)).coerceAtLeast(0L)
+    val expandThreshold = effectiveExpandTrafficThreshold(s.trafficBudgetMbps)
+    val thresholdSource = if (expandTrafficMbps > 0.0) "手动覆盖" else "预算×85%"
     return """
         |[cyan]自适应人数上限：${if (adaptiveLimitEnabled) "[green]启用" else "[yellow]关闭"}
         |[cyan]当前人数：[white]$current[]（待确认 $pending） / 动态上限 [white]$dynamic[] / 原生上限 [white]$native
         |[cyan]基础/最高/步长/快满提前量：[white]$base / ${effectiveMaxLimit()} / ${effectiveStep()} / ${expandHeadroom.coerceAtLeast(0)}
-        |[cyan]平均上行：[white]${formatMbps(s.averageTrafficMbps)} Mbps[]，扩容阈值 [white]${formatMbps(expandTrafficMbps)} Mbps
-        |[cyan]上行压力：[white]等级 ${s.trafficLevel}[] / 同步限制 ${s.throttleLevel} / 连续安静 [white]${formatMillis(quietFor)}[]，还需 [white]${formatMillis(quietLeft)}
+        |[cyan]平均上行：[white]${formatMbps(s.averageTrafficMbps)} Mbps[]，扩容阈值 [white]${formatMbps(expandThreshold)} Mbps[]（$thresholdSource）
+        |[cyan]当前压力：[white]TPS等级 ${s.tpsLevel} / 上行等级 ${s.trafficLevel} / 同步限制 ${s.throttleLevel}[]，连续安静 [white]${formatMillis(quiet)}[]（还需 [white]${formatMillis(quietLeft)}[]）
         |[cyan]下次调整：[white]${formatMillis(nextAdjust)}
-        |[gray]说明：服务器列表显示的原生上限会同步为动态上限；超过动态上限的普通玩家会被踢出，原生管理员（OP）满员时可绕过上限进服。
+        |[gray]说明：扩容需同时满足无 TPS 与上行压力；持续高压将平滑回缩上限至基础值（不踢已在线玩家）。
     """.trimMargin()
 }
 
@@ -282,7 +304,7 @@ onDisable {
 }
 
 command("adaptiveplayerlimit", "管理指令：自适应人数上限") {
-    usage = "[status|on|off|reset|base <人数|reset>|max <人数>|threshold <Mbps>|step <人数>|headroom <人数>|quiet <分钟>]"
+    usage = "[status|on|off|reset|base <人数|reset>|max <人数>|threshold <Mbps|auto>|step <人数>|headroom <人数>|quiet <分钟>]"
     aliases = listOf("人数上限", "自适应人数", "apl")
     permission = "wayzer.map.adaptivePlayerLimit"
     body {
@@ -294,7 +316,8 @@ command("adaptiveplayerlimit", "管理指令：自适应人数上限") {
                 initializeLimitControl()
                 dynamicPlayerLimit = configuredBaseLimit().coerceIn(1, effectiveMaxLimit())
                 val now = System.currentTimeMillis()
-                lastTrafficPressureAt = now
+                lastPressureAt = now
+                highPressureSinceAt = 0L
                 lastAdjustAt = now
                 refreshNativePlayerLimit()
                 reply(("[green]已启用自适应人数上限。\n" + statusText()).with())
@@ -312,6 +335,7 @@ command("adaptiveplayerlimit", "管理指令：自适应人数上限") {
                 initializeLimitControl()
                 dynamicPlayerLimit = configuredBaseLimit().coerceIn(1, effectiveMaxLimit())
                 lastAdjustAt = System.currentTimeMillis()
+                highPressureSinceAt = 0L
                 refreshNativePlayerLimit()
                 reply(("[green]已将动态上限重置为基础上限。\n" + statusText()).with())
             }
@@ -342,10 +366,17 @@ command("adaptiveplayerlimit", "管理指令：自适应人数上限") {
             }
 
             "threshold", "traffic", "上行", "阈值" -> {
-                val value = arg.getOrNull(1)?.toDoubleOrNull()?.takeIf { it > 0.0 }
-                    ?: returnReply("[red]请输入上行阈值Mbps，例如：/adaptiveplayerlimit threshold 16".with())
-                expandTrafficMbps = value
-                reply(("[green]已设置扩容平均上行阈值为 ${formatMbps(value)} Mbps。\n" + statusText()).with())
+                val raw = arg.getOrNull(1)
+                    ?: returnReply("[red]请输入上行阈值Mbps，或输入 auto 自动跟随预算×85%。".with())
+                if (raw.equals("auto", ignoreCase = true) || raw.equals("reset", ignoreCase = true) || raw == "自动") {
+                    expandTrafficMbps = 0.0
+                    reply(("[green]已切换扩容上行阈值为自动联动（预算×85%）。\n" + statusText()).with())
+                } else {
+                    val value = raw.toDoubleOrNull()?.takeIf { it > 0.0 }
+                        ?: returnReply("[red]请输入上行阈值Mbps，例如：/adaptiveplayerlimit threshold 16".with())
+                    expandTrafficMbps = value
+                    reply(("[green]已设置扩容平均上行阈值为 ${formatMbps(value)} Mbps。\n" + statusText()).with())
+                }
             }
 
             "step", "步长" -> {
@@ -372,7 +403,7 @@ command("adaptiveplayerlimit", "管理指令：自适应人数上限") {
                 val minutes = arg.getOrNull(1)?.toLongOrNull()?.takeIf { it >= 0L }
                     ?: returnReply("[red]请输入分钟数，例如：/adaptiveplayerlimit quiet 5".with())
                 trafficQuietMillis = minutes * 60_000L
-                reply(("[green]已设置扩容前无上行压力时间为 ${minutes} 分钟。\n" + statusText()).with())
+                reply(("[green]已设置扩容前连续无压力时间为 ${minutes} 分钟。\n" + statusText()).with())
             }
 
             else -> replyUsage()
