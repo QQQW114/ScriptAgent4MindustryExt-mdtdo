@@ -65,7 +65,7 @@ function Show-PortalBanner {
         $(if (Get-PortalBool $Config.console.enabled $true) { "enabled=true（连不上自动降级为提示）" } else { "enabled=false" }), `
         (Get-PortalString $Config.console.host "127.0.0.1"), `
         (Get-PortalInt $Config.console.port 6859 1 65535)) -ForegroundColor DarkGray
-    Write-Host "  API:        /api/status /api/events /api/events/history /api/catalog /api/logs/* /api/login /api/upload /api/review/* /api/item"
+    Write-Host "  API:        /api/status /api/markets /api/events /api/events/history /api/catalog /api/logs/* /api/login /api/upload /api/review/* /api/item"
     if (Test-PortalPublicBind -Bind $Config.bind) {
         Write-Host "  [提示] 已监听所有网卡：请确认已执行 -InstallAcl 且防火墙已放行端口。" -ForegroundColor Yellow
     } else {
