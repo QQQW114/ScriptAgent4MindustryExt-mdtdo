@@ -1790,13 +1790,13 @@ suspend fun openStockMarketMenu(player: Player) {
                             }
                             row()
                             if (curStatus != MarketStatus.OPEN) {
-                                table(background = MenuV4Theme.SURFACE_ALERT_BG, margin = 8f, cell = { growX(); padBottom(6f) }) {
-                                    label(marketStatusDeniedMessage(curStatus), align = "left", wrap = true, cell = { growX() })
+                                table(background = MenuV4Theme.SURFACE_CARD_BG, margin = 8f, cell = { growX(); minWidth(0f); padBottom(6f) }) {
+                                    label(marketStatusDeniedMessage(curStatus), align = "left", wrap = true, cell = { growX(); minWidth(0f) })
                                 }
                                 row()
                             } else if (!eligible) {
-                                table(background = MenuV4Theme.SURFACE_ALERT_BG, margin = 8f, cell = { growX(); padBottom(6f) }) {
-                                    label(eligibilityMsg, align = "left", wrap = true, cell = { growX() })
+                                table(background = MenuV4Theme.SURFACE_CARD_BG, margin = 8f, cell = { growX(); minWidth(0f); padBottom(6f) }) {
+                                    label(eligibilityMsg, align = "left", wrap = true, cell = { growX(); minWidth(0f) })
                                 }
                                 row()
                             }
