@@ -4,7 +4,7 @@
 
 .DESCRIPTION
     只用于主服 MDT DO 的邮件服务（分服不部署 email-service）。
-    流程：版本检查（GitHub API，失败不阻塞）→ 下载仓库 zip → 解压校验 → 对比 →
+    流程：锁定提交→ 下载仓库 zip → 解压校验 → 对比 →
           备份 → 新增/更新服务文件 → 报告。
     安全默认值（与插件 scripts 的严格镜像不同）：
       * **只新增/更新，不删除**目标目录里仓库没有的本地文件（可设 emailServicePruneDeleted=true 改成严格镜像）；
@@ -49,8 +49,14 @@
 .PARAMETER Repo
     覆盖仓库（默认 QQQW114/ScriptAgent4MindustryExt-mdtdo）。
 
+.PARAMETER Commit
+    锁定目标分支上的提交 SHA 或 ref，默认锁定分支头。
+
+.PARAMETER SourceRepo
+    离线使用本地 Git 仓库，按锁定 SHA 导出归档。
+
 .PARAMETER SourceZip
-    离线/测试用：直接使用本地仓库 zip（根目录含 email-service/），跳过下载与远端版本检查。
+    可信的 git archive zip，必须含提交 SHA。指定 -Commit 时须提供匹配的完整 SHA。
 
 .PARAMETER KeepTemp
     保留本次下载解压的临时目录（排障用）。
@@ -83,6 +89,8 @@ param(
     [int]$KeepBackups = 0,
     [string]$Branch = '',
     [string]$Repo = '',
+    [ValidateNotNullOrEmpty()][string]$Commit,
+    [string]$SourceRepo = '',
     [string]$SourceZip = '',
     [switch]$KeepTemp,
     [switch]$NoRestartEmailService
@@ -106,6 +114,8 @@ $cli = @{
     KeepBackups = $KeepBackups
     Branch      = $Branch
     Repo        = $Repo
+    Commit      = $Commit
+    SourceRepo  = $SourceRepo
     SourceZip   = $SourceZip
     KeepTemp    = [bool]$KeepTemp
     NoHotReload = $true

@@ -1,0 +1,41 @@
+# MDT DO isolated local test server properties template
+# Copy to <your-isolated-server-dir>/server.properties (NEVER commit real server.properties).
+# Keep socketInputAddress bound to localhost/127.0.0.1 only.
+
+serverName=MDT Local Dev
+description=Isolated MDT DO dev server
+port=6567
+locale=zh_CN
+motd=MDT Local Dev Server
+
+# Leave blank to auto-detect newest server-*.jar in the server directory
+jar=
+java=java
+javaOptions=-Dfile.encoding=UTF-8 -Dsun.stdout.encoding=UTF-8 -Dsun.stderr.encoding=UTF-8 -Xms256m -Xmx1536m
+
+# Console socket required by mdt-dev.ps1 / mdt-dev.py cold-start diagnostics (localhost only)
+socketInput=true
+socketInputAddress=127.0.0.1
+socketInputPort=6859
+
+# Gameplay / logging defaults for local testing
+allowCustomClients=true
+showConnectMessages=true
+enableVotekick=true
+whitelist=false
+logging=true
+strict=true
+antiSpam=true
+autosave=false
+autoPause=false
+debug=false
+playerLimit=16
+shuffleMode=all
+hostOnStart=true
+hostMap=
+gameMode=survival
+
+# Disable auto-restart in local dev; enable in production
+autoRestartOnCrash=false
+consoleColor=true
+consoleForwardMode=new

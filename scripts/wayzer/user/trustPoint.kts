@@ -1,5 +1,6 @@
 @file:Depends("wayzer/mdtDatabase", "MDT数据库持久化")
 @file:Depends("wayzer/user/databaseFeatureSettings", "数据库业务功能开关")
+@file:Depends("wayzer/user/trustLevel", "MDT信任等级")
 @file:Depends("coreMindustry/menu", "红包 MenuV4 界面")
 
 package wayzer.user
@@ -40,6 +41,8 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.time.Duration.Companion.seconds
 
+private val trustLevel = contextScript<TrustLevel>()
+
 private val CREDIT_SHORT_NAME = "MDC"
 private val CREDIT_FULL_NAME = "MDT DO Credit"
 private val RED_PACKET_EXPIRE_MILLIS = 10 * 60_000L
@@ -48,6 +51,10 @@ private val MAX_RED_PACKET_TOTAL = 500
 private val GUEST_MDC_REQUIRED_MSG =
     "[yellow]未登录游客无法使用 MDC 经济，请先使用 [gold]/login[] 登录或 [gold]/register[] 注册。"
 private val notifyMdcChange by config.key(true, "MDC变化时是否给在线玩家发送简短提示")
+private val allowPlayerTransferAndRedPacket by config.key(
+    false,
+    "是否允许玩家间 /pay 转账与个人 /redpacket 红包（默认关闭以防变相交易 MDC；系统抽奖红包不受影响）"
+)
 
 private fun credit(amount: Int): String = "$amount $CREDIT_SHORT_NAME"
 private fun creditName(): String = "$CREDIT_SHORT_NAME（$CREDIT_FULL_NAME）"
@@ -68,10 +75,14 @@ private fun bumpCacheEpoch(uid: String) {
 }
 
 private fun mdcTransferEnabled(): Boolean =
-    isDatabaseFeatureEnabled(DatabaseFeature.MdcTransferAndRedPacket)
+    allowPlayerTransferAndRedPacket && isDatabaseFeatureEnabled(DatabaseFeature.MdcTransferAndRedPacket)
 
 private fun mdcTransferDisabledMessage(): String =
-    "[yellow]MDC转账与红包功能已被管理员关闭，请联系管理员。"
+    if (!allowPlayerTransferAndRedPacket) {
+        "[yellow]玩家间 MDC 转账与个人红包功能已关闭（防止私下倒卖/变相交易，系统活动红包不受影响）。"
+    } else {
+        "[yellow]MDC转账与红包功能已被管理员关闭，请联系管理员。"
+    }
 
 /**
  * 仅已认证账号主体（account:<id>）可持有、获取、展示与流转 MDC。
@@ -1281,6 +1292,16 @@ command("trustpoint", "管理指令：查看/修改玩家MDC") {
             )
         }
         if (arg.size < 3) replyUsage()
+        player?.let { opPlayer ->
+            val isCoreAdmin4 = with(trustLevel) { isTrustAdmin(opPlayer) }
+            if (!isCoreAdmin4) {
+                val isSenior = with(trustLevel) { isSeniorAdmin(opPlayer) }
+                val selfUid = PlayerData[opPlayer].id
+                if (!isSenior || targetUid != selfUid) {
+                    returnReply("[red]权限受限：常务管理（4-）仅可调整自己的 MDC，不能修改他人 MDC。".with())
+                }
+            }
+        }
         val op = arg[1].lowercase()
         val value = arg[2].toIntOrNull() ?: replyUsage()
         if (op in setOf("spend", "消费", "扣") && value <= 0) {
@@ -1311,6 +1332,7 @@ command("trustpoint", "管理指令：查看/修改玩家MDC") {
 }
 
 PermissionApi.registerDefault("wayzer.admin.trustPoint", group = "@admin")
+PermissionApi.registerDefault("wayzer.admin.trustPoint", group = "@seniorAdmin")
 
 registerVarForType<Player>().apply {
     registerChild("mdc", "当前MDC") { getCachedTrustPoints(PlayerData[it].id) }

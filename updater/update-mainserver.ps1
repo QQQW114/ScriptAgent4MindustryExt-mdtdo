@@ -4,7 +4,7 @@
     + email-service（只新增/更新，保护生产 config.json 与 logs）。
 
 .DESCRIPTION
-    两个服的分支约定（由 Lead 统一维护分支，本脚本只按分支名下载 zip，不切/不改任何 git 分支）：
+    两个服的分支约定（按锁定的提交下载，不切换分支）：
       * 主服 MDT DO：仓库分支 main（含账号/邮箱验证系统；本脚本默认分支）。
       * 分服 MDC DO：仓库分支 mdc-do（保持原基线、不含账号系统），用 update-subserver.bat 同步。
 
@@ -47,7 +47,7 @@
     覆盖 config.json 的 hotReloadMode：socket（默认）| auto | off。
 
 .PARAMETER Branch
-    覆盖同步使用的仓库分支（默认 main = 主服分支；一般不要改）。
+    主服固定使用 main。
 
 .PARAMETER Force
     忽略「已是最新」判断，强制重新下载并执行镜像。
@@ -76,8 +76,14 @@
 .PARAMETER Repo
     覆盖仓库（默认 QQQW114/ScriptAgent4MindustryExt-mdtdo）。
 
+.PARAMETER Commit
+    锁定目标分支上的提交 SHA 或 ref，默认锁定分支头。
+
+.PARAMETER SourceRepo
+    离线使用本地 Git 仓库，按锁定 SHA 导出归档。
+
 .PARAMETER SourceZip
-    离线/测试用：直接使用本地仓库 zip（根目录含 scripts/、email-service/），跳过下载与远端版本检查。
+    可信的 git archive zip，必须含提交 SHA。指定 -Commit 时须提供匹配的完整 SHA。
 
 .PARAMETER KeepTemp
     保留本次下载解压的临时目录（排障用）。
@@ -118,6 +124,8 @@ param(
     [int]$KeepBackups = 0,
     [string]$Branch = '',
     [string]$Repo = '',
+    [ValidateNotNullOrEmpty()][string]$Commit,
+    [string]$SourceRepo = '',
     [string]$SourceZip = '',
     [switch]$KeepTemp,
     [switch]$NoHotReload,
@@ -134,9 +142,8 @@ $ProgressPreference = 'SilentlyContinue'
 $UpdaterDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 . (Join-Path $UpdaterDir 'UpdateCommon.ps1')
 
-# 主服分支：默认 main（可用 -Branch 覆盖）
-$mainBranch = $Branch
-if ([string]::IsNullOrWhiteSpace($mainBranch)) { $mainBranch = 'main' }
+if ($Branch -and $Branch -cne 'main') { Write-Host '主服只允许 main 分支。' -ForegroundColor Red; exit 2 }
+$mainBranch = 'main'
 
 $isRollback = ([bool]$Rollback -or -not [string]::IsNullOrWhiteSpace($RollbackTo))
 $runScripts = -not [bool]$NoScripts
@@ -186,6 +193,8 @@ function New-PhaseCli {
         KeepBackups = $KeepBackups
         Branch      = $PhaseBranch
         Repo        = $Repo
+        Commit      = $Commit
+        SourceRepo  = $SourceRepo
         SourceZip   = $SourceZip
         KeepTemp    = [bool]$KeepTemp
         NoHotReload = [bool]$NoHotReload
@@ -195,12 +204,13 @@ function New-PhaseCli {
 
 $exitCodes = New-Object System.Collections.Generic.List[int]
 $scriptExit = 0
+$cli = New-PhaseCli -PhaseBranch $mainBranch
 
 # 预检：email-service 阶段已启用时，先确认 config.json 配置了 emailServicePath 且目录存在，
 # 避免「插件已经更新完、email 阶段才发现没配置」这种半更新状态。
 if ($runEmail -and -not $isRollback) {
     try {
-        $preflightConfig = Get-EffectiveConfig -UpdaterDir $UpdaterDir -Cli (New-PhaseCli -PhaseBranch $mainBranch)
+        $preflightConfig = Get-EffectiveConfig -UpdaterDir $UpdaterDir -Cli $cli
         $emailPath = [string]$preflightConfig.EmailServicePath
         if ([string]::IsNullOrWhiteSpace($emailPath)) {
             Write-Host '错误：config.json 未配置 emailServicePath（邮件服务目录），已在改动任何文件前中止。' -ForegroundColor Red
@@ -220,7 +230,6 @@ if ($runEmail -and -not $isRollback) {
 if ($runScripts) {
     Write-Host ''
     Write-Host '---------- 阶段 1/3：插件 scripts（严格镜像 + 可选运行中热重载）----------' -ForegroundColor Cyan
-    $cli = New-PhaseCli -PhaseBranch $mainBranch
     $scriptExit = [int](Invoke-MdtUpdater -Kind 'plugins' -UpdaterDir $UpdaterDir -Cli $cli)
     $exitCodes.Add($scriptExit)
     Write-Host ''
@@ -234,7 +243,6 @@ if ($runAssets) {
     } else {
         Write-Host ''
         Write-Host '---------- 阶段 2/3：服务器资源 assets（只新增/更新，同步贴图/音效）----------' -ForegroundColor Cyan
-        $cli = New-PhaseCli -PhaseBranch $mainBranch
         $assetsExit = [int](Invoke-MdtUpdater -Kind 'assets' -UpdaterDir $UpdaterDir -Cli $cli)
         $exitCodes.Add($assetsExit)
         Write-Host ''
@@ -243,20 +251,19 @@ if ($runAssets) {
 }
 
 if ($runEmail) {
-    if ($runScripts -and $scriptExit -ne 0 -and $scriptExit -ne 3) {
+    if ($exitCodes.Contains(1) -or $exitCodes.Contains(2)) {
         Write-Host ''
-        Write-Host ('阶段 1/3 未成功（退出码 {0}），为安全起见跳过 email-service 阶段（脚本未更新成功时不要继续改生产）。' -f $scriptExit) -ForegroundColor Yellow
+        Write-Host '前一阶段失败，跳过邮件服务同步。' -ForegroundColor Yellow
     } else {
         Write-Host ''
         Write-Host '---------- 阶段 3/3：email-service（只新增/更新，保护 config.json 与 logs/dist）----------' -ForegroundColor Cyan
-        $cli = New-PhaseCli -PhaseBranch $mainBranch
         $emailExit = [int](Invoke-MdtUpdater -Kind 'email' -UpdaterDir $UpdaterDir -Cli $cli)
         $exitCodes.Add($emailExit)
         Write-Host ''
         Write-Host ('阶段 3/3 结果：email-service 退出码 {0}' -f $emailExit) -ForegroundColor $(if ($emailExit -eq 0) { 'Green' } else { 'Yellow' })
         if ($emailExit -eq 0 -and -not $DryRun -and -not $NoRestartEmailService) {
             try {
-                $restartConfig = Get-EffectiveConfig -UpdaterDir $UpdaterDir -Cli (New-PhaseCli -PhaseBranch $mainBranch)
+                $restartConfig = Get-EffectiveConfig -UpdaterDir $UpdaterDir -Cli $cli
                 $taskName = [string]$restartConfig.EmailServiceTaskName
                 if ([string]::IsNullOrWhiteSpace($taskName)) { $taskName = 'MDT Email Service' }
                 $restartEnabled = $restartConfig.RestartEmailServiceAfterUpdate

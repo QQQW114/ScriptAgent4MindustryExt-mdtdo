@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    MDT 更新器：先清空服务器脚本编译缓存，再严格镜像更新插件脚本。
+    MDT 更新器：停服镜像更新插件后清理 .ktc 编译缓存。
 
 .DESCRIPTION
     本脚本 = 清空脚本编译缓存（默认 <serverScriptsPath>\cache，可在 config.json 用 cachePath 覆盖）
@@ -9,8 +9,8 @@
     缓存清空后，服务器下次启动会重新编译全部脚本（首次启动会慢一些），这是预期行为。
 
     与 update-plugins 的区别：
-      * 普通 update-plugins 默认保护 cache\（cache 在 protectedServerDirs 里），不会碰编译缓存；
-      * 本脚本会「先」清空缓存再镜像，并且不会因为「版本已是最新」而跳过——即使没有新提交，
+      * 普通 update-plugins 默认保护 cache\（cache 在 protectedServerDirs 里），仅在 .kt 变化时清理 .ktc；
+      * 本脚本会在镜像后清理 .ktc，并且不会因为「版本已是最新」而跳过——即使没有新提交，
         也会强制清理缓存并重新严格镜像一次，适合缓存损坏/需要强制重编译的场景。
 
     本脚本不会启动/重启服务器：更新完成后请自行启动服务器验证。
@@ -49,8 +49,14 @@
 .PARAMETER Repo
     覆盖仓库（默认 QQQW114/ScriptAgent4MindustryExt-mdtdo）。
 
+.PARAMETER Commit
+    锁定目标分支上的提交 SHA 或 ref，默认锁定分支头。
+
+.PARAMETER SourceRepo
+    离线使用本地 Git 仓库，按锁定 SHA 导出归档。
+
 .PARAMETER SourceZip
-    离线/测试用：直接使用本地仓库 zip，跳过下载与远端版本检查。
+    可信的 git archive zip，必须含提交 SHA。指定 -Commit 时须提供匹配的完整 SHA。
 
 .PARAMETER KeepTemp
     保留本次下载解压的临时目录（排障用）。
@@ -83,6 +89,8 @@ param(
     [int]$KeepBackups = 0,
     [string]$Branch = '',
     [string]$Repo = '',
+    [ValidateNotNullOrEmpty()][string]$Commit,
+    [string]$SourceRepo = '',
     [string]$SourceZip = '',
     [switch]$KeepTemp,
     [switch]$NoAssets
@@ -106,6 +114,8 @@ $cli = @{
     KeepBackups = $KeepBackups
     Branch      = $Branch
     Repo        = $Repo
+    Commit      = $Commit
+    SourceRepo  = $SourceRepo
     SourceZip   = $SourceZip
     KeepTemp    = [bool]$KeepTemp
 }

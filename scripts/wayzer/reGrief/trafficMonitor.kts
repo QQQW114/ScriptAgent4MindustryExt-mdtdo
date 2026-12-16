@@ -209,7 +209,7 @@ private suspend fun rotateSample() {
 }
 
 private fun canChangeBudget(operator: Player?): Boolean =
-    operator == null || with(trustLevel) { isTrustAdmin(operator) }
+    operator == null || with(trustLevel) { isSeniorAdminOrHigher(operator) }
 
 private fun formatMbps(value: Double): String = "%.2f".format(value)
 

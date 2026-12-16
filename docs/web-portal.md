@@ -1,7 +1,7 @@
 # 服务器门户 Web（`stats-web`）设计与规范
 
 > 后端：`stats-web/server/**` + `stats-web/start-web.ps1`（Windows PowerShell 5.1+ / HttpListener，公开排行榜启用时加载随门户分发的 Npgsql）；
-> 前端：`stats-web/index.html`、`markets.html`、`upload.html`、`admin.html`、`assets/**`（纯本地资源，无外网 CDN）；
+> 前端：`stats-web/index.html`、`markets.html`、`upload.html`、`rules.html`、`admin.html`、`assets/**`（纯本地资源，无外网 CDN）；
 > 游戏侧数据源：`wayzer/ext/serverStats.kts`（[server-status-stats.md](server-status-stats.md)）、`wayzer/ext/liveEventFeed.kts`（[live-events-feed.md](live-events-feed.md)）与 `wayzer/user/stockMarket.kts`（[stock-market.md](stock-market.md)）。
 
 ---
@@ -19,6 +19,7 @@
 | DP / 地图公开投稿（免登录） | `/upload.html` → `POST /api/upload` | 暂存 `stats-web/web-data/uploads/<id>/` |
 | 管理员登录与审核后台 | `/admin.html` → `/api/login`、`/api/review/*`、`DELETE /api/item` | 审核通过后原子落盘至 `external-cp/` 或 `config/maps/` |
 | 现有 DP / 地图目录 | `GET /api/catalog` | 扫描 `external-cp/`、`config/maps/` + `catalog-meta.json` |
+| 社区规则与扩展玩法协议页 | `/rules.html` | 静态规则页（非盈利声明、MDC 规则、18+ 协议与监护人反馈说明） |
 | 跨轮转历史事件分页 | `GET /api/events/history` | `live-events.jsonl` + `live-events.1..N.jsonl` |
 | 服务器日志列表 / 下载 / 尾部预览 | `/api/logs`、`/api/logs/download`、`/api/logs/tail` | `mdtserver/config/logs/` 白名单文件（默认需管理员登录） |
 
@@ -60,9 +61,9 @@ cd stats-web
 .\start-web.ps1 -GenPasswordHash "你的新密码"          # 生成 PBKDF2 哈希填入 admin.passwordHash
 ```
 
-- **反代与 `X-Forwarded-For`**：默认只监听 `127.0.0.1`，公网强烈建议由 Nginx/Caddy 反代提供 HTTPS。`security.trustProxyHeaders=true` **仅在 `security.trustedProxies` 非空且直连对端命中白名单时生效**，并取**最右侧非受信段**作为真实客户端 IP（防止客户端伪造最左段）；未配置 `trustedProxies` 时一律忽略 XFF：
+- **反代与 `X-Forwarded-For` / `CF-Connecting-IP`**：默认只监听 `127.0.0.1`，公网强烈建议由前置反代提供 HTTPS。`security.trustProxyHeaders=true` **仅在 `security.trustedProxies` 非空且直连对端命中白名单时生效**：若存在 `CF-Connecting-IP`（Cloudflare Tunnel 注入）则优先采信，否则从 `X-Forwarded-For` 取**最右侧非受信段**作为真实客户端 IP（防止客户端伪造最左段）；未配置 `trustedProxies` 时一律忽略代理头：
   ```json
-  "security": { "trustProxyHeaders": true, "trustedProxies": ["127.0.0.1"] }
+  "security": { "trustProxyHeaders": true, "trustedProxies": ["127.0.0.1", "::1"] }
   ```
 - **旧配置自动迁移**：缺少 `web-config.json` 但存在旧 `web-config.ps1` 时，启动自动迁移 `$WebBind/$WebPort/$WebStatsJson` 生成 `web-config.json` 并将旧文件重命名为 `web-config.ps1.bak-<时间>`（幂等、失败自动回退）。生产升级时切勿用仓库默认 `web-config.json` 覆盖生产文件。
 
@@ -103,6 +104,24 @@ cd stats-web
    ```
 
 4. 在本机 `web-config.json` 设置 `pg.enabled=true`、`pg.database` 和 `pg.password`，重启门户后请求 `/api/public/leaderboards`，确认返回 `available:true`。Npgsql 4.1.14 随 `stats-web/libs/` 分发。Windows PowerShell 5.1 使用 `net462/`，PowerShell 7 使用 `netcoreapp3.0/`。
+
+### 2.4 无 443 端口 VPS 使用 Cloudflare Tunnel（`cloudflared`）套 HTTPS
+
+若 VPS 无可用公网 443 端口或不希望直接暴露源站 IP，推荐使用 Cloudflare Tunnel 由本机 `cloudflared` 主动出站建立加密隧道，前端自动获得 Cloudflare HTTPS 证书（配套模板位于 `stats-web/deploy/cloudflared/`，该目录已由静态白名单拦截，不会对外暴露）：
+
+1. **收紧本机监听**：参考 `stats-web/deploy/cloudflared/web-config.tunnel.example.json`，将生产 `web-config.json` 改为：
+   - `"bind": "127.0.0.1"`（不再直绑 `0.0.0.0`）；
+   - `"admin.password": ""` 且填写 `-GenPasswordHash` 生成的 `passwordHash`；
+   - `"security": { "trustProxyHeaders": true, "trustedProxies": ["127.0.0.1", "::1"] }`（使 `portal-http.ps1` 自动采信 `CF-Connecting-IP` 用于限频与审计日志）。
+2. **关闭公网直连端口**：在 VPS 安全组 / Windows 防火墙中撤掉原门户端口（如 `40148` / `6569`）的公网入站放行规则，防止访客绕过 HTTPS 与 Cloudflare 直接打到明文 HTTP。
+3. **配置并安装 `cloudflared`**：
+   - 在 Cloudflare Zero Trust → **Networks → Tunnels** 创建 Tunnel（或命令行 `cloudflared tunnel create`），将域名 CNAME 指向该 Tunnel；
+   - 参考 `stats-web/deploy/cloudflared/config.yml.example` 将 `hostname` 转发到 `http://127.0.0.1:<门户端口>`（凭据 JSON 与真实 Tunnel UUID 保存在宿主机受限目录，切勿提交到仓库）；
+   - Windows 上以管理员运行 `cloudflared service install` 注册为开机自启系统服务。
+4. **开启强制 HTTPS 与后台二次保护（推荐）**：
+   - 在 Cloudflare 域名控制台开启 **Always Use HTTPS**；
+   - 在 Zero Trust → **Access → Applications** 可为 `/admin.html`、`/api/login`、`/api/review/*`、`/api/logs*` 额外叠一层邮箱一次性验证码白名单，即便管理密码泄露也无法从公网触达后台。
+5. **验收**：通过 `https://<你的域名>/`、`/rules.html`、`/api/health` 访问正常，确认旧 `http://<VPS_IP>:<端口>` 已无法直连，且 `portal.log` 中记录的客户端 IP 为真实访客 IP 而非 `127.0.0.1`。
 
 ---
 
@@ -150,7 +169,7 @@ cd stats-web
 | **文件类型与文件名校验** | 除扩展名白名单外执行**结构级校验**：`.zip` 校验 `PK` 头及尾部 64KB EOCD；`.json` 必须可完整解析；`.hjson/.json5` 校验首非空为 `{`/`[`；`.msav` 必须可解压且明文为 `MSAV` + 合法版本号。拒绝路径分隔符、控制字符、`"\|<>?*: `（含 NTFS ADS `:`）及 Windows 保留名（`CON/PRN/AUX/NUL/COM1-9/LPT1-9`） |
 | **公开事件流脱敏** | 游戏侧 `liveEventFeed.kts` 不再写 `playerId`；Web API 自动过滤旧事件文件中残留 `playerId` 的记录，并隐藏 `/login`、`/register` 等指令聊天；`keyword` 检索仅匹配公开字段 |
 | **公开排行榜脱敏** | 只查询有效账号的排行、脱敏昵称和值。昵称去掉标记后，用首个字母或汉字加 `***`，其余统一显示 `玩家`。`web_readonly` 的业务权限限于读取脱敏视图，没有原始业务表读写权限 |
-| **路径穿越与敏感文件隔离** | 静态路由屏蔽 `server/`、`web-data/`、`web-config.*`、`start-web.*`，拒绝 `..`/隐藏段/非白名单扩展名及尾斜杠（`/index.html/` → 404）；配额只对真正受理的上传/下载计数，避免垃圾 4xx 耗尽正常用户额度 |
+| **路径穿越与敏感文件隔离** | 静态路由屏蔽 `server/`、`web-data/`、`deploy/`、`web-config.*`、`start-web.*`，拒绝 `..`/隐藏段/非白名单扩展名及尾斜杠（`/index.html/` → 404）；配额只对真正受理的上传/下载计数，避免垃圾 4xx 耗尽正常用户额度 |
 | **噪声与可选控制台降级** | 客户端提前断开（`IOException/HttpListenerException/ObjectDisposedException`）静默计数到 `/api/health.clientDisconnects`；真异常按同签名 60s 限频写 `portal.log`；游戏控制台（6859）为**可选增强**，不可达时审核照常成功，返回中性 `reloadHint` 与 `optional:true`，不记 WARN/ERROR |
 | **CSP 与第三方请求** | `connect-src 'self'` 会拦截 `quote.js` 对远程一言 API 的请求并静默降级至本地 1484 条语料，默认不向第三方发起请求 |
 

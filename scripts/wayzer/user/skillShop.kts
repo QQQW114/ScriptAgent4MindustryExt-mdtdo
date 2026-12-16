@@ -3,6 +3,7 @@
 @file:Depends("wayzer/user/shopCore", "通用商店核心")
 @file:Depends("wayzer/user/ext/skills", "技能系统")
 @file:Depends("wayzer/user/trustPoint", "MDC")
+@file:Depends("wayzer/user/riskAgreement", "扩展玩法18+授权协议")
 @file:Depends("wayzer/user/seniorityLevel", "资历等级")
 @file:Depends("wayzer/ext/playerRecognition", "认可数据")
 @file:Depends("coreMindustry/menu", "技能商店菜单")
@@ -133,6 +134,7 @@ private data class SkillShopDefinition(
 private val shopList = contextScript<wayzer.user.ShopList>()
 private val shopCore = contextScript<wayzer.user.ShopCore>()
 private val trustPoint = contextScript<wayzer.user.TrustPoint>()
+private val riskAgreement = contextScript<wayzer.user.RiskAgreement>()
 private val seniorityLevel = contextScript<wayzer.user.SeniorityLevel>()
 private val recognition = contextScript<wayzer.ext.PlayerRecognition>()
 private val funRules = contextScript<wayzer.map.FunRuleModes>()
@@ -153,13 +155,13 @@ private val skillDefinitions = listOf(
     SkillShopDefinition("10", "rain", "唤雨", "让当前地图下雨60秒", buyPrice = 10, useCost = 0, cooldownMillis = 240_000, ignoreNoSkills = true, pvpDisabled = false),
     SkillShopDefinition("11", "kickmebutoct", "踢自己送oct", "踢出自己并为本队召唤oct", buyPrice = 60, useCost = 10, oncePerGame = true),
     SkillShopDefinition("12", "imcute", "我很可爱", "为自己添加2 MDC", buyPrice = 1, useCost = 0, oncePerGame = true, ignoreNoSkills = true, pvpDisabled = false, allowDead = true),
-    SkillShopDefinition("13", "lottery", "抽奖", "随机获得少量或大量MDC", buyPrice = 20, useCost = 5, oncePerGame = true, ignoreNoSkills = true, pvpDisabled = false, allowDead = true),
+    SkillShopDefinition("13", "lottery", "抽奖", "随机获得MDC（公示概率：1 MDC 47.62% / 2 MDC 23.81% / 5 MDC 14.29% / 10 MDC 12.38% / 99 MDC 1.90%；首次使用需同意 18+ 协议）", buyPrice = 20, useCost = 5, oncePerGame = true, ignoreNoSkills = true, pvpDisabled = false, allowDead = true),
     SkillShopDefinition("14", "randomunit", "随机单位", "从所有可召唤单位中抽一个", buyPrice = 60, useCost = 10, oncePerGame = true),
-    SkillShopDefinition("15", "ultirandom", "[purple]终极随机", "谁知道会出现什么呢？", buyPrice = 200, useCost = 66, cooldownMillis = 20_000),
+    SkillShopDefinition("15", "ultirandom", "[purple]终极随机", "谁知道会出现什么呢？（含随机积分事件，首次使用需同意 18+ 协议）", buyPrice = 200, useCost = 66, cooldownMillis = 20_000),
     SkillShopDefinition("16", "missilestorm", "导弹风暴", "5秒内持续召唤随机创伤导弹", buyPrice = 100, useCost = 20, cooldownMillis = 300_000),
     SkillShopDefinition("17", "fishonlyyou", "此生只属鱼你", "召唤一只只属于你的飞行 risso 鱼鱼，会试图跟随你（释放消耗2 MDC）", buyPrice = 10, useCost = 2, requiredLevelCode = "2"),
     SkillShopDefinition("18", "missileburst", "导弹连射", "从当前单位朝向连续发射40个合金创伤分裂小导弹", buyPrice = 100, useCost = 10),
-    SkillShopDefinition("19", "facephd", "[gold]对面对面读博", "双方下注猜胜负；PVP赌胜队，非PVP赌本局正常完成或失败/换图；发起者额外支付10%手续费", buyPrice = 200, useCost = 0, oncePerGame = true, ignoreNoSkills = true, pvpDisabled = false, allowDead = true),
+    SkillShopDefinition("19", "facephd", "[gold]对面对面读博", "纯荣誉局势预言对决（不扣除、不转移任何 MDC）；PVP 猜胜队，非 PVP 猜本局成败", buyPrice = 200, useCost = 0, oncePerGame = true, ignoreNoSkills = true, pvpDisabled = false, allowDead = true),
     // 20-30 为抽奖互通协议技能（传说 5 项 + 超越 6 项，商店高价直购，抽奖可免费抽中）
     SkillShopDefinition("20", "proto_full_battery", "[gold]能源满充协议", "充满当前队伍所有电池储备", buyPrice = 5000, useCost = 45, requiredLevelCode = "2", oncePerGame = true, protocolTier = ProtocolTier.LEGENDARY),
     SkillShopDefinition("21", "proto_overdrive600", "[gold]过充超速协议", "脚下己方建筑获得600%效率120秒", buyPrice = 5000, useCost = 25, requiredLevelCode = "2", cooldownMillis = 500_000, protocolTier = ProtocolTier.LEGENDARY),
@@ -291,7 +293,7 @@ private fun compactShopDescription(def: SkillShopDefinition): String = when (def
     "missilestorm" -> "5秒随机导弹风暴"
     "fishonlyyou" -> "召唤专属跟随鱼鱼"
     "missileburst" -> "朝向连射40发小导弹"
-    "facephd" -> "下注猜胜负，发起者付手续费"
+    "facephd" -> "纯荣誉预言对决(不转移MDC)"
     "proto_full_battery" -> "充满本队全部电池储备"
     "proto_overdrive600" -> "脚下建筑600%效率120s"
     "proto_last_breath" -> "核心120秒无敌保护罩"
@@ -1259,13 +1261,15 @@ private suspend fun settleOrRefundInterruptedFaceDoctorBets(reason: String) {
 }
 
 private fun settleFaceDoctorBet(bet: FaceDoctorBet, casterWon: Boolean, reason: String) {
-    val pot = faceDoctorPot(bet.wager)
-    val winnerUid = if (casterWon) bet.casterUid else bet.targetUid
     val winnerName = if (casterWon) bet.casterName else bet.targetName
     val loserName = if (casterWon) bet.targetName else bet.casterName
-    with(trustPoint) { addCurrentTrustPoints(winnerUid, pot, "面对面读博奖金") }
+    if (bet.wager > 0) {
+        // 兼容历史遗留未结算记录：按原规则退回本金，不再跨玩家转移 MDC。
+        faceDoctorRefund(bet, "已升级为纯荣誉对决($reason)")
+        return
+    }
     broadcast(
-        "[gold]面对面读博结算[white]：$winnerName[white] 赢走了 $loserName[white] 的下注，获得赌池 [gold]$pot MDC[white]！[gray]（$reason）".with(),
+        "[gold]面对面读博结果[white]：$winnerName[white] 预言成功，在这场纯荣誉对决中战胜了 $loserName[white]！[gray]（$reason）".with(),
         quite = true
     )
 }
@@ -1293,21 +1297,16 @@ private suspend fun settlePendingFaceDoctorBets(winner: Team, playerWon: Boolean
 }
 
 private suspend fun askFaceDoctorAccept(caster: Player, target: Player, wager: Int, kind: FaceDoctorBetKind, team: Team?): Boolean? {
-    val fee = faceDoctorFee(wager)
-    val pot = faceDoctorPot(wager)
     val msg = buildString {
-        appendLine("[gold]${caster.plainName()}[white] 想要和你发起面对面读博。")
-        appendLine("[cyan]他赌：[white]${faceDoctorBetText(kind, team)}")
-        appendLine("[cyan]双方赌注：[gold]各 $wager MDC")
-        appendLine("[cyan]你接受后会先暂扣：[gold]$wager MDC")
-        appendLine("[cyan]对方发起手续费：[gold]$fee MDC[gray]（仅发起者额外支付）")
-        append("[green]胜者将拿走双方赌注之和：[gold]$pot MDC[green]；手续费不进入奖池。")
+        appendLine("[gold]${caster.plainName()}[white] 想邀请你进行一场面对面读博（纯荣誉预言对决）。")
+        appendLine("[cyan]对方预言：[white]${faceDoctorBetText(kind, team)}")
+        append("[green]本玩法已改为纯荣誉对决：不扣除、不转移双方任何 MDC，仅广播对决胜负。")
     }
     return MenuV4.confirm(
         player = target,
-        title = "面对面读博请求",
+        title = "面对面读博（纯荣誉对决）",
         message = msg,
-        confirmText = MenuV4Theme.tint(MenuV4Theme.SUCCESS, "接受下注"),
+        confirmText = MenuV4Theme.tint(MenuV4Theme.SUCCESS, "接受对决"),
         cancelText = MenuV4Theme.tint(MenuV4Theme.DANGER, "拒绝"),
         confirmIcon = "ok",
         timeout = 30.seconds,
@@ -1331,7 +1330,7 @@ private suspend fun tryStartFaceDoctorBet(caster: Player, target: Player, wager:
         return
     }
     if (Vars.state.rules.pvp != (kind == FaceDoctorBetKind.PvpTeam)) {
-        caster.sendMessage("[yellow]当前地图模式已变化，请重新打开面对面读博菜单选择赌局。")
+        caster.sendMessage("[yellow]当前地图模式已变化，请重新打开面对面读博菜单选择预言目标。")
         return
     }
     if (faceDoctorUsedThisGame.contains(casterUuid)) {
@@ -1350,25 +1349,11 @@ private suspend fun tryStartFaceDoctorBet(caster: Player, target: Player, wager:
         caster.sendMessage("[yellow]目标玩家尚未登录账号，无法对其发起面对面读博。")
         return
     }
-    val fee = faceDoctorFee(wager)
-    val casterCost = wager + fee
     val casterUid = PlayerData[caster].id
     val targetUid = PlayerData[target].id
-    val (casterPoints, targetPoints) = db {
-        with(trustPoint) { getTrustPoints(casterUid) to getTrustPoints(targetUid) }
-    }
-    if (casterPoints < casterCost) {
-        caster.sendMessage("[red]MDC不足：你需要下注 $wager MDC 并支付手续费 $fee MDC，共 $casterCost MDC；当前 $casterPoints。")
-        return
-    }
-    if (targetPoints < wager) {
-        caster.sendMessage("[yellow]目标玩家MDC不足，无法接受 $wager MDC 赌注。")
-        target.sendMessage("[yellow]${caster.plainName()} 试图向你发起面对面读博，但你当前MDC不足以支付 $wager MDC 赌注。")
-        return
-    }
 
-    broadcast("[gold]{caster.name}[white]向[gold]{target.name}[white]发起了面对面读博请求！".with("caster" to caster, "target" to target), quite = true)
-    val accepted = askFaceDoctorAccept(caster, target, wager, kind, team)
+    broadcast("[gold]{caster.name}[white]向[gold]{target.name}[white]发起了面对面读博（纯荣誉对决）邀请！".with("caster" to caster, "target" to target), quite = true)
+    val accepted = askFaceDoctorAccept(caster, target, 0, kind, team)
     if (accepted != true) {
         caster.sendMessage("[yellow]面对面读博已取消：目标拒绝或超时。")
         target.sendMessage("[yellow]你已拒绝/超时未接受面对面读博。")
@@ -1397,8 +1382,8 @@ private suspend fun tryStartFaceDoctorBet(caster: Player, target: Player, wager:
         casterName = caster.name,
         targetUid = targetUid,
         targetName = target.name,
-        wager = wager,
-        fee = fee,
+        wager = 0,
+        fee = 0,
         kind = kind,
         team = team,
     )
@@ -1411,41 +1396,11 @@ private suspend fun tryStartFaceDoctorBet(caster: Player, target: Player, wager:
             caster.sendMessage("[red]面对面读博每局只能成功发起一次。")
             return
         }
-        withContext(NonCancellable) {
-            val failure = db {
-                with(trustPoint) {
-                    when {
-                        getTrustPoints(casterUid) < casterCost ->
-                            "[red]MDC不足：下注前余额发生变化，已取消。" to "[yellow]面对面读博取消：对方余额不足。"
-                        getTrustPoints(targetUid) < wager ->
-                            "[yellow]面对面读博取消：目标MDC不足，无法支付赌注。" to
-                                "[red]MDC不足，无法支付赌注：你需要 $wager MDC 才能接受下注。"
-                        !spendTrustPoints(casterUid, casterCost, "Skill:facephd") ->
-                            "[red]扣除下注/手续费失败，已取消。" to null
-                        !spendTrustPoints(targetUid, wager, "Skill:facephd") -> {
-                            addCurrentTrustPoints(casterUid, casterCost, "面对面读博退款")
-                            "[yellow]目标扣除下注失败，已退回你的下注与手续费。" to
-                                "[red]MDC不足或扣除下注失败，无法支付赌注，面对面读博已取消。"
-                        }
-                        else -> {
-                            faceDoctorPendingBets[casterUuid] = bet
-                            persistFaceDoctorPendingBets()
-                            null
-                        }
-                    }
-                }
-            }
-            if (failure == null) {
-                if (roundId == faceDoctorRoundId) faceDoctorUsedThisGame.add(casterUuid)
-            } else {
-                caster.sendMessage(failure.first)
-                failure.second?.let { target.sendMessage(it) }
-            }
-            failure
-        }?.let { return }
+        faceDoctorPendingBets[casterUuid] = bet
+        faceDoctorUsedThisGame.add(casterUuid)
     }
     broadcast(
-        "[gold]${bet.casterName}[white]和[gold]${bet.targetName}[white]发起了面对面赌博！双方各下注[gold]${wager} MDC[white]。如果 [cyan]${faceDoctorBetText(kind, team)}[white]，则[gold]${bet.casterName}[white]将获得赌池[gold]${faceDoctorPot(wager)} MDC[white]！".with(),
+        "[gold]${bet.casterName}[white]和[gold]${bet.targetName}[white]开启了面对面读博（纯荣誉对决）！如果 [cyan]${faceDoctorBetText(kind, team)}[white]，则[gold]${bet.casterName}[white]获胜！".with(),
         quite = true
     )
 }
@@ -1511,7 +1466,7 @@ private suspend fun openFaceDoctorTargetMenu(caster: Player, wager: Int, kind: F
                         cell = { height(36f); minWidth(90f); padRight(8f) },
                     )
                     label(
-                        text = "[cyan]赌注：[gold]$wager MDC  [lightgray]|  [white]${faceDoctorBetText(kind, team)}",
+                        text = "[cyan]纯荣誉对决（不转移 MDC）  [lightgray]|  [white]${faceDoctorBetText(kind, team)}",
                         align = "left",
                         wrap = true,
                         cell = { growX() },
@@ -1524,7 +1479,7 @@ private suspend fun openFaceDoctorTargetMenu(caster: Player, wager: Int, kind: F
                     val data = PlayerData[target]
                     actionRow(
                         title = "${target.name} [gray](${data.shortId})[]",
-                        subtitle = "赌注 $wager MDC · 点击后发送请求",
+                        subtitle = "纯荣誉预言对决 · 点击发送邀请",
                         icon = "players",
                         iconColor = MenuV4Theme.INFO,
                         action = targetActs.getValue(target.id()),
@@ -1568,7 +1523,6 @@ private suspend fun openFaceDoctorTeamMenu(caster: Player, wager: Int) {
                 }
                 val backAct = action("sshop_fd_nonpvp_back") {
                     selfModal.close()
-                    openFaceDoctorWagerMenu(caster)
                 }
 
                 responsiveModal(
@@ -1586,7 +1540,7 @@ private suspend fun openFaceDoctorTeamMenu(caster: Player, wager: Int) {
                             cell = { height(36f); minWidth(90f); padRight(8f) },
                         )
                         label(
-                            text = "[cyan]非PVP地图赌本局最终结果（赌注 [gold]$wager MDC[cyan]）",
+                            text = "[cyan]非PVP地图预言本局最终结果（纯荣誉对决，不扣 MDC）",
                             align = "left",
                             wrap = true,
                             cell = { growX() },
@@ -1596,20 +1550,20 @@ private suspend fun openFaceDoctorTeamMenu(caster: Player, wager: Int) {
                     divider(color = MenuV4Theme.ACCENT, height = 2f, padV = 4f)
                     row()
                     actionRow(
-                        title = MenuV4Theme.tint(MenuV4Theme.SUCCESS, "赌本局正常完成"),
-                        subtitle = "玩家方胜利时发起者赢得赌池",
+                        title = MenuV4Theme.tint(MenuV4Theme.SUCCESS, "预言本局正常完成"),
+                        subtitle = "玩家方胜利时发起者赢得本场荣誉对决",
                         icon = "ok",
                         iconColor = MenuV4Theme.SUCCESS,
-                        trailing = MenuV4Theme.tint(MenuV4Theme.ACCENT, "${faceDoctorPot(wager)} MDC"),
+                        trailing = MenuV4Theme.tint(MenuV4Theme.ACCENT, "纯荣誉"),
                         action = winAct,
                     )
                     row()
                     actionRow(
-                        title = MenuV4Theme.tint(MenuV4Theme.DANGER, "赌本局失败/换图"),
-                        subtitle = "失败、投降或中途换图时发起者赢得赌池",
+                        title = MenuV4Theme.tint(MenuV4Theme.DANGER, "预言本局失败/换图"),
+                        subtitle = "失败、投降或中途换图时发起者赢得本场荣誉对决",
                         icon = "warning",
                         iconColor = MenuV4Theme.DANGER,
-                        trailing = MenuV4Theme.tint(MenuV4Theme.ACCENT, "${faceDoctorPot(wager)} MDC"),
+                        trailing = MenuV4Theme.tint(MenuV4Theme.ACCENT, "纯荣誉"),
                         action = loseAct,
                     )
                 }
@@ -1639,7 +1593,6 @@ private suspend fun openFaceDoctorTeamMenu(caster: Player, wager: Int) {
         ui {
             val backAct = action("sshop_fd_team_back") {
                 selfModal.close()
-                openFaceDoctorWagerMenu(caster)
             }
             val prevAct = action("sshop_fd_team_prev") {
                 if (safePage > 1) {
@@ -1675,7 +1628,7 @@ private suspend fun openFaceDoctorTeamMenu(caster: Player, wager: Int) {
                         cell = { height(36f); minWidth(90f); padRight(8f) },
                     )
                     label(
-                        text = "[cyan]选择你认为会赢得本局PVP的队伍（赌注 [gold]$wager MDC[cyan]）",
+                        text = "[cyan]选择你认为会赢得本局PVP的队伍（纯荣誉对决，不扣 MDC）",
                         align = "left",
                         wrap = true,
                         cell = { growX() },
@@ -1687,7 +1640,7 @@ private suspend fun openFaceDoctorTeamMenu(caster: Player, wager: Int) {
                 pageTeams.forEach { t ->
                     actionRow(
                         title = "[white]${teamDisplay(t)}",
-                        subtitle = "赌此队赢得本局PVP",
+                        subtitle = "预言此队赢得本局PVP",
                         icon = "players",
                         iconColor = MenuV4Theme.INFO,
                         action = teamActs.getValue(t.id),
@@ -1721,54 +1674,8 @@ private suspend fun openFaceDoctorWagerMenu(caster: Player) {
         caster.sendMessage("[red]$it")
         return
     }
-    MenuV4.openModal(
-        player = caster,
-        title = "对面对面读博",
-        timeout = 60.seconds,
-        layer = MenuV4Layer.MODAL,
-    ) {
-        val selfModal = this
-        ui {
-            val wagerActs = faceDoctorWagers.associateWith { wager ->
-                action("sshop_fd_wager_$wager") {
-                    selfModal.close()
-                    openFaceDoctorTeamMenu(caster, wager)
-                }
-            }
-
-            responsiveModal(
-                desktopWidth = MenuV4Theme.WIDTH_MODAL,
-                compactWidth = MenuV4Theme.WIDTH_MODAL_COMPACT,
-                margin = 14f,
-            ) {
-                table(background = MenuV4Theme.SURFACE_INSET, margin = 10f, align = "left", cell = { growX(); padBottom(8f) }) {
-                    label(
-                        text = buildString {
-                            appendLine("[cyan]选择赌注档位。")
-                            appendLine(MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "发起者额外支付赌注10%的手续费（至少1 MDC）；双方下注会暂扣，胜者获得双方下注之和。"))
-                            append(MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, "PVP地图需选择你赌赢的队伍；非PVP地图需选择本局正常完成或失败/换图。"))
-                        },
-                        align = "left",
-                        wrap = true,
-                        cell = { growX() },
-                    )
-                }
-                row()
-                faceDoctorWagers.forEach { wager ->
-                    val fee = faceDoctorFee(wager)
-                    actionRow(
-                        title = MenuV4Theme.tint(MenuV4Theme.ACCENT, "$wager MDC"),
-                        subtitle = "手续费 $fee MDC · 胜者获得 ${faceDoctorPot(wager)} MDC",
-                        icon = "star",
-                        iconColor = MenuV4Theme.ACCENT,
-                        trailing = MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "选择"),
-                        action = wagerActs.getValue(wager),
-                    )
-                    row()
-                }
-            }
-        }
-    }
+    // 已改为纯荣誉预言对决（不扣除、不转移任何 MDC），直接进入预言目标选择。
+    openFaceDoctorTeamMenu(caster, 0)
 }
 
 private fun spawnMissileBurstOnce(player: Player, missileType: UnitType, index: Int): Boolean {
@@ -2818,6 +2725,7 @@ command("lottery", "商店技能：抽奖".with(), commands = SkillCommands) {
     val def = skillByCode.getValue("lottery")
     attr(ShopSkillPrecheck(def)); attr(SkillCooldown())
     skillBody {
+        if (!with(riskAgreement) { ensureRiskAgreementAccepted(player, "商店技能 · 抽奖") }) return@skillBody
         prepareUseError(player, def)?.let { returnReply("[red]无法使用技能：$it".with()) }
         val reward = lotteryReward()
         val playerUid = uid(player)
@@ -2882,7 +2790,7 @@ command("missileburst", "商店技能：导弹连射".with(), commands = SkillCo
 }
 
 command("facephd", "商店技能：[gold]对面对面读博".with(), commands = SkillCommands) {
-    aliases = listOf("对面对面读博", "面对面读博", "读博", "赌博", "faceDoctor")
+    aliases = listOf("对面对面读博", "面对面读博", "读博", "faceDoctor")
     val def = skillByCode.getValue("facephd")
     attr(ClientOnly)
     skillBody {
@@ -2924,6 +2832,7 @@ command("ultirandom", "商店技能：[purple]终极随机".with(), commands = S
     val def = skillByCode.getValue("ultirandom")
     attr(ShopSkillPrecheck(def)); attr(SkillCooldown(def.cooldownMillis ?: -1))
     skillBody {
+        if (!with(riskAgreement) { ensureRiskAgreementAccepted(player, "商店技能 · 终极随机") }) return@skillBody
         prepareUseError(player, def)?.let { returnReply("[red]无法使用技能：$it".with()) }
         broadcast("[purple]{player.name}[white]释放了[purple]终极随机[white]，即将开始....".with("player" to player), quite = true)
         for (i in 3 downTo 1) {

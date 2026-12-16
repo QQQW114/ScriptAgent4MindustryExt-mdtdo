@@ -128,7 +128,7 @@ private fun notifyAdmins(message: String) {
 }
 
 private fun canManageCleaner(player: Player): Boolean =
-    with(trustLevel) { isTrustAdmin(player) }
+    with(trustLevel) { isSeniorAdminOrHigher(player) }
 
 private fun cleanupNow(limit: Int? = null, manual: Boolean = false): Int {
     val candidates = onlineForceObCandidates()

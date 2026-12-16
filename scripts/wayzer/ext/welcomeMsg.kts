@@ -15,8 +15,11 @@ val customWelcome by config.key("customWelcome", true, "是否开启自定义进
 val type by config.key(MsgType.InfoMessage, "发送方式")
 val template by config.key(
     """
-    Welcome to this Server
+    [gold]Welcome to MDT DO · Mindustry 开源社区服[]
     [green]欢迎来自[acid]{region}[green]的{player.joinName}[green]来到本服务器[]
+    [lightgray]• 本服为个人兴趣自费维护的免费非盈利社区，不收费、无充值。[]
+    [lightgray]• MDC 仅为局内虚拟娱乐积分，严禁私下以现金/红包/实物买卖；禁止违规聊天、像素画及帖子。[]
+    [lightgray]• 高波动签到/抽奖/模拟盘等扩展玩法需满 18 岁确认，详见 [gold]/agreement[] 与 [gold]/wiki[]。[]
 """.trimIndent(), "欢迎信息模板"
 )
 val welcomeTemplate by config.key(

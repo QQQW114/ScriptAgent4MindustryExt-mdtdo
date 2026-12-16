@@ -56,6 +56,16 @@ private val MAIL_INPUT_TIMEOUT_MILLIS = 15 * 60_000
 private val MAIL_MAX_TITLE_LENGTH = 48
 private val MAIL_MAX_BODY_LENGTH = 2400
 private val MAIL_MAX_TICKET_AMOUNT = 99
+private val dailyMailMdcLimit by config.key(
+    0,
+    "核心 4 级管理员每日单人邮件 MDC 面额上限（0 表示无上限，严格仅限核心 4 级，4- 不可发信）"
+)
+private val countableExchangeEnabled by config.key(
+    false,
+    "是否启用计数型资产/道具交换接口（默认关闭以防变相交易 MDC 或抽奖券）"
+)
+
+private fun effectiveMailMdcLimit(): Int = dailyMailMdcLimit.coerceAtLeast(0)
 private val MAIL_ADMIN_PAGE_SIZE = 5
 private val MAIL_INBOX_PAGE_SIZE = 5
 private val MAIL_COL_DESKTOP = 780f
@@ -241,11 +251,13 @@ private val MAIL_REWARD_HANDLERS: List<MailRewardHandler> = listOf(
         displayName = "MDC",
         formatLabel = { amount, _ -> "$amount MDC" },
         validate = { amount, _, ctx ->
+            val limit = effectiveMailMdcLimit()
             when {
-                amount < 0 || amount > MdtStorage.DAILY_MAIL_MDC_LIMIT ->
-                    "每人单人可领 MDC 必须在 0~${MdtStorage.DAILY_MAIL_MDC_LIMIT} 之间（按单人面额计，不乘人数）。"
-                amount > ctx.remainingDailyMdc ->
-                    "每人今日剩余 MDC 面额不足（剩余 ${ctx.remainingDailyMdc} / ${MdtStorage.DAILY_MAIL_MDC_LIMIT}，全服派发按单人面额扣减）。"
+                amount < 0 -> "每人单人可领 MDC 不能为负数。"
+                limit > 0 && amount > limit ->
+                    "每人单人可领 MDC 必须在 0~$limit 之间（按单人面额计，不乘人数）。"
+                limit > 0 && amount > ctx.remainingDailyMdc ->
+                    "每人今日剩余 MDC 面额不足（剩余 ${ctx.remainingDailyMdc} / $limit，全服派发按单人面额扣减）。"
                 else -> null
             }
         },
@@ -930,8 +942,9 @@ private suspend fun openMailAdminHome(player: Player) {
 
     MenuV4(player, layer = MenuV4Layer.MAIN) {
         val selfMenu = this
+        val limit = effectiveMailMdcLimit()
         val usedToday = db { MdtStorage.getDailyMailMdcUsed(actor.subjectUid) }
-        val remainingToday = (MdtStorage.DAILY_MAIL_MDC_LIMIT - usedToday).coerceAtLeast(0)
+        val remainingToday = if (limit <= 0) Int.MAX_VALUE else (limit - usedToday).coerceAtLeast(0)
         val sentPreview = db { MdtStorage.listAdminMailsPaged(null, 0, 1) }
         val draft = getOrCreateDraft(actor)
 
@@ -965,7 +978,11 @@ private suspend fun openMailAdminHome(player: Player) {
                     row()
                     sectionHeader(
                         title = "[gold]游戏内邮件管理中心[]",
-                        subtitle = "4 级专属：支持以服务器或个人名义发信、自由/模板编辑与全服管理 · 单人上限 ${MdtStorage.DAILY_MAIL_MDC_LIMIT} MDC/日",
+                        subtitle = if (limit <= 0) {
+                            "核心 4 级专属：支持以服务器或个人名义发信、自由/模板编辑与全服管理 · 单人 MDC 无上限"
+                        } else {
+                            "核心 4 级专属：支持以服务器或个人名义发信、自由/模板编辑与全服管理 · 单人上限 $limit MDC/日"
+                        },
                         rightContent = {
                             pillTag(
                                 text = if (actor.isStaffTemp) "双因子(${actor.trustLevelCode})" else "等级 ${actor.trustLevelCode}",
@@ -978,14 +995,18 @@ private suspend fun openMailAdminHome(player: Player) {
                         defaults { growX(); uniformX(); pad(3f) }
                         kpiTile(
                             caption = "每人今日已发 MDC",
-                            valueMarkup = "[gold]$usedToday[] / ${MdtStorage.DAILY_MAIL_MDC_LIMIT}",
+                            valueMarkup = if (limit <= 0) "[gold]$usedToday[]" else "[gold]$usedToday[] / $limit",
                             accentColor = MenuV4Theme.ACCENT,
                             icon = "star",
                         )
                         kpiTile(
                             caption = "每人今日剩余 MDC",
-                            valueMarkup = if (remainingToday > 0) "[green]$remainingToday[]" else "[red]0[]",
-                            accentColor = if (remainingToday > 0) MenuV4Theme.SUCCESS else MenuV4Theme.DANGER,
+                            valueMarkup = when {
+                                limit <= 0 -> "[green]无上限[]"
+                                remainingToday > 0 -> "[green]$remainingToday[]"
+                                else -> "[red]0[]"
+                            },
+                            accentColor = if (limit <= 0 || remainingToday > 0) MenuV4Theme.SUCCESS else MenuV4Theme.DANGER,
                             icon = "ok",
                         )
                         kpiTile(
@@ -1043,7 +1064,8 @@ private suspend fun openMailComposer(player: Player) {
 
     MenuV4(player, layer = MenuV4Layer.MAIN) {
         val selfMenu = this
-        val remainingDailyMdc = db { MdtStorage.getDailyMailMdcRemaining(actor.subjectUid) }
+        val limit = effectiveMailMdcLimit()
+        val remainingDailyMdc = db { MdtStorage.getDailyMailMdcRemaining(actor.subjectUid, dailyMdcLimit = limit) }
         val activeTpl = draft.templateKey?.let { MAIL_TEMPLATE_MAP[it] }
         val senderDisplay = plainPlayerDisplayName(player)
         val rewards = draft.buildRewards()
@@ -1152,16 +1174,20 @@ private suspend fun openMailComposer(player: Player) {
                 val input = askMailText(
                     player,
                     promptTitle = "设置每人单人 MDC 面额",
-                    message = "输入每人可领 MDC（0~$remainingDailyMdc；按单人面额计扣，全服不乘人数，每日上限 ${MdtStorage.DAILY_MAIL_MDC_LIMIT}）",
+                    message = if (limit <= 0) {
+                        "输入每人可领 MDC（≥ 0，核心 4 级发信无上限）"
+                    } else {
+                        "输入每人可领 MDC（0~$remainingDailyMdc；按单人面额计扣，全服不乘人数，每日上限 $limit）"
+                    },
                     default = draft.mdcAmount.toString(),
-                    limit = 6,
+                    limit = 9,
                     isNumeric = true,
                 )
                 val parsed = input?.toIntOrNull()
                 if (parsed != null) {
                     when {
                         parsed < 0 -> MenuV4Toast.warn(player, '!', "MDC 不能为负数")
-                        parsed > remainingDailyMdc -> MenuV4Toast.warn(player, '!', "超出每人今日剩余 MDC 面额 $remainingDailyMdc")
+                        limit > 0 && parsed > remainingDailyMdc -> MenuV4Toast.warn(player, '!', "超出每人今日剩余 MDC 面额 $remainingDailyMdc")
                         else -> draft.mdcAmount = parsed
                     }
                 }
@@ -1266,7 +1292,7 @@ private suspend fun openMailComposer(player: Player) {
                         currentTitle = "编辑邮件",
                         rightContent = {
                             pillTag(
-                                text = "每人今日余: $remainingDailyMdc/${MdtStorage.DAILY_MAIL_MDC_LIMIT} MDC",
+                                text = if (limit <= 0) "MDC 额度: 无上限" else "每人今日余: $remainingDailyMdc/$limit MDC",
                                 accentBarColor = MenuV4Theme.ACCENT,
                             )
                         },
@@ -1772,7 +1798,8 @@ private suspend fun openComposePreviewModal(
                 } else {
                     draft.selectedTargets.size
                 }
-                val afterMdc = (remainingDailyMdc - draft.mdcAmount).coerceAtLeast(0)
+                val limit = effectiveMailMdcLimit()
+                val afterMdc = if (limit <= 0) Int.MAX_VALUE else (remainingDailyMdc - draft.mdcAmount).coerceAtLeast(0)
                 val totalEstMdc = draft.mdcAmount.toLong() * actualTargetsEst
                 val totalEstTickets = draft.lotteryTickets.toLong() * actualTargetsEst
                 val targetDesc = if (draft.targetMode == "ALL") {
@@ -1784,15 +1811,20 @@ private suspend fun openComposePreviewModal(
                 if (totalEstMdc > 0) totalPayoutParts += "约 $totalEstMdc MDC"
                 if (totalEstTickets > 0) totalPayoutParts += "约 $totalEstTickets 张抽奖券"
                 val totalPayoutLine = if (totalPayoutParts.isNotEmpty()) {
-                    "\n全服/总计预计可领：${totalPayoutParts.joinToString("、")}（额度按单人面额计扣，不乘人数）"
+                    "\n全服/总计预计可领：${totalPayoutParts.joinToString("、")}"
                 } else {
                     ""
+                }
+                val quotaLine = if (limit <= 0) {
+                    "每人单人 MDC 面额：${draft.mdcAmount} MDC（核心 4 级发信无上限）"
+                } else {
+                    "每人今日 MDC 扣减：${draft.mdcAmount} MDC（发后每人今日剩余 $afterMdc / $limit）"
                 }
                 val confirmed = MenuV4.confirm(
                     player = player,
                     title = "确认发送邮件",
                     message = "标题：${draft.title}\n署名：${signatureText(senderDisplay, draft.senderMode)}\n目标：$targetDesc\n附件：${formatRewardsInline(rewards)}\n" +
-                        "每人今日 MDC 扣减：${draft.mdcAmount} MDC（发后每人今日剩余 $afterMdc / ${MdtStorage.DAILY_MAIL_MDC_LIMIT}）" +
+                        quotaLine +
                         totalPayoutLine +
                         "\n\n确认立即派发？",
                     confirmText = MenuV4Theme.tint(MenuV4Theme.SUCCESS, "立即发送"),
@@ -1816,6 +1848,7 @@ private suspend fun openComposePreviewModal(
                         rewards = rewards,
                         backfillPolicy = draft.backfillPolicy,
                         claimDeadline = deadlineActual,
+                        dailyMdcLimit = limit,
                     )
                 }
                 val targetSnapshot = draft.selectedTargets.keys.toSet()
@@ -2226,6 +2259,9 @@ private suspend fun executeExchangeInternal(
     amount: Int,
     reason: String,
 ): MdtStorage.MailAssetExchangeResult {
+    if (!countableExchangeEnabled) {
+        return MdtStorage.MailAssetExchangeResult(false, "compliance_disabled", "风控设置：计数型资产划转接口已关闭。")
+    }
     if (!isDatabaseFeatureEnabled(DatabaseFeature.Mail)) {
         return MdtStorage.MailAssetExchangeResult(false, "feature_disabled", "游戏内邮件及资产交换功能已被管理员暂停。")
     }
@@ -2279,6 +2315,9 @@ private suspend fun executeSwapInternal(
     amountB: Int,
     reason: String,
 ): MdtStorage.MailAssetSwapResult {
+    if (!countableExchangeEnabled) {
+        return MdtStorage.MailAssetSwapResult(false, "compliance_disabled", "风控设置：计数型资产交换接口已关闭。")
+    }
     if (!isDatabaseFeatureEnabled(DatabaseFeature.Mail)) {
         return MdtStorage.MailAssetSwapResult(false, "feature_disabled", "游戏内邮件及资产交换功能已被管理员暂停。")
     }

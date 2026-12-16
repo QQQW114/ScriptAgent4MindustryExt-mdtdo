@@ -351,8 +351,8 @@ private suspend fun loadBanMenuEntries(): List<BanMenuEntry> {
 }
 
 private fun canUnbanEntry(player: Player, entry: BanMenuEntry): Boolean = with(trustLevel) {
-    // 3++协管拥有全部解/ban权限：可解除任意操作人的封禁（目标分层边界仍由封禁规则控制）。
-    isTrustAdmin(player) || isPluginAdmin(player)
+    // 3++协管、4-常务管理与4级admin拥有全部解/ban权限（目标分层边界仍由封禁规则控制）。
+    isPluginAdminOrHigher(player)
 }
 
 private suspend fun openBanDetailModal(
