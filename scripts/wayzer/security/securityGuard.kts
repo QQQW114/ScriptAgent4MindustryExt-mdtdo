@@ -903,7 +903,7 @@ private suspend fun openManualBanIpModal(player: Player, onBanned: suspend () ->
                 val reason = res.string("reason")?.trim().orEmpty().ifBlank { "管理员手动封禁IP" }
                 val bannedIp = manualBanIp(ipInput, minutes, reason, player)
                 if (bannedIp == null) {
-                    MenuV4Toast.info(player, "[red]无法封禁该 IP（可能是本地/内网 IP，或安全风控已关闭）", 3f)
+                    MenuV4Toast.info(player, "[red]无法封禁该IP：该地址可能不可封禁，或仍有你无权处理的在线玩家。", 3f)
                     return@action
                 }
                 player.sendMessage("[green]已封禁IP：[white]$bannedIp [gray]原因：$reason")
@@ -2807,7 +2807,7 @@ command("security", "管理指令：MDT安全风控") {
                 val reasonStart = if (minutes == null) 2 else 3
                 val reason = arg.drop(reasonStart).joinToString(" ").ifBlank { "管理员手动封禁IP" }
                 val bannedIp = manualBanIp(ip, minutes, reason, player)
-                    ?: returnReply("[red]无法封禁该IP（可能是本地/内网IP，或安全风控已关闭）。".with())
+                    ?: returnReply("[red]无法封禁该IP：该地址可能不可封禁，或仍有你无权处理的在线玩家。".with())
                 reply("[green]已封禁IP：[white]{ip} [gray]原因：{reason}".with("ip" to bannedIp, "reason" to reason))
             }
             "unbanip", "解ip", "解除ip" -> {

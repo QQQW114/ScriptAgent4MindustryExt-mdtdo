@@ -1235,7 +1235,7 @@ private suspend fun banIpFlow(viewer: Player, targetName: String, ip: String, da
     }
     val bannedIp = with(securityGuard) { manualBanIp(ip, minutes.toLong(), reason, viewer, targetUuid, targetName) }
     if (bannedIp == null) {
-        viewer.sendMessage("[red]无法封禁目标IP（可能是本地/内网IP，或安全风控已关闭）。")
+        viewer.sendMessage("[red]无法封禁目标IP：该地址可能不可封禁，或仍有你无权处理的在线玩家。")
         return false
     }
     viewer.sendMessage("[green]已封禁 [white]$targetName[green] 的IP：[white]$bannedIp [yellow]${minutes}分钟[green]。")
