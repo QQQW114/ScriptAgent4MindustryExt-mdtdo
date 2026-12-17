@@ -3138,13 +3138,17 @@ object MdtStorage {
         uid: String,
         amount: Int,
         allowStaffSubject: Boolean = false,
+        minRemainingPoints: Int = 0,
     ): Boolean {
         val allowed = if (allowStaffSubject) isMailEligibleUid(uid) else isPersistentAccountUid(uid)
         if (!allowed) return false
         if (amount <= 0) return true
+        val floor = minRemainingPoints.coerceAtLeast(0)
+        val requiredPoints = amount.toLong() + floor.toLong()
+        if (requiredPoints > Int.MAX_VALUE) return false
         ensureTrustProfile(uid)
         val updated = TrustProfiles.update({
-            (TrustProfiles.id eq uid) and (TrustProfiles.currentPoints greaterEq amount)
+            (TrustProfiles.id eq uid) and (TrustProfiles.currentPoints greaterEq requiredPoints.toInt())
         }) {
             with(SqlExpressionBuilder) {
                 it.update(currentPoints, currentPoints - amount)
@@ -3240,9 +3244,18 @@ object MdtStorage {
         debitCurrentTrustPointsInTx(uid, amount)
     }
 
-    /** The conditional debit and returned balance share the same transaction. */
-    fun spendTrustPointsWithBalance(uid: String, amount: Int, allowStaffSubject: Boolean = false): Int? = transaction {
-        if (!debitCurrentTrustPointsInTx(uid, amount, allowStaffSubject)) return@transaction null
+    /**
+     * 在同一事务内执行带下限条件的 MDC 扣款并返回扣款后的主钱包最新余额；
+     * 主体不合法、余额不足或扣款后将跌破 minRemainingPoints 保级底仓时返回 null 且不落库。
+     * 可独立调用，也可嵌入 MdtStorage.inTransaction 供跨钱包或组合扣款事务复用。
+     */
+    fun spendTrustPointsWithBalance(
+        uid: String,
+        amount: Int,
+        allowStaffSubject: Boolean = false,
+        minRemainingPoints: Int = 0,
+    ): Int? = transaction {
+        if (!debitCurrentTrustPointsInTx(uid, amount, allowStaffSubject, minRemainingPoints)) return@transaction null
         TrustProfiles.select(TrustProfiles.currentPoints).where { TrustProfiles.id eq uid }
             .firstOrNull()?.get(TrustProfiles.currentPoints) ?: 0
     }
