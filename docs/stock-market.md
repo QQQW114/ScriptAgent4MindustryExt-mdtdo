@@ -17,7 +17,7 @@
 4. **红涨绿跌**：全插件统一使用红涨（`#e55454`）、绿跌（`#38d667`）、灰平（`#7e8796`），采用原生彩色条形图展示（桌面 16 根、手机 10 根）。
 5. **休市与退场态**：
    - **自动休市**：PvP、沙盒、编辑器或 `@unlimited` 地图自动休市，脉冲与倍率单到期计数均冻结；禁止交易、转入与订阅，仍可只读看盘与转出现金。空服或对局结束期间同样暂停脉冲。
-   - **管理停用（`CLOSED_ADMIN`）**：通过 `/stocktoggle` 停用后进入退场态，禁止买入、开仓、转入与订阅，仍允许卖出、平仓与转出。
+   - **管理停用（`CLOSED_ADMIN`）**：通过 `/stocktoggle` 停用后进入退场态，禁止买入、开仓、转入与订阅，仍允许卖出、平仓与转出（退场态跳过 1 脉冲解锁/防秒平、5 小时转出配额及资历等级门槛限制，仅要求已登录正式账号）。
 6. **注销拦截与清理**：账号持有模拟盘现金、现货持仓或未平仓倍率单时，`accountAuth.kts` 拦截自助注销（提示先在 `/stock` 平仓、卖出并提现）。管理删号通过 `deleteStockV2PlayerDataInTx` 清理单用户行，不锁全局市场表。
 7. **通知策略**：默认关闭全服公屏广播（`enableGlobalBroadcast = false`）；玩家可通过 `/stock alert on|off` 开关个人私发爆仓与快讯提醒。爆仓警示以匿名形式写入面板内警示墙，在线玩家下次打开 `/stock` 时弹出结算提示。
 
@@ -158,7 +158,7 @@ netWorth = walletCurrentMdc + stockCashMdc + sum(roundHalfUp(shares * lastPriceM
 | `/stockadmin draw <代码> <序列\|clear>` | 同上 | 向手绘队列追加 `pct:<bps>` / `abs:<milli>` 或清空本股；`draw clearall` 清空全部 |
 | `/stockadmin event [代码]` | 同上 | 触发一次大事件脉冲冲击 |
 
-- **核心 4 级隔离**：`/stockadmin`（节点 `wayzer.admin.stockMarket`）写操作与顶栏「4级调试」手绘面板**仅限核心 `4` 级或控制台**（`isTrustAdmin(player)`），严格排除 `4-` 常务管理与 `3++` 协管，不凭原生 `player.admin` 放行。
+- **核心 4 级隔离**：`/stockadmin`（节点 `wayzer.admin.stockMarket`）写操作与顶栏「4级调试」手绘面板**仅限核心 `4` 级或控制台**（复用全服 `isTrustAdmin(player)`），未登录原生 `player.admin`、`4-` 常务管理与 `3++` 协管均被拦截（已登录原生 `admin` 按全服 `trustLevel` 口径视同 `4` 级）。
 - **4 级调试面板**：支持切换标的、预览历史/待走柱、快捷追加涨跌与插针（`+2%` / `+6%` / `+12%` / `-2%` / `-6%` / `-12%`）、立即步进、撤销末根、清空本股与清空全部。
 
 ---
@@ -196,5 +196,5 @@ netWorth = walletCurrentMdc + stockCashMdc + sum(roundHalfUp(shares * lastPriceM
 | `MdtStockV2Holdings` | 自增 ID | 现货持仓股数、加权均价（毫 MDC）与解锁脉冲（`uniqueIndex(uid, symbol)`、`index(symbol)`） |
 | `MdtStockV2Positions` | 自增 ID | 双向倍率单（`LEVERAGE`）与现货简记（`SPOT_LOG`）、状态、强平/止盈止损、后悔卡标记与中文白话备注 |
 
-- **锁序约束**：单用户写操作仅锁本人 `MdtStockV2Accounts`（涉及主钱包时加锁 `TrustProfiles`），不锁 `MdtStockV2State("global")`；水池与销毁统计使用单 SQL 原子自增，仅脉冲提交锁全局状态行。
+- **锁序约束**：全模块统一无环锁序 `MdtStockV2State("global")` → `Accounts(id)` → `TrustProfiles(uid 升序)` → `MdtStockV2Accounts(uid 升序)` → `MdtStockV2Positions(id 升序)`；涉及读写 `MdtStockV2State` 的写事务均在最外层先锁全局状态行，删号事务不锁 `MdtStockV2State`。
 - **自动裁剪**：每次新增已结算记录后，按 `uid` 仅保留最新 30 条 `status != "OPEN"` 记录。

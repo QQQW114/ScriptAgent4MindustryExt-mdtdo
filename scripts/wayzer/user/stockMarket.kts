@@ -667,7 +667,7 @@ private fun marketStatusDeniedMessage(status: MarketStatus, isExitOp: Boolean = 
     MarketStatus.OPEN -> ""
 }
 
-// 核心 4 级权限硬校验：严禁放行 player.admin、4- 常务管理与 3++ 协管
+// 复用全服核心 4 级 isTrustAdmin（未登录原生 admin、4- 常务管理与 3++ 协管均被拦截；已登录原生 admin 按全服 trustLevel 口径视同 4 级）
 private fun isCoreStockAdmin(player: Player?): Boolean =
     player == null || with(trustLevel) { isTrustAdmin(player) }
 
@@ -694,13 +694,13 @@ private fun poolWaterLevelLabel(poolMdc: Long): Pair<String, String> {
     }
 }
 
-private fun checkAccountEligibility(player: Player): Pair<Boolean, String> {
+private fun checkAccountEligibility(player: Player, allowExitBypassSeniority: Boolean = false): Pair<Boolean, String> {
     val uid = PlayerData[player].id
     if (!PlayerData[player].authed || !MdtStorage.isPersistentAccountUid(uid)) {
         return false to "未登录游客仅可只读浏览，请先使用 /login 或 /register。"
     }
     val req = requiredSeniorityLevel.coerceAtLeast(0)
-    if (req > 0 && !isCoreStockAdmin(player)) {
+    if (!allowExitBypassSeniority && req > 0 && !isCoreStockAdmin(player)) {
         val seniority = with(seniorityLevel) { getSeniorityLevel(player) }
         if (seniority < req) {
             return false to "模拟盘交易需要资历 $req 级（当前资历 $seniority 级）。"
@@ -1663,7 +1663,8 @@ private suspend fun doTransferOut(player: Player, amount: Int): StockV2ActionRes
     if (st == MarketStatus.HALTED_PVP || st == MarketStatus.HALTED_SANDBOX) {
         return StockV2ActionResult(false, marketStatusDeniedMessage(st, isExitOp = true))
     }
-    val (okElig, msgElig) = checkAccountEligibility(player)
+    val isExitOnly = st == MarketStatus.CLOSED_ADMIN
+    val (okElig, msgElig) = checkAccountEligibility(player, allowExitBypassSeniority = isExitOnly)
     if (!okElig) return StockV2ActionResult(false, msgElig)
     if (amount <= 0) return StockV2ActionResult(false, "转出金额必须大于 0 MDC。")
 
@@ -1678,7 +1679,7 @@ private suspend fun doTransferOut(player: Player, amount: Int): StockV2ActionRes
     val res = withContext(Dispatchers.IO) {
         val snap = MdtStorage.loadPlayerStockV2Snapshot(uid, isNativeAdmin, levelCode, todayKey, nowSec)
         val tier = resolveEffectiveTier(snap.account, nowSec)
-        MdtStorage.transferStockV2CashOut(uid, amount, tier.transferCap5h, nowSec, ip)
+        MdtStorage.transferStockV2CashOut(uid, amount, tier.transferCap5h, nowSec, ip, bypassQuota = isExitOnly)
     }
     if (res.ok && res.amountMdc > 0) {
         with(trustPoint) { onStockMdcSettled(uid, res.amountMdc, res.walletAfter, "Stock:transferOut") }
@@ -1686,7 +1687,12 @@ private suspend fun doTransferOut(player: Player, amount: Int): StockV2ActionRes
     return StockV2ActionResult(res.ok, res.message)
 }
 
-private suspend fun doSubscribe(player: Player, tierCode: String, cycleCode: String): StockV2ActionResult {
+private suspend fun doSubscribe(
+    player: Player,
+    tierCode: String,
+    cycleCode: String,
+    expectedPriceMdc: Long? = null,
+): StockV2ActionResult {
     val st = currentMarketStatus()
     if (st != MarketStatus.OPEN) return StockV2ActionResult(false, marketStatusDeniedMessage(st))
     val (okElig, msgElig) = checkAccountEligibility(player)
@@ -1738,7 +1744,7 @@ private suspend fun doSubscribe(player: Player, tierCode: String, cycleCode: Str
             targetTier = targetTier.code,
             targetCycle = targetCycle.code,
             durationSeconds = targetCycle.durationSeconds,
-            priceMdc = quote.priceFor(targetCycle),
+            priceCalc = { nw -> computePlanPriceQuote(targetTier, nw).priceFor(targetCycle) },
             minNetWorthMdc = quote.minNetWorthMdc,
             isNativeAdmin = isNativeAdmin,
             effectiveLevelCode = levelCode,
@@ -1750,6 +1756,7 @@ private suspend fun doSubscribe(player: Player, tierCode: String, cycleCode: Str
             todayKey = todayKey,
             nowEpochSec = nowSec,
             ip = ip,
+            expectedPriceMdc = expectedPriceMdc,
         )
     }
     if (res.ok && res.walletDelta != 0) {
@@ -1806,7 +1813,8 @@ private suspend fun doSpotSell(player: Player, symbol: String, shares: Long): St
     if (st == MarketStatus.HALTED_PVP || st == MarketStatus.HALTED_SANDBOX) {
         return StockV2ActionResult(false, marketStatusDeniedMessage(st, isExitOp = true))
     }
-    val (okElig, msgElig) = checkAccountEligibility(player)
+    val isExitOnly = st == MarketStatus.CLOSED_ADMIN
+    val (okElig, msgElig) = checkAccountEligibility(player, allowExitBypassSeniority = isExitOnly)
     if (!okElig) return StockV2ActionResult(false, msgElig)
 
     val spec = SYMBOL_SPEC_MAP[symbol.trim().uppercase(Locale.ROOT)]
@@ -1831,6 +1839,7 @@ private suspend fun doSpotSell(player: Player, symbol: String, shares: Long): St
             nowEpochSec = nowSec,
             ip = ip,
             noteBuilder = { qty, gross, pnl -> buildSpotSellNote(spec.symbol, qty, gross, pnl) },
+            bypassUnlockPulse = isExitOnly,
         )
     }
     if (res.ok) cachedBoards = null
@@ -1910,7 +1919,8 @@ private suspend fun doCloseLeverage(player: Player, positionId: Int): StockV2Act
     if (st == MarketStatus.HALTED_PVP || st == MarketStatus.HALTED_SANDBOX) {
         return StockV2ActionResult(false, marketStatusDeniedMessage(st, isExitOp = true))
     }
-    val (okElig, msgElig) = checkAccountEligibility(player)
+    val isExitOnly = st == MarketStatus.CLOSED_ADMIN
+    val (okElig, msgElig) = checkAccountEligibility(player, allowExitBypassSeniority = isExitOnly)
     if (!okElig) return StockV2ActionResult(false, msgElig)
 
     val uid = PlayerData[player].id
@@ -1930,6 +1940,7 @@ private suspend fun doCloseLeverage(player: Player, positionId: Int): StockV2Act
             nowEpochSec = nowSec,
             ip = ip,
             noteBuilder = ::buildManualCloseNote,
+            bypassMinHoldPulse = isExitOnly,
         )
     }
     if (res.ok) {
@@ -2797,7 +2808,7 @@ private suspend fun openSymbolDetailModal(
         val heldShares = holding?.shares ?: 0L
         val unlockPulse = holding?.unlockPulse ?: 0L
         val pulseSeq = market.state.pulseSeq
-        val spotLockedPulses = (unlockPulse - pulseSeq).coerceAtLeast(0L)
+        val spotLockedPulses = if (isExitOnly) 0L else (unlockPulse - pulseSeq).coerceAtLeast(0L)
         val openLevForSym = ctx.snapshot?.openPositions?.firstOrNull { it.symbol == rec.symbol && it.status == "OPEN" }
         val cashMdc = ctx.snapshot?.account?.cashMdc ?: 0L
         val maxHolding = spec?.maxHoldingShares ?: 30L
@@ -3128,7 +3139,7 @@ private suspend fun openSymbolDetailModal(
                                 )
                             }
                             row()
-                            val submitDisabled = !ctx.authed || !ctx.eligible || maxQty < 1 || isHalted ||
+                            val submitDisabled = !ctx.authed || (!ctx.eligible && !(spotSide == "SELL" && isExitOnly)) || maxQty < 1 || isHalted ||
                                 (spotSide == "BUY" && isExitOnly) ||
                                 (spotSide == "SELL" && spotLockedPulses > 0L)
                             val submitAct = action("${pfx}stock_spot_submit") { res ->
@@ -3911,7 +3922,7 @@ suspend fun openStockMarketMenu(player: Player) {
                                     val mv = roundHalfUpMilliToMdc(h.shares, curPrice)
                                     val cost = roundHalfUpMilliToMdc(h.shares, h.avgCostMilli)
                                     val pnl = mv - cost
-                                    val lockLeft = (h.unlockPulse - pulseSeq).coerceAtLeast(0L)
+                                    val lockLeft = if (isExitOnly) 0L else (h.unlockPulse - pulseSeq).coerceAtLeast(0L)
                                     val specName = rec?.name ?: h.symbol
                                     val detailAct = action("${pfx}h_dtl_${h.symbol}") {
                                         openSymbolDetailModal(player, h.symbol, onJumpToPlan = { activeTab = "plan" })
@@ -3992,7 +4003,7 @@ suspend fun openStockMarketMenu(player: Player) {
                                     val initDistPct = (abs(pos.entryPriceMilli - pos.liqPriceMilli) / entryD * 100.0).coerceAtLeast(0.1)
                                     val safetyRatio = (distToLiqPct / initDistPct).toFloat().coerceIn(0f, 1f)
                                     val safetyColor = if (distToLiqPct < 1.5) MenuV4Theme.DANGER else if (safetyRatio < 0.45f) MenuV4Theme.WARNING else MenuV4Theme.SUCCESS
-                                    val canClose = pulseSeq >= pos.openedPulse + 1L
+                                    val canClose = isExitOnly || pulseSeq >= pos.openedPulse + 1L
                                     val expireLeft = (pos.expirePulse - pulseSeq).coerceAtLeast(0L)
 
                                     val closeAct = action("${pfx}p_close_${pos.id}") {
@@ -4135,7 +4146,7 @@ suspend fun openStockMarketMenu(player: Player) {
                                     )
                                     row()
                                     val maxIn = min(ctx.walletAvailableMdc, ctx.transferQuota.remaining).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
-                                    val maxOut = min(cashMdc, ctx.transferQuota.remaining).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+                                    val maxOut = (if (isExitOnly) cashMdc else min(cashMdc, ctx.transferQuota.remaining)).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
                                     val activeMax = if (transferDir == "IN") maxIn else maxOut
                                     val sliderId = "${pfx}stock_transfer_amt"
 
@@ -4287,7 +4298,7 @@ suspend fun openStockMarketMenu(player: Player) {
                                                             confirmIcon = "star",
                                                         )
                                                         if (ok) {
-                                                            val res = doSubscribe(player, tier.code, cycle.code)
+                                                            val res = doSubscribe(player, tier.code, cycle.code, expectedPriceMdc = price)
                                                             showStockActionToast(player, res)
                                                             menu.send()
                                                         }

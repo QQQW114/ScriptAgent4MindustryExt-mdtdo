@@ -1805,10 +1805,19 @@ suspend fun deleteOwnAccountFlow(player: Player) {
         player.sendMessage("[red]登录状态或密码校验已失效，请重新登录后再注销账号")
         return
     }
-    val deleted = withContext(Dispatchers.IO) { MdtStorage.deleteAccount(latestAccount.id) }
-    if (!deleted) {
-        player.sendMessage("[red]注销账号失败，请联系管理员")
-        return
+    val outcome = withContext(Dispatchers.IO) {
+        MdtStorage.deleteAccountWithOutcome(latestAccount.id, rejectIfHasStockCommitments = true)
+    }
+    when (outcome) {
+        MdtStorage.DeleteAccountOutcome.HAS_STOCK_COMMITMENTS -> {
+            player.sendMessage("[red]检测到你的模拟盘账户仍有未转出资金、持仓或未平倍率单，请先在 [gold]/stock[] 平仓、卖出并提现后再注销账号")
+            return
+        }
+        MdtStorage.DeleteAccountOutcome.NOT_FOUND -> {
+            player.sendMessage("[red]注销账号失败，请联系管理员")
+            return
+        }
+        MdtStorage.DeleteAccountOutcome.DELETED -> Unit
     }
     logoutDeletedAccount(latestAccount.id, latestAccount.qq, "注销")
 }
