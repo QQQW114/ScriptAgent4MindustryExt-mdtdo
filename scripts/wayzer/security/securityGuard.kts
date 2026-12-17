@@ -465,6 +465,11 @@ fun manualBanIp(
 ): String? {
     val ip = normalizeIp(ipRaw)
     if (shouldIgnoreIp(ip)) return null
+    val onlineAtIp = Groups.player.filter { playerIp(it) == ip }
+    // IP 封禁会影响共享该出口的所有在线玩家；提交前统一校验，不仅检查显示的单个目标。
+    if (operator != null && onlineAtIp.any { target ->
+        with(trustLevel) { !canModerateTrustTarget(operator, target) }
+    }) return null
     val durationMillis = minutes?.let { Duration.ofMinutes(it.coerceAtLeast(1)).toMillis() } ?: ipBanMillis
     val record = IpBanRecord(
         ip = ip,
@@ -480,10 +485,8 @@ fun manualBanIp(
     }
     persistIpBanChangeAsync(ip, encodeBan(record), snapshot)
     logger.warning("[安全风控] 封禁IP $ip，原因=${record.reason}，时长=${formatLeftMillis(durationMillis)}")
-    Groups.player.toList().forEach { p ->
-        if (playerIp(p) == ip) {
-            p.kick("[red]此IP已被安全风控临时封禁。\n[yellow]原因：${record.reason}\n[gray]剩余：${formatLeftMillis(record.until - System.currentTimeMillis())}", 0)
-        }
+    onlineAtIp.forEach { p ->
+        p.kick("[red]此IP已被安全风控临时封禁。\n[yellow]原因：${record.reason}\n[gray]剩余：${formatLeftMillis(record.until - System.currentTimeMillis())}", 0)
     }
     return ip
 }
@@ -900,7 +903,7 @@ private suspend fun openManualBanIpModal(player: Player, onBanned: suspend () ->
                 val reason = res.string("reason")?.trim().orEmpty().ifBlank { "管理员手动封禁IP" }
                 val bannedIp = manualBanIp(ipInput, minutes, reason, player)
                 if (bannedIp == null) {
-                    MenuV4Toast.info(player, "[red]无法封禁该 IP（可能是本地/内网 IP，或安全风控已关闭）", 3f)
+                    MenuV4Toast.info(player, "[red]无法封禁该IP：该地址可能不可封禁，或仍有你无权处理的在线玩家。", 3f)
                     return@action
                 }
                 player.sendMessage("[green]已封禁IP：[white]$bannedIp [gray]原因：$reason")
@@ -2804,7 +2807,7 @@ command("security", "管理指令：MDT安全风控") {
                 val reasonStart = if (minutes == null) 2 else 3
                 val reason = arg.drop(reasonStart).joinToString(" ").ifBlank { "管理员手动封禁IP" }
                 val bannedIp = manualBanIp(ip, minutes, reason, player)
-                    ?: returnReply("[red]无法封禁该IP（可能是本地/内网IP，或安全风控已关闭）。".with())
+                    ?: returnReply("[red]无法封禁该IP：该地址可能不可封禁，或仍有你无权处理的在线玩家。".with())
                 reply("[green]已封禁IP：[white]{ip} [gray]原因：{reason}".with("ip" to bannedIp, "reason" to reason))
             }
             "unbanip", "解ip", "解除ip" -> {

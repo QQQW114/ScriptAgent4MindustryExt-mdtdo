@@ -10,6 +10,7 @@
 package wayzer.ext
 
 import arc.math.geom.Point2
+import arc.struct.IntSeq
 import arc.util.Log
 import cf.wayzer.placehold.PlaceHoldApi.with
 import com.google.common.cache.Cache
@@ -26,6 +27,7 @@ import mindustry.game.Team
 import mindustry.gen.ClientSnapshotCallPacket
 import mindustry.gen.Groups
 import mindustry.gen.Player
+import mindustry.net.NetConnection
 import mindustry.world.blocks.ConstructBlock
 import wayzer.lib.MdtStorage
 import wayzer.lib.PlayerData
@@ -134,6 +136,7 @@ private class Monitor(
     var started: Boolean = false,
     var triggered: Boolean = false,
     var dailyUid: String? = null,
+    var connection: NetConnection? = null,
 )
 
 private class ObRecord(
@@ -143,13 +146,25 @@ private class ObRecord(
     val selectedCount: Int,
 )
 
-private data class Batch(val uuid: String, val positions: IntArray)
+private data class Batch(
+    val uuid: String,
+    val playerId: Int,
+    val connection: NetConnection?,
+    val positions: IntSeq,
+)
 
 private var loopJob: kotlinx.coroutines.Job? = null
 
 private val monitors = ConcurrentHashMap<String, Monitor>()
 private val obRecords = ConcurrentHashMap<String, ObRecord>()
 private val incomingBatches = ConcurrentLinkedQueue<Batch>()
+// 仅记录游戏线程已确认无需监控的连接；待首次查询的连接仍保留原处理路径。
+private val ignoredPacketConnections = ConcurrentHashMap.newKeySet<NetConnection>()
+
+private fun stopMonitoring(player: Player) {
+    player.con?.let { ignoredPacketConnections.add(it) }
+    monitors.remove(player.uuid())
+}
 
 /** uuid -> 离开时刻（毫秒）。只用于「重连接续」判定，不需要每个玩家一个计时器。 */
 private val leftAt = ConcurrentHashMap<String, Long>()
@@ -173,6 +188,7 @@ private fun tryResumeMonitor(player: Player): Boolean {
         monitors.remove(uuid)
         return false
     }
+    monitor.connection = player.con
     Log.info("[IDLEGUARD] resume monitor uuid=$uuid after ${elapsed}ms")
     return true
 }
@@ -186,7 +202,11 @@ private fun sweepGrace(now: Long) {
         leftAt.entries.removeIf { now - it.value > window }
     }
     // 旧实现靠 PlayerLeave 顺手删 monitor；现在要留着重连接续，所以这里负责回收过期条目
-    monitors.entries.removeIf { now > it.value.deadline }
+    monitors.entries.removeIf { (_, monitor) ->
+        if (now <= monitor.deadline) return@removeIf false
+        monitor.connection?.let { ignoredPacketConnections.add(it) }
+        true
+    }
 }
 
 private fun levelOf(player: Player): Int =
@@ -273,20 +293,23 @@ private fun tryMarkDailyFirstJoinDb(uid: String): Boolean {
 private fun installMonitorForPlayer(player: Player, dailyUid: String?, level: Int, seconds: Int) {
     val uuid = player.uuid()
     val now = System.currentTimeMillis()
+    player.con?.let { ignoredPacketConnections.remove(it) }
     monitors[uuid] = Monitor(
         uuid = uuid,
         joinedAt = now,
         level = level,
         deadline = now + seconds * 1000L,
         dailyUid = dailyUid,
+        connection = player.con,
     )
 }
 
 private fun initMonitor(player: Player) {
     val uuid = player.uuid()
+    player.con?.let { ignoredPacketConnections.remove(it) }
     // 沙盒/编辑器：不建立监控窗口，也不写每日首次 key（切回生存后仍按首次进服监控）。
     if (isSandboxLike()) {
-        monitors.remove(uuid)
+        stopMonitoring(player)
         if (debugLog) Log.info("[IDLEGUARD] skip monitor: sandbox/editor mode uuid=$uuid")
         return
     }
@@ -295,7 +318,7 @@ private fun initMonitor(player: Player) {
     val seconds = windowSecondsFor(level)
     // 3 级以上豁免：先判断豁免，避免白白消耗当天的首次进服 key。
     if (seconds <= 0) {
-        monitors.remove(uuid)
+        stopMonitoring(player)
         return
     }
 
@@ -307,16 +330,17 @@ private fun initMonitor(player: Player) {
     val uid = data.id
     val cycle = dailyCycleDate().toString()
     if (dailyFirstCycleCache.getIfPresent(uid) == cycle) {
-        monitors.remove(uuid)
+        stopMonitoring(player)
         Log.info("[IDLEGUARD] skip monitor: daily first join already used uid=$uid")
         return
     }
+    val connection = player.con
     launch(Dispatchers.IO) {
         val isFirstToday = tryMarkDailyFirstJoinDb(uid)
         withContext(Dispatchers.game) {
-            if (!Groups.player.contains(player)) return@withContext
+            if (player.con !== connection || !Groups.player.contains(player)) return@withContext
             if (!isFirstToday) {
-                monitors.remove(uuid)
+                stopMonitoring(player)
                 Log.info("[IDLEGUARD] skip monitor: daily first join already used uid=$uid")
                 return@withContext
             }
@@ -324,7 +348,7 @@ private fun initMonitor(player: Player) {
             val latestLevel = levelOf(player)
             val latestSec = windowSecondsFor(latestLevel)
             if (latestSec <= 0) {
-                monitors.remove(uuid)
+                stopMonitoring(player)
                 return@withContext
             }
             installMonitorForPlayer(player, dailyUid = uid, level = latestLevel, seconds = latestSec)
@@ -340,7 +364,7 @@ private fun refreshMonitor(player: Player) {
     val seconds = windowSecondsFor(level)
     // 等级升到 3 级以上：直接撤销监控，不消耗每日首次 key。
     if (seconds <= 0) {
-        monitors.remove(uuid)
+        stopMonitoring(player)
         return
     }
 
@@ -349,17 +373,18 @@ private fun refreshMonitor(player: Player) {
         val uid = data.id
         val cycle = dailyCycleDate().toString()
         if (dailyFirstCycleCache.getIfPresent(uid) == cycle) {
-            monitors.remove(uuid)
+            stopMonitoring(player)
             Log.info("[IDLEGUARD] skip monitor after login: daily first join already used uid=$uid")
             return
         }
         monitor.dailyUid = uid
+        val connection = player.con
         launch(Dispatchers.IO) {
             val isFirstToday = tryMarkDailyFirstJoinDb(uid)
             withContext(Dispatchers.game) {
-                if (!Groups.player.contains(player)) return@withContext
+                if (player.con !== connection || !Groups.player.contains(player)) return@withContext
                 if (!isFirstToday) {
-                    monitors.remove(uuid)
+                    stopMonitoring(player)
                     Log.info("[IDLEGUARD] skip monitor after login: daily first join already used uid=$uid")
                 }
             }
@@ -393,12 +418,13 @@ private fun isRealBuildingBlock(block: mindustry.world.Block): Boolean {
 private fun handleBatch(batch: Batch) {
     // 沙盒/编辑器：包层收到也直接丢弃，不做任何判定。
     if (isSandboxLike()) return
-    val player = Groups.player.find { it.uuid() == batch.uuid } ?: return
     val monitor = monitors[batch.uuid] ?: return
     if (monitor.triggered) return
 
     val now = System.currentTimeMillis()
     if (now > monitor.deadline) return
+    val player = Groups.player.getByID(batch.playerId) ?: return
+    if (player.con !== batch.connection || player.uuid() != batch.uuid) return
 
     // 监控期内等级变化时按新等级重算截止时间（仍以进服时间为起点）
     val level = levelOf(player)
@@ -406,7 +432,7 @@ private fun handleBatch(batch: Batch) {
         monitor.level = level
         val seconds = windowSecondsFor(level)
         if (seconds <= 0) {
-            monitors.remove(batch.uuid)
+            stopMonitoring(player)
             return
         }
         monitor.deadline = monitor.joinedAt + seconds * 1000L
@@ -414,7 +440,8 @@ private fun handleBatch(batch: Batch) {
     }
 
     var added = 0
-    for (position in batch.positions) {
+    for (i in 0 until batch.positions.size) {
+        val position = batch.positions.get(i)
         val x = Point2.x(position).toInt()
         val y = Point2.y(position).toInt()
         val tile = Vars.world.tile(x, y) ?: continue
@@ -580,23 +607,23 @@ fun debugStateOf(uuid: String): String = debugState(uuid)
 
 // 客户端每个快照会带上 unit.plans；这里只做线程安全的收集，实际判定回游戏线程。
 listenPacket2Server<ClientSnapshotCallPacket> { con, packet ->
-    val player = con.player
-    val plans = packet.plans
-    if (player != null && plans != null) {
-        val positions = ArrayList<Int>()
-        val iterator = plans.iterator()
-        while (iterator.hasNext()) {
-            val plan = iterator.next()
-            if (plan == null) {
-                if (debugLog) Log.warn("[IDLEGUARD] ignore null plan uuid=${player.uuid()}")
-                continue
-            }
-            if (plan.breaking) positions.add(Point2.pack(plan.x, plan.y))
+    val player = con.player ?: return@listenPacket2Server true
+    val plans = packet.plans ?: return@listenPacket2Server true
+    if (con in ignoredPacketConnections) return@listenPacket2Server true
+
+    // 纯建设快照不分配缓冲；收集待拆格子时用原生整数，避免逐项装箱及数组复制。
+    var positions: IntSeq? = null
+    for (plan in plans) {
+        if (plan == null) {
+            if (debugLog) Log.warn("[IDLEGUARD] ignore null plan uuid=${player.uuid()}")
+            continue
         }
-        if (positions.isNotEmpty()) {
-            incomingBatches.add(Batch(player.uuid(), positions.toIntArray()))
+        if (plan.breaking) {
+            val batch = positions ?: IntSeq(8).also { positions = it }
+            batch.add(Point2.pack(plan.x, plan.y))
         }
     }
+    positions?.let { incomingBatches.add(Batch(player.uuid(), player.id(), con, it)) }
     true
 }
 
@@ -649,6 +676,7 @@ listen<EventType.BlockBuildBeginEvent> { event ->
 
 listen<EventType.PlayerJoin> { event ->
     val player = event.player
+    player.con?.let { ignoredPacketConnections.remove(it) }
     // 窗口内重连（/sync、回档、换图重握手）→ 接续原监控，不重置窗口
     if (tryResumeMonitor(player)) {
         refreshMonitor(player)
@@ -665,6 +693,9 @@ listen<EventType.PlayerJoin> { event ->
 
 listen<EventType.PlayerLeave> { event ->
     val uuid = event.player.uuid()
+    val connection = event.player.con
+    connection?.let { ignoredPacketConnections.remove(it) }
+    monitors[uuid]?.let { if (it.connection === connection) it.connection = null }
     // 不建计时器：只记时间戳，重连时由 tryResumeMonitor 判定窗口
     leftAt[uuid] = System.currentTimeMillis()
     if (!reconnectResumeEnabled) {
@@ -687,10 +718,14 @@ onEnable {
 
 onDisable {
     loopJob?.cancel()
+    incomingBatches.clear()
+    ignoredPacketConnections.clear()
     leftAt.clear()
     monitors.clear()
 }
 
 fun debugFeed(player: Player, positions: IntArray) {
-    incomingBatches.add(Batch(player.uuid(), positions))
+    val packed = IntSeq(positions.size)
+    positions.forEach { packed.add(it) }
+    incomingBatches.add(Batch(player.uuid(), player.id(), player.con, packed))
 }
