@@ -3,16 +3,15 @@
 
 package wayzer.cmds
 
-import arc.Core
-import arc.files.Fi
 import arc.struct.StringMap
 import coreLibrary.lib.with
 import coreMindustry.lib.broadcast
-import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CancellationException
 import mindustry.Vars
 import mindustry.core.GameState
 import mindustry.io.SaveIO
 import wayzer.VoteService
+import wayzer.map.AutoSave
 import java.util.Date
 import java.util.logging.Level
 
@@ -46,72 +45,53 @@ private fun slotStateText(slot: Int): String {
     return "[yellow]将覆盖原存档，原保存时间：${Date(file.lastModified())}"
 }
 
-private fun writeSaveCompat(file: Fi, extraTags: StringMap) {
-    val legacyMethod = SaveIO::class.java.methods.firstOrNull { method ->
-        method.name == "write" &&
-                method.parameterTypes.size == 2 &&
-                method.parameterTypes[0] == Fi::class.java &&
-                method.parameterTypes[1] == StringMap::class.java
-    }
-    if (legacyMethod != null) {
-        legacyMethod.invoke(null, file, extraTags)
-        return
-    }
-
-    val saveOptionsClass = Class.forName("mindustry.io.SaveOptions")
-    val options = saveOptionsClass.getDeclaredConstructor().newInstance()
-    saveOptionsClass.getField("extraTags").set(options, extraTags)
-    val writeMethod = SaveIO::class.java.methods.firstOrNull { method ->
-        method.name == "write" &&
-                method.parameterTypes.size == 2 &&
-                method.parameterTypes[0] == Fi::class.java &&
-                method.parameterTypes[1] == saveOptionsClass
-    } ?: error("当前 Mindustry 版本找不到可用的 SaveIO.write(Fi, tags/options) 方法")
-    writeMethod.invoke(null, file, options)
-}
+private var voteSaveInProgress = false
+private val autoSave = contextScript<AutoSave>()
 
 private suspend fun writeVoteSave(slot: Int, note: String, starterName: String): Boolean {
-    val result = CompletableDeferred<Boolean>()
-    Core.app.post {
-        val tmp = Fi.tempFile("vote-save")
-        try {
-            if (!Vars.state.`is`(GameState.State.playing)) {
-                tmp.delete()
-                result.complete(false)
-                return@post
-            }
-            val description = buildString {
-                append(Vars.state.map.description())
-                append("\n\n[gray]MDT投票存档：由 ")
-                append(starterName)
-                append(" 发起")
-                if (note.isNotBlank()) {
-                    append("；备注：")
-                    append(note)
+    // 投票回调在游戏线程执行；等待后台提交期间同样只允许一个投票存档。
+    if (voteSaveInProgress) return false
+    voteSaveInProgress = true
+    try {
+        val saved = with(autoSave) {
+            writeGameSaveSlot(slot) {
+                val description = buildString {
+                    append(Vars.state.map.description())
+                    append("\n\n[gray]MDT投票存档：由 ")
+                    append(starterName)
+                    append(" 发起")
+                    if (note.isNotBlank()) {
+                        append("；备注：")
+                        append(note)
+                    }
                 }
+                StringMap.of(
+                    "name", "[投票存档$slot]" + Vars.state.map.name(),
+                    "description", description,
+                    "author", Vars.state.map.author(),
+                )
             }
-            val extTag = StringMap.of(
-                "name", "[投票存档$slot]" + Vars.state.map.name(),
-                "description", description,
-                "author", Vars.state.map.author(),
-            )
-            writeSaveCompat(tmp, extTag)
-            tmp.moveTo(SaveIO.fileFor(slot))
-            lastVoteSaveAt = System.currentTimeMillis()
-            result.complete(true)
-        } catch (e: Exception) {
-            logger.log(Level.SEVERE, "投票创建存档失败", e)
-            tmp.delete()
-            result.complete(false)
         }
+        if (saved) lastVoteSaveAt = System.currentTimeMillis()
+        return saved
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        logger.log(Level.SEVERE, "投票创建存档失败", e)
+        return false
+    } finally {
+        voteSaveInProgress = false
     }
-    return result.await()
 }
+
 
 fun VoteService.registerVoteSave() {
     addSubVote("保存当前游戏", "[存档ID] [备注]", "save", "存档") {
         if (!Vars.state.`is`(GameState.State.playing))
             returnReply("[red]当前不在游戏中，不能创建存档。".with())
+
+        if (voteSaveInProgress)
+            returnReply("[yellow]已有投票存档正在写入，请稍等。".with())
 
         val left = cooldownLeftMillis()
         if (left > 0)
@@ -141,6 +121,10 @@ fun VoteService.registerVoteSave() {
             val currentLeft = cooldownLeftMillis()
             if (currentLeft > 0) {
                 broadcast("[yellow]投票已通过，但投票存档冷却中，剩余 [white]${formatLeft(currentLeft)}[yellow]。".with())
+                return@start
+            }
+            if (voteSaveInProgress) {
+                broadcast("[yellow]投票已通过，但已有投票存档正在写入，请稍等。".with())
                 return@start
             }
             if (writeVoteSave(slot, note, starterName)) {
