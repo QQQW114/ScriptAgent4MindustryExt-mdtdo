@@ -96,6 +96,7 @@
 
 ### 4.3 记分板与 `stats-web` 只读看板
 - **`scoreboard.ext.stock`**：接入 `coreMindustry/scoreboard.kts` 的 `{listPrefix scoreboard.ext|joinLines}`，开市时单行显示当日 MDT 指数与涨跌幅，PvP/沙盒模式下直接提示休市停盘。
+- **行情与账户快照**：翻页和普通标签在十秒内复用账户快照，转账页、手动刷新和交易后重新读取私有数据；两秒内的手动全局行情刷新复用同一份已发布快照。无未平仓仓位时，定时强平检查只做存在性查询，不写全局市场记录。
 - **`stats-web` 纯只读展示**：`stockMarket.kts` 在 `Dispatchers.IO` 原子导出脱敏快照至 `config/stats/stock-market.json`；门户后端通过 `GET /api/markets` 与白名单页面 `/markets.html`（`stats-web/markets.html` + `assets/js/markets.js`）提供只读日线 K 线蜡烛图、成交量、五档盘口、模拟 IPO 与快讯展示，页面显著标明「非盈利社区生态模拟盘 · 纯虚构娱乐积分 · 无现实价值」、18+ `/agreement` 提示与杠杆各档位本金上限，不含任何登录或资金写接口。
 
 ### 4.4 `mdc-do` 分服调参提示

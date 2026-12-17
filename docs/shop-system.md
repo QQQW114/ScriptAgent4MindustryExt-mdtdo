@@ -19,7 +19,7 @@
 
 ## 玩家指令
 
-游客可以浏览商品。购买称号和技能时，`shopCore.kts` 的 `completeShopPurchase` 核对正式账号并扣款，扣款失败不发货。身份和余额限制见[项目共识](architecture.md#5-设计原则系统例外与实现参考)。
+游客可以浏览商品。购买称号和技能时，`shopCore.kts` 的 `completeShopPurchase` 核对正式账号后在 IO 线程处理。扣款、发放与购买统计在同一事务内完成；余额不足或重复发放时不扣款。身份和余额限制见[项目共识](architecture.md#5-设计原则系统例外与实现参考)。
 
 - `/shop [页签code]`、`/商店`、`/shops`：打开 MenuV4 统一商店中心（内嵌「技能商店」`skill` 与「称号商店」`title` 页签，并共享顶部钱包/信任等级/被认可数面板）。
 - `/titleshop`、`/称号商店`：直达商店中心的「称号商店」页签。
@@ -37,7 +37,7 @@
    - 邮件与抽奖允许双因子核验的未注册管理员临时主体 `staff:<uuid>` 是局部例外（见 [mail-system.md](mail-system.md) 与 [lottery-system.md](lottery-system.md)），**不得外推至商店**。
 2. **两类商店使用不同的等级维度**：
    - **称号商店**校验**信任等级**（调用 `shopCore.checkShopRequirements` → `trustLevel.hasTrustLevel`）与被认可数。
-   - **技能商店**校验**资历等级**（`seniorityLevel.hasSeniorityLevel`）与被认可数，仅复用 `shopCore.completeShopPurchase` 执行扣款与统计；另请注意，管理员技能「全场技能买单」（`SkillCostManager`）**只免除技能释放消耗**，不影响技能商店直购价格。
+   - **技能商店**校验**资历等级**（`seniorityLevel.hasSeniorityLevel`）与被认可数，通过 `shopCore.completeShopPurchase` 统一结算扣款、技能发放与统计；另请注意，管理员技能「全场技能买单」（`SkillCostManager`）**只免除技能释放消耗**，不影响技能商店直购价格。
 3. **固定称号 vs 自定义称号规则（`titleShop.kts`）**：
    - 商品按商品 ID 数字序优先排序展示；固定称号按 `fixedTitleCode(item.id)` 判定是否已拥有，已拥有直接拦截不重复扣费。
    - 自定义称号商品以 `custom:<长度>`（`1..20`）配置；校验规则见 `validateCustomTitle`（非空、不含 `|`、原始长度不超过 `TitleShopConfig.MAX_CUSTOM_TITLE_RAW_LENGTH`、去色后可见字符数不超过配置上限），玩家输入并通过二次确认后才扣 MDC 并发放。

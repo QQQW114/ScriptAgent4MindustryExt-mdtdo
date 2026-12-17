@@ -79,7 +79,7 @@ import kotlin.time.Duration.Companion.seconds
 private val skillsCore = contextScript<Skills>()
 private val soundEffects = contextScript<wayzer.ext.SoundEffectMenu>()
 private fun levelError(player: Player, required: String): String? = skillsCore.levelError(player, required)
-private fun spendSkillCost(player: Player, cost: Int, code: String): Boolean = skillsCore.spendSkillCost(player, cost, code)
+private suspend fun spendSkillCost(player: Player, cost: Int, code: String): Boolean = skillsCore.spendSkillCost(player, cost, code)
 private val trustPoint get() = skillsCore.trustPoint
 private val playerTitle get() = skillsCore.playerTitle
 private val tietieColor: Color get() = skillsCore.tietieColor

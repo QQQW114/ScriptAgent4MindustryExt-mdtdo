@@ -5,6 +5,9 @@
 
 package wayzer.user
 
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.util.concurrent.ConcurrentHashMap
 import wayzer.lib.MdtStorage
 import wayzer.lib.PlayerData
 import wayzer.lib.ShopPurchaseEvent
@@ -67,28 +70,54 @@ fun checkShopRequirements(
     return null
 }
 
-fun completeShopPurchase(
+private val purchasesInProgress = ConcurrentHashMap.newKeySet<String>()
+
+suspend fun completeShopPurchase(
     player: Player,
+    expectedUid: String,
     shopCode: String,
     itemId: String,
     itemName: String,
     price: Int,
+    grantInTransaction: (String) -> Boolean,
 ): Boolean {
     val data = PlayerData[player]
-    if (!data.authed || !data.id.startsWith("account:")) {
-        player.sendMessage("[yellow]未登录游客无法在商店消费 MDC，请先使用 [gold]/login[] 登录或 [gold]/register[] 注册。")
-        return false
-    }
     val uid = data.id
-    if (!with(trustPoint) { spendTrustPoints(uid, price.coerceAtLeast(0), "Shop:$shopCode:$itemId") }) {
-        player.sendMessage("[red]MDC不足，购买失败")
+    if (!data.authed || uid != expectedUid || !with(trustPoint) { isMdcAccountUid(uid) }) {
+        player.sendMessage("[yellow]请用当前账号重新打开商店后再购买。")
         return false
     }
-    MdtStorage.recordShopPurchase(uid, shopCode, itemId)
-    launch { ShopPurchaseEvent(uid, shopCode, itemId).emitAsync() }
-    player.sendMessage("[green]购买成功：[white]$itemName[green]，消耗 [yellow]${price.coerceAtLeast(0)}[green] MDC")
-    return true
+    if (!purchasesInProgress.add(uid)) return false
+    try {
+        val cost = price.coerceAtLeast(0)
+        var grantRejected = false
+        val balance = with(trustPoint) {
+            settleMdcSpend(uid, cost, "Shop:$shopCode:$itemId") {
+                MdtStorage.inTransaction {
+                    grantRejected = false
+                    val remaining = MdtStorage.spendTrustPointsWithBalance(uid, cost) ?: return@inTransaction null
+                    // Only database writes belong in this callback. Notify clients after commit.
+                    if (!grantInTransaction(uid)) {
+                        rollback()
+                        grantRejected = true
+                        return@inTransaction null
+                    }
+                    MdtStorage.recordShopPurchase(uid, shopCode, itemId)
+                    remaining
+                }
+            }
+        }
+        if (balance == null) {
+            player.sendMessage(if (grantRejected) "[yellow]重复商品，未扣除 MDC。" else "[red]MDC不足，购买失败")
+            return false
+        }
+        launch { ShopPurchaseEvent(uid, shopCode, itemId).emitAsync() }
+        player.sendMessage("[green]购买成功：[white]$itemName[green]，消耗 [yellow]$cost[green] MDC")
+        return true
+    } finally {
+        purchasesInProgress.remove(uid)
+    }
 }
 
-fun shopPurchaseCount(uid: String, shopCode: String, itemId: String? = null): Int =
-    MdtStorage.shopPurchaseCount(uid, shopCode, itemId)
+suspend fun shopPurchaseCount(uid: String, shopCode: String, itemId: String? = null): Int =
+    withContext(Dispatchers.IO) { MdtStorage.shopPurchaseCount(uid, shopCode, itemId) }

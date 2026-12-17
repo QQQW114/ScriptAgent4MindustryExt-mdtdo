@@ -5,6 +5,8 @@
 
 ## Unreleased
 
+- **社区模拟盘负载**：短时间翻页、切换普通标签复用账户快照，无仓位的定时强平检查不写市场全局记录。
+- **技能与商店结算（#58）**：扣费移出游戏主线程，商店扣款、发货与统计一次提交；部署需停服、清缓存冷启动。
 - **社区模拟盘（#48）**：新增 `/stock` 现货、IPO、银证划转与只读行情 K 线看板（`/markets.html`），接入 `riskAgreement` 18+ 协议与风控限制，`/stocktoggle` 控制开关，`/rank` 新增今日亏损/今日浮盈榜单；部署须停服更新核心库并清缓存冷启动，详见 [模拟盘规则](docs/stock-market.md)。
 - **性能优化系统 v2（#56）**：修复 `syncThrottle` 重启残留卡死 320ms 与 `limitLogicPacket` 速率公式/反射开销，新增 `blocksync` 降频、`planPreviewSyncTime` 蓝图预览限频、`healthSyncTime` 血量合并与 `200~380ms` 连续快照调频；引入传输尖峰抑制窗口、TPS 恢复线生效、上行升档防抖、分帧单位清理、逻辑处理器分级 O(K) 关闭/O(1) 恢复、移除 PPS 拆 `scathe`、精准挂机弹窗、自适应人数联动预算×85% 与高压回缩，新增 `/pressure diag` 并增强主线程 Watchdog（64 帧栈深+JVM/GC），移除过时 `tpsLimit.kts`，详见 `docs/performance-guard.md`。
 - **核心 4 级邮件可配置无上限 MDC 发放（含 `.kt` 需停服清缓存更新）**：`MdtStorage.kt` 与 `mailSystem.kts` 新增可配置 `dailyMailMdcLimit`（默认 `0` 无上限，严格限定核心 `4` 级发信、`4-` 不可发信），单封抽奖券上限保持 `99` 张；详见 `docs/mail-system.md`。

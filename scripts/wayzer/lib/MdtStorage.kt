@@ -3240,6 +3240,13 @@ object MdtStorage {
         debitCurrentTrustPointsInTx(uid, amount)
     }
 
+    /** The conditional debit and returned balance share the same transaction. */
+    fun spendTrustPointsWithBalance(uid: String, amount: Int, allowStaffSubject: Boolean = false): Int? = transaction {
+        if (!debitCurrentTrustPointsInTx(uid, amount, allowStaffSubject)) return@transaction null
+        TrustProfiles.select(TrustProfiles.currentPoints).where { TrustProfiles.id eq uid }
+            .firstOrNull()?.get(TrustProfiles.currentPoints) ?: 0
+    }
+
     fun setTrustPoints(uid: String, value: Int): Int = transaction {
         if (!isPersistentAccountUid(uid)) return@transaction 0
         val fixed = value.coerceAtLeast(0)
@@ -9487,15 +9494,16 @@ object MdtStorage {
         minFeeMdc: Long = 1L,
         maxDailyMarginProfitMdc: Long = 1_500L,
     ): List<StockLiquidationNotice> = transactionWithDeadlockRetry {
+        val open = (StockMarginPositions.status eq "OPEN").let { base ->
+            if (targetSymbols.isNullOrEmpty()) base else base and (StockMarginPositions.symbol inList targetSymbols)
+        }
+        // Do not take a write lock or create a daily quote baseline for an empty sweep.
+        if (StockMarginPositions.select(StockMarginPositions.id).where { open }.limit(1).empty()) {
+            return@transactionWithDeadlockRetry emptyList()
+        }
         val ts = lockGlobalStockMarketInTx()
-        val openUids = StockMarginPositions.select(StockMarginPositions.uid).where {
-            val base = (StockMarginPositions.status eq "OPEN")
-            if (targetSymbols != null && targetSymbols.isNotEmpty()) {
-                base and (StockMarginPositions.symbol inList targetSymbols.toList())
-            } else {
-                base
-            }
-        }.map { it[StockMarginPositions.uid] }
+        val openUids = StockMarginPositions.select(StockMarginPositions.uid).withDistinct().where { open }
+            .map { it[StockMarginPositions.uid] }
         if (openUids.isEmpty()) return@transactionWithDeadlockRetry emptyList()
         lockStockSubjectsSortedInTx(*openUids.toTypedArray(), ts = ts)
         runStockMarginLiquidationSweepInTx(
