@@ -267,18 +267,92 @@ private fun changeColor(currentMilli: Long, baseMilli: Long): String = when {
     else -> MenuV4Theme.TEXT_SECONDARY
 }
 
-private fun buildAsciiSparkline(bars: List<MdtStorage.StockBarRecord>): String {
-    if (bars.size < 2) return "------"
-    val recent = bars.takeLast(12)
-    val minP = recent.minOf { it.closeMilli }
-    val maxP = recent.maxOf { it.closeMilli }
-    if (maxP <= minP) return "=".repeat(recent.size)
-    val glyphs = charArrayOf('_', '.', '-', '~', '^', '*')
-    return buildString {
-        recent.forEach { bar ->
-            val ratio = (bar.closeMilli - minP).toDouble() / (maxP - minP).toDouble()
-            val idx = (ratio * (glyphs.size - 1)).roundToLong().toInt().coerceIn(0, glyphs.lastIndex)
-            append(glyphs[idx])
+private fun priceChangePct(current: Long, base: Long): Double? =
+    if (base > 0L && current > 0L) (current.toDouble() / base.toDouble() - 1.0) * 100.0 else null
+
+private fun quoteDeltaText(current: Long, base: Long): String = when {
+    priceChangePct(current, base) == null -> "暂无昨收"
+    current == base -> "0.00% 持平"
+    current > base -> "${formatPct(current, base)} 上涨"
+    else -> "${formatPct(current, base)} 下跌"
+}
+
+private data class MarketTrendPoint(val day: Int, val pct: Double)
+
+private fun marketTrendPoints(bars: List<MdtStorage.StockBarRecord>, tradingDay: Int): List<MarketTrendPoint> =
+    bars.asSequence()
+        .filter { it.tradingDay <= tradingDay }
+        .mapNotNull { bar -> priceChangePct(bar.closeMilli, bar.openMilli)?.let { MarketTrendPoint(bar.tradingDay, it) } }
+        .sortedBy { it.day }
+        .toList()
+        .takeLast(12)
+
+private fun UiContainerScope.marketTrendPanel(
+    title: String,
+    bars: List<MdtStorage.StockBarRecord>,
+    tradingDay: Int,
+    latestPrice: Long?,
+    previousClose: Long?,
+    compact: Boolean = false,
+) {
+    val points = marketTrendPoints(bars, tradingDay)
+    val halfHeight = if (compact) 21f else 30f
+    val barWidth = if (compact) 12f else 17f
+    val absLimit = kotlin.math.ceil(points.maxOfOrNull { abs(it.pct) } ?: 0.0).coerceAtLeast(1.0)
+    val accent = if (latestPrice != null && previousClose != null) changeColor(latestPrice, previousClose) else MenuV4Theme.TEXT_SECONDARY
+    val price = latestPrice?.let(::formatPrice) ?: "—"
+    val change = if (latestPrice != null && previousClose != null) quoteDeltaText(latestPrice, previousClose) else "等待行情"
+    table(background = MenuV4Theme.SURFACE_CARD_BG, margin = if (compact) 8f else 12f,
+        cell = { growX(); minWidth(0f); padBottom(8f) }) {
+        table(cell = { growX(); minWidth(0f) }) {
+            table(align = "left", cell = { growX(); minWidth(0f) }) {
+                label("[#9eafc4]$title[]", align = "left", wrap = true, cell = { growX(); minWidth(0f) })
+                row()
+                label("[white]$price[]", align = "left", wrap = true, cell = { growX(); minWidth(0f) })
+            }
+            label("[$accent]$change[]", align = "right", wrap = true, cell = { minWidth(0f); padLeft(6f) })
+        }
+        row()
+        if (points.size < 2) {
+            label("[#9eafc4]交易日数据不足，累计两个有记录的交易日后显示涨跌图。[]",
+                align = "left", wrap = true, cell = { growX(); minWidth(0f); padTop(7f) })
+        } else {
+            label("[#9eafc4]最近 ${points.size} 个有记录的交易日 · 相对当日开盘价 · 纵轴 ±${absLimit.roundToLong()}%[]",
+                align = "left", wrap = true, cell = { growX(); minWidth(0f); padTop(6f); padBottom(4f) })
+            row()
+            table(cell = { growX(); minWidth(0f) }) {
+                points.forEach { point ->
+                    table(align = "bottom", cell = { growX(); uniformX(); height(halfHeight); minWidth(0f); padLeft(2f); padRight(2f) }) {
+                        if (abs(point.pct) < 0.0001) {
+                            image("whiteui", width = barWidth, height = 2f, scaling = Scaling.stretch,
+                                color = MenuV4Theme.TEXT_MUTED, cell = { width(barWidth); height(2f) })
+                        } else if (point.pct > 0.0) {
+                            val h = ((point.pct / absLimit) * halfHeight).toFloat().coerceIn(2f, halfHeight)
+                            image("whiteui", width = barWidth, height = h, scaling = Scaling.stretch,
+                                color = MenuV4Theme.SUCCESS, cell = { width(barWidth); height(h) })
+                        }
+                    }
+                }
+            }
+            row()
+            divider(color = MenuV4Theme.DIVIDER_SUBTLE, height = 1f, padV = 0f)
+            row()
+            table(cell = { growX(); minWidth(0f) }) {
+                points.forEach { point ->
+                    table(align = "top", cell = { growX(); uniformX(); height(halfHeight); minWidth(0f); padLeft(2f); padRight(2f) }) {
+                        if (point.pct < -0.0001) {
+                            val h = ((abs(point.pct) / absLimit) * halfHeight).toFloat().coerceIn(2f, halfHeight)
+                            image("whiteui", width = barWidth, height = h, scaling = Scaling.stretch,
+                                color = MenuV4Theme.DANGER, cell = { width(barWidth); height(h) })
+                        }
+                    }
+                }
+            }
+            row()
+            table(cell = { growX(); minWidth(0f); padTop(4f) }) {
+                label("[#9eafc4]第 ${points.first().day} 日[]", align = "left", cell = { growX(); minWidth(0f) })
+                label("[#9eafc4]第 ${points.last().day} 日[]", align = "right", cell = { minWidth(0f) })
+            }
         }
     }
 }
@@ -1154,7 +1228,10 @@ private suspend fun openStockDetailModal(
                             cell = { growX(); minWidth(0f); padBottom(2f) },
                         )
                         row()
-                        label("[gray]近12日: [white]${buildAsciiSparkline(bars)}[]  [lightgray]做市: [green]${formatPrice(sym.makerBidMilli)}[] / [red]${formatPrice(sym.makerAskMilli)}[]", align = "left", wrap = true, cell = { growX(); minWidth(0f); padBottom(4f) })
+                        marketTrendPanel("标的走势", bars, market.tradingDay, sym.lastPriceMilli, sym.prevCloseMilli, compact = true)
+                        row()
+                        label("[lightgray]做市报价 · 买 [green]${formatPrice(sym.makerBidMilli)}[] / 卖 [red]${formatPrice(sym.makerAskMilli)}[]",
+                            align = "left", wrap = true, cell = { growX(); minWidth(0f); padBottom(4f) })
                         row()
                         table(background = MenuV4Theme.SURFACE_CARD_BG, margin = 5f, cell = { growX(); minWidth(0f); padBottom(4f) }) {
                             defaults { uniformX(); growX(); minWidth(0f); align("top") }
@@ -1307,6 +1384,7 @@ suspend fun openStockMarketMenu(player: Player) {
     val uid = PlayerData[player].id
     var currentTab = StockTab.MARKET
     var page = 0
+    var rankMarketByChange = false
     var transferAmtText = "500"
     var ipoAmtText = "500"
     var pSnap = loadPlayerSnapshotForUi(player)
@@ -1366,11 +1444,9 @@ suspend fun openStockMarketMenu(player: Player) {
                     }
                     table(cell = { growX(); padBottom(4f) }) {
                         table(align = "left", cell = { growX() }) {
-                            label("[gold]MDT DO 社区生态模拟盘[]", align = "left", wrap = true, cell = { growX() })
+                            label("[gold]社区模拟盘[]", align = "left", wrap = true, cell = { growX(); minWidth(0f) })
                             row()
-                            label("[yellow]非盈利社区生态模拟盘 · 纯虚构娱乐积分 · 无现实价值", align = "left", wrap = true, cell = { growX(); padTop(2f) })
-                            row()
-                            label("[lightgray]系统基准价撮合 · 整数MDC四舍五入 · 保级底仓护航 · PvP模式休市", align = "left", wrap = true, cell = { growX(); padTop(2f) })
+                            label("[#9eafc4]虚拟 MDC，仅供游戏娱乐，无现实价值。[]", align = "left", wrap = true, cell = { growX(); minWidth(0f); padTop(2f) })
                         }
                         iconTextButton(
                             text = MenuV4Theme.tint(MenuV4Theme.INFO, "刷新行情"),
@@ -1428,7 +1504,18 @@ suspend fun openStockMarketMenu(player: Player) {
                     val idxColor = idxSym?.let { changeColor(it.lastPriceMilli, it.prevCloseMilli) } ?: MenuV4Theme.TEXT_PRIMARY
 
                     // 提前在 responsiveListColumn 之外声明共享 action，避免宽/窄屏双条件分支重复注册同 ID 回调
-                    val tradables = mSnap.symbols.filter { !it.isIndex }
+                    val listedSymbols = mSnap.symbols.filter { !it.isIndex }
+                    val tradables = if (rankMarketByChange) listedSymbols.sortedWith(
+                        compareByDescending<MdtStorage.StockSymbolRecord> {
+                            priceChangePct(it.lastPriceMilli, it.prevCloseMilli) ?: Double.NEGATIVE_INFINITY
+                        }.thenBy { it.symbol }
+                    ) else listedSymbols
+                    val marketSortAct = action("stk_mkt_sort") {
+                        if (!checkSessionUid()) return@action
+                        rankMarketByChange = !rankMarketByChange
+                        page = 0
+                        if (!selfMenu.isClosed) selfMenu.updateRegion("stockBody")
+                    }
                     val mktPageSize = 5
                     val mktMaxPage = ((tradables.size - 1).coerceAtLeast(0)) / mktPageSize
                     val mktSafePage = page.coerceIn(0, mktMaxPage)
@@ -1773,20 +1860,20 @@ suspend fun openStockMarketMenu(player: Player) {
                     pane(style = "smallPane", align = "top", cell = { grow(); minWidth(0f) }) {
                         table(align = "top", cell = { growX(); minWidth(0f) }) {
                             defaults { minWidth(0f) }
-                            // 顶部状态条 + 3 格 KPI
-                            table(cell = { growX(); padBottom(6f) }) {
+                            // 顶部市场状态与账户摘要
+                            table(align = "left", cell = { growX(); padBottom(6f) }) {
                                 pillTag(
                                     text = "[white]${curStatus.label} · 第 ${mSnap.tradingDay} 交易日[]",
                                     bgColor = if (curStatus == MarketStatus.OPEN) MenuV4Theme.PILL_INFO_BG else MenuV4Theme.SURFACE_ALERT_BG,
                                     accentBarColor = curStatus.colorHex,
                                     cell = { align("left") },
                                 )
-                                label(
-                                    "[gray]保险池:[gold]${mSnap.insurancePoolMdc}[] [gray]累计:[white]${(mSnap.activeRoundMillis + inRoundActiveMillis) / 60_000L}m[]",
-                                    align = "right",
-                                    wrap = true,
-                                    cell = { growX(); align("right") },
-                                )
+                                if (currentTab != StockTab.MARKET) {
+                                    label(
+                                        "[gray]保险池:[gold]${mSnap.insurancePoolMdc}[] [gray]累计:[white]${(mSnap.activeRoundMillis + inRoundActiveMillis) / 60_000L}m[]",
+                                        align = "right", wrap = true, cell = { growX(); minWidth(0f); align("right") },
+                                    )
+                                }
                             }
                             row()
                             if (curStatus != MarketStatus.OPEN) {
@@ -1802,13 +1889,15 @@ suspend fun openStockMarketMenu(player: Player) {
                             }
                             table(cell = { growX(); padBottom(8f) }) {
                                 defaults { uniformX(); growX(); pad(2f) }
-                                kpiTile(
-                                    caption = "MDT 综合指数",
-                                    valueMarkup = "[$idxColor]$idxValStr ($idxPctStr)[]",
-                                    accentColor = idxColor,
-                                    icon = "up",
-                                    margin = 4f,
-                                )
+                                if (currentTab != StockTab.MARKET) {
+                                    kpiTile(
+                                        caption = "MDT 综合指数",
+                                        valueMarkup = "[$idxColor]$idxValStr ($idxPctStr)[]",
+                                        accentColor = idxColor,
+                                        icon = "up",
+                                        margin = 4f,
+                                    )
+                                }
                                 kpiTile(
                                     caption = "证券资金 (可用/冻结)",
                                     valueMarkup = "[gold]${pSnap.stockAvailableMdc}[] / [gray]${pSnap.stockFrozenMdc} MDC[]",
@@ -1828,28 +1917,48 @@ suspend fun openStockMarketMenu(player: Player) {
 
                             when (currentTab) {
                                 StockTab.MARKET -> {
+                                    marketTrendPanel(
+                                        "MDT 综合指数", idxSym?.let { mSnap.barsBySymbol[it.symbol] }.orEmpty(),
+                                        mSnap.tradingDay, idxSym?.lastPriceMilli, idxSym?.prevCloseMilli,
+                                    )
+                                    row()
+                                    table(cell = { growX(); minWidth(0f); padBottom(6f) }) {
+                                        table(align = "left", cell = { growX(); minWidth(0f) }) {
+                                            label("[white]标的一览[]", align = "left", cell = { growX(); minWidth(0f) })
+                                            row()
+                                            label("[#9eafc4]点开查看走势与交易详情[]", align = "left", wrap = true, cell = { growX(); minWidth(0f) })
+                                        }
+                                        button(
+                                            text = if (rankMarketByChange) "[gold]排序：涨跌[]" else "[lightgray]排序：代码[]",
+                                            style = "flatBordert",
+                                            action = marketSortAct,
+                                            cell = { height(32f); padLeft(4f); align("right") },
+                                        )
+                                    }
+                                    row()
+                                    if (mktSlice.isEmpty()) {
+                                        emptyState("暂时没有可查看的标的。")
+                                        row()
+                                    }
                                     mktSlice.forEach { sym ->
                                         val col = changeColor(sym.lastPriceMilli, sym.prevCloseMilli)
-                                        val pct = formatPct(sym.lastPriceMilli, sym.prevCloseMilli)
+                                        val pct = quoteDeltaText(sym.lastPriceMilli, sym.prevCloseMilli)
                                         buttonTable(
                                             style = MenuV4Theme.SURFACE_CARD,
                                             margin = 0f,
                                             action = openMarketActions[sym.symbol],
-                                            cell = { growX(); minHeight(56f); padBottom(5f) },
+                                            cell = { growX(); minWidth(0f); minHeight(54f); padBottom(5f) },
                                         ) {
-                                            image("whiteui", width = 4f, scaling = Scaling.stretch, color = col, cell = { fillY() })
-                                            table(align = "left", margin = 8f, cell = { growX(); align("left") }) {
-                                                table(cell = { growX() }) {
-                                                    label("[gold]${sym.symbol}[] [white]${sym.name}[] [gray](${sym.sector})[]", align = "left", wrap = true, cell = { growX() })
-                                                    label("[$col]${formatPrice(sym.lastPriceMilli)} MDC ($pct)[]", align = "right", cell = { align("right"); padLeft(6f) })
-                                                }
+                                            image("whiteui", width = 3f, scaling = Scaling.stretch, color = col, cell = { fillY() })
+                                            table(align = "left", margin = 8f, cell = { growX(); minWidth(0f) }) {
+                                                label("[white]${sym.name}[]", align = "left", wrap = true, cell = { growX(); minWidth(0f) })
                                                 row()
-                                                label(
-                                                    "[lightgray]锚${formatPrice(sym.anchorPriceMilli)} · 买/卖 ${formatPrice(sym.makerBidMilli)}/${formatPrice(sym.makerAskMilli)} · 量${sym.dayVolume}",
-                                                    align = "left",
-                                                    wrap = true,
-                                                    cell = { growX(); padTop(2f) },
-                                                )
+                                                label("[#9eafc4]${sym.symbol} · ${sym.sector}[]", align = "left", wrap = true, cell = { growX(); minWidth(0f) })
+                                            }
+                                            table(align = "right", margin = 8f, cell = { minWidth(0f); align("right") }) {
+                                                label("[white]${formatPrice(sym.lastPriceMilli)} MDC[]", align = "right", cell = { growX(); minWidth(0f) })
+                                                row()
+                                                label("[$col]$pct[]", align = "right", cell = { growX(); minWidth(0f) })
                                             }
                                         }
                                         row()
