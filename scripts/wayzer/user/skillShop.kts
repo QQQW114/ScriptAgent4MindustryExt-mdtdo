@@ -381,7 +381,10 @@ private suspend fun buySkill(player: Player, def: SkillShopDefinition): Boolean 
     }
     val playerUid = uid(player)
     val purchase = playerUid to def.code
-    if (!skillPurchasesInProgress.add(purchase)) return false
+    if (!skillPurchasesInProgress.add(purchase)) {
+        player.sendMessage("[yellow]上一笔购买正在结算，请稍候。")
+        return false
+    }
     try {
         val requirementError = db {
             if (def.code in loadOwnedSkillCodesCached(playerUid)) {

@@ -87,7 +87,10 @@ suspend fun completeShopPurchase(
         player.sendMessage("[yellow]请用当前账号重新打开商店后再购买。")
         return false
     }
-    if (!purchasesInProgress.add(uid)) return false
+    if (!purchasesInProgress.add(uid)) {
+        player.sendMessage("[yellow]上一笔购买正在结算，请稍候。")
+        return false
+    }
     try {
         val cost = price.coerceAtLeast(0)
         var grantRejected = false
