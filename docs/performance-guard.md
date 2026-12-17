@@ -75,7 +75,7 @@ wayzer/ext/mainThreadWatchdog.kts
 ### 单位清理与防雪崩规则
 
 - 使用 Serpulo/Erekir T1-T5 显式分级表；不清理玩家附身单位、核心机、限时单位、方块挂载单位与不可击杀单位。
-- 所有批量清理均通过**分帧击杀队列**执行（默认每 100ms 最多 `kill()` 18 个单位），保留原版 `kill()` 死亡同步链路的同时避免单帧打出数百可靠 `unitDeath` 包导致雪崩。
+- 清理候选只保留本轮可入队的前 K 名，保持原优先级及同分顺序。所有批量清理均通过**分帧击杀队列**执行（默认每 100ms 最多 `kill()` 18 个单位），保留原版 `kill()` 死亡同步链路的同时避免单帧打出数百可靠 `unitDeath` 包导致雪崩。
 - 优先清理波次队与非玩家队；玩家队伍中优先清理高发包导弹单位（`quell`、`disrupt`、`anthicus`），并将基础辅助线（`mono`、`pulsar`、`quasar`、`poly`、`mega`）排到最后保护。
 - **疑似 PPS 顶满**：非传输窗口、同步上行达预算 90% 以上（且有拥塞或均值达线）、2 秒内至少 2 次退出或连续 3 次退出时，分批清理有上限（默认 120）的导弹与非辅助 T1-T3 单位，**不再拆毁玩家已建的 `scathe` 炮台**。
 - **严重超量**：非传输窗口、游戏同步已达 L3 且上行达预算 200% 时，有上限（默认 200）分批清理非辅助 T4 及以下单位。
@@ -123,4 +123,4 @@ wayzer/ext/mainThreadWatchdog.kts
 - 热路径禁止 `Groups.all` 全实体扫描与 `Groups.build.toList()` 全图建筑拷贝；按类别取实体用 `Groups.unit/bullet/player`，定位特定方块用 `TeamData.getBuildings(Block)` 与 `Vars.world.build(pos)`。
 - 不要把 `Administration.Config.snapshotInterval` 的当前落盘值当作原生默认值，防止重启后永久卡在高间隔。
 - 不要重新引入 `ConnectAsyncEvent` 入服门控或逐玩家手工实体序列化。
-- 生产建议仅保留脚本 `autoSave.kts` 定时存档，避免与原版 `autosaveSpacing` 叠加撞车造成主线程压缩停顿。
+- 生产建议仅保留脚本 `autoSave.kts` 定时存档，避免与原版 `autosaveSpacing` 重复保存。脚本由游戏线程生成一致快照，再在后台压缩和写盘。
