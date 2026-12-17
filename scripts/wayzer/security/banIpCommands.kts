@@ -75,7 +75,7 @@ command("banipuid", "管理指令：按玩家UID封禁其最近IP（支持离线
         // 分钟留空时由 manualBanIp 使用默认时长，这里不传默认值
         val bannedIp = with(securityGuard) {
             manualBanIp(target.ip, minutes, reason, operator, target.uuid.takeIf { it.isNotBlank() }, target.name)
-        } ?: returnReply("[red]无法封禁目标IP（可能是本地/内网IP，或安全风控已关闭）。".with())
+        } ?: returnReply("[red]无法封禁目标IP：该地址可能不可封禁，或仍有你无权处理的在线玩家。".with())
 
         val sourceText = when (target.source) {
             "online" -> "在线玩家"
@@ -111,7 +111,7 @@ command("banip", "管理指令：按IP封禁（也支持封禁最近玩家记录
         val reason = arg.drop(if (minutes == null) 1 else 2).joinToString(" ").ifBlank { "管理员手动封禁IP" }
         val bannedIp = with(securityGuard) {
             manualBanIp(ipInput, minutes, reason, operator, target?.uuid?.takeIf { it.isNotBlank() }, target?.name)
-        } ?: returnReply("[red]无法封禁该IP（可能是本地/内网IP，或安全风控已关闭）。".with())
+        } ?: returnReply("[red]无法封禁该IP：该地址可能不可封禁，或仍有你无权处理的在线玩家。".with())
 
         if (target != null) {
             reply(

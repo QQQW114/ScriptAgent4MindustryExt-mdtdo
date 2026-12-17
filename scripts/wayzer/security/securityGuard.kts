@@ -465,6 +465,11 @@ fun manualBanIp(
 ): String? {
     val ip = normalizeIp(ipRaw)
     if (shouldIgnoreIp(ip)) return null
+    val onlineAtIp = Groups.player.filter { playerIp(it) == ip }
+    // IP 封禁会影响共享该出口的所有在线玩家；提交前统一校验，不仅检查显示的单个目标。
+    if (operator != null && onlineAtIp.any { target ->
+        with(trustLevel) { !canModerateTrustTarget(operator, target) }
+    }) return null
     val durationMillis = minutes?.let { Duration.ofMinutes(it.coerceAtLeast(1)).toMillis() } ?: ipBanMillis
     val record = IpBanRecord(
         ip = ip,
@@ -480,10 +485,8 @@ fun manualBanIp(
     }
     persistIpBanChangeAsync(ip, encodeBan(record), snapshot)
     logger.warning("[安全风控] 封禁IP $ip，原因=${record.reason}，时长=${formatLeftMillis(durationMillis)}")
-    Groups.player.toList().forEach { p ->
-        if (playerIp(p) == ip) {
-            p.kick("[red]此IP已被安全风控临时封禁。\n[yellow]原因：${record.reason}\n[gray]剩余：${formatLeftMillis(record.until - System.currentTimeMillis())}", 0)
-        }
+    onlineAtIp.forEach { p ->
+        p.kick("[red]此IP已被安全风控临时封禁。\n[yellow]原因：${record.reason}\n[gray]剩余：${formatLeftMillis(record.until - System.currentTimeMillis())}", 0)
     }
     return ip
 }
