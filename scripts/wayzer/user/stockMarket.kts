@@ -1660,9 +1660,7 @@ private suspend fun doTransferIn(player: Player, amount: Int): StockV2ActionResu
 
 private suspend fun doTransferOut(player: Player, amount: Int): StockV2ActionResult {
     val st = currentMarketStatus()
-    if (st == MarketStatus.HALTED_PVP || st == MarketStatus.HALTED_SANDBOX) {
-        return StockV2ActionResult(false, marketStatusDeniedMessage(st, isExitOp = true))
-    }
+    // 文档约定：PvP/沙盒自动休市期间禁止交易、转入与订阅，仍允许转出现金；管理停用退场态额外跳过 5h 配额与资历门槛
     val isExitOnly = st == MarketStatus.CLOSED_ADMIN
     val (okElig, msgElig) = checkAccountEligibility(player, allowExitBypassSeniority = isExitOnly)
     if (!okElig) return StockV2ActionResult(false, msgElig)
@@ -1962,16 +1960,36 @@ private suspend fun doApplyRegretCard(player: Player, positionId: Int): StockV2A
     val todayKey = MdtStorage.shanghaiDateString(now)
     val nowSec = now.epochSecond
 
-    val res = withContext(Dispatchers.IO) {
+    val prep = withContext(Dispatchers.IO) {
         val snap = MdtStorage.loadPlayerStockV2Snapshot(uid, isNativeAdmin, levelCode, todayKey, nowSec)
         val tier = resolveEffectiveTier(snap.account, nowSec)
-        if (tier.regretRates == null) {
-            return@withContext MdtStorage.StockV2RegretResult(false, "仅 Plus / Pro / Ultra 套餐支持后悔卡。")
-        }
         val pos = snap.recentSettled.firstOrNull { it.id == positionId }
-            ?: return@withContext MdtStorage.StockV2RegretResult(false, "未找到该笔近期已结算记录。")
+        Triple(snap, tier, pos)
+    }
+    val (snap, tier, pos) = prep
+    if (tier.regretRates == null) {
+        return StockV2ActionResult(false, "仅 Plus / Pro / Ultra 套餐支持后悔卡。")
+    }
+    if (pos == null) {
+        return StockV2ActionResult(false, "未找到该笔近期已结算记录。")
+    }
+    val usePaid = snap.account.freeRegretLeft <= 0
+    if (usePaid) {
+        val st = withContext(Dispatchers.game) { currentMarketStatus() }
+        if (st != MarketStatus.OPEN) {
+            return StockV2ActionResult(false, "当前休市或停用期间不可付费加购后悔卡。")
+        }
+        if (!ensureStockRiskAgreement(player)) {
+            return StockV2ActionResult(false, "付费加购后悔卡需先同意 18+ 扩展玩法授权协议（/agreement）。")
+        }
+        val stAfterAgreement = withContext(Dispatchers.game) { currentMarketStatus() }
+        if (stAfterAgreement != MarketStatus.OPEN) {
+            return StockV2ActionResult(false, "当前休市或停用期间不可付费加购后悔卡。")
+        }
+    }
+
+    val res = withContext(Dispatchers.IO) {
         val orderLoss = abs(pos.realizedPnlMdc.coerceAtMost(0L))
-        val usePaid = snap.account.freeRegretLeft <= 0
         val priceMap = cachedMarketSnapshot.symbols.associate { it.symbol to it.lastPriceMilli }
         val (netWorth, _, _) = computeNetWorthBreakdown(snap, priceMap)
         val cardPrice = if (usePaid) calcPaidRegretCardPrice(tier, netWorth, orderLoss) else 0L
@@ -2316,9 +2334,13 @@ private fun maybeTriggerRoundEndEvent() {
     inRoundActiveMillis = 0L
     launch(Dispatchers.IO) {
         val outcome = marketMutex.withLock {
+            val stillOpen = withContext(Dispatchers.game) {
+                currentMarketStatus() == MarketStatus.OPEN && roundGeneration == gen
+            }
+            if (!stillOpen) return@withLock null
             executeSinglePulseLocked(roundMillisDelta = addMs)
         }
-        dispatchPulseNotifications(outcome)
+        if (outcome != null) dispatchPulseNotifications(outcome)
     }
 }
 
@@ -2381,9 +2403,13 @@ onEnable {
                 launch(Dispatchers.IO) {
                     runCatching {
                         val outcome = marketMutex.withLock {
+                            val stillOpen = withContext(Dispatchers.game) {
+                                currentMarketStatus() == MarketStatus.OPEN && Groups.player.size() > 0 && !Vars.state.gameOver
+                            }
+                            if (!stillOpen) return@withLock null
                             executeSinglePulseLocked(roundMillisDelta = addMs)
                         }
-                        dispatchPulseNotifications(outcome)
+                        if (outcome != null) dispatchPulseNotifications(outcome)
                     }.onFailure { err ->
                         logger.warning("[StockMarket] 自动脉冲推进失败: ${err.message}")
                     }
