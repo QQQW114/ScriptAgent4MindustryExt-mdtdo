@@ -38,9 +38,8 @@
   1. `signIn.kts`：保留 `稳妥签到`、`运气波动`（`-2.5x ~ +2.5x`）与 `久留美`（`-100x ~ +80x`）全部趣味模式与 3 秒全服广播（`broadcastHighVolatilityResult = true`，可配置），柔和化易被曲解为鼓励赌博的台词；首次进入高波动模式须先确认协议，未确认仍可随时使用稳妥签到。
   2. `skillsLottery.kts`：首次进入 `/lottery` 抽奖大厅或发起抽奖前确认协议。
   3. `skillShop.kts`：`lottery`（商店抽奖，同步公示归一化概率：`1 MDC 47.62%` / `2 MDC 23.81%` / `5 MDC 14.29%` / `10 MDC 12.38%` / `99 MDC 1.90%`）与 `ultirandom`（终极随机，保留全部原有社区梗名）接入协议。
-- **未来模块接入规范（含 PR #51 股票模拟盘）**：
-  - 依赖 `@file:Depends("wayzer/user/riskAgreement", "扩展玩法18+授权协议")` 并在入口调用 `ensureRiskAgreementAccepted(player, "<玩法名>")`；
-  - 股票模拟盘由协作者自行调整时，须满足：① 接入统一 `riskAgreement` 协议；② 合理限制每日转入/转出额度并防跨 IP 对敲洗分；③ 禁止用全服公屏广播吸引/诱导参与；④ 柔化可能被误解为真实金融交易所的文案。
+  4. `stockMarket.kts`（社区模拟盘）：首次进入 `/stock` 须确认 18+ 协议；采用系统脉冲定价且无玩家间撮合，配 5 小时滑动划转/成交额度、保级底仓锁定（`3` 级留 `51` / `3+` 级留 `101`）、默认关闭全服公屏广播、PvP/沙盒/编辑器/`@unlimited` 自动休市、40% 进池 / 60% 销毁，以及 `/stockadmin` 写操作与调试面板仅限核心 `4` 级或控制台（详见 [stock-market.md](stock-market.md)）。
+- **新增扩展玩法接入规范**：依赖 `@file:Depends("wayzer/user/riskAgreement", "扩展玩法18+授权协议")` 并在入口调用 `ensureRiskAgreementAccepted(player, "<玩法名>")`；明确标示非盈利娱乐积分定位，避免全服公屏诱导广播。
 
 ---
 

@@ -132,6 +132,46 @@
         "mobile": false,
         "clicks": "next",
         "desc": "V4：/maps 内置图与局部翻页"
+      },
+      {
+        "name": "stock-v4-desktop",
+        "command": "/stock",
+        "role": "admin4",
+        "mobile": false,
+        "clicks": "",
+        "desc": "V4：/stock 社区模拟盘默认行情页（桌面端）"
+      },
+      {
+        "name": "stock-v4-tabs",
+        "command": "/stock",
+        "role": "admin4",
+        "mobile": false,
+        "clicks": "id:stock_tab_holdings,id:stock_tab_plan,id:stock_tab_board",
+        "desc": "V4：/stock 持仓 / 套餐与资金 / 榜单与快讯三页签切换"
+      },
+      {
+        "name": "stock-v4-detail",
+        "command": "/stock",
+        "role": "admin4",
+        "mobile": false,
+        "clicks": "id:stock_card_TI00",
+        "desc": "V4：/stock 个股详情与原生条形图下单 MODAL 叠窗"
+      },
+      {
+        "name": "stock-v4-admin-debug",
+        "command": "/stock",
+        "role": "admin4",
+        "mobile": false,
+        "clicks": "id:stock_admin_debug",
+        "desc": "V4：/stock 核心 4 级手绘行情调试 MODAL 叠窗"
+      },
+      {
+        "name": "stock-v4-mobile",
+        "command": "/stock",
+        "role": "admin4",
+        "mobile": true,
+        "clicks": "",
+        "desc": "V4：/stock 社区模拟盘默认行情页（手机紧凑模式）"
       }
     ],
     "v2": [

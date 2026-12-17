@@ -232,8 +232,10 @@ private fun mdcChangeReason(desc: String, amount: Int): String {
         fixed.startsWith("SignIn:kurumi") -> if (amount >= 0) "久留美签到收获" else "久留美签到亏损"
         fixed.startsWith("Mail:exchange") -> if (amount >= 0) "资产交换转入" else "资产交换转出"
         fixed.startsWith("Mail:") -> if (amount >= 0) "邮件奖励" else "邮件系统消耗"
-        fixed == "Stock:transferIn" -> "银证转入股市"
-        fixed == "Stock:transferOut" -> "证券资金转出"
+        fixed == "Stock:transferIn" -> "模拟盘转入"
+        fixed == "Stock:transferOut" -> "模拟盘转出"
+        fixed == "Stock:subscribe" -> "模拟盘套餐订阅"
+        fixed == "Stock:regretBuy" -> "模拟盘后悔卡"
         else -> fixed.take(24)
     }
 }

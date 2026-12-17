@@ -5,12 +5,11 @@
 
 ## Unreleased
 
+- **社区模拟盘 v2 重构与越界清理（#48）**：重写 `/stock` 为单文件 4 页签 `MenuV4` 原生终端（8 只分层标的、脉冲定价与 15 分钟大事件、AI 五档订阅与 5 小时滑动配额、双向倍率单、三档后悔卡、40% 进池 / 60% 销毁全服水池与核心 4 级手绘 K 线），数据库精简为 5 张 `MdtStockV2*` 轻量表（不删除旧表）；同步移除 `stats-web/markets.html`、`/api/markets`、`stock-market.json` 导出、`scoreboard.ext.stock` 及 `/rank` 股票榜。部署须停服更新核心库并清缓存冷启动，详见 [模拟盘规则](docs/stock-market.md)。
 - **技能与商店结算（#58）**：扣费移出游戏主线程，商店扣款、发货与统计一次提交；部署需停服、清缓存冷启动。
-- **社区模拟盘负载**：短时间翻页、切换普通标签复用账户快照，无仓位的定时强平检查不写市场全局记录。
 - **拆除监控与最近玩家**：已确认豁免的连接不再进入拆除快照分析；最近玩家缓存按时间单趟更新，离线查询优先使用最新命中。手动封禁共享 IP 前统一复核受影响在线玩家的管理权限。
 - **性能优化系统 v2 热修复与强力快照调频**：为入服/资产传输保护窗口增加单连接 25 秒上限防弱网僵尸连接锁死 `trafficLevel`，修复 `stabilizeTrafficLevel` 在 L2/L3 交替时重置防抖计数的问题，收紧空闲期单慢连接误触网络保护；`syncThrottle` 升级为 `200ms → 440ms → 800ms`（可调至 `1000ms`）两段式强力节流并引入 `20ms` 步长、`40ms` 降档死区与日志降噪，新增 `/syncthrottle` 管理指令，详见 `docs/performance-guard.md`。
 - **服务器流畅度**：自动和投票存档在后台压缩写盘，保留原存档格式和回档入口；高压单位筛选不再对全部候选排序，清理规则和顺序不变。
-- **社区模拟盘（#48）**：新增 `/stock` 现货、IPO、银证划转与只读行情 K 线看板（`/markets.html`），接入 `riskAgreement` 18+ 协议与风控限制，`/stocktoggle` 控制开关，`/rank` 新增今日亏损/今日浮盈榜单；部署须停服更新核心库并清缓存冷启动，详见 [模拟盘规则](docs/stock-market.md)。
 - **性能优化系统 v2（#56）**：修复 `syncThrottle` 重启残留卡死 320ms 与 `limitLogicPacket` 速率公式/反射开销，新增 `blocksync` 降频、`planPreviewSyncTime` 蓝图预览限频、`healthSyncTime` 血量合并与 `200~380ms` 连续快照调频；引入传输尖峰抑制窗口、TPS 恢复线生效、上行升档防抖、分帧单位清理、逻辑处理器分级 O(K) 关闭/O(1) 恢复、移除 PPS 拆 `scathe`、精准挂机弹窗、自适应人数联动预算×85% 与高压回缩，新增 `/pressure diag` 并增强主线程 Watchdog（64 帧栈深+JVM/GC），移除过时 `tpsLimit.kts`，详见 `docs/performance-guard.md`。
 - **核心 4 级邮件可配置无上限 MDC 发放（含 `.kt` 需停服清缓存更新）**：`MdtStorage.kt` 与 `mailSystem.kts` 新增可配置 `dailyMailMdcLimit`（默认 `0` 无上限，严格限定核心 `4` 级发信、`4-` 不可发信），单封抽奖券上限保持 `99` 张；详见 `docs/mail-system.md`。
 - **社区合规治理、`4-` 常务管理隔离、统一 18+ 扩展玩法协议与门户规则页**：新增 `4-` 常务管理等级（保留日常高权、手改资历、手发成就、神权菜单、非 4 级账号改密、自设 MDC 与无限点赞，硬禁 `/js`、改等级、删号、`scriptAgent.*`、改他人 MDC、改 4 级账号、锁定 Wiki 与邮件发奖）；新增 `trustPointReward.kts` 被赞方每日获赞 MDC 上限（默认 `500`、可配置）；新增独立表 `MdtRiskAgreements` 与统一模块 `wayzer/user/riskAgreement.kts`（`/agreement`）为高波动签到、抽奖大厅、商店抽奖/终极随机提供首次 18+ 确认并落库；保留高波动/久留美签到广播与社区技能原名，柔化易误解台词；将 `facephd` 改造为纯荣誉无转币预言对决，默认关闭 `/pay`、个人 `/redpacket` 与邮件计次互换；补齐进服公告、幂等规则 Tips 补种、锁定合规 Wiki、门户 `rules.html`、`CF-Connecting-IP` 识别及 Cloudflare Tunnel 备用模板，详见 `docs/compliance-rules.md`。

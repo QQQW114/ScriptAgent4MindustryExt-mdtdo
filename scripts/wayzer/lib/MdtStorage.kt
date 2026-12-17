@@ -73,7 +73,6 @@ object MdtStorage {
     private const val VERY_SLOW_DB_TRANSACTION_WARN_MS = 1000L
     private const val RECENT_REPUTATION_DAYS = 7L
     private const val KEEP_REPUTATION_DAILY_DAYS = 14L
-    private const val KEEP_STOCK_AUDITS_DAYS = 90L
     const val STATS_ACTIVE_PLAYERS_KEEP_DAYS_DEFAULT = 90L
     const val IP_LAST_IDENTITY_KEEP_DAYS = 30L
     private val dbLogger = Logger.getLogger("wayzer.lib.MdtStorage")
@@ -923,189 +922,93 @@ object MdtStorage {
         val updatedAt = timestamp("updated_at").defaultExpression(CurrentTimestamp)
     }
 
-    /** 股票市场全局状态表（单行 global，记录当前有效交易日、累计对局时长与做市/保险池余额）。 */
-    object StockMarketState : IdTable<String>("MdtStockMarketState") {
+    /** 社区模拟盘 v2 全局状态表（单行 global，记录脉冲序号、累计对局时长与水池/销毁统计）。 */
+    object StockV2State : IdTable<String>("MdtStockV2State") {
         override val id: Column<EntityID<String>> = varchar("key", 32).entityId()
         override val primaryKey: PrimaryKey = PrimaryKey(id)
-        val tradingDay = integer("trading_day").default(1)
+        val pulseSeq = long("pulse_seq").default(0L)
         val activeRoundMillis = long("active_round_millis").default(0L)
-        val lastMakerDay = integer("last_maker_day").default(1)
-        val makerDailyNetSpentMdc = long("maker_daily_net_spent_mdc").default(0L)
-        val insurancePoolMdc = long("insurance_pool_mdc").default(0L)
-        val burnedFeeMdc = long("burned_fee_mdc").default(0L)
+        val payoutPoolMdc = long("payout_pool_mdc").default(300L)
+        val poolFloorDayKey = varchar("pool_floor_day_key", 16).default("")
+        val totalBurnedMdc = long("total_burned_mdc").default(0L)
+        val totalRecycledMdc = long("total_recycled_mdc").default(0L)
+        val recentEventsJson = text("recent_events_json").default("[]")
         val updatedAt = timestamp("updated_at").defaultExpression(CurrentTimestamp)
     }
 
-    /** 股票上市标的表（价格字段采用千分位毫MDC整型存储以支持小数精确跳动，玩家资金均按整数MDC四舍五入结算）。 */
-    object StockSymbols : IdTable<String>("MdtStockSymbols"), WithUpgrade {
-        override val version: Int = 2
+    /** 社区模拟盘 v2 标的表（8 只标的，价格统一用整数毫 MDC 存储，1 MDC = 1000 mMDC）。 */
+    object StockV2Symbols : IdTable<String>("MdtStockV2Symbols") {
         override val id: Column<EntityID<String>> = varchar("symbol", 16).entityId()
         override val primaryKey: PrimaryKey = PrimaryKey(id)
         val name = varchar("name", 48)
-        val sector = varchar("sector", 32)
-        val isIndex = bool("is_index").default(false)
-        val totalShares = long("total_shares").default(100_000L)
-        val makerShares = long("maker_shares").default(60_000L)
-        val basePriceMilli = long("base_price_milli").default(100_000L)
-        val lastPriceMilli = long("last_price_milli").default(100_000L)
-        val anchorPriceMilli = long("anchor_price_milli").default(100_000L)
-        val prevCloseMilli = long("prev_close_milli").default(100_000L)
-        val dayOpenMilli = long("day_open_milli").default(100_000L)
-        val dayHighMilli = long("day_high_milli").default(100_000L)
-        val dayLowMilli = long("day_low_milli").default(100_000L)
-        val dayVolume = long("day_volume").default(0L)
-        val dayTurnoverMdc = long("day_turnover_mdc").default(0L)
-        val status = varchar("status", 16).default("ACTIVE")
-        val ipoListedDay = integer("ipo_listed_day").default(0)
+        val tierRequired = varchar("tier_required", 16).default("FREE")
+        val basePriceMilli = long("base_price_milli")
+        val lastPriceMilli = long("last_price_milli")
+        val prevPriceMilli = long("prev_price_milli")
+        val dayOpenMilli = long("day_open_milli")
+        val dayKey = varchar("day_key", 16).default("")
+        val barsCompact = text("bars_compact").default("")
+        val drawQueueCompact = text("draw_queue_compact").default("")
+        val lastEventText = varchar("last_event_text", 128).default("")
         val updatedAt = timestamp("updated_at").defaultExpression(CurrentTimestamp)
     }
 
-    /** 玩家证券资金账户表（全部资金均为整数 MDC）。 */
-    object StockAccounts : IdTable<String>("MdtStockAccounts"), WithUpgrade {
-        // v4: 新增单日转出累计与最近转出时间，用于单日转出上限与转出冷却风控。
-        override val version: Int = 4
+    /** 社区模拟盘 v2 玩家账户表（资金、AI 订阅、5h 滑动配额与后悔卡状态）。 */
+    object StockV2Accounts : IdTable<String>("MdtStockV2Accounts") {
         override val id: Column<EntityID<String>> = varchar("uid", UID_LENGTH).entityId()
         override val primaryKey: PrimaryKey = PrimaryKey(id)
-        val availableMdc = long("available_mdc").default(0L)
-        val frozenMdc = long("frozen_mdc").default(0L)
-        val transferDayKey = varchar("transfer_day_key", 16).default("")
-        val dailyTransferInMdc = long("daily_transfer_in_mdc").default(0L)
-        val dailyTransferOutMdc = long("daily_transfer_out_mdc").default(0L)
-        val lastTransferOutAt = timestamp("last_transfer_out_at").nullable()
-        val marginProfitDayKey = varchar("margin_profit_day_key", 16).default("")
-        val dailyMarginNetProfitMdc = long("daily_margin_net_profit_mdc").default(0L)
-        val totalFeesPaidMdc = long("total_fees_paid_mdc").default(0L)
+        val cashMdc = long("cash_mdc").default(0L)
+        val planTier = varchar("plan_tier", 16).default("FREE")
+        val planCycle = varchar("plan_cycle", 16).default("NONE")
+        val planExpiresAt = timestamp("plan_expires_at").nullable().default(null)
+        val freeRegretLeft = integer("free_regret_left").default(0)
+        val paidRegretUsed = integer("paid_regret_used").default(0)
+        val quotaTransferEvents = text("quota_transfer_events").default("")
+        val quotaTradeEvents = text("quota_trade_events").default("")
+        val pnlEvents5h = text("pnl_events_5h").default("")
+        val dayKey = varchar("day_key", 16).default("")
+        val dayNetProfitMdc = long("day_net_profit_mdc").default(0L)
+        val totalSpentSubMdc = long("total_spent_sub_mdc").default(0L)
         val lastIp = varchar("last_ip", 64).default("")
-        val lastIpUpdatedAt = timestamp("last_ip_updated_at").nullable()
         val updatedAt = timestamp("updated_at").defaultExpression(CurrentTimestamp)
     }
 
-    /** 玩家现货持仓表（禁用级联外键，包含 T+1 锁仓与挂单冻结股份）。 */
-    object StockPositions : IntIdTable("MdtStockPositions") {
+    /** 社区模拟盘 v2 现货持仓表（禁用级联外键）。 */
+    object StockV2Holdings : IntIdTable("MdtStockV2Holdings") {
         val uid = varchar("uid", UID_LENGTH)
         val symbol = varchar("symbol", 16)
-        val totalShares = long("total_shares").default(0L)
-        val frozenShares = long("frozen_shares").default(0L)
-        val t1LockedShares = long("t1_locked_shares").default(0L)
-        val unlockDay = integer("unlock_day").default(1)
+        val shares = long("shares").default(0L)
         val avgCostMilli = long("avg_cost_milli").default(0L)
+        val unlockPulse = long("unlock_pulse").default(0L)
         val updatedAt = timestamp("updated_at").defaultExpression(CurrentTimestamp)
-        val uniquePos = uniqueIndex(uid, symbol)
+        val uniqueHolding = uniqueIndex(uid, symbol)
         val symbolIdx = index(isUnique = false, symbol)
     }
 
-    /** 股票现货订单簿表（冻结资金与累计手续费全部按整数 MDC 精确记账）。 */
-    object StockOrders : IntIdTable("MdtStockOrders") {
-        val uid = varchar("uid", UID_LENGTH).index()
-        val playerName = varchar("player_name", 64).default("")
-        val symbol = varchar("symbol", 16).index()
-        val side = varchar("side", 8)
-        val orderType = varchar("order_type", 8)
-        val limitPriceMilli = long("limit_price_milli")
-        val qty = long("qty")
-        val filledQty = long("filled_qty").default(0L)
-        val filledNotionalMdc = long("filled_notional_mdc").default(0L)
-        val feeChargedMdc = long("fee_charged_mdc").default(0L)
-        val frozenRemainingMdc = long("frozen_remaining_mdc").default(0L)
-        val status = varchar("status", 16).default("OPEN")
-        val tradingDay = integer("trading_day")
-        val clientReqId = varchar("client_req_id", 64).default("")
-        val createdAt = timestamp("created_at").defaultExpression(CurrentTimestamp)
-        val updatedAt = timestamp("updated_at").defaultExpression(CurrentTimestamp)
-        val bookIdx = index(isUnique = false, symbol, status, side, limitPriceMilli)
-        val reqIdx = index(isUnique = false, uid, clientReqId)
-    }
-
-    /** 股票交易日 K 线归档表。 */
-    object StockBars : IntIdTable("MdtStockBars"), WithUpgrade {
-        override val version: Int = 2
-        val symbol = varchar("symbol", 16)
-        val tradingDay = integer("trading_day")
-        val openMilli = long("open_milli")
-        val highMilli = long("high_milli")
-        val lowMilli = long("low_milli")
-        val closeMilli = long("close_milli")
-        val volume = long("volume").default(0L)
-        val turnoverMdc = long("turnover_mdc").default(0L)
-        val recordedAt = timestamp("recorded_at").defaultExpression(CurrentTimestamp)
-        val uniqueBar = uniqueIndex(symbol, tradingDay)
-        val dayIdx = index(isUnique = false, tradingDay)
-    }
-
-    /** 股票银证划转、成交与日结审计流水表（禁用级联外键）。 */
-    object StockAudits : IntIdTable("MdtStockAudits") {
-        val action = varchar("action", 24).index()
-        val uid = varchar("uid", UID_LENGTH).index()
-        val symbol = varchar("symbol", 16).nullable().index()
-        val qty = long("qty").default(0L)
-        val priceMilli = long("price_milli").default(0L)
-        val mdcDelta = long("mdc_delta").default(0L)
-        val feeMdc = long("fee_mdc").default(0L)
-        val detail = varchar("detail", 256).default("")
-        val createdAt = timestamp("created_at").defaultExpression(CurrentTimestamp).index()
-    }
-
-    /** 逐仓杠杆多空持仓表（最高 1000x，严禁穿仓）。 */
-    object StockMarginPositions : IntIdTable("MdtStockMarginPositions") {
+    /** 社区模拟盘 v2 双向倍率单与近期已结算白话简记表（禁用级联外键，按 uid 仅留最新 30 条已结算记录）。 */
+    object StockV2Positions : IntIdTable("MdtStockV2Positions") {
         val uid = varchar("uid", UID_LENGTH).index()
         val symbol = varchar("symbol", 16).index()
-        val side = varchar("side", 8)
-        val leverage = integer("leverage")
+        val kind = varchar("kind", 16).default("LEVERAGE")
+        val side = varchar("side", 8).default("LONG")
+        val leverage = integer("leverage").default(1)
         val marginMdc = long("margin_mdc")
-        val notionalMdc = long("notional_mdc")
         val entryPriceMilli = long("entry_price_milli")
-        val openedDay = integer("opened_day")
-        val maintPct = integer("maint_pct")
+        val liqPriceMilli = long("liq_price_milli").default(0L)
+        val takeProfitPct = integer("take_profit_pct").default(0)
+        val stopLossPct = integer("stop_loss_pct").default(0)
+        val openedPulse = long("opened_pulse").default(0L)
+        val expirePulse = long("expire_pulse").default(0L)
         val status = varchar("status", 16).default("OPEN").index()
         val closePriceMilli = long("close_price_milli").default(0L)
         val realizedPnlMdc = long("realized_pnl_mdc").default(0L)
-        val settlePayoutMdc = long("settle_payout_mdc").default(0L)
-        val closedReason = varchar("closed_reason", 64).default("")
+        val payoutMdc = long("payout_mdc").default(0L)
+        val feeMdc = long("fee_mdc").default(0L)
+        val regretUsed = bool("regret_used").default(false)
+        val regretRefundMdc = long("regret_refund_mdc").default(0L)
+        val note = varchar("note", 128).default("")
         val createdAt = timestamp("created_at").defaultExpression(CurrentTimestamp)
-        val closedAt = timestamp("closed_at").nullable()
-    }
-
-    /** 股市突发财经新闻与基本面冲击事件表。 */
-    object StockNews : IntIdTable("MdtStockNews") {
-        val tradingDay = integer("trading_day").index()
-        val symbol = varchar("symbol", 16).index()
-        val headline = varchar("headline", 128)
-        val impactBps = integer("impact_bps")
-        val oldAnchorMilli = long("old_anchor_milli")
-        val newAnchorMilli = long("new_anchor_milli")
-        val origin = varchar("origin", 24).default("AUTO")
-        val createdAt = timestamp("created_at").defaultExpression(CurrentTimestamp).index()
-    }
-
-    /** 新股 IPO 发行标的表。 */
-    object StockIpoOffers : IntIdTable("MdtStockIpoOffers") {
-        val symbol = varchar("symbol", 16).index()
-        val name = varchar("name", 48)
-        val sector = varchar("sector", 32)
-        val issuePriceMilli = long("issue_price_milli")
-        val offerShares = long("offer_shares")
-        val totalShares = long("total_shares")
-        val startDay = integer("start_day")
-        val endDay = integer("end_day")
-        val status = varchar("status", 16).default("OPEN").index()
-        val listedDay = integer("listed_day").default(0)
-        val totalSubscribedMdc = long("total_subscribed_mdc").default(0L)
-        val createdAt = timestamp("created_at").defaultExpression(CurrentTimestamp)
-        val settledAt = timestamp("settled_at").nullable()
-    }
-
-    /** 玩家 IPO 申购认缴记录表（整数 MDC 冻结与配售退还）。 */
-    object StockIpoSubs : IntIdTable("MdtStockIpoSubs") {
-        val offerId = integer("offer_id").index()
-        val uid = varchar("uid", UID_LENGTH).index()
-        val playerName = varchar("player_name", 64).default("")
-        val committedMdc = long("committed_mdc")
-        val allocatedShares = long("allocated_shares").default(0L)
-        val spentMdc = long("spent_mdc").default(0L)
-        val refundedMdc = long("refunded_mdc").default(0L)
-        val status = varchar("status", 16).default("PENDING").index()
-        val createdAt = timestamp("created_at").defaultExpression(CurrentTimestamp)
-        val updatedAt = timestamp("updated_at").defaultExpression(CurrentTimestamp)
+        val settledAt = timestamp("settled_at").nullable().default(null).index()
     }
 
     fun tables(): Array<Table> = arrayOf(
@@ -1155,17 +1058,11 @@ object MdtStorage {
         MailAudits,
         MailTicketLots,
         MailStaffCredentials,
-        StockMarketState,
-        StockSymbols,
-        StockAccounts,
-        StockPositions,
-        StockOrders,
-        StockBars,
-        StockAudits,
-        StockMarginPositions,
-        StockNews,
-        StockIpoOffers,
-        StockIpoSubs,
+        StockV2State,
+        StockV2Symbols,
+        StockV2Accounts,
+        StockV2Holdings,
+        StockV2Positions,
     )
 
     val SHANGHAI_ZONE: ZoneId = ZoneId.of("Asia/Shanghai")
@@ -1459,7 +1356,7 @@ object MdtStorage {
         MutedPlayers.deleteWhere { MutedPlayers.id eq subjectUid }
         SignInDailyRecords.deleteWhere { SignInDailyRecords.uid eq subjectUid }
         SignInWeeklyRecords.deleteWhere { SignInWeeklyRecords.uid eq subjectUid }
-        cleanupStockSubjectInTx(subjectUid)
+        deleteStockV2PlayerDataInTx(subjectUid)
 
         ownedTitleCodes
             .filter { it.startsWith("shop_custom_") }
@@ -1479,9 +1376,6 @@ object MdtStorage {
         val boundGameUids = PlayerSubjects.selectAll().where { PlayerSubjects.account eq accountEntity }
             .map { it[PlayerSubjects.id].value }
         val allSubjectUids = (listOf(accountSubjectUid) + boundGameUids).distinct()
-        // 严格遵循 股票全局锁 -> UID 升序锁 -> 业务子表清理，防止与交易/风控产生锁序反转死锁
-        val ts = lockGlobalStockMarketInTx()
-        lockStockSubjectsSortedInTx(*allSubjectUids.toTypedArray(), ts = ts)
 
         allSubjectUids
             .forEach { deleteSubjectBusinessDataInTx(it) }
@@ -2880,6 +2774,7 @@ object MdtStorage {
         "3" -> 30
         "3+", "3p", "3plus" -> 35
         "3++", "3pp", "3plusplus" -> 38
+        "4-", "4m", "4minus", "3+++" -> 39
         "4", "admin", "4+admin", "4admin" -> 40
         else -> 0
     }
@@ -7002,349 +6897,473 @@ object MdtStorage {
         }
     }
 
-    // ==================== 股票交易市场存储与原子账务 ====================
+    // ==================== 社区模拟盘 v2 存储与原子账务 ====================
 
-    data class StockSymbolSeed(
+    private const val STOCK_V2_GLOBAL_KEY = "global"
+    private const val STOCK_V2_WINDOW_SECONDS = 18_000L
+    private const val STOCK_V2_MAX_SETTLED_KEEP = 30
+    private const val STOCK_V2_MAX_RECENT_EVENTS = 20
+
+    data class StockV2SymbolSeed(
         val symbol: String,
         val name: String,
-        val sector: String,
-        val isIndex: Boolean = false,
-        val totalShares: Long = 100_000L,
-        val makerShares: Long = 60_000L,
-        val basePriceMilli: Long = 100_000L,
+        val tierRequired: String = "FREE",
+        val basePriceMilli: Long,
     )
 
-    data class StockSymbolRecord(
+    data class StockV2StateRecord(
+        val pulseSeq: Long,
+        val activeRoundMillis: Long,
+        val payoutPoolMdc: Long,
+        val poolFloorDayKey: String,
+        val totalBurnedMdc: Long,
+        val totalRecycledMdc: Long,
+        val recentEventsJson: String,
+        val updatedAt: Instant,
+    )
+
+    data class StockV2SymbolRecord(
         val symbol: String,
         val name: String,
-        val sector: String,
-        val isIndex: Boolean,
-        val totalShares: Long,
-        val makerShares: Long,
+        val tierRequired: String,
         val basePriceMilli: Long,
         val lastPriceMilli: Long,
-        val anchorPriceMilli: Long,
-        val prevCloseMilli: Long,
+        val prevPriceMilli: Long,
         val dayOpenMilli: Long,
-        val dayHighMilli: Long,
-        val dayLowMilli: Long,
-        val dayVolume: Long,
-        val dayTurnoverMdc: Long,
-        val status: String,
-        val limitDownMilli: Long,
-        val limitUpMilli: Long,
-        val makerBidMilli: Long,
-        val makerAskMilli: Long,
-        val ipoListedDay: Int = 0,
+        val dayKey: String,
+        val barsCompact: String,
+        val drawQueueCompact: String,
+        val lastEventText: String,
+        val updatedAt: Instant,
     )
 
-    data class StockOrderBookLevel(
-        val priceMilli: Long,
-        val totalRemainingQty: Long,
-        val orderCount: Int,
-        val isMaker: Boolean = false,
+    data class StockV2AccountRecord(
+        val uid: String,
+        val cashMdc: Long,
+        val planTier: String,
+        val planCycle: String,
+        val planExpiresAt: Instant?,
+        val freeRegretLeft: Int,
+        val paidRegretUsed: Int,
+        val quotaTransferEvents: String,
+        val quotaTradeEvents: String,
+        val pnlEvents5h: String,
+        val dayKey: String,
+        val dayNetProfitMdc: Long,
+        val totalSpentSubMdc: Long,
+        val lastIp: String,
+        val updatedAt: Instant,
     )
 
-    data class StockBarRecord(
-        val symbol: String,
-        val tradingDay: Int,
-        val openMilli: Long,
-        val highMilli: Long,
-        val lowMilli: Long,
-        val closeMilli: Long,
-        val volume: Long,
-        val turnoverMdc: Long,
-    )
-
-    data class StockMarginTier(
-        val minLeverage: Int,
-        val maxLeverage: Int,
-        val maxMarginMdc: Long,
-        val maintPct: Int,
-    )
-
-    data class StockMarginPositionRecord(
+    data class StockV2HoldingRecord(
         val id: Int,
         val uid: String,
         val symbol: String,
+        val shares: Long,
+        val avgCostMilli: Long,
+        val unlockPulse: Long,
+        val updatedAt: Instant,
+    )
+
+    data class StockV2PositionRecord(
+        val id: Int,
+        val uid: String,
+        val symbol: String,
+        val kind: String,
         val side: String,
         val leverage: Int,
         val marginMdc: Long,
-        val notionalMdc: Long,
         val entryPriceMilli: Long,
-        val estLiqPriceMilli: Long,
-        val openedDay: Int,
-        val maintPct: Int,
+        val liqPriceMilli: Long,
+        val takeProfitPct: Int,
+        val stopLossPct: Int,
+        val openedPulse: Long,
+        val expirePulse: Long,
         val status: String,
         val closePriceMilli: Long,
         val realizedPnlMdc: Long,
-        val settlePayoutMdc: Long,
-        val closedReason: String,
-        val createdAt: Instant,
-        val closedAt: Instant?,
-    )
-
-    data class StockNewsRecord(
-        val id: Int,
-        val tradingDay: Int,
-        val symbol: String,
-        val headline: String,
-        val impactBps: Int,
-        val oldAnchorMilli: Long,
-        val newAnchorMilli: Long,
-        val source: String,
-        val createdAt: Instant,
-    )
-
-    data class StockIpoOfferRecord(
-        val id: Int,
-        val symbol: String,
-        val name: String,
-        val sector: String,
-        val issuePriceMilli: Long,
-        val offerShares: Long,
-        val totalShares: Long,
-        val startDay: Int,
-        val endDay: Int,
-        val status: String,
-        val listedDay: Int,
-        val totalSubscribedMdc: Long,
+        val payoutMdc: Long,
+        val feeMdc: Long,
+        val regretUsed: Boolean,
+        val regretRefundMdc: Long,
+        val note: String,
         val createdAt: Instant,
         val settledAt: Instant?,
     )
 
-    data class StockIpoSubRecord(
-        val id: Int,
-        val offerId: Int,
-        val symbol: String,
-        val uid: String,
-        val playerName: String,
-        val committedMdc: Long,
-        val allocatedShares: Long,
-        val spentMdc: Long,
-        val refundedMdc: Long,
-        val status: String,
-        val createdAt: Instant,
+    data class StockV2MarketSnapshot(
+        val state: StockV2StateRecord,
+        val symbols: List<StockV2SymbolRecord>,
+        val netLongBySymbol: Map<String, Long>,
+        val openLeverageCount: Int,
     )
 
-    data class StockMarketSnapshot(
-        val tradingDay: Int = 1,
-        val activeRoundMillis: Long = 0L,
-        val makerDailyNetSpentMdc: Long = 0L,
-        val insurancePoolMdc: Long = 0L,
-        val burnedFeeMdc: Long = 0L,
-        val symbols: List<StockSymbolRecord> = emptyList(),
-        val bidsBySymbol: Map<String, List<StockOrderBookLevel>> = emptyMap(),
-        val asksBySymbol: Map<String, List<StockOrderBookLevel>> = emptyMap(),
-        val barsBySymbol: Map<String, List<StockBarRecord>> = emptyMap(),
-        val openIpos: List<StockIpoOfferRecord> = emptyList(),
-        val recentNews: List<StockNewsRecord> = emptyList(),
+    data class StockV2PlayerSnapshot(
+        val uid: String,
+        val walletCurrentMdc: Int,
+        val walletFloorMdc: Int,
+        val activeSentRedPacketMdc: Long,
+        val account: StockV2AccountRecord,
+        val holdings: List<StockV2HoldingRecord>,
+        val openPositions: List<StockV2PositionRecord>,
+        val recentSettled: List<StockV2PositionRecord>,
     )
 
-    data class StockPositionRecord(
-        val symbol: String,
-        val totalShares: Long,
-        val frozenShares: Long,
-        val t1LockedShares: Long,
-        val unlockDay: Int,
-        val avgCostMilli: Long,
-    ) {
-        fun effectiveT1Locked(tradingDay: Int): Long = if (tradingDay >= unlockDay) 0L else t1LockedShares
-        fun sellableShares(tradingDay: Int): Long =
-            (totalShares - effectiveT1Locked(tradingDay) - frozenShares).coerceAtLeast(0L)
-    }
+    data class StockV2CashOpResult(
+        val ok: Boolean,
+        val message: String,
+        val amountMdc: Int = 0,
+        val walletAfter: Int = 0,
+        val cashAfter: Long = 0L,
+        val quotaUsed5h: Long = 0L,
+    )
 
-    data class StockOrderRecord(
-        val id: Int,
+    data class StockV2SubResult(
+        val ok: Boolean,
+        val message: String,
+        val planTier: String = "FREE",
+        val planCycle: String = "NONE",
+        val planExpiresAt: Instant? = null,
+        val freeRegretLeft: Int = 0,
+        val paidRegretUsed: Int = 0,
+        val cashDelta: Long = 0L,
+        val cashAfter: Long = 0L,
+        val walletDelta: Int = 0,
+        val walletAfter: Int = 0,
+        val netWorthMdc: Long = 0L,
+    )
+
+    data class StockV2TradeResult(
+        val ok: Boolean,
+        val message: String,
+        val symbol: String = "",
+        val priceMilli: Long = 0L,
+        val shares: Long = 0L,
+        val amountMdc: Long = 0L,
+        val feeMdc: Long = 0L,
+        val realizedPnlMdc: Long = 0L,
+        val payoutMdc: Long = 0L,
+        val cashAfter: Long = 0L,
+        val positionId: Int = 0,
+        val status: String = "",
+        val poolCapped: Boolean = false,
+    )
+
+    data class StockV2RegretResult(
+        val ok: Boolean,
+        val message: String,
+        val positionId: Int = 0,
+        val refundMdc: Long = 0L,
+        val eligibleLossMdc: Long = 0L,
+        val recentPositiveGain5h: Long = 0L,
+        val usedPaidCard: Boolean = false,
+        val cardPriceMdc: Long = 0L,
+        val cashAfter: Long = 0L,
+        val walletDelta: Int = 0,
+        val walletAfter: Int = 0,
+        val freeRegretLeft: Int = 0,
+        val paidRegretUsed: Int = 0,
+    )
+
+    data class StockV2PulseSymbolUpdate(
+        val symbol: String,
+        val openMilli: Long,
+        val highMilli: Long,
+        val lowMilli: Long,
+        val closeMilli: Long,
+        val lastPriceMilli: Long,
+        val prevPriceMilli: Long,
+        val dayOpenMilli: Long,
+        val dayKey: String,
+        val barsCompact: String,
+        val drawQueueCompact: String,
+        val lastEventText: String,
+    )
+
+    data class StockV2SettlementNotice(
+        val positionId: Int,
         val uid: String,
-        val playerName: String,
         val symbol: String,
         val side: String,
-        val orderType: String,
-        val limitPriceMilli: Long,
-        val qty: Long,
-        val filledQty: Long,
-        val filledNotionalMdc: Long,
-        val feeChargedMdc: Long,
-        val frozenRemainingMdc: Long,
+        val leverage: Int,
         val status: String,
-        val tradingDay: Int,
-        val createdAt: Instant,
-    ) {
-        val remainingQty: Long get() = (qty - filledQty).coerceAtLeast(0L)
-    }
-
-    data class StockAuditRecord(
-        val id: Int,
-        val action: String,
-        val uid: String,
-        val symbol: String?,
-        val qty: Long,
-        val priceMilli: Long,
-        val mdcDelta: Long,
+        val marginMdc: Long,
+        val entryPriceMilli: Long,
+        val closePriceMilli: Long,
+        val realizedPnlMdc: Long,
+        val payoutMdc: Long,
         val feeMdc: Long,
-        val detail: String,
-        val createdAt: Instant,
+        val poolCapped: Boolean,
     )
 
-    data class PlayerStockSnapshot(
-        val uid: String,
-        val walletMdc: Int = 0,
-        val walletFloorMdc: Int = 0,
-        val maxTransferInMdc: Long = 0L,
-        val dailyTransferInMdc: Long = 0L,
-        val dailyTransferRemainingMdc: Long = 0L,
-        val dailyTransferOutMdc: Long = 0L,
-        val dailyTransferOutRemainingMdc: Long = 0L,
-        val transferOutCooldownRemainingSec: Long = 0L,
-        val stockAvailableMdc: Long = 0L,
-        val stockFrozenMdc: Long = 0L,
-        val totalFeesPaidMdc: Long = 0L,
-        val tradingDay: Int = 1,
-        val positions: List<StockPositionRecord> = emptyList(),
-        val openOrders: List<StockOrderRecord> = emptyList(),
-        val recentAudits: List<StockAuditRecord> = emptyList(),
-        val marginPositions: List<StockMarginPositionRecord> = emptyList(),
-        val ipoSubs: List<StockIpoSubRecord> = emptyList(),
-    )
-
-    data class StockTransferResult(
-        val success: Boolean,
-        val code: String,
-        val message: String,
-        val walletBefore: Int = 0,
-        val walletAfter: Int = 0,
-        val walletFloor: Int = 0,
-        val stockAvailableAfter: Long = 0L,
-    )
-
-    data class StockLiquidationNotice(
-        val uid: String,
-        val summary: String,
-    )
-
-    data class StockOrderResult(
-        val success: Boolean,
-        val code: String,
-        val message: String,
-        val orderId: Int? = null,
-        val filledQty: Long = 0L,
-        val remainingQty: Long = 0L,
-        val totalNotionalMdc: Long = 0L,
-        val totalFeeMdc: Long = 0L,
-        val avgFillPriceMilli: Long = 0L,
-        val bigTradeSymbol: String? = null,
-        val hitLimitState: String? = null,
-        val washSkippedCount: Int = 0,
-        val liquidatedCount: Int = 0,
-        val liquidatedNotices: List<StockLiquidationNotice> = emptyList(),
-    )
-
-    data class StockDayRolloverResult(
-        val advanced: Boolean,
-        val newTradingDay: Int,
+    data class StockV2PulseCommitResult(
+        val pulseSeq: Long,
         val activeRoundMillis: Long,
-        val indexMilli: Long,
-        val indexChangePct: Double,
-        val autoClosedMarginCount: Int = 0,
-        val liquidatedMarginCount: Int = 0,
-        val liquidatedNotices: List<StockLiquidationNotice> = emptyList(),
-        val settledIpoSymbols: List<String> = emptyList(),
+        val payoutPoolMdc: Long,
+        val totalBurnedMdc: Long,
+        val totalRecycledMdc: Long,
+        val recentEventsJson: String,
+        val settlements: List<StockV2SettlementNotice>,
     )
 
-    data class StockMarginResult(
-        val success: Boolean,
-        val code: String,
-        val message: String,
-        val positionId: Int? = null,
-        val marginMdc: Long = 0L,
-        val notionalMdc: Long = 0L,
-        val feeMdc: Long = 0L,
-        val payoutMdc: Long = 0L,
-        val realizedPnlMdc: Long = 0L,
-        val adlCapped: Boolean = false,
-        val liquidatedCount: Int = 0,
+    data class StockV2BoardEntry(
+        val uid: String,
+        val name: String,
+        val valueMdc: Long,
+        val planTier: String = "FREE",
     )
 
-    data class StockIpoResult(
-        val success: Boolean,
-        val code: String,
-        val message: String,
-        val offerId: Int? = null,
-        val symbol: String? = null,
-        val allocatedShares: Long = 0L,
-        val spentMdc: Long = 0L,
-        val refundedMdc: Long = 0L,
+    data class StockV2InternalBoards(
+        val todayProfitTop: List<StockV2BoardEntry>,
+        val topSubscribers: List<StockV2BoardEntry>,
     )
 
-    fun safeRoundHalfUpMdcOrNull(qty: Long, priceMilli: Long): Long? {
-        if (qty <= 0L || priceMilli <= 0L) return 0L
-        return runCatching {
-            BigDecimal.valueOf(qty)
-                .multiply(BigDecimal.valueOf(priceMilli, 3))
-                .setScale(0, RoundingMode.HALF_UP)
-                .longValueExact()
-        }.getOrNull()
+    private fun stockV2TierOrder(tier: String?): Int = when (tier?.trim()?.uppercase()) {
+        "FREE" -> 0
+        "GO" -> 1
+        "PLUS" -> 2
+        "PRO" -> 3
+        "ULTRA" -> 4
+        else -> 0
     }
 
-    fun roundHalfUpMdc(qty: Long, priceMilli: Long): Long {
-        if (qty <= 0L || priceMilli <= 0L) return 0L
-        return BigDecimal.valueOf(qty)
-            .multiply(BigDecimal.valueOf(priceMilli, 3))
+    private fun roundHalfUpSharesValueMdc(shares: Long, priceMilli: Long): Long {
+        if (shares <= 0L || priceMilli <= 0L) return 0L
+        return BigDecimal.valueOf(shares)
+            .multiply(BigDecimal.valueOf(priceMilli))
+            .divide(BigDecimal.valueOf(1000L), 0, RoundingMode.HALF_UP)
+            .toLong()
+    }
+
+    private fun computeStockV2LiqPriceMilli(entryPriceMilli: Long, side: String, leverage: Int, cushion: Double): Long {
+        val entry = entryPriceMilli.coerceAtLeast(1L)
+        val lev = leverage.coerceAtLeast(1)
+        val moveRatio = BigDecimal.valueOf(cushion.coerceIn(0.01, 0.99))
+            .divide(BigDecimal.valueOf(lev.toLong()), 12, RoundingMode.HALF_UP)
+        val factor = if (side == "SHORT") BigDecimal.ONE.add(moveRatio) else BigDecimal.ONE.subtract(moveRatio)
+        return BigDecimal.valueOf(entry)
+            .multiply(factor)
             .setScale(0, RoundingMode.HALF_UP)
-            .longValueExact()
+            .toLong()
+            .coerceAtLeast(1L)
     }
 
-    fun roundMilliToIntMdc(milliValue: Long): Long {
-        if (milliValue == 0L) return 0L
-        return BigDecimal.valueOf(milliValue, 3)
-            .setScale(0, RoundingMode.HALF_UP)
-            .longValueExact()
+    private fun computeStockV2RawPnlMdc(
+        marginMdc: Long,
+        leverage: Int,
+        side: String,
+        entryPriceMilli: Long,
+        closePriceMilli: Long,
+    ): Long {
+        if (marginMdc <= 0L || entryPriceMilli <= 0L) return 0L
+        val signedMove = if (side == "SHORT") (entryPriceMilli - closePriceMilli) else (closePriceMilli - entryPriceMilli)
+        return BigDecimal.valueOf(marginMdc)
+            .multiply(BigDecimal.valueOf(leverage.coerceAtLeast(1).toLong()))
+            .multiply(BigDecimal.valueOf(signedMove))
+            .divide(BigDecimal.valueOf(entryPriceMilli), 0, RoundingMode.HALF_UP)
+            .toLong()
+            .coerceAtLeast(-marginMdc)
     }
 
-    fun roundHalfUpFeeMdc(notionalMdc: Long, feeBps: Int, minFeeMdc: Long = 1L): Long {
-        if (notionalMdc <= 0L) return 0L
-        val rawFee = BigDecimal.valueOf(notionalMdc)
-            .multiply(BigDecimal.valueOf(feeBps.coerceAtLeast(0).toLong()))
-            .divide(BigDecimal.valueOf(10_000L), 0, RoundingMode.HALF_UP)
-            .longValueExact()
-        return maxOf(minFeeMdc.coerceAtLeast(0L), rawFee)
-    }
-
-    private fun computeLimitBoundsMilli(prevCloseMilli: Long, limitBps: Int = 1000): Pair<Long, Long> {
-        val down = ((prevCloseMilli * (10_000L - limitBps)) / 10_000L).coerceAtLeast(1_000L)
-        val up = ((prevCloseMilli * (10_000L + limitBps)) / 10_000L).coerceAtLeast(down + 1L)
-        return down to up
-    }
-
-    private fun computeMakerQuotesMilli(
-        anchorPriceMilli: Long,
-        prevCloseMilli: Long,
-        makerShares: Long,
-        totalShares: Long,
-        baseSpreadBps: Int = 50,
-        limitBps: Int = 1000,
-    ): Pair<Long, Long> {
-        val (limitDown, limitUp) = computeLimitBoundsMilli(prevCloseMilli, limitBps)
-        val targetMaker = (totalShares.coerceAtLeast(1L) * 60L) / 100L
-        val skewRatio = (targetMaker - makerShares).toDouble() / totalShares.coerceAtLeast(1L).toDouble()
-        val shiftBps = (skewRatio * 400.0).roundToLong().coerceIn(-300L, 300L)
-        val halfSpreadBps = (baseSpreadBps.toLong() + abs(shiftBps) / 2L).coerceIn(25L, 350L)
-        val mid = (anchorPriceMilli * (10_000L + shiftBps)) / 10_000L
-        var bid = ((mid * (10_000L - halfSpreadBps)) / 10_000L).coerceIn(limitDown, limitUp)
-        var ask = ((mid * (10_000L + halfSpreadBps)) / 10_000L).coerceIn(limitDown, limitUp)
-        if (bid >= ask && limitUp > limitDown) {
-            if (ask < limitUp) ask = (bid + 1L).coerceAtMost(limitUp)
-            else if (bid > limitDown) bid = (ask - 1L).coerceAtLeast(limitDown)
+    private fun parseStockV2WindowEvents(raw: String, nowEpochSec: Long): MutableList<Pair<Long, Long>> {
+        if (raw.isBlank()) return mutableListOf()
+        val cutoff = nowEpochSec - STOCK_V2_WINDOW_SECONDS
+        val out = mutableListOf<Pair<Long, Long>>()
+        raw.split(',').forEach { token ->
+            val trimmed = token.trim()
+            if (trimmed.isEmpty()) return@forEach
+            val idx = trimmed.indexOf(':')
+            if (idx <= 0 || idx >= trimmed.lastIndex) return@forEach
+            val ts = trimmed.substring(0, idx).toLongOrNull() ?: return@forEach
+            val value = trimmed.substring(idx + 1).toLongOrNull() ?: return@forEach
+            if (ts > cutoff) {
+                out += ts to value
+            }
         }
-        return bid to ask
+        return out
     }
+
+    private fun encodeStockV2WindowEvents(events: List<Pair<Long, Long>>): String {
+        if (events.isEmpty()) return ""
+        return events.joinToString(",") { "${it.first}:${it.second}" }
+    }
+
+    private fun appendStockV2WindowEvent(raw: String, nowEpochSec: Long, value: Long): String {
+        val list = parseStockV2WindowEvents(raw, nowEpochSec)
+        if (value != 0L) {
+            list += nowEpochSec to value
+        }
+        return encodeStockV2WindowEvents(list)
+    }
+
+    private fun sumStockV2PositiveEvents(raw: String, nowEpochSec: Long): Long {
+        var total = 0L
+        parseStockV2WindowEvents(raw, nowEpochSec).forEach { (_, v) ->
+            if (v > 0L) total += v
+        }
+        return total
+    }
+
+    private fun sumStockV2AllEvents(raw: String, nowEpochSec: Long): Long {
+        var total = 0L
+        parseStockV2WindowEvents(raw, nowEpochSec).forEach { (_, v) ->
+            total += v
+        }
+        return total
+    }
+
+    private fun escapeJsonString(raw: String): String {
+        val sb = StringBuilder(raw.length + 8)
+        for (ch in raw) {
+            when (ch) {
+                '\\' -> sb.append("\\\\")
+                '"' -> sb.append("\\\"")
+                '\n' -> sb.append("\\n")
+                '\r' -> sb.append("\\r")
+                '\t' -> sb.append("\\t")
+                else -> if (ch.code < 0x20) sb.append("\\u%04x".format(ch.code)) else sb.append(ch)
+            }
+        }
+        return sb.toString()
+    }
+
+    private fun parseTopLevelJsonArrayElements(raw: String?): List<String> {
+        val text = raw?.trim().orEmpty()
+        if (text.length < 2 || text.first() != '[' || text.last() != ']') return emptyList()
+        val inner = text.substring(1, text.length - 1).trim()
+        if (inner.isEmpty()) return emptyList()
+        val items = mutableListOf<String>()
+        var depth = 0
+        var inString = false
+        var escape = false
+        var start = 0
+        for (i in inner.indices) {
+            val ch = inner[i]
+            if (inString) {
+                if (escape) {
+                    escape = false
+                } else if (ch == '\\') {
+                    escape = true
+                } else if (ch == '"') {
+                    inString = false
+                }
+                continue
+            }
+            when (ch) {
+                '"' -> inString = true
+                '{', '[' -> depth++
+                '}', ']' -> if (depth > 0) depth--
+                ',' -> if (depth == 0) {
+                    val part = inner.substring(start, i).trim()
+                    if (part.isNotEmpty()) items += part
+                    start = i + 1
+                }
+            }
+        }
+        val tail = inner.substring(start).trim()
+        if (tail.isNotEmpty()) items += tail
+        return items
+    }
+
+    private fun mergeStockV2RecentEventsJson(
+        existingJson: String,
+        appendedJson: String?,
+        extraItems: List<String>,
+        maxItems: Int = STOCK_V2_MAX_RECENT_EVENTS,
+    ): String {
+        val merged = mutableListOf<String>()
+        merged += parseTopLevelJsonArrayElements(existingJson)
+        merged += parseTopLevelJsonArrayElements(appendedJson)
+        merged += extraItems.filter { it.isNotBlank() }
+        val kept = if (merged.size > maxItems) merged.subList(merged.size - maxItems, merged.size) else merged
+        return "[" + kept.joinToString(",") + "]"
+    }
+
+    private fun ResultRow.toStockV2StateRecord() = StockV2StateRecord(
+        pulseSeq = this[StockV2State.pulseSeq],
+        activeRoundMillis = this[StockV2State.activeRoundMillis],
+        payoutPoolMdc = this[StockV2State.payoutPoolMdc],
+        poolFloorDayKey = this[StockV2State.poolFloorDayKey],
+        totalBurnedMdc = this[StockV2State.totalBurnedMdc],
+        totalRecycledMdc = this[StockV2State.totalRecycledMdc],
+        recentEventsJson = this[StockV2State.recentEventsJson],
+        updatedAt = this[StockV2State.updatedAt],
+    )
+
+    private fun ResultRow.toStockV2SymbolRecord() = StockV2SymbolRecord(
+        symbol = this[StockV2Symbols.id].value,
+        name = this[StockV2Symbols.name],
+        tierRequired = this[StockV2Symbols.tierRequired],
+        basePriceMilli = this[StockV2Symbols.basePriceMilli],
+        lastPriceMilli = this[StockV2Symbols.lastPriceMilli],
+        prevPriceMilli = this[StockV2Symbols.prevPriceMilli],
+        dayOpenMilli = this[StockV2Symbols.dayOpenMilli],
+        dayKey = this[StockV2Symbols.dayKey],
+        barsCompact = this[StockV2Symbols.barsCompact],
+        drawQueueCompact = this[StockV2Symbols.drawQueueCompact],
+        lastEventText = this[StockV2Symbols.lastEventText],
+        updatedAt = this[StockV2Symbols.updatedAt],
+    )
+
+    private fun ResultRow.toStockV2AccountRecord() = StockV2AccountRecord(
+        uid = this[StockV2Accounts.id].value,
+        cashMdc = this[StockV2Accounts.cashMdc],
+        planTier = this[StockV2Accounts.planTier],
+        planCycle = this[StockV2Accounts.planCycle],
+        planExpiresAt = this[StockV2Accounts.planExpiresAt],
+        freeRegretLeft = this[StockV2Accounts.freeRegretLeft],
+        paidRegretUsed = this[StockV2Accounts.paidRegretUsed],
+        quotaTransferEvents = this[StockV2Accounts.quotaTransferEvents],
+        quotaTradeEvents = this[StockV2Accounts.quotaTradeEvents],
+        pnlEvents5h = this[StockV2Accounts.pnlEvents5h],
+        dayKey = this[StockV2Accounts.dayKey],
+        dayNetProfitMdc = this[StockV2Accounts.dayNetProfitMdc],
+        totalSpentSubMdc = this[StockV2Accounts.totalSpentSubMdc],
+        lastIp = this[StockV2Accounts.lastIp],
+        updatedAt = this[StockV2Accounts.updatedAt],
+    )
+
+    private fun ResultRow.toStockV2HoldingRecord() = StockV2HoldingRecord(
+        id = this[StockV2Holdings.id].value,
+        uid = this[StockV2Holdings.uid],
+        symbol = this[StockV2Holdings.symbol],
+        shares = this[StockV2Holdings.shares],
+        avgCostMilli = this[StockV2Holdings.avgCostMilli],
+        unlockPulse = this[StockV2Holdings.unlockPulse],
+        updatedAt = this[StockV2Holdings.updatedAt],
+    )
+
+    private fun ResultRow.toStockV2PositionRecord() = StockV2PositionRecord(
+        id = this[StockV2Positions.id].value,
+        uid = this[StockV2Positions.uid],
+        symbol = this[StockV2Positions.symbol],
+        kind = this[StockV2Positions.kind],
+        side = this[StockV2Positions.side],
+        leverage = this[StockV2Positions.leverage],
+        marginMdc = this[StockV2Positions.marginMdc],
+        entryPriceMilli = this[StockV2Positions.entryPriceMilli],
+        liqPriceMilli = this[StockV2Positions.liqPriceMilli],
+        takeProfitPct = this[StockV2Positions.takeProfitPct],
+        stopLossPct = this[StockV2Positions.stopLossPct],
+        openedPulse = this[StockV2Positions.openedPulse],
+        expirePulse = this[StockV2Positions.expirePulse],
+        status = this[StockV2Positions.status],
+        closePriceMilli = this[StockV2Positions.closePriceMilli],
+        realizedPnlMdc = this[StockV2Positions.realizedPnlMdc],
+        payoutMdc = this[StockV2Positions.payoutMdc],
+        feeMdc = this[StockV2Positions.feeMdc],
+        regretUsed = this[StockV2Positions.regretUsed],
+        regretRefundMdc = this[StockV2Positions.regretRefundMdc],
+        note = this[StockV2Positions.note],
+        createdAt = this[StockV2Positions.createdAt],
+        settledAt = this[StockV2Positions.settledAt],
+    )
 
     /**
      * 计算玩家必须保留在主钱包的最低当前 MDC 门槛（严格对齐 trustPromotion.kts）：
      * - 未锁定且非原生 admin 的 3+ 级：保留 101 MDC（对应 points > 100）
      * - 未锁定且非原生 admin 的 3 级：保留 51 MDC（对应 points > 50）
-     * - 其余等级或已锁定：保留 0 MDC
+     * - 3++ / 4- / 4 / 已锁定 / 其余等级：保留 0 MDC
      */
     private fun computeStockWalletFloorInTx(
         uid: String,
@@ -7363,3017 +7382,1467 @@ object MdtStorage {
             dbLevel
         }
         return when (resolvedCode?.trim()?.lowercase()) {
-            "3++", "3pp", "3plusplus", "4", "admin", "4+admin", "4admin" -> 0
+            "3++", "3pp", "3plusplus", "4-", "4m", "4minus", "3+++", "4", "admin", "4+admin", "4admin" -> 0
             "3+", "3p", "3plus" -> 101
             "3" -> 51
             else -> 0
         }
     }
 
-    /**
-     * 股票业务表并发锁序约定：
-     * - 全局多表/交易/新闻/风控/删号清理路径统一先锁 `StockMarketState("global")`，再按 `uid` 升序锁定 `TrustProfiles` 与 `StockAccounts`，最后才读写 `StockSymbols` 与子表；
-     * - 仅影响单用户的银证划转（`transferStockCashIn` / `transferStockCashOut`）锁定对应 `uid` 的 `TrustProfiles` + `StockAccounts` 并配合单行原子 SQL；`accumulateStockRoundMillis` 仅对 `StockMarketState` 做单行原子累加。
-     */
-    private fun lockGlobalStockMarketInTx(): Instant {
-        StockMarketState.insertIgnore {
-            it[StockMarketState.id] = "global"
-            it[StockMarketState.tradingDay] = 1
+    /** 确保全局状态行存在；不加悲观行锁。 */
+    private fun ensureStockV2StateRowInTx(defaultFloorMdc: Long = 300L, todayKey: String = "") {
+        val floor = defaultFloorMdc.coerceAtLeast(0L)
+        StockV2State.insertIgnore {
+            it[id] = STOCK_V2_GLOBAL_KEY
+            it[payoutPoolMdc] = floor
+            it[poolFloorDayKey] = todayKey.take(16)
         }
-        val prevUpdated = StockMarketState.select(StockMarketState.updatedAt)
-            .where { StockMarketState.id eq "global" }
+    }
+
+    /** 读取当前全局脉冲序号（不加行锁）。 */
+    private fun readStockV2PulseSeqInTx(): Long {
+        ensureStockV2StateRowInTx()
+        return StockV2State.select(StockV2State.pulseSeq)
+            .where { StockV2State.id eq STOCK_V2_GLOBAL_KEY }
+            .first()[StockV2State.pulseSeq]
+    }
+
+    /** 跨上海自然日保底补齐（使用条件 UPDATE，不拿 StockV2State 悲观行锁）。 */
+    private fun ensurePoolFloorInTx(todayKey: String, defaultFloorMdc: Long, ts: Instant = now()) {
+        val day = todayKey.trim().take(16)
+        val floor = defaultFloorMdc.coerceAtLeast(0L)
+        ensureStockV2StateRowInTx(floor, day)
+        if (day.isEmpty()) return
+        StockV2State.update({
+            (StockV2State.id eq STOCK_V2_GLOBAL_KEY) and
+                (StockV2State.poolFloorDayKey neq day) and
+                (StockV2State.payoutPoolMdc less floor)
+        }) {
+            it[payoutPoolMdc] = floor
+            it[poolFloorDayKey] = day
+            it[updatedAt] = ts
+        }
+        StockV2State.update({
+            (StockV2State.id eq STOCK_V2_GLOBAL_KEY) and
+                (StockV2State.poolFloorDayKey neq day)
+        }) {
+            it[poolFloorDayKey] = day
+            it[updatedAt] = ts
+        }
+    }
+
+    /** 按比例拆分回流全服水池与永久销毁（单 SQL 原子自增，不拿 StockV2State 悲观行锁）。 */
+    private fun recycleToPoolInTx(
+        amountMdc: Long,
+        refillRatioPct: Int,
+        todayKey: String,
+        defaultFloorMdc: Long,
+        ts: Instant = now(),
+    ) {
+        if (amountMdc <= 0L) return
+        ensurePoolFloorInTx(todayKey, defaultFloorMdc, ts)
+        val ratio = refillRatioPct.coerceIn(0, 100)
+        val toPool = amountMdc * ratio / 100L
+        val toBurn = amountMdc - toPool
+        StockV2State.update({ StockV2State.id eq STOCK_V2_GLOBAL_KEY }) {
+            with(SqlExpressionBuilder) {
+                it.update(payoutPoolMdc, payoutPoolMdc + toPool)
+                it.update(totalBurnedMdc, totalBurnedMdc + toBurn)
+                it.update(totalRecycledMdc, totalRecycledMdc + amountMdc)
+            }
+            it[updatedAt] = ts
+        }
+    }
+
+    /** 无锁 CAS 方式从水池扣减不超过 requestedMdc 的金额，返回实际扣除额（严格防负）。 */
+    private fun withdrawFromPoolAtomicInTx(
+        requestedMdc: Long,
+        todayKey: String,
+        defaultFloorMdc: Long,
+        ts: Instant = now(),
+    ): Long {
+        if (requestedMdc <= 0L) return 0L
+        ensurePoolFloorInTx(todayKey, defaultFloorMdc, ts)
+        repeat(5) {
+            val currentPool = StockV2State.select(StockV2State.payoutPoolMdc)
+                .where { StockV2State.id eq STOCK_V2_GLOBAL_KEY }
+                .first()[StockV2State.payoutPoolMdc]
+                .coerceAtLeast(0L)
+            val take = requestedMdc.coerceAtMost(currentPool)
+            if (take <= 0L) return 0L
+            val updated = StockV2State.update({
+                (StockV2State.id eq STOCK_V2_GLOBAL_KEY) and (StockV2State.payoutPoolMdc greaterEq take)
+            }) {
+                with(SqlExpressionBuilder) {
+                    it.update(payoutPoolMdc, payoutPoolMdc - take)
+                }
+                it[updatedAt] = ts
+            }
+            if (updated > 0) return take
+        }
+        return 0L
+    }
+
+    /** 锁定单用户 StockV2Accounts 行（涉及主钱包时调用方须先锁 TrustProfiles(uid) 以维持固定锁序）。 */
+    private fun lockStockV2AccountInTx(uid: String): ResultRow {
+        StockV2Accounts.insertIgnore {
+            it[id] = uid
+        }
+        return StockV2Accounts.selectAll()
+            .where { StockV2Accounts.id eq uid }
             .forUpdate()
-            .first()[StockMarketState.updatedAt]
-        val nowTs = now()
-        val effectiveTs = if (nowTs.isAfter(prevUpdated)) nowTs else prevUpdated
-        StockMarketState.update({ StockMarketState.id eq "global" }) {
-            it[updatedAt] = effectiveTs
-        }
-        captureStockDayInTx(effectiveTs)
-        return effectiveTs
+            .first()
     }
 
-    // 持有市场全局锁时，在当天第一笔变动前记录隔夜价格。交易日切换不会重置。
-    private fun captureStockDayInTx(ts: Instant) {
-        val start = shanghaiTodayStartInstant(ts)
-        if (StockAudits.select(StockAudits.id).where {
-                (StockAudits.action eq "DAY_BASE") and (StockAudits.createdAt greaterEq start)
-            }.limit(1).any()) return
-        StockSymbols.selectAll().where { StockSymbols.isIndex eq false }.forEach { row ->
-            StockAudits.insert {
-                it[action] = "DAY_BASE"
-                it[uid] = "system"
-                it[symbol] = row[StockSymbols.id].value
-                it[priceMilli] = row[StockSymbols.lastPriceMilli]
-                it[qty] = computeStockMarkPriceMilli(row[StockSymbols.anchorPriceMilli])
-                it[createdAt] = ts
-            }
-        }
-    }
-
-    private class StockDayResult {
-        var net = 0L
-        var floating = 0L
-    }
-
-    // 先由收盘持股和当日流水反推期初股数，再按成交顺序重算剩余持仓均价。
-    private fun StockDayResult.addSpot(
-        held: Long, price: Long, base: Long, fills: List<ResultRow>,
-    ) {
-        val initial = (held - fills.sumOf { row ->
-            val n = row[StockAudits.qty]
-            if (row[StockAudits.action] == "SELL_FILL") -n else n
-        }).coerceAtLeast(0L)
-        var shares = initial
-        var costBd = BigDecimal.valueOf(initial).multiply(BigDecimal.valueOf(base))
-        for (row in fills) {
-            val n = row[StockAudits.qty]
-            val cash = row[StockAudits.mdcDelta]
-            net += cash
-            if (row[StockAudits.action] == "SELL_FILL") {
-                if (shares > 0L) {
-                    val remShares = (shares - n).coerceAtLeast(0L)
-                    costBd = costBd.multiply(BigDecimal.valueOf(remShares))
-                        .divide(BigDecimal.valueOf(shares), 0, RoundingMode.HALF_UP)
-                }
-                shares = (shares - n).coerceAtLeast(0L)
-            } else {
-                // 吃单可跨多个价位，审计价只代表最后一笔，故用实际成交总额。
-                val fillNotionalMdc = (-cash - row[StockAudits.feeMdc]).coerceAtLeast(0L)
-                costBd = costBd.add(BigDecimal.valueOf(fillNotionalMdc).multiply(BigDecimal.valueOf(1000L)))
-                shares += n
-            }
-        }
-        net += roundHalfUpMdc(held, price) - roundHalfUpMdc(initial, base)
-        val floatingMilliBd = BigDecimal.valueOf(held).multiply(BigDecimal.valueOf(price)).subtract(costBd)
-        floating += floatingMilliBd.movePointLeft(3).setScale(0, RoundingMode.HALF_UP).longValueExact()
-    }
-
-    fun stockDayRanks(loss: Boolean, nameLimit: Int): List<LeaderboardEntry> = transaction {
-        // 与写入方按相同顺序取锁，避免成交和持仓来自两个不同的时点。
-        StockMarketState.selectAll().where { StockMarketState.id eq "global" }.forUpdate().firstOrNull()
-        val start = shanghaiTodayStartInstant()
-        val prices = StockSymbols.selectAll().associateBy { it[StockSymbols.id].value }
-        val events = StockAudits.selectAll().where {
-            (StockAudits.createdAt greaterEq start) and
-                (StockAudits.action inList listOf("DAY_BASE", "BUY_FILL", "SELL_FILL", "IPO_ALLOC", "MARGIN_OPEN"))
-        }.orderBy(StockAudits.id to SortOrder.ASC).toList()
-        val bases = events.filter { it[StockAudits.action] == "DAY_BASE" }.associateBy { it[StockAudits.symbol] }
-        if (bases.isEmpty()) return@transaction emptyList()
-        // 首次安装时没有此前的午夜快照，从首个基准点之后（按自增 ID + 时间戳严格保序）开始统计。
-        val since = bases.values.first()[StockAudits.createdAt]
-        val baseMaxId = bases.values.maxOf { it[StockAudits.id].value }
-        val results = mutableMapOf<String, StockDayResult>()
-        val fills = events.filter { it[StockAudits.id].value > baseMaxId && isPersistentAccountUid(it[StockAudits.uid]) }
-            .filter { row ->
-                if (row[StockAudits.action] != "MARGIN_OPEN") return@filter true
-                results.getOrPut(row[StockAudits.uid]) { StockDayResult() }.net -= row[StockAudits.feeMdc]
-                false
-            }.groupBy { it[StockAudits.uid] to it[StockAudits.symbol].orEmpty() }
-        val positions = StockPositions.selectAll().where { StockPositions.totalShares greater 0L }
-            .associate { (it[StockPositions.uid] to it[StockPositions.symbol]) to it[StockPositions.totalShares] }
-        for (key in positions.keys + fills.keys) {
-            val (uid, sym) = key
-            if (!isPersistentAccountUid(uid)) continue
-            val price = prices[sym]?.get(StockSymbols.lastPriceMilli) ?: continue
-            results.getOrPut(uid) { StockDayResult() }.addSpot(
-                positions[key] ?: 0L, price, bases[sym]?.get(StockAudits.priceMilli) ?: price, fills[key].orEmpty()
-            )
-        }
-        StockMarginPositions.selectAll().where {
-            (StockMarginPositions.status eq "OPEN") or (StockMarginPositions.closedAt greaterEq since)
-        }.forEach { row ->
-            val uid = row[StockMarginPositions.uid]
-            if (!isPersistentAccountUid(uid)) return@forEach
-            val sym = row[StockMarginPositions.symbol]
-            val anchor = prices[sym]?.get(StockSymbols.anchorPriceMilli) ?: return@forEach
-            fun pnl(mark: Long) = computeStockMarginPnlPreviewMdc(
-                row[StockMarginPositions.side], row[StockMarginPositions.notionalMdc],
-                row[StockMarginPositions.entryPriceMilli], mark
-            ).coerceAtLeast(-row[StockMarginPositions.marginMdc])
-            val mark = computeStockMarkPriceMilli(anchor)
-            val prior = if (row[StockMarginPositions.createdAt] < since) pnl(bases[sym]?.get(StockAudits.qty) ?: mark) else 0L
-            val result = results.getOrPut(uid) { StockDayResult() }
-            if (row[StockMarginPositions.status] == "OPEN") {
-                val change = pnl(mark) - prior
-                result.floating += change
-                result.net += change
-            } else result.net += row[StockMarginPositions.realizedPnlMdc] - prior
-        }
-        val scores = results.mapValues { (_, r) -> if (loss) -r.net else r.floating }
-            .filterValues { it > 0 }.entries.sortedWith(compareByDescending<Map.Entry<String, Long>> { it.value }.thenBy { it.key })
-        val names = PlayerSubjects.select(PlayerSubjects.id, PlayerSubjects.lastName)
-            .where { PlayerSubjects.id inList scores.take(nameLimit).map { it.key } }
-            .associate { it[PlayerSubjects.id].value to it[PlayerSubjects.lastName] }
-        scores.map { (uid, amount) -> LeaderboardEntry(uid, names[uid], amount.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()) }
-    }
-
-    private fun lockStockSubjectsSortedInTx(vararg uids: String, ts: Instant = now()) {
-        uids.asSequence()
-            .map { it.trim() }
-            .filter { isPersistentAccountUid(it) }
-            .distinct()
-            .sorted()
-            .forEach { uid ->
-                ensureTrustProfile(uid)
-                TrustProfiles.update({ TrustProfiles.id eq uid }) {
-                    it[updatedAt] = ts
-                }
-                StockAccounts.insertIgnore {
-                    it[StockAccounts.id] = uid
-                }
-                StockAccounts.update({ StockAccounts.id eq uid }) {
-                    it[updatedAt] = ts
-                }
-            }
-    }
-
-    private fun ensureStockAccountInTx(uid: String) {
-        if (!isPersistentAccountUid(uid)) return
-        StockAccounts.insertIgnore {
-            it[StockAccounts.id] = uid
-        }
-    }
-
-    fun resolveStockMarginTier(leverage: Int): StockMarginTier? = when (leverage) {
-        in 1..10 -> StockMarginTier(1, 10, 5_000L, 20)
-        in 11..100 -> StockMarginTier(11, 100, 500L, 30)
-        in 101..500 -> StockMarginTier(101, 500, 100L, 40)
-        in 501..1000 -> StockMarginTier(501, 1000, 50L, 50)
-        else -> null
-    }
-
-    fun effectiveStockLimitBps(
-        isIndex: Boolean,
-        ipoListedDay: Int,
-        tradingDay: Int,
-        normalLimitBps: Int = 1000,
-        ipoDay1LimitBps: Int = 2000,
-    ): Int = if (!isIndex && ipoListedDay > 0 && tradingDay == ipoListedDay) ipoDay1LimitBps else normalLimitBps
-
-    /**
-     * 杠杆与强平统一采用基本面锚定价 `anchorPriceMilli` 作为标记价，彻底与现货单笔成交价 `lastPriceMilli` 脱钩，
-     * 从根源上阻断单账号 1 股买卖做市点差或双方对敲瞬时拨动标记价套取保险池与定点爆破他人仓位。
-     */
-    fun computeStockMarkPriceMilli(anchorPriceMilli: Long): Long =
-        anchorPriceMilli.coerceAtLeast(10_000L)
-
-    fun computeStockMarginEstLiqPriceMilli(
-        side: String,
-        entryPriceMilli: Long,
-        leverage: Int,
-        maintPct: Int,
-    ): Long {
-        val lev = leverage.coerceAtLeast(1).toDouble()
-        val moveRatio = (100.0 - maintPct.coerceIn(1, 95)) / (100.0 * lev)
-        return if (side.equals("LONG", ignoreCase = true)) {
-            (entryPriceMilli * (1.0 - moveRatio)).roundToLong().coerceAtLeast(1L)
-        } else {
-            (entryPriceMilli * (1.0 + moveRatio)).roundToLong().coerceAtLeast(1L)
-        }
-    }
-
-    private fun computeRawMarginPnlBd(
-        side: String,
-        notionalMdc: Long,
-        entryPriceMilli: Long,
-        markPriceMilli: Long,
-    ): BigDecimal {
-        val diff = if (side.equals("LONG", ignoreCase = true)) {
-            markPriceMilli - entryPriceMilli
-        } else {
-            entryPriceMilli - markPriceMilli
-        }
-        return BigDecimal.valueOf(notionalMdc)
-            .multiply(BigDecimal.valueOf(diff))
-            .divide(BigDecimal.valueOf(entryPriceMilli.coerceAtLeast(1L)), 6, RoundingMode.HALF_UP)
-    }
-
-    fun computeStockMarginPnlPreviewMdc(
-        side: String,
-        notionalMdc: Long,
-        entryPriceMilli: Long,
-        markPriceMilli: Long,
-    ): Long {
-        if (notionalMdc <= 0L || entryPriceMilli <= 0L) return 0L
-        return computeRawMarginPnlBd(side, notionalMdc, entryPriceMilli, markPriceMilli)
-            .setScale(0, RoundingMode.HALF_UP)
-            .longValueExact()
-    }
-
-    private fun updateStockAccountIpInTx(uid: String, clientIp: String, ts: Instant = now()) {
-        val cleanIp = clientIp.trim().take(64)
-        if (!isPersistentAccountUid(uid) || cleanIp.isEmpty()) return
-        StockAccounts.update({ StockAccounts.id eq uid }) {
-            it[lastIp] = cleanIp
-            it[lastIpUpdatedAt] = ts
+    /** 锁定单用户主钱包 TrustProfiles 行（不修改业务数值）。 */
+    private fun lockTrustProfileForStockInTx(uid: String, ts: Instant = now()) {
+        ensureTrustProfile(uid)
+        TrustProfiles.select(TrustProfiles.id)
+            .where { TrustProfiles.id eq uid }
+            .forUpdate()
+            .first()
+        TrustProfiles.update({ TrustProfiles.id eq uid }) {
             it[updatedAt] = ts
         }
     }
 
-    private fun findRecentSharedIpUidsInTx(
-        uid: String,
-        clientIp: String,
-        candidates: Collection<String>,
-        cutoff: Instant,
-    ): Set<String> {
-        val distinctCandidates = candidates.asSequence()
-            .filter { isPersistentAccountUid(it) && it != uid }
-            .distinct()
-            .toList()
-        if (distinctCandidates.isEmpty()) return emptySet()
-
-        val takerIps = linkedSetOf<String>()
-        clientIp.trim().take(64).takeIf { it.isNotEmpty() }?.let { takerIps += it }
-        StockAccounts.select(StockAccounts.lastIp, StockAccounts.lastIpUpdatedAt)
-            .where { StockAccounts.id eq uid }
-            .firstOrNull()
-            ?.let { row ->
-                val ip = row[StockAccounts.lastIp].trim()
-                val ipAt = row[StockAccounts.lastIpUpdatedAt]
-                if (ip.isNotEmpty() && ipAt != null && !ipAt.isBefore(cutoff)) takerIps += ip
-            }
-        val takerAccId = accountIdFromSubjectUid(uid)
-        if (takerAccId != null) {
-            IpAccountBindings.select(IpAccountBindings.id, IpAccountBindings.lastSeenAt)
-                .where { (IpAccountBindings.account eq takerAccId) and (IpAccountBindings.lastSeenAt greaterEq cutoff) }
-                .forEach { row ->
-                    row[IpAccountBindings.id].value.trim().takeIf { it.isNotEmpty() }?.let { takerIps += it }
-                }
-        }
-        if (takerIps.isEmpty()) return emptySet()
-
-        val matched = linkedSetOf<String>()
-        StockAccounts.select(StockAccounts.id, StockAccounts.lastIp, StockAccounts.lastIpUpdatedAt)
-            .where { StockAccounts.id inList distinctCandidates }
-            .forEach { row ->
-                val cUid = row[StockAccounts.id].value
-                val ip = row[StockAccounts.lastIp].trim()
-                val ipAt = row[StockAccounts.lastIpUpdatedAt]
-                if (ip in takerIps && ipAt != null && !ipAt.isBefore(cutoff)) {
-                    matched += cUid
-                }
-            }
-        val candAccMap = distinctCandidates.mapNotNull { cUid ->
-            accountIdFromSubjectUid(cUid)?.let { accId -> accId to cUid }
-        }.toMap()
-        if (candAccMap.isNotEmpty()) {
-            IpAccountBindings.select(IpAccountBindings.account, IpAccountBindings.id, IpAccountBindings.lastSeenAt)
-                .where {
-                    (IpAccountBindings.account inList candAccMap.keys.toList()) and
-                        (IpAccountBindings.id inList takerIps.toList()) and
-                        (IpAccountBindings.lastSeenAt greaterEq cutoff)
-                }
-                .forEach { row ->
-                    candAccMap[row[IpAccountBindings.account].value]?.let { matched += it }
-                }
-        }
-        return matched
-    }
-
-    fun hasActiveStockCommitments(uid: String): Boolean = transaction {
-        if (!isPersistentAccountUid(uid)) return@transaction false
-        val acc = StockAccounts.selectAll().where { StockAccounts.id eq uid }.firstOrNull()
-        if (acc != null && (acc[StockAccounts.availableMdc] > 0L || acc[StockAccounts.frozenMdc] > 0L)) {
-            return@transaction true
-        }
-        val hasPos = StockPositions.selectAll().where {
-            (StockPositions.uid eq uid) and (StockPositions.totalShares greater 0L)
-        }.any()
-        if (hasPos) return@transaction true
-        val hasOrder = StockOrders.selectAll().where {
-            (StockOrders.uid eq uid) and (StockOrders.status inList listOf("OPEN", "PARTIAL"))
-        }.any()
-        if (hasOrder) return@transaction true
-        val hasMargin = StockMarginPositions.selectAll().where {
-            (StockMarginPositions.uid eq uid) and (StockMarginPositions.status eq "OPEN")
-        }.any()
-        if (hasMargin) return@transaction true
-        StockIpoSubs.selectAll().where {
-            (StockIpoSubs.uid eq uid) and (StockIpoSubs.status eq "PENDING")
-        }.any()
-    }
-
-    private fun cleanupStockSubjectInTx(subjectUid: String) {
-        if (!isPersistentAccountUid(subjectUid)) return
-        val ts = now()
-        val heldPositions = StockPositions.selectAll().where { StockPositions.uid eq subjectUid }.toList()
-        heldPositions.forEach { pos ->
-            val shares = pos[StockPositions.totalShares]
-            val sym = pos[StockPositions.symbol]
-            if (shares > 0L) {
-                StockSymbols.update({ StockSymbols.id eq sym }) {
-                    with(SqlExpressionBuilder) {
-                        it.update(makerShares, makerShares + shares)
-                    }
-                    it[updatedAt] = ts
-                }
-            }
-        }
-        val forfeitedMarginMdc = StockMarginPositions.selectAll().where {
-            (StockMarginPositions.uid eq subjectUid) and (StockMarginPositions.status eq "OPEN")
-        }.sumOf { it[StockMarginPositions.marginMdc] }
-        if (forfeitedMarginMdc > 0L) {
-            StockMarketState.update({ StockMarketState.id eq "global" }) {
-                with(SqlExpressionBuilder) {
-                    it.update(insurancePoolMdc, insurancePoolMdc + forfeitedMarginMdc)
-                }
-                it[updatedAt] = ts
-            }
-        }
-        StockMarginPositions.deleteWhere { StockMarginPositions.uid eq subjectUid }
-        val pendingSubs = StockIpoSubs.selectAll().where {
-            (StockIpoSubs.uid eq subjectUid) and (StockIpoSubs.status eq "PENDING")
-        }.toList()
-        pendingSubs.forEach { sub ->
-            val offerId = sub[StockIpoSubs.offerId]
-            val amt = sub[StockIpoSubs.committedMdc].coerceAtLeast(0L)
-            if (amt > 0L) {
-                val offerRow = StockIpoOffers.select(StockIpoOffers.totalSubscribedMdc)
-                    .where { StockIpoOffers.id eq offerId }.firstOrNull()
-                if (offerRow != null) {
-                    StockIpoOffers.update({ StockIpoOffers.id eq offerId }) {
-                        it[totalSubscribedMdc] = (offerRow[totalSubscribedMdc] - amt).coerceAtLeast(0L)
-                    }
-                }
-            }
-        }
-        StockIpoSubs.deleteWhere { StockIpoSubs.uid eq subjectUid }
-        StockOrders.deleteWhere { StockOrders.uid eq subjectUid }
-        StockPositions.deleteWhere { StockPositions.uid eq subjectUid }
-        StockAccounts.deleteWhere { StockAccounts.id eq subjectUid }
-        StockAudits.update({ StockAudits.uid eq subjectUid }) {
-            it[StockAudits.uid] = "deleted:account"
-        }
-    }
-
-    private fun ResultRow.toStockSymbolRecord(
-        tradingDay: Int = 1,
-        limitBps: Int = 1000,
-        ipoLimitBps: Int = 2000,
-        baseSpreadBps: Int = 50,
-    ): StockSymbolRecord {
-        val isIdx = get(StockSymbols.isIndex)
-        val ipoDay = get(StockSymbols.ipoListedDay)
-        val effLimitBps = effectiveStockLimitBps(isIdx, ipoDay, tradingDay, limitBps, ipoLimitBps)
-        val prevClose = get(StockSymbols.prevCloseMilli)
-        val anchor = get(StockSymbols.anchorPriceMilli)
-        val total = get(StockSymbols.totalShares)
-        val maker = get(StockSymbols.makerShares)
-        val (limitDown, limitUp) = computeLimitBoundsMilli(prevClose, effLimitBps)
-        val (makerBid, makerAsk) = if (isIdx) {
-            get(StockSymbols.lastPriceMilli) to get(StockSymbols.lastPriceMilli)
-        } else {
-            computeMakerQuotesMilli(anchor, prevClose, maker, total, baseSpreadBps, effLimitBps)
-        }
-        return StockSymbolRecord(
-            symbol = get(StockSymbols.id).value,
-            name = get(StockSymbols.name),
-            sector = get(StockSymbols.sector),
-            isIndex = isIdx,
-            totalShares = total,
-            makerShares = maker,
-            basePriceMilli = get(StockSymbols.basePriceMilli),
-            lastPriceMilli = get(StockSymbols.lastPriceMilli),
-            anchorPriceMilli = anchor,
-            prevCloseMilli = prevClose,
-            dayOpenMilli = get(StockSymbols.dayOpenMilli),
-            dayHighMilli = get(StockSymbols.dayHighMilli),
-            dayLowMilli = get(StockSymbols.dayLowMilli),
-            dayVolume = get(StockSymbols.dayVolume),
-            dayTurnoverMdc = get(StockSymbols.dayTurnoverMdc),
-            status = get(StockSymbols.status),
-            limitDownMilli = limitDown,
-            limitUpMilli = limitUp,
-            makerBidMilli = makerBid,
-            makerAskMilli = makerAsk,
-            ipoListedDay = ipoDay,
-        )
-    }
-
-    private fun ResultRow.toStockMarginPositionRecord(): StockMarginPositionRecord {
-        val side = get(StockMarginPositions.side)
-        val entry = get(StockMarginPositions.entryPriceMilli)
-        val lev = get(StockMarginPositions.leverage)
-        val maint = get(StockMarginPositions.maintPct)
-        return StockMarginPositionRecord(
-            id = get(StockMarginPositions.id).value,
-            uid = get(StockMarginPositions.uid),
-            symbol = get(StockMarginPositions.symbol),
-            side = side,
-            leverage = lev,
-            marginMdc = get(StockMarginPositions.marginMdc),
-            notionalMdc = get(StockMarginPositions.notionalMdc),
-            entryPriceMilli = entry,
-            estLiqPriceMilli = computeStockMarginEstLiqPriceMilli(side, entry, lev, maint),
-            openedDay = get(StockMarginPositions.openedDay),
-            maintPct = maint,
-            status = get(StockMarginPositions.status),
-            closePriceMilli = get(StockMarginPositions.closePriceMilli),
-            realizedPnlMdc = get(StockMarginPositions.realizedPnlMdc),
-            settlePayoutMdc = get(StockMarginPositions.settlePayoutMdc),
-            closedReason = get(StockMarginPositions.closedReason),
-            createdAt = get(StockMarginPositions.createdAt),
-            closedAt = get(StockMarginPositions.closedAt),
-        )
-    }
-
-    private fun ResultRow.toStockNewsRecord() = StockNewsRecord(
-        id = get(StockNews.id).value,
-        tradingDay = get(StockNews.tradingDay),
-        symbol = get(StockNews.symbol),
-        headline = get(StockNews.headline),
-        impactBps = get(StockNews.impactBps),
-        oldAnchorMilli = get(StockNews.oldAnchorMilli),
-        newAnchorMilli = get(StockNews.newAnchorMilli),
-        source = get(StockNews.origin),
-        createdAt = get(StockNews.createdAt),
-    )
-
-    private fun ResultRow.toStockIpoOfferRecord() = StockIpoOfferRecord(
-        id = get(StockIpoOffers.id).value,
-        symbol = get(StockIpoOffers.symbol),
-        name = get(StockIpoOffers.name),
-        sector = get(StockIpoOffers.sector),
-        issuePriceMilli = get(StockIpoOffers.issuePriceMilli),
-        offerShares = get(StockIpoOffers.offerShares),
-        totalShares = get(StockIpoOffers.totalShares),
-        startDay = get(StockIpoOffers.startDay),
-        endDay = get(StockIpoOffers.endDay),
-        status = get(StockIpoOffers.status),
-        listedDay = get(StockIpoOffers.listedDay),
-        totalSubscribedMdc = get(StockIpoOffers.totalSubscribedMdc),
-        createdAt = get(StockIpoOffers.createdAt),
-        settledAt = get(StockIpoOffers.settledAt),
-    )
-
-    private fun ResultRow.toStockOrderRecord() = StockOrderRecord(
-        id = get(StockOrders.id).value,
-        uid = get(StockOrders.uid),
-        playerName = get(StockOrders.playerName),
-        symbol = get(StockOrders.symbol),
-        side = get(StockOrders.side),
-        orderType = get(StockOrders.orderType),
-        limitPriceMilli = get(StockOrders.limitPriceMilli),
-        qty = get(StockOrders.qty),
-        filledQty = get(StockOrders.filledQty),
-        filledNotionalMdc = get(StockOrders.filledNotionalMdc),
-        feeChargedMdc = get(StockOrders.feeChargedMdc),
-        frozenRemainingMdc = get(StockOrders.frozenRemainingMdc),
-        status = get(StockOrders.status),
-        tradingDay = get(StockOrders.tradingDay),
-        createdAt = get(StockOrders.createdAt),
-    )
-
-    private fun recomputeCompositeIndexInTx(tradingDay: Int, ts: Instant = now()): Long {
-        val components = StockSymbols.selectAll().where { StockSymbols.isIndex eq false }.toList()
-        if (components.isEmpty()) return 100_000L
-        var baseCap = 0.0
-        var curCap = 0.0
-        var anchorCap = 0.0
-        components.forEach { row ->
-            val shares = row[StockSymbols.totalShares].coerceAtLeast(1L).toDouble()
-            baseCap += shares * row[StockSymbols.basePriceMilli].coerceAtLeast(1L).toDouble()
-            curCap += shares * row[StockSymbols.lastPriceMilli].coerceAtLeast(1L).toDouble()
-            anchorCap += shares * row[StockSymbols.anchorPriceMilli].coerceAtLeast(1L).toDouble()
-        }
-        val idxMilli = if (baseCap > 0.0) ((curCap / baseCap) * 100_000.0).roundToLong().coerceAtLeast(1_000L) else 100_000L
-        val idxAnchorMilli = if (baseCap > 0.0) ((anchorCap / baseCap) * 100_000.0).roundToLong().coerceAtLeast(1_000L) else 100_000L
-        val idxRow = StockSymbols.selectAll().where { StockSymbols.id eq "MDTIDX" }.firstOrNull()
-        if (idxRow != null) {
-            val high = maxOf(idxRow[StockSymbols.dayHighMilli], idxMilli)
-            val low = minOf(idxRow[StockSymbols.dayLowMilli], idxMilli)
-            val totalVol = components.sumOf { it[StockSymbols.dayVolume] }
-            val totalTurn = components.sumOf { it[StockSymbols.dayTurnoverMdc] }
-            StockSymbols.update({ StockSymbols.id eq "MDTIDX" }) {
-                it[lastPriceMilli] = idxMilli
-                it[anchorPriceMilli] = idxAnchorMilli
-                it[dayHighMilli] = high
-                it[dayLowMilli] = low
-                it[dayVolume] = totalVol
-                it[dayTurnoverMdc] = totalTurn
-                it[updatedAt] = ts
-            }
-            upsertStockBarInTx(
-                symbol = "MDTIDX",
-                tradingDay = tradingDay,
-                openMilli = idxRow[StockSymbols.dayOpenMilli],
-                highMilli = high,
-                lowMilli = low,
-                closeMilli = idxMilli,
-                volume = totalVol,
-                turnoverMdc = totalTurn,
-                ts = ts,
-            )
-        }
-        return idxMilli
-    }
-
-    private fun upsertStockBarInTx(
-        symbol: String,
-        tradingDay: Int,
-        openMilli: Long,
-        highMilli: Long,
-        lowMilli: Long,
-        closeMilli: Long,
-        volume: Long,
-        turnoverMdc: Long,
-        ts: Instant = now(),
-    ) {
-        val existing = StockBars.selectAll().where {
-            (StockBars.symbol eq symbol) and (StockBars.tradingDay eq tradingDay)
-        }.firstOrNull()
-        if (existing == null) {
-            StockBars.insertIgnore {
-                it[StockBars.symbol] = symbol
-                it[StockBars.tradingDay] = tradingDay
-                it[StockBars.openMilli] = openMilli
-                it[StockBars.highMilli] = highMilli
-                it[StockBars.lowMilli] = lowMilli
-                it[StockBars.closeMilli] = closeMilli
-                it[StockBars.volume] = volume
-                it[StockBars.turnoverMdc] = turnoverMdc
-                it[StockBars.recordedAt] = ts
-            }
-        } else {
-            StockBars.update({ (StockBars.symbol eq symbol) and (StockBars.tradingDay eq tradingDay) }) {
-                it[StockBars.highMilli] = maxOf(existing[StockBars.highMilli], highMilli)
-                it[StockBars.lowMilli] = minOf(existing[StockBars.lowMilli], lowMilli)
-                it[StockBars.closeMilli] = closeMilli
-                it[StockBars.volume] = volume
-                it[StockBars.turnoverMdc] = turnoverMdc
-                it[StockBars.recordedAt] = ts
-            }
-        }
-    }
-
-    fun ensureStockMarketInitialized(
-        seeds: List<StockSymbolSeed>,
-        limitBps: Int = 1000,
-        baseSpreadBps: Int = 50,
-        makerDailyCapMdc: Long = 50_000L,
-    ): StockMarketSnapshot = transactionWithDeadlockRetry {
-        val ts = now()
-        StockMarketState.insertIgnore {
-            it[StockMarketState.id] = "global"
-            it[StockMarketState.tradingDay] = 1
-        }
-        val stateRow = StockMarketState.selectAll().where { StockMarketState.id eq "global" }.first()
-        val curDay = stateRow[StockMarketState.tradingDay]
-
-        seeds.forEach { seed ->
-            StockSymbols.insertIgnore {
-                it[StockSymbols.id] = seed.symbol
-                it[StockSymbols.name] = seed.name
-                it[StockSymbols.sector] = seed.sector
-                it[StockSymbols.isIndex] = seed.isIndex
-                it[StockSymbols.totalShares] = seed.totalShares
-                it[StockSymbols.makerShares] = seed.makerShares
-                it[StockSymbols.basePriceMilli] = seed.basePriceMilli
-                it[StockSymbols.lastPriceMilli] = seed.basePriceMilli
-                it[StockSymbols.anchorPriceMilli] = seed.basePriceMilli
-                it[StockSymbols.prevCloseMilli] = seed.basePriceMilli
-                it[StockSymbols.dayOpenMilli] = seed.basePriceMilli
-                it[StockSymbols.dayHighMilli] = seed.basePriceMilli
-                it[StockSymbols.dayLowMilli] = seed.basePriceMilli
-                it[StockSymbols.updatedAt] = ts
-            }
-            val legacyName = when (seed.symbol) {
-                "LOTT" -> "欧皇彩票集团"
-                "KRMI" -> "久留美博弈银行"
-                else -> null
-            }
-            if (legacyName != null) {
-                // 旧库幂等更名：仅当仍为历史旧名时同步为当前种子的新名称与板块。
-                StockSymbols.update({
-                    (StockSymbols.id eq seed.symbol) and (StockSymbols.name eq legacyName)
-                }) {
-                    it[StockSymbols.name] = seed.name
-                    it[StockSymbols.sector] = seed.sector
-                    it[StockSymbols.updatedAt] = ts
-                }
-            }
-            val barMissing = !StockBars.selectAll().where {
-                (StockBars.symbol eq seed.symbol) and (StockBars.tradingDay eq curDay)
-            }.any()
-            if (barMissing) {
-                val symRow = StockSymbols.selectAll().where { StockSymbols.id eq seed.symbol }.first()
-                upsertStockBarInTx(
-                    symbol = seed.symbol,
-                    tradingDay = curDay,
-                    openMilli = symRow[StockSymbols.dayOpenMilli],
-                    highMilli = symRow[StockSymbols.dayHighMilli],
-                    lowMilli = symRow[StockSymbols.dayLowMilli],
-                    closeMilli = symRow[StockSymbols.lastPriceMilli],
-                    volume = symRow[StockSymbols.dayVolume],
-                    turnoverMdc = symRow[StockSymbols.dayTurnoverMdc],
-                    ts = ts,
-                )
-            }
-        }
-        recomputeCompositeIndexInTx(curDay, ts)
-        loadStockMarketSnapshotInTx(limitBps, baseSpreadBps, makerDailyCapMdc)
-    }
-
-    private fun loadStockMarketSnapshotInTx(
-        limitBps: Int = 1000,
-        baseSpreadBps: Int = 50,
-        makerDailyCapMdc: Long = 50_000L,
-    ): StockMarketSnapshot {
-        val stateRow = StockMarketState.selectAll().where { StockMarketState.id eq "global" }.firstOrNull()
-        val tradingDay = stateRow?.get(StockMarketState.tradingDay) ?: 1
-        val activeRoundMillis = stateRow?.get(StockMarketState.activeRoundMillis) ?: 0L
-        val lastMakerDay = stateRow?.get(StockMarketState.lastMakerDay) ?: tradingDay
-        val makerNetSpent = if (lastMakerDay == tradingDay) stateRow?.get(StockMarketState.makerDailyNetSpentMdc) ?: 0L else 0L
-        val insurancePool = stateRow?.get(StockMarketState.insurancePoolMdc) ?: 0L
-        val burnedFee = stateRow?.get(StockMarketState.burnedFeeMdc) ?: 0L
-
-        val symbols = StockSymbols.selectAll()
-            .orderBy(StockSymbols.isIndex to SortOrder.DESC, StockSymbols.id to SortOrder.ASC)
-            .map { it.toStockSymbolRecord(tradingDay = tradingDay, limitBps = limitBps, baseSpreadBps = baseSpreadBps) }
-
-        val openOrders = StockOrders.selectAll()
-            .where { StockOrders.status inList listOf("OPEN", "PARTIAL") }
-            .map { it.toStockOrderRecord() }
-
-        val bidsMap = linkedMapOf<String, List<StockOrderBookLevel>>()
-        val asksMap = linkedMapOf<String, List<StockOrderBookLevel>>()
-        val remainingMakerBudgetMdc = (makerDailyCapMdc - makerNetSpent).coerceAtLeast(0L)
-        symbols.filter { !it.isIndex }.forEach { sym ->
-            val symOrders = openOrders.filter { it.symbol == sym.symbol && it.remainingQty > 0L }
-            val playerBids = symOrders.filter { it.side == "BUY" }
-                .groupBy { it.limitPriceMilli }
-                .map { (p, list) -> StockOrderBookLevel(p, list.sumOf { it.remainingQty }, list.size, isMaker = false) }
-                .toMutableList()
-            val makerBidQty = if (sym.makerBidMilli > 0L && remainingMakerBudgetMdc > 0L) {
-                ((remainingMakerBudgetMdc * 1000L) / sym.makerBidMilli).coerceAtMost(sym.totalShares)
-            } else {
-                0L
-            }
-            if (makerBidQty > 0L) {
-                playerBids += StockOrderBookLevel(sym.makerBidMilli, makerBidQty, 1, isMaker = true)
-            }
-            bidsMap[sym.symbol] = playerBids
-                .sortedWith(compareByDescending<StockOrderBookLevel> { it.priceMilli }.thenBy { it.isMaker })
-                .take(5)
-
-            val playerAsks = symOrders.filter { it.side == "SELL" }
-                .groupBy { it.limitPriceMilli }
-                .map { (p, list) -> StockOrderBookLevel(p, list.sumOf { it.remainingQty }, list.size, isMaker = false) }
-                .toMutableList()
-            if (sym.makerShares > 0L) {
-                playerAsks += StockOrderBookLevel(sym.makerAskMilli, sym.makerShares, 1, isMaker = true)
-            }
-            asksMap[sym.symbol] = playerAsks
-                .sortedWith(compareBy<StockOrderBookLevel> { it.priceMilli }.thenBy { it.isMaker })
-                .take(5)
-        }
-
-        val minDay = (tradingDay - 23).coerceAtLeast(1)
-        val barsMap = StockBars.selectAll()
-            .where { StockBars.tradingDay greaterEq minDay }
-            .orderBy(StockBars.tradingDay to SortOrder.ASC)
-            .map {
-                StockBarRecord(
-                    symbol = it[StockBars.symbol],
-                    tradingDay = it[StockBars.tradingDay],
-                    openMilli = it[StockBars.openMilli],
-                    highMilli = it[StockBars.highMilli],
-                    lowMilli = it[StockBars.lowMilli],
-                    closeMilli = it[StockBars.closeMilli],
-                    volume = it[StockBars.volume],
-                    turnoverMdc = it[StockBars.turnoverMdc],
-                )
-            }
-            .groupBy { it.symbol }
-
-        val openIpos = StockIpoOffers.selectAll()
-            .where { StockIpoOffers.status eq "OPEN" }
-            .orderBy(StockIpoOffers.id to SortOrder.DESC)
-            .limit(8)
-            .map { it.toStockIpoOfferRecord() }
-        val settledIpos = StockIpoOffers.selectAll()
-            .where { StockIpoOffers.status eq "SETTLED" }
-            .orderBy(StockIpoOffers.id to SortOrder.DESC)
-            .limit(3)
-            .map { it.toStockIpoOfferRecord() }
-        val newsList = StockNews.selectAll()
-            .orderBy(StockNews.id to SortOrder.DESC)
-            .limit(15)
-            .map { it.toStockNewsRecord() }
-
-        return StockMarketSnapshot(
-            tradingDay = tradingDay,
-            activeRoundMillis = activeRoundMillis,
-            makerDailyNetSpentMdc = makerNetSpent,
-            insurancePoolMdc = insurancePool,
-            burnedFeeMdc = burnedFee,
-            symbols = symbols,
-            bidsBySymbol = bidsMap,
-            asksBySymbol = asksMap,
-            barsBySymbol = barsMap,
-            openIpos = openIpos + settledIpos,
-            recentNews = newsList,
-        )
-    }
-
-    fun getStockMarketSnapshot(
-        limitBps: Int = 1000,
-        baseSpreadBps: Int = 50,
-        makerDailyCapMdc: Long = 50_000L,
-    ): StockMarketSnapshot = transaction {
-        loadStockMarketSnapshotInTx(limitBps, baseSpreadBps, makerDailyCapMdc)
-    }
-
-    fun getPlayerStockSnapshot(
-        uid: String,
-        dailyCapMdc: Long,
-        dayKey: String,
-        isNativeAdmin: Boolean = false,
-        effectiveLevelCode: String? = null,
-        dailyTransferOutCapMdc: Long = 10_000L,
-        transferOutCooldownSeconds: Int = 300,
-    ): PlayerStockSnapshot = transaction {
-        if (!isPersistentAccountUid(uid)) return@transaction PlayerStockSnapshot(uid = uid)
-        val nowTs = now()
-        val stateRow = StockMarketState.selectAll().where { StockMarketState.id eq "global" }.firstOrNull()
-        val tradingDay = stateRow?.get(StockMarketState.tradingDay) ?: 1
-        val walletMdc = TrustProfiles.select(TrustProfiles.currentPoints)
-            .where { TrustProfiles.id eq uid }.firstOrNull()?.get(TrustProfiles.currentPoints) ?: 0
-        val floorMdc = computeStockWalletFloorInTx(uid, isNativeAdmin, effectiveLevelCode)
-        val acc = StockAccounts.selectAll().where { StockAccounts.id eq uid }.firstOrNull()
-        val dailyUsed = if (acc != null && acc[StockAccounts.transferDayKey] == dayKey) acc[StockAccounts.dailyTransferInMdc] else 0L
-        val dailyOutUsed = if (acc != null && acc[StockAccounts.transferDayKey] == dayKey) acc[StockAccounts.dailyTransferOutMdc] else 0L
-        val dailyRemaining = if (dailyCapMdc <= 0L) 0L else (dailyCapMdc - dailyUsed).coerceAtLeast(0L)
-        val dailyOutRemaining = if (dailyTransferOutCapMdc <= 0L) 0L else (dailyTransferOutCapMdc - dailyOutUsed).coerceAtLeast(0L)
-        val transferOutCooldownRemaining = if (transferOutCooldownSeconds > 0) {
-            val lastOutAt = acc?.get(StockAccounts.lastTransferOutAt)
-            if (lastOutAt != null) {
-                val elapsedSec = ChronoUnit.SECONDS.between(lastOutAt, nowTs).coerceAtLeast(0L)
-                (transferOutCooldownSeconds.toLong() - elapsedSec).coerceAtLeast(0L)
-            } else {
-                0L
-            }
-        } else {
-            0L
-        }
-        val walletOverFloor = (walletMdc - floorMdc).coerceAtLeast(0).toLong()
-        val maxTransferIn = minOf(walletOverFloor, dailyRemaining)
-
-        val positions = StockPositions.selectAll()
-            .where { (StockPositions.uid eq uid) and (StockPositions.totalShares greater 0L) }
-            .orderBy(StockPositions.symbol to SortOrder.ASC)
-            .map {
-                StockPositionRecord(
-                    symbol = it[StockPositions.symbol],
-                    totalShares = it[StockPositions.totalShares],
-                    frozenShares = it[StockPositions.frozenShares],
-                    t1LockedShares = it[StockPositions.t1LockedShares],
-                    unlockDay = it[StockPositions.unlockDay],
-                    avgCostMilli = it[StockPositions.avgCostMilli],
-                )
-            }
-        val openOrders = StockOrders.selectAll()
-            .where { (StockOrders.uid eq uid) and (StockOrders.status inList listOf("OPEN", "PARTIAL")) }
-            .orderBy(StockOrders.id to SortOrder.DESC)
-            .map { it.toStockOrderRecord() }
-        val audits = StockAudits.selectAll()
-            .where { StockAudits.uid eq uid }
-            .orderBy(StockAudits.id to SortOrder.DESC)
-            .limit(30)
-            .map {
-                StockAuditRecord(
-                    id = it[StockAudits.id].value,
-                    action = it[StockAudits.action],
-                    uid = it[StockAudits.uid],
-                    symbol = it[StockAudits.symbol],
-                    qty = it[StockAudits.qty],
-                    priceMilli = it[StockAudits.priceMilli],
-                    mdcDelta = it[StockAudits.mdcDelta],
-                    feeMdc = it[StockAudits.feeMdc],
-                    detail = it[StockAudits.detail],
-                    createdAt = it[StockAudits.createdAt],
-                )
-            }
-        val openMargins = StockMarginPositions.selectAll()
-            .where { (StockMarginPositions.uid eq uid) and (StockMarginPositions.status eq "OPEN") }
-            .orderBy(StockMarginPositions.id to SortOrder.DESC)
-            .map { it.toStockMarginPositionRecord() }
-        val recentClosedMargins = StockMarginPositions.selectAll()
-            .where { (StockMarginPositions.uid eq uid) and (StockMarginPositions.status neq "OPEN") }
-            .orderBy(StockMarginPositions.id to SortOrder.DESC)
-            .limit(8)
-            .map { it.toStockMarginPositionRecord() }
-        val subRows = StockIpoSubs.selectAll()
-            .where { StockIpoSubs.uid eq uid }
-            .orderBy(StockIpoSubs.id to SortOrder.DESC)
-            .limit(12)
-            .toList()
-        val subOfferMap = if (subRows.isEmpty()) {
-            emptyMap()
-        } else {
-            val offerIds = subRows.map { it[StockIpoSubs.offerId] }.distinct()
-            StockIpoOffers.select(StockIpoOffers.id, StockIpoOffers.symbol)
-                .where { StockIpoOffers.id inList offerIds }
-                .associate { it[StockIpoOffers.id].value to it[StockIpoOffers.symbol] }
-        }
-        val ipoSubs = subRows.map {
-            val oid = it[StockIpoSubs.offerId]
-            StockIpoSubRecord(
-                id = it[StockIpoSubs.id].value,
-                offerId = oid,
-                symbol = subOfferMap[oid] ?: "#$oid",
-                uid = it[StockIpoSubs.uid],
-                playerName = it[StockIpoSubs.playerName],
-                committedMdc = it[StockIpoSubs.committedMdc],
-                allocatedShares = it[StockIpoSubs.allocatedShares],
-                spentMdc = it[StockIpoSubs.spentMdc],
-                refundedMdc = it[StockIpoSubs.refundedMdc],
-                status = it[StockIpoSubs.status],
-                createdAt = it[StockIpoSubs.createdAt],
-            )
-        }
-        PlayerStockSnapshot(
-            uid = uid,
-            walletMdc = walletMdc,
-            walletFloorMdc = floorMdc,
-            maxTransferInMdc = maxTransferIn,
-            dailyTransferInMdc = dailyUsed,
-            dailyTransferRemainingMdc = dailyRemaining,
-            dailyTransferOutMdc = dailyOutUsed,
-            dailyTransferOutRemainingMdc = dailyOutRemaining,
-            transferOutCooldownRemainingSec = transferOutCooldownRemaining,
-            stockAvailableMdc = acc?.get(StockAccounts.availableMdc) ?: 0L,
-            stockFrozenMdc = acc?.get(StockAccounts.frozenMdc) ?: 0L,
-            totalFeesPaidMdc = acc?.get(StockAccounts.totalFeesPaidMdc) ?: 0L,
-            tradingDay = tradingDay,
-            positions = positions,
-            openOrders = openOrders,
-            recentAudits = audits,
-            marginPositions = openMargins + recentClosedMargins,
-            ipoSubs = ipoSubs,
-        )
-    }
-
-    fun transferStockCashIn(
-        uid: String,
-        amountMdc: Int,
-        dailyCapMdc: Long,
-        dayKey: String,
-        isNativeAdmin: Boolean = false,
-        effectiveLevelCode: String? = null,
-        clientIp: String = "",
-    ): StockTransferResult {
-        if (!isPersistentAccountUid(uid)) {
-            return StockTransferResult(false, "guest", "请先注册并登录正式账号。")
-        }
-        if (amountMdc <= 0) {
-            return StockTransferResult(false, "invalid_amount", "转入金额必须为正整数。")
-        }
-        return transactionWithDeadlockRetry {
-            val ts = now()
-            lockStockSubjectsSortedInTx(uid, ts = ts)
-            updateStockAccountIpInTx(uid, clientIp, ts)
-            val walletBefore = TrustProfiles.select(TrustProfiles.currentPoints)
-                .where { TrustProfiles.id eq uid }.first()[TrustProfiles.currentPoints]
-            val floorMdc = computeStockWalletFloorInTx(uid, isNativeAdmin, effectiveLevelCode)
-            val acc = StockAccounts.selectAll().where { StockAccounts.id eq uid }.first()
-            val curAvail = acc[StockAccounts.availableMdc]
-            val sameTransferDay = acc[StockAccounts.transferDayKey] == dayKey
-            val dailyUsed = if (sameTransferDay) acc[StockAccounts.dailyTransferInMdc] else 0L
-            val dailyOutUsed = if (sameTransferDay) acc[StockAccounts.dailyTransferOutMdc] else 0L
-
-            if (dailyUsed + amountMdc.toLong() > dailyCapMdc) {
-                val left = (dailyCapMdc - dailyUsed).coerceAtLeast(0L)
-                return@transactionWithDeadlockRetry StockTransferResult(
-                    success = false,
-                    code = "daily_cap_exceeded",
-                    message = "超出今日银证转入上限（今日剩余可转入 $left MDC）。",
-                    walletBefore = walletBefore,
-                    walletAfter = walletBefore,
-                    walletFloor = floorMdc,
-                    stockAvailableAfter = curAvail,
-                )
-            }
-            val maxByFloor = (walletBefore - floorMdc).coerceAtLeast(0)
-            if (amountMdc > maxByFloor) {
-                val msg = if (floorMdc > 0) {
-                    "为防止触发信任等级下滑（爆仓后仍维持当前等级），主钱包至少须保留 $floorMdc MDC；当前最多可转入 $maxByFloor MDC。"
-                } else {
-                    "主钱包 MDC 不足（当前 $walletBefore MDC）。"
-                }
-                return@transactionWithDeadlockRetry StockTransferResult(
-                    success = false,
-                    code = "wallet_floor_or_balance",
-                    message = msg,
-                    walletBefore = walletBefore,
-                    walletAfter = walletBefore,
-                    walletFloor = floorMdc,
-                    stockAvailableAfter = curAvail,
-                )
-            }
-            if (!debitCurrentTrustPointsInTx(uid, amountMdc)) {
-                return@transactionWithDeadlockRetry StockTransferResult(
-                    success = false,
-                    code = "debit_failed",
-                    message = "主钱包扣款失败，请重试。",
-                    walletBefore = walletBefore,
-                    walletAfter = walletBefore,
-                    walletFloor = floorMdc,
-                    stockAvailableAfter = curAvail,
-                )
-            }
-            val walletAfter = TrustProfiles.select(TrustProfiles.currentPoints)
-                .where { TrustProfiles.id eq uid }.first()[TrustProfiles.currentPoints]
-            StockAccounts.update({ StockAccounts.id eq uid }) {
-                with(SqlExpressionBuilder) {
-                    it.update(StockAccounts.availableMdc, StockAccounts.availableMdc + amountMdc.toLong())
-                }
-                it[StockAccounts.transferDayKey] = dayKey
-                it[StockAccounts.dailyTransferInMdc] = dailyUsed + amountMdc.toLong()
-                it[StockAccounts.dailyTransferOutMdc] = dailyOutUsed
-                it[StockAccounts.updatedAt] = ts
-            }
-            val newAvail = StockAccounts.select(StockAccounts.availableMdc)
-                .where { StockAccounts.id eq uid }.first()[StockAccounts.availableMdc]
-            StockAudits.insert {
-                it[action] = "TRANSFER_IN"
-                it[StockAudits.uid] = uid
-                it[symbol] = null
-                it[qty] = 0L
-                it[priceMilli] = 0L
-                it[mdcDelta] = amountMdc.toLong()
-                it[feeMdc] = 0L
-                it[detail] = "walletFloor=$floorMdc,walletAfter=$walletAfter"
-                it[createdAt] = ts
-            }
-            StockTransferResult(
-                success = true,
-                code = "ok",
-                message = "成功从主钱包转入 $amountMdc MDC 至证券账户。",
-                walletBefore = walletBefore,
-                walletAfter = walletAfter,
-                walletFloor = floorMdc,
-                stockAvailableAfter = newAvail,
-            )
-        }
-    }
-
-    fun transferStockCashOut(
-        uid: String,
-        amountMdc: Int,
-        clientIp: String = "",
-        dailyOutCapMdc: Long = 10_000L,
-        cooldownSeconds: Int = 300,
-        bypassLimits: Boolean = false,
-    ): StockTransferResult {
-        if (!isPersistentAccountUid(uid)) {
-            return StockTransferResult(false, "guest", "请先注册并登录正式账号。")
-        }
-        if (amountMdc <= 0) {
-            return StockTransferResult(false, "invalid_amount", "转出金额必须为正整数。")
-        }
-        return transactionWithDeadlockRetry {
-            val ts = now()
-            lockStockSubjectsSortedInTx(uid, ts = ts)
-            updateStockAccountIpInTx(uid, clientIp, ts)
-            val walletBefore = TrustProfiles.select(TrustProfiles.currentPoints)
-                .where { TrustProfiles.id eq uid }.first()[TrustProfiles.currentPoints]
-            val acc = StockAccounts.selectAll().where { StockAccounts.id eq uid }.first()
-            val curAvail = acc[StockAccounts.availableMdc]
-            val todayKey = shanghaiDateString(ts)
-            val sameTransferDay = acc[StockAccounts.transferDayKey] == todayKey
-            val usedOutToday = if (sameTransferDay) acc[StockAccounts.dailyTransferOutMdc] else 0L
-            val usedInToday = if (sameTransferDay) acc[StockAccounts.dailyTransferInMdc] else 0L
-            if (!sameTransferDay) {
-                StockAccounts.update({ StockAccounts.id eq uid }) {
-                    it[StockAccounts.transferDayKey] = todayKey
-                    it[StockAccounts.dailyTransferInMdc] = 0L
-                    it[StockAccounts.dailyTransferOutMdc] = 0L
-                    it[StockAccounts.updatedAt] = ts
-                }
-            }
-            if (!bypassLimits) {
-                val lastOutAt = acc[StockAccounts.lastTransferOutAt]
-                if (cooldownSeconds > 0 && lastOutAt != null) {
-                    val elapsedSec = ChronoUnit.SECONDS.between(lastOutAt, ts).coerceAtLeast(0L)
-                    if (elapsedSec < cooldownSeconds.toLong()) {
-                        val remSec = (cooldownSeconds.toLong() - elapsedSec).coerceAtLeast(0L)
-                        return@transactionWithDeadlockRetry StockTransferResult(
-                            success = false,
-                            code = "out_cooldown",
-                            message = "转出冷却中，请 ${remSec} 秒后再试。",
-                            walletBefore = walletBefore,
-                            walletAfter = walletBefore,
-                            stockAvailableAfter = curAvail,
-                        )
-                    }
-                }
-                if (dailyOutCapMdc > 0L && usedOutToday + amountMdc.toLong() > dailyOutCapMdc) {
-                    return@transactionWithDeadlockRetry StockTransferResult(
-                        success = false,
-                        code = "daily_out_cap",
-                        message = "超出单日银证转出上限（今日已转出 $usedOutToday / $dailyOutCapMdc MDC）。",
-                        walletBefore = walletBefore,
-                        walletAfter = walletBefore,
-                        stockAvailableAfter = curAvail,
-                    )
-                }
-            }
-            if (curAvail < amountMdc.toLong()) {
-                return@transactionWithDeadlockRetry StockTransferResult(
-                    success = false,
-                    code = "insufficient_stock_cash",
-                    message = "证券可用资金不足（可用 $curAvail MDC）。",
-                    walletBefore = walletBefore,
-                    walletAfter = walletBefore,
-                    stockAvailableAfter = curAvail,
-                )
-            }
-            StockAccounts.update({ StockAccounts.id eq uid }) {
-                with(SqlExpressionBuilder) {
-                    it.update(StockAccounts.availableMdc, StockAccounts.availableMdc - amountMdc.toLong())
-                }
-                it[StockAccounts.transferDayKey] = todayKey
-                it[StockAccounts.dailyTransferInMdc] = usedInToday
-                it[StockAccounts.dailyTransferOutMdc] = usedOutToday + amountMdc.toLong()
-                it[StockAccounts.lastTransferOutAt] = ts
-                it[StockAccounts.updatedAt] = ts
-            }
-            val newAvail = StockAccounts.select(StockAccounts.availableMdc)
-                .where { StockAccounts.id eq uid }.first()[StockAccounts.availableMdc]
-            val walletAfter = creditCurrentTrustPointsInTx(uid, amountMdc)
-            StockAudits.insert {
-                it[action] = "TRANSFER_OUT"
-                it[StockAudits.uid] = uid
-                it[symbol] = null
-                it[qty] = 0L
-                it[priceMilli] = 0L
-                it[mdcDelta] = -amountMdc.toLong()
-                it[feeMdc] = 0L
-                it[detail] = "walletAfter=$walletAfter,stockAvail=$newAvail"
-                it[createdAt] = ts
-            }
-            StockTransferResult(
-                success = true,
-                code = "ok",
-                message = "已从证券账户转出 $amountMdc MDC 回主钱包（仅计入当前MDC）。",
-                walletBefore = walletBefore,
-                walletAfter = walletAfter,
-                stockAvailableAfter = newAvail,
-            )
-        }
-    }
-
-    fun placeSpotStockOrder(
-        uid: String,
-        playerName: String,
-        symbol: String,
-        side: String,
-        orderType: String,
-        limitPriceMilli: Long,
-        qty: Long,
-        feeBps: Int = 20,
-        minFeeMdc: Long = 1L,
-        minNotionalMdc: Long = 100L,
-        maxHoldingPctBps: Int = 1500,
-        makerDailyCapMdc: Long = 50_000L,
-        makerBaseSpreadBps: Int = 50,
-        limitBps: Int = 1000,
-        bigTradeMdcThreshold: Long = 5_000L,
-        clientReqId: String = "",
-        ipoLimitBps: Int = 2000,
-        maxOpenOrdersPerSymbol: Int = 10,
-        clientIp: String = "",
-        allowPlayerOrderBookMatching: Boolean = false,
-        maxLimitDeviationBps: Int = 200,
-    ): StockOrderResult {
-        if (!isPersistentAccountUid(uid)) {
-            return StockOrderResult(false, "guest", "请先注册并登录正式账号。")
-        }
-        val normSide = side.trim().uppercase()
-        val normType = orderType.trim().uppercase()
-        val normSymbol = symbol.trim().uppercase()
-        if (normSide !in setOf("BUY", "SELL") || normType !in setOf("LIMIT", "MARKET") || qty !in 1L..10_000_000L) {
-            return StockOrderResult(false, "invalid_params", "下单股数需在 1 ~ 10,000,000 之间且参数合法。")
-        }
-        if (normType == "LIMIT" && limitPriceMilli !in 1L..10_000_000_000L) {
-            return StockOrderResult(false, "invalid_params", "委托价格超出允许范围。")
-        }
-        val cleanName = playerName.trim().take(64).ifBlank { uid }
-        val cleanReqId = clientReqId.trim().take(64)
-
-        return transactionWithDeadlockRetry {
-            val ts = lockGlobalStockMarketInTx()
-            if (cleanReqId.isNotEmpty()) {
-                val dup = StockOrders.selectAll().where {
-                    (StockOrders.uid eq uid) and (StockOrders.clientReqId eq cleanReqId)
-                }.firstOrNull()
-                if (dup != null) {
-                    return@transactionWithDeadlockRetry StockOrderResult(
-                        success = true,
-                        code = "duplicate_idempotent",
-                        message = "订单已处理（#${dup[StockOrders.id].value}）。",
-                        orderId = dup[StockOrders.id].value,
-                        filledQty = dup[StockOrders.filledQty],
-                        remainingQty = (dup[StockOrders.qty] - dup[StockOrders.filledQty]).coerceAtLeast(0L),
-                        totalNotionalMdc = dup[StockOrders.filledNotionalMdc],
-                        totalFeeMdc = dup[StockOrders.feeChargedMdc],
-                    )
-                }
-            }
-
-            val stateRow = StockMarketState.selectAll().where { StockMarketState.id eq "global" }.firstOrNull()
-                ?: return@transactionWithDeadlockRetry StockOrderResult(false, "not_initialized", "股票市场尚未初始化。")
-            val tradingDay = stateRow[StockMarketState.tradingDay]
-            var makerNetSpent = if (stateRow[StockMarketState.lastMakerDay] == tradingDay) {
-                stateRow[StockMarketState.makerDailyNetSpentMdc]
-            } else {
-                0L
-            }
-            if (stateRow[StockMarketState.lastMakerDay] != tradingDay) {
-                StockMarketState.update({ StockMarketState.id eq "global" }) {
-                    it[lastMakerDay] = tradingDay
-                    it[makerDailyNetSpentMdc] = 0L
-                    it[updatedAt] = ts
-                }
-            }
-
-            val symRow = StockSymbols.selectAll().where { StockSymbols.id eq normSymbol }.firstOrNull()
-                ?: return@transactionWithDeadlockRetry StockOrderResult(false, "unknown_symbol", "未知股票代码：$normSymbol")
-            if (symRow[StockSymbols.isIndex] || symRow[StockSymbols.status] != "ACTIVE") {
-                return@transactionWithDeadlockRetry StockOrderResult(false, "not_tradable", "${symRow[StockSymbols.name]} 当前不可交易。")
-            }
-            if (normType == "LIMIT" && allowPlayerOrderBookMatching) {
-                val activeOrderCount = StockOrders.selectAll().where {
-                    (StockOrders.uid eq uid) and
-                        (StockOrders.symbol eq normSymbol) and
-                        (StockOrders.status inList listOf("OPEN", "PARTIAL"))
-                }.count()
-                if (activeOrderCount >= maxOpenOrdersPerSymbol.coerceAtLeast(1).toLong()) {
-                    return@transactionWithDeadlockRetry StockOrderResult(
-                        false,
-                        "open_order_cap",
-                        "单只股票最多同时保留 $maxOpenOrdersPerSymbol 笔活跃限价挂单，请先撤单后再试。",
-                    )
-                }
-            }
-
-            val totalShares = symRow[StockSymbols.totalShares].coerceAtLeast(1L)
-            var makerShares = symRow[StockSymbols.makerShares].coerceAtLeast(0L)
-            val prevCloseMilli = symRow[StockSymbols.prevCloseMilli]
-            val anchorMilli = symRow[StockSymbols.anchorPriceMilli]
-            if (normType == "LIMIT" && maxLimitDeviationBps > 0) {
-                val clampedDevBps = maxLimitDeviationBps.coerceIn(1, 5_000)
-                val anchorBd = BigDecimal.valueOf(anchorMilli.coerceAtLeast(1L))
-                val tenThousandBd = BigDecimal.valueOf(10_000L)
-                val rawMinDev = anchorBd
-                    .multiply(BigDecimal.valueOf(10_000L - clampedDevBps.toLong()))
-                    .divide(tenThousandBd, 0, RoundingMode.DOWN)
-                    .toLong()
-                val rawMaxDev = anchorBd
-                    .multiply(BigDecimal.valueOf(10_000L + clampedDevBps.toLong()))
-                    .divide(tenThousandBd, 0, RoundingMode.DOWN)
-                    .min(BigDecimal.valueOf(Long.MAX_VALUE))
-                    .toLong()
-                val minDev = rawMinDev.coerceAtLeast(1L)
-                val maxDev = rawMaxDev.coerceAtLeast(minDev)
-                if (limitPriceMilli !in minDev..maxDev) {
-                    return@transactionWithDeadlockRetry StockOrderResult(
-                        false,
-                        "price_deviation",
-                        "委托价偏离系统基准价超过 ±${clampedDevBps / 100.0}%，请调整价格后重试。",
-                    )
-                }
-            }
-            val effLimitBps = effectiveStockLimitBps(
-                isIndex = symRow[StockSymbols.isIndex],
-                ipoListedDay = symRow[StockSymbols.ipoListedDay],
-                tradingDay = tradingDay,
-                normalLimitBps = limitBps,
-                ipoDay1LimitBps = ipoLimitBps,
-            )
-            val (limitDownMilli, limitUpMilli) = computeLimitBoundsMilli(prevCloseMilli, effLimitBps)
-            val (makerBidMilli, makerAskMilli) = computeMakerQuotesMilli(
-                anchorPriceMilli = anchorMilli,
-                prevCloseMilli = prevCloseMilli,
-                makerShares = makerShares,
-                totalShares = totalShares,
-                baseSpreadBps = makerBaseSpreadBps,
-                limitBps = effLimitBps,
-            )
-
-            val effectiveLimitMilli = if (normType == "LIMIT") {
-                if (limitPriceMilli !in limitDownMilli..limitUpMilli) {
-                    return@transactionWithDeadlockRetry StockOrderResult(
-                        false,
-                        "out_of_limit_band",
-                        "限价超出今日涨跌停区间（${limitDownMilli / 1000.0} ~ ${limitUpMilli / 1000.0} MDC）。",
-                    )
-                }
-                limitPriceMilli
-            } else {
-                if (normSide == "BUY") limitUpMilli else limitDownMilli
-            }
-
-            val restingOpposite: List<StockOrderRecord>
-            val washSkippedCount: Int
-            if (allowPlayerOrderBookMatching) {
-                // 仅在显式开启玩家间撮合时定位对手盘（须在有效涨跌停区间内），并过滤 24 小时同 IP 自成交嫌疑单。
-                val oppositeSide = if (normSide == "BUY") "SELL" else "BUY"
-                val candidateOpposite = StockOrders.selectAll().where {
-                    (StockOrders.symbol eq normSymbol) and
-                        (StockOrders.status inList listOf("OPEN", "PARTIAL")) and
-                        (StockOrders.side eq oppositeSide) and
-                        (StockOrders.uid neq uid) and
-                        (StockOrders.limitPriceMilli greaterEq limitDownMilli) and
-                        (StockOrders.limitPriceMilli lessEq limitUpMilli) and
-                        if (normSide == "BUY") (StockOrders.limitPriceMilli lessEq effectiveLimitMilli)
-                        else (StockOrders.limitPriceMilli greaterEq effectiveLimitMilli)
-                }.orderBy(
-                    StockOrders.limitPriceMilli to if (normSide == "BUY") SortOrder.ASC else SortOrder.DESC,
-                    StockOrders.id to SortOrder.ASC,
-                ).map { it.toStockOrderRecord() }
-
-                val blockedWashUids = findRecentSharedIpUidsInTx(
-                    uid = uid,
-                    clientIp = clientIp,
-                    candidates = candidateOpposite.map { it.uid },
-                    cutoff = ts.minusSeconds(86_400L),
-                )
-                restingOpposite = candidateOpposite.filter { it.uid !in blockedWashUids }
-                washSkippedCount = candidateOpposite.size - restingOpposite.size
-            } else {
-                // 默认关闭玩家间对手盘撮合，彻底不查询也不撮合其他玩家挂单，只允许系统做市商报价成交。
-                restingOpposite = emptyList()
-                washSkippedCount = 0
-            }
-
-            val allInvolvedUids = (listOf(uid) + restingOpposite.map { it.uid }).distinct()
-            lockStockSubjectsSortedInTx(*allInvolvedUids.toTypedArray(), ts = ts)
-            updateStockAccountIpInTx(uid, clientIp, ts)
-
-            val takerAcc = StockAccounts.selectAll().where { StockAccounts.id eq uid }.first()
-            var takerAvailMdc = takerAcc[StockAccounts.availableMdc]
-            var takerFrozenMdc = takerAcc[StockAccounts.frozenMdc]
-
-            val takerPosRow = StockPositions.selectAll().where {
-                (StockPositions.uid eq uid) and (StockPositions.symbol eq normSymbol)
-            }.firstOrNull()
-            var takerTotalShares = takerPosRow?.get(StockPositions.totalShares) ?: 0L
-            var takerFrozenShares = takerPosRow?.get(StockPositions.frozenShares) ?: 0L
-            var takerT1Locked = takerPosRow?.let {
-                if (tradingDay >= it[StockPositions.unlockDay]) 0L else it[StockPositions.t1LockedShares]
-            } ?: 0L
-            var takerUnlockDay = takerPosRow?.get(StockPositions.unlockDay) ?: tradingDay
-            var takerAvgCostMilli = takerPosRow?.get(StockPositions.avgCostMilli) ?: 0L
-
-            if (normSide == "BUY") {
-                val maxHoldingShares = (totalShares * maxHoldingPctBps.toLong()) / 10_000L
-                val existingOpenBuyQty = StockOrders.selectAll().where {
-                    (StockOrders.uid eq uid) and
-                        (StockOrders.symbol eq normSymbol) and
-                        (StockOrders.side eq "BUY") and
-                        (StockOrders.status inList listOf("OPEN", "PARTIAL"))
-                }.sumOf { (it[StockOrders.qty] - it[StockOrders.filledQty]).coerceAtLeast(0L) }
-                if (takerTotalShares + existingOpenBuyQty + qty > maxHoldingShares) {
-                    return@transactionWithDeadlockRetry StockOrderResult(
-                        false,
-                        "holding_cap_exceeded",
-                        "超出单人单股最大持仓上限（最多持有 $maxHoldingShares 股，含挂单）。",
-                    )
-                }
-            } else {
-                val sellable = (takerTotalShares - takerT1Locked - takerFrozenShares).coerceAtLeast(0L)
-                if (sellable < qty) {
-                    return@transactionWithDeadlockRetry StockOrderResult(
-                        false,
-                        "insufficient_sellable_shares",
-                        "可卖股数不足（可卖 $sellable 股，T+1 锁仓 $takerT1Locked 股，挂单冻结 $takerFrozenShares 股）。",
-                    )
-                }
-            }
-
-            val refPriceForMinCheck = if (normType == "LIMIT") {
-                effectiveLimitMilli
-            } else if (normSide == "BUY") {
-                restingOpposite.firstOrNull()?.limitPriceMilli?.coerceAtMost(makerAskMilli) ?: makerAskMilli
-            } else {
-                restingOpposite.firstOrNull()?.limitPriceMilli?.coerceAtLeast(makerBidMilli) ?: makerBidMilli
-            }
-            val estOrderNotional = safeRoundHalfUpMdcOrNull(qty, refPriceForMinCheck)
-                ?: return@transactionWithDeadlockRetry StockOrderResult(false, "overflow", "订单预估金额超出上限，请减少股数。")
-            if (estOrderNotional < minNotionalMdc) {
-                return@transactionWithDeadlockRetry StockOrderResult(
-                    false,
-                    "below_min_notional",
-                    "单笔最小成交额须不低于 $minNotionalMdc MDC（当前预估 $estOrderNotional MDC）。",
-                )
-            }
-
-            // 限价买单预冻结含分拆舍入缓冲，撤单或全额成交时原数退还剩余冻结资金，确保绝对不欠账不漏钱。
-            val initialMaxFreezeMdc = if (normSide == "BUY" && normType == "LIMIT") {
-                val baseMaxNotional = roundHalfUpMdc(qty, effectiveLimitMilli)
-                val splitBuffer = if (effectiveLimitMilli % 1000L == 0L) 0L else (qty + 1L) / 2L
-                val maxFee = roundHalfUpFeeMdc(baseMaxNotional + splitBuffer, feeBps, minFeeMdc)
-                val need = baseMaxNotional + splitBuffer + maxFee
-                if (takerAvailMdc < need) {
-                    return@transactionWithDeadlockRetry StockOrderResult(
-                        false,
-                        "insufficient_stock_cash",
-                        "证券可用资金不足（限价冻结需 $need MDC，可用 $takerAvailMdc MDC）。",
-                    )
-                }
-                need
-            } else {
-                0L
-            }
-
-            if (normSide == "BUY" && normType == "MARKET") {
-                val minOneShareCost = roundHalfUpMdc(1L, refPriceForMinCheck) + minFeeMdc
-                if (takerAvailMdc < minOneShareCost) {
-                    return@transactionWithDeadlockRetry StockOrderResult(
-                        false,
-                        "insufficient_stock_cash",
-                        "证券可用资金不足（可用 $takerAvailMdc MDC）。",
-                    )
-                }
-            }
-
-            var remainingQty = qty
-            var cumFilledQty = 0L
-            var cumFilledNotionalMdc = 0L
-            var cumFeeChargedMdc = 0L
-            var frozenBudgetLeft = initialMaxFreezeMdc
-            if (initialMaxFreezeMdc > 0L) {
-                takerAvailMdc -= initialMaxFreezeMdc
-                takerFrozenMdc += initialMaxFreezeMdc
-            }
-            var lastExecPriceMilli = symRow[StockSymbols.lastPriceMilli]
-            var dayHighMilli = symRow[StockSymbols.dayHighMilli]
-            var dayLowMilli = symRow[StockSymbols.dayLowMilli]
-            var dayVolume = symRow[StockSymbols.dayVolume]
-            var dayTurnoverMdc = symRow[StockSymbols.dayTurnoverMdc]
-            var insurancePoolAdd = 0L
-            var burnedFeeAdd = 0L
-
-            fun applyFillAccounting(fillQty: Long, execPriceMilli: Long, makerOrder: StockOrderRecord?): Boolean {
-                val fillNotional = roundHalfUpMdc(fillQty, execPriceMilli)
-                val newTakerCumNotional = cumFilledNotionalMdc + fillNotional
-                val newTakerTargetFee = roundHalfUpFeeMdc(newTakerCumNotional, feeBps, minFeeMdc)
-                var takerFeeThis = (newTakerTargetFee - cumFeeChargedMdc).coerceAtLeast(0L)
-
-                if (normSide == "BUY") {
-                    val totalDebit = fillNotional + takerFeeThis
-                    if (normType == "LIMIT") {
-                        if (frozenBudgetLeft < totalDebit) return false
-                        frozenBudgetLeft -= totalDebit
-                        takerFrozenMdc -= totalDebit
-                    } else {
-                        if (takerAvailMdc < totalDebit) return false
-                        takerAvailMdc -= totalDebit
-                    }
-                    val prevTotalShares = takerTotalShares
-                    val newTotalShares = prevTotalShares + fillQty
-                    takerAvgCostMilli = if (newTotalShares > 0L) {
-                        ((prevTotalShares * takerAvgCostMilli) + (fillQty * execPriceMilli)) / newTotalShares
-                    } else {
-                        0L
-                    }
-                    takerTotalShares = newTotalShares
-                    takerT1Locked += fillQty
-                    takerUnlockDay = tradingDay + 1
-                } else {
-                    if (takerFeeThis > fillNotional) takerFeeThis = fillNotional
-                    takerTotalShares -= fillQty
-                    takerAvailMdc += (fillNotional - takerFeeThis)
-                }
-
-                cumFilledQty += fillQty
-                cumFilledNotionalMdc = newTakerCumNotional
-                cumFeeChargedMdc += takerFeeThis
-
-                var makerFeeThis = 0L
-                if (makerOrder != null) {
-                    val mNewCumNotional = makerOrder.filledNotionalMdc + fillNotional
-                    val mTargetFee = roundHalfUpFeeMdc(mNewCumNotional, feeBps, minFeeMdc)
-                    makerFeeThis = (mTargetFee - makerOrder.feeChargedMdc).coerceAtLeast(0L)
-                    val mNewFilledQty = makerOrder.filledQty + fillQty
-                    val mFullyFilled = mNewFilledQty >= makerOrder.qty
-                    val mAccRow = StockAccounts.selectAll().where { StockAccounts.id eq makerOrder.uid }.first()
-                    var mAvail = mAccRow[StockAccounts.availableMdc]
-                    var mFrozen = mAccRow[StockAccounts.frozenMdc]
-                    var mFeePaid = mAccRow[StockAccounts.totalFeesPaidMdc]
-
-                    if (makerOrder.side == "BUY") {
-                        val mDebit = (fillNotional + makerFeeThis).coerceAtMost(makerOrder.frozenRemainingMdc)
-                        val mActualFee = (mDebit - fillNotional).coerceAtLeast(0L)
-                        makerFeeThis = mActualFee
-                        var mRemFreeze = makerOrder.frozenRemainingMdc - mDebit
-                        mFrozen = (mFrozen - mDebit).coerceAtLeast(0L)
-                        if (mFullyFilled && mRemFreeze > 0L) {
-                            mAvail += mRemFreeze
-                            mFrozen = (mFrozen - mRemFreeze).coerceAtLeast(0L)
-                            mRemFreeze = 0L
-                        }
-                        mFeePaid += makerFeeThis
-                        StockAccounts.update({ StockAccounts.id eq makerOrder.uid }) {
-                            it[availableMdc] = mAvail
-                            it[frozenMdc] = mFrozen
-                            it[totalFeesPaidMdc] = mFeePaid
-                            it[updatedAt] = ts
-                        }
-                        val mPos = StockPositions.selectAll().where {
-                            (StockPositions.uid eq makerOrder.uid) and (StockPositions.symbol eq normSymbol)
-                        }.firstOrNull()
-                        val oldPosShares = mPos?.get(StockPositions.totalShares) ?: 0L
-                        val oldT1 = mPos?.let {
-                            if (tradingDay >= it[StockPositions.unlockDay]) 0L else it[StockPositions.t1LockedShares]
-                        } ?: 0L
-                        val oldAvg = mPos?.get(StockPositions.avgCostMilli) ?: 0L
-                        val newPosShares = oldPosShares + fillQty
-                        val newAvg = ((oldPosShares * oldAvg) + (fillQty * execPriceMilli)) / newPosShares
-                        if (mPos == null) {
-                            StockPositions.insert {
-                                it[StockPositions.uid] = makerOrder.uid
-                                it[StockPositions.symbol] = normSymbol
-                                it[StockPositions.totalShares] = newPosShares
-                                it[StockPositions.frozenShares] = 0L
-                                it[StockPositions.t1LockedShares] = fillQty
-                                it[StockPositions.unlockDay] = tradingDay + 1
-                                it[StockPositions.avgCostMilli] = newAvg
-                                it[StockPositions.updatedAt] = ts
-                            }
-                        } else {
-                            StockPositions.update({ StockPositions.id eq mPos[StockPositions.id] }) {
-                                it[StockPositions.totalShares] = newPosShares
-                                it[StockPositions.t1LockedShares] = oldT1 + fillQty
-                                it[StockPositions.unlockDay] = tradingDay + 1
-                                it[StockPositions.avgCostMilli] = newAvg
-                                it[StockPositions.updatedAt] = ts
-                            }
-                        }
-                        StockOrders.update({ StockOrders.id eq makerOrder.id }) {
-                            it[filledQty] = mNewFilledQty
-                            it[filledNotionalMdc] = mNewCumNotional
-                            it[feeChargedMdc] = makerOrder.feeChargedMdc + makerFeeThis
-                            it[frozenRemainingMdc] = mRemFreeze
-                            it[status] = if (mFullyFilled) "FILLED" else "PARTIAL"
-                            it[updatedAt] = ts
-                        }
-                        StockAudits.insert {
-                            it[action] = "BUY_FILL"
-                            it[StockAudits.uid] = makerOrder.uid
-                            it[StockAudits.symbol] = normSymbol
-                            it[StockAudits.qty] = fillQty
-                            it[priceMilli] = execPriceMilli
-                            it[mdcDelta] = -(fillNotional + makerFeeThis)
-                            it[feeMdc] = makerFeeThis
-                            it[detail] = "orderId=${makerOrder.id},role=MAKER,gross=$fillNotional"
-                            it[createdAt] = ts
-                        }
-                    } else {
-                        if (makerFeeThis > fillNotional) makerFeeThis = fillNotional
-                        mAvail += (fillNotional - makerFeeThis)
-                        mFeePaid += makerFeeThis
-                        StockAccounts.update({ StockAccounts.id eq makerOrder.uid }) {
-                            it[availableMdc] = mAvail
-                            it[totalFeesPaidMdc] = mFeePaid
-                            it[updatedAt] = ts
-                        }
-                        val mPos = StockPositions.selectAll().where {
-                            (StockPositions.uid eq makerOrder.uid) and (StockPositions.symbol eq normSymbol)
-                        }.first()
-                        StockPositions.update({ StockPositions.id eq mPos[StockPositions.id] }) {
-                            it[StockPositions.totalShares] = (mPos[StockPositions.totalShares] - fillQty).coerceAtLeast(0L)
-                            it[StockPositions.frozenShares] = (mPos[StockPositions.frozenShares] - fillQty).coerceAtLeast(0L)
-                            it[StockPositions.updatedAt] = ts
-                        }
-                        StockOrders.update({ StockOrders.id eq makerOrder.id }) {
-                            it[filledQty] = mNewFilledQty
-                            it[filledNotionalMdc] = mNewCumNotional
-                            it[feeChargedMdc] = makerOrder.feeChargedMdc + makerFeeThis
-                            it[status] = if (mFullyFilled) "FILLED" else "PARTIAL"
-                            it[updatedAt] = ts
-                        }
-                        StockAudits.insert {
-                            it[action] = "SELL_FILL"
-                            it[StockAudits.uid] = makerOrder.uid
-                            it[StockAudits.symbol] = normSymbol
-                            it[StockAudits.qty] = fillQty
-                            it[priceMilli] = execPriceMilli
-                            it[mdcDelta] = fillNotional - makerFeeThis
-                            it[feeMdc] = makerFeeThis
-                            it[detail] = "orderId=${makerOrder.id},role=MAKER"
-                            it[createdAt] = ts
-                        }
-                    }
-                } else {
-                    if (normSide == "BUY") {
-                        makerShares = (makerShares - fillQty).coerceAtLeast(0L)
-                        makerNetSpent -= fillNotional
-                    } else {
-                        makerShares += fillQty
-                        makerNetSpent += fillNotional
-                    }
-                }
-
-                val totalFeeStep = takerFeeThis + makerFeeThis
-                val toPool = totalFeeStep / 2L
-                insurancePoolAdd += toPool
-                burnedFeeAdd += (totalFeeStep - toPool)
-                lastExecPriceMilli = execPriceMilli
-                dayHighMilli = maxOf(dayHighMilli, execPriceMilli)
-                dayLowMilli = minOf(dayLowMilli, execPriceMilli)
-                dayVolume += fillQty
-                dayTurnoverMdc += fillNotional
-                return true
-            }
-
-            fun maxAffordableBuyQty(requestedQty: Long, execPriceMilli: Long): Long {
-                if (requestedQty <= 0L) return 0L
-                if (normSide != "BUY" || normType != "MARKET") return requestedQty
-                var lo = 0L
-                var hi = requestedQty
-                while (lo < hi) {
-                    val mid = (lo + hi + 1L) / 2L
-                    val fn = roundHalfUpMdc(mid, execPriceMilli)
-                    val tf = (roundHalfUpFeeMdc(cumFilledNotionalMdc + fn, feeBps, minFeeMdc) - cumFeeChargedMdc).coerceAtLeast(0L)
-                    if (takerAvailMdc >= fn + tf) lo = mid else hi = mid - 1L
-                }
-                return lo
-            }
-
-            val immediateOnlyLimit = !allowPlayerOrderBookMatching && normType == "LIMIT"
-            // 第一阶段：仅在允许玩家间撮合时遍历对手盘挂单；关闭时 restingOpposite 为空，不会撮合任何玩家挂单。
-            for (opp in restingOpposite) {
-                if (remainingQty <= 0L) break
-                if (normSide == "BUY" && opp.limitPriceMilli > makerAskMilli && makerShares > 0L) {
-                    val makerFill = maxAffordableBuyQty(minOf(remainingQty, makerShares), makerAskMilli)
-                    if (makerFill > 0L && applyFillAccounting(makerFill, makerAskMilli, null)) {
-                        remainingQty -= makerFill
-                    }
-                }
-                if (normSide == "SELL" && opp.limitPriceMilli < makerBidMilli && makerDailyCapMdc - makerNetSpent > 0L) {
-                    val maxByCap = ((makerDailyCapMdc - makerNetSpent) * 1000L) / makerBidMilli.coerceAtLeast(1L)
-                    val makerFill = minOf(remainingQty, maxByCap)
-                    if (makerFill > 0L && applyFillAccounting(makerFill, makerBidMilli, null)) {
-                        remainingQty -= makerFill
-                    }
-                }
-                if (remainingQty <= 0L) break
-                val canFill = minOf(remainingQty, opp.remainingQty)
-                val actualFill = maxAffordableBuyQty(canFill, opp.limitPriceMilli)
-                if (actualFill <= 0L) break
-                if (!applyFillAccounting(actualFill, opp.limitPriceMilli, opp)) break
-                remainingQty -= actualFill
-            }
-
-            // 第二阶段：剩余数量若满足做市商报价，则由系统做市商兜底成交
-            if (remainingQty > 0L) {
-                if (normSide == "BUY" && makerShares > 0L && effectiveLimitMilli >= makerAskMilli) {
-                    val makerFill = maxAffordableBuyQty(minOf(remainingQty, makerShares), makerAskMilli)
-                    if (makerFill > 0L && applyFillAccounting(makerFill, makerAskMilli, null)) {
-                        remainingQty -= makerFill
-                    }
-                } else if (normSide == "SELL" && effectiveLimitMilli <= makerBidMilli) {
-                    val budgetLeft = (makerDailyCapMdc - makerNetSpent).coerceAtLeast(0L)
-                    val maxByCap = if (budgetLeft > 0L) (budgetLeft * 1000L) / makerBidMilli.coerceAtLeast(1L) else 0L
-                    val makerFill = minOf(remainingQty, maxByCap)
-                    if (makerFill > 0L && applyFillAccounting(makerFill, makerBidMilli, null)) {
-                        remainingQty -= makerFill
-                    }
-                }
-            }
-
-            if (cumFilledQty == 0L && normType == "MARKET") {
-                return@transactionWithDeadlockRetry StockOrderResult(
-                    false,
-                    "no_liquidity_or_balance",
-                    "当前无匹配流动性或可用资金不足，市价单未成交。",
-                )
-            }
-            if (cumFilledQty == 0L && immediateOnlyLimit) {
-                return@transactionWithDeadlockRetry StockOrderResult(
-                    false,
-                    "player_matching_disabled",
-                    "当前已关闭玩家间限价挂单撮合，仅支持按系统基准报价即时成交",
-                )
-            }
-
-            // 第三阶段：处理挂单或结算多余冻结资金
-            val finalStatus: String
-            var finalFreezeHeld = 0L
-            var cancelledRemainingQty = 0L
-            if (remainingQty > 0L && normType == "LIMIT" && allowPlayerOrderBookMatching) {
-                finalStatus = if (cumFilledQty > 0L) "PARTIAL" else "OPEN"
-                if (normSide == "BUY") {
-                    val remNotional = roundHalfUpMdc(remainingQty, effectiveLimitMilli)
-                    val remBuffer = if (effectiveLimitMilli % 1000L == 0L) 0L else (remainingQty + 1L) / 2L
-                    val targetTotalFee = roundHalfUpFeeMdc(cumFilledNotionalMdc + remNotional + remBuffer, feeBps, minFeeMdc)
-                    val neededRemFreeze = remNotional + remBuffer + (targetTotalFee - cumFeeChargedMdc).coerceAtLeast(0L)
-                    if (frozenBudgetLeft > neededRemFreeze) {
-                        val refund = frozenBudgetLeft - neededRemFreeze
-                        takerAvailMdc += refund
-                        takerFrozenMdc = (takerFrozenMdc - refund).coerceAtLeast(0L)
-                        frozenBudgetLeft = neededRemFreeze
-                    }
-                    finalFreezeHeld = frozenBudgetLeft
-                } else {
-                    takerFrozenShares += remainingQty
-                }
-            } else {
-                finalStatus = if (cumFilledQty > 0L) "FILLED" else "CANCELLED"
-                if (frozenBudgetLeft > 0L) {
-                    takerAvailMdc += frozenBudgetLeft
-                    takerFrozenMdc = (takerFrozenMdc - frozenBudgetLeft).coerceAtLeast(0L)
-                    frozenBudgetLeft = 0L
-                }
-                if (immediateOnlyLimit) {
-                    // 关闭玩家间撮合时，限价单未成交部分直接取消，不进入玩家限价挂单簿。
-                    cancelledRemainingQty = remainingQty
-                    remainingQty = 0L
-                } else {
-                    remainingQty = if (normType == "MARKET") 0L else remainingQty
-                }
-            }
-
-            val insertedOrderId = StockOrders.insertAndGetId {
-                it[StockOrders.uid] = uid
-                it[StockOrders.playerName] = cleanName
-                it[StockOrders.symbol] = normSymbol
-                it[StockOrders.side] = normSide
-                it[StockOrders.orderType] = normType
-                it[StockOrders.limitPriceMilli] = effectiveLimitMilli
-                it[StockOrders.qty] = if (normType == "MARKET" || immediateOnlyLimit) cumFilledQty else qty
-                it[StockOrders.filledQty] = cumFilledQty
-                it[StockOrders.filledNotionalMdc] = cumFilledNotionalMdc
-                it[StockOrders.feeChargedMdc] = cumFeeChargedMdc
-                it[StockOrders.frozenRemainingMdc] = finalFreezeHeld
-                it[StockOrders.status] = finalStatus
-                it[StockOrders.tradingDay] = tradingDay
-                it[StockOrders.clientReqId] = cleanReqId
-                it[StockOrders.createdAt] = ts
-                it[StockOrders.updatedAt] = ts
-            }.value
-
-            StockAccounts.update({ StockAccounts.id eq uid }) {
-                it[availableMdc] = takerAvailMdc
-                it[frozenMdc] = takerFrozenMdc
-                with(SqlExpressionBuilder) {
-                    it.update(totalFeesPaidMdc, totalFeesPaidMdc + cumFeeChargedMdc)
-                }
-                it[updatedAt] = ts
-            }
-
-            if (takerPosRow == null && takerTotalShares > 0L) {
-                StockPositions.insert {
-                    it[StockPositions.uid] = uid
-                    it[StockPositions.symbol] = normSymbol
-                    it[StockPositions.totalShares] = takerTotalShares
-                    it[StockPositions.frozenShares] = takerFrozenShares
-                    it[StockPositions.t1LockedShares] = takerT1Locked
-                    it[StockPositions.unlockDay] = takerUnlockDay
-                    it[StockPositions.avgCostMilli] = takerAvgCostMilli
-                    it[StockPositions.updatedAt] = ts
-                }
-            } else if (takerPosRow != null) {
-                StockPositions.update({ StockPositions.id eq takerPosRow[StockPositions.id] }) {
-                    it[StockPositions.totalShares] = takerTotalShares
-                    it[StockPositions.frozenShares] = takerFrozenShares
-                    it[StockPositions.t1LockedShares] = takerT1Locked
-                    it[StockPositions.unlockDay] = takerUnlockDay
-                    it[StockPositions.avgCostMilli] = takerAvgCostMilli
-                    it[StockPositions.updatedAt] = ts
-                }
-            }
-
-            if (cumFilledQty > 0L) {
-                StockSymbols.update({ StockSymbols.id eq normSymbol }) {
-                    it[StockSymbols.makerShares] = makerShares
-                    it[StockSymbols.lastPriceMilli] = lastExecPriceMilli
-                    it[StockSymbols.dayHighMilli] = dayHighMilli
-                    it[StockSymbols.dayLowMilli] = dayLowMilli
-                    it[StockSymbols.dayVolume] = dayVolume
-                    it[StockSymbols.dayTurnoverMdc] = dayTurnoverMdc
-                    it[StockSymbols.updatedAt] = ts
-                }
-                StockMarketState.update({ StockMarketState.id eq "global" }) {
-                    it[makerDailyNetSpentMdc] = makerNetSpent
-                    with(SqlExpressionBuilder) {
-                        it.update(insurancePoolMdc, insurancePoolMdc + insurancePoolAdd)
-                        it.update(burnedFeeMdc, burnedFeeMdc + burnedFeeAdd)
-                    }
-                    it[updatedAt] = ts
-                }
-                upsertStockBarInTx(
-                    symbol = normSymbol,
-                    tradingDay = tradingDay,
-                    openMilli = symRow[StockSymbols.dayOpenMilli],
-                    highMilli = dayHighMilli,
-                    lowMilli = dayLowMilli,
-                    closeMilli = lastExecPriceMilli,
-                    volume = dayVolume,
-                    turnoverMdc = dayTurnoverMdc,
-                    ts = ts,
-                )
-                recomputeCompositeIndexInTx(tradingDay, ts)
-                StockAudits.insert {
-                    it[action] = if (normSide == "BUY") "BUY_FILL" else "SELL_FILL"
-                    it[StockAudits.uid] = uid
-                    it[StockAudits.symbol] = normSymbol
-                    it[StockAudits.qty] = cumFilledQty
-                    it[priceMilli] = lastExecPriceMilli
-                    it[mdcDelta] = if (normSide == "BUY") -(cumFilledNotionalMdc + cumFeeChargedMdc) else (cumFilledNotionalMdc - cumFeeChargedMdc)
-                    it[feeMdc] = cumFeeChargedMdc
-                    it[detail] = "orderId=$insertedOrderId,role=TAKER,type=$normType,gross=$cumFilledNotionalMdc"
-                    it[createdAt] = ts
-                }
-            }
-            if (washSkippedCount > 0) {
-                StockAudits.insert {
-                    it[action] = "WASH_SKIP"
-                    it[StockAudits.uid] = uid
-                    it[StockAudits.symbol] = normSymbol
-                    it[StockAudits.qty] = washSkippedCount.toLong()
-                    it[priceMilli] = lastExecPriceMilli
-                    it[mdcDelta] = 0L
-                    it[feeMdc] = 0L
-                    it[detail] = "orderId=$insertedOrderId,sameIp24hSkipped=$washSkippedCount"
-                    it[createdAt] = ts
-                }
-            }
-            val sweepNotices = emptyList<StockLiquidationNotice>()
-
-            val hitLimitState = when {
-                cumFilledQty > 0L && lastExecPriceMilli >= limitUpMilli -> "UP"
-                cumFilledQty > 0L && lastExecPriceMilli <= limitDownMilli -> "DOWN"
-                else -> null
-            }
-            val avgExecMilli = if (cumFilledQty > 0L) (cumFilledNotionalMdc * 1000L) / cumFilledQty else 0L
-            val summaryMsg = buildString {
-                if (cumFilledQty > 0L) {
-                    append("${if (normSide == "BUY") "买入" else "卖出"}成交 $cumFilledQty 股 $normSymbol")
-                    append("（成交额 $cumFilledNotionalMdc MDC，手续费 $cumFeeChargedMdc MDC）")
-                }
-                if (remainingQty > 0L && normType == "LIMIT") {
-                    if (isNotEmpty()) append("；")
-                    append("剩余 $remainingQty 股已挂限价单 #$insertedOrderId")
-                }
-                if (cancelledRemainingQty > 0L) {
-                    if (isNotEmpty()) append("；")
-                    append("未成交 $cancelledRemainingQty 股已自动取消（当前已关闭玩家间限价挂单撮合）")
-                }
-                if (washSkippedCount > 0) {
-                    if (isNotEmpty()) append("；")
-                    append("已跳过 $washSkippedCount 笔同IP风控挂单")
-                }
-            }
-            StockOrderResult(
-                success = true,
-                code = "ok",
-                message = summaryMsg,
-                orderId = insertedOrderId,
-                filledQty = cumFilledQty,
-                remainingQty = if (normType == "LIMIT") remainingQty else 0L,
-                totalNotionalMdc = cumFilledNotionalMdc,
-                totalFeeMdc = cumFeeChargedMdc,
-                avgFillPriceMilli = avgExecMilli,
-                bigTradeSymbol = normSymbol.takeIf { cumFilledNotionalMdc >= bigTradeMdcThreshold },
-                hitLimitState = hitLimitState,
-                washSkippedCount = washSkippedCount,
-                liquidatedCount = sweepNotices.size,
-                liquidatedNotices = sweepNotices,
-            )
-        }
-    }
-
-    fun cancelStockOrder(uid: String, orderId: Int): StockTransferResult {
-        if (!isPersistentAccountUid(uid)) {
-            return StockTransferResult(false, "guest", "请先登录正式账号。")
-        }
-        return transactionWithDeadlockRetry {
-            val ts = lockGlobalStockMarketInTx()
-            lockStockSubjectsSortedInTx(uid, ts = ts)
-            val orderRow = StockOrders.selectAll().where {
-                (StockOrders.id eq orderId) and (StockOrders.uid eq uid)
-            }.firstOrNull() ?: return@transactionWithDeadlockRetry StockTransferResult(false, "not_found", "未找到该挂单。")
-            val status = orderRow[StockOrders.status]
-            if (status !in setOf("OPEN", "PARTIAL")) {
-                return@transactionWithDeadlockRetry StockTransferResult(false, "already_closed", "该订单已完结或已撤销。")
-            }
-            val side = orderRow[StockOrders.side]
-            val symbol = orderRow[StockOrders.symbol]
-            val remQty = (orderRow[StockOrders.qty] - orderRow[StockOrders.filledQty]).coerceAtLeast(0L)
-            val remFrozenCash = orderRow[StockOrders.frozenRemainingMdc]
-
-            val acc = StockAccounts.selectAll().where { StockAccounts.id eq uid }.first()
-            var avail = acc[StockAccounts.availableMdc]
-            var frozen = acc[StockAccounts.frozenMdc]
-            if (side == "BUY" && remFrozenCash > 0L) {
-                avail += remFrozenCash
-                frozen = (frozen - remFrozenCash).coerceAtLeast(0L)
-                StockAccounts.update({ StockAccounts.id eq uid }) {
-                    it[availableMdc] = avail
-                    it[frozenMdc] = frozen
-                    it[updatedAt] = ts
-                }
-            } else if (side == "SELL" && remQty > 0L) {
-                val pos = StockPositions.selectAll().where {
-                    (StockPositions.uid eq uid) and (StockPositions.symbol eq symbol)
-                }.firstOrNull()
-                if (pos != null) {
-                    StockPositions.update({ StockPositions.id eq pos[StockPositions.id] }) {
-                        it[frozenShares] = (pos[StockPositions.frozenShares] - remQty).coerceAtLeast(0L)
-                        it[updatedAt] = ts
-                    }
-                }
-            }
-
-            StockOrders.update({ StockOrders.id eq orderId }) {
-                it[StockOrders.status] = "CANCELLED"
-                it[StockOrders.frozenRemainingMdc] = 0L
-                it[StockOrders.updatedAt] = ts
-            }
-            StockAudits.insert {
-                it[action] = "ORDER_CANCEL"
-                it[StockAudits.uid] = uid
-                it[StockAudits.symbol] = symbol
-                it[qty] = remQty
-                it[priceMilli] = orderRow[StockOrders.limitPriceMilli]
-                it[mdcDelta] = remFrozenCash
-                it[feeMdc] = 0L
-                it[detail] = "orderId=$orderId,side=$side"
-                it[createdAt] = ts
-            }
-            StockTransferResult(
-                success = true,
-                code = "ok",
-                message = "已撤销挂单 #$orderId（退还资金 $remFrozenCash MDC / 解冻股份 $remQty 股）。",
-                stockAvailableAfter = avail,
-            )
-        }
-    }
-
-    fun accumulateStockRoundMillis(addMillis: Long): Long = transaction {
-        if (addMillis <= 0L) {
-            return@transaction StockMarketState.selectAll().where { StockMarketState.id eq "global" }
-                .firstOrNull()?.get(StockMarketState.activeRoundMillis) ?: 0L
-        }
-        val ts = now()
-        StockMarketState.insertIgnore { it[id] = "global" }
-        StockMarketState.update({ StockMarketState.id eq "global" }) {
-            with(SqlExpressionBuilder) {
-                it.update(activeRoundMillis, activeRoundMillis + addMillis)
-            }
-            it[updatedAt] = ts
-        }
-        StockMarketState.selectAll().where { StockMarketState.id eq "global" }
-            .first()[StockMarketState.activeRoundMillis]
-    }
-
-    private fun settleMarginRowInTx(
+    /** 读取并按需校正账户套餐到期状态与上海自然日累计收益。 */
+    private fun normalizeStockV2AccountInTx(
         row: ResultRow,
-        markPriceMilli: Long,
-        targetStatus: String,
-        closedReason: String,
-        marginFeeBps: Int,
-        minFeeMdc: Long,
-        maxDailyMarginProfitMdc: Long = 1_500L,
-        ts: Instant,
-    ): StockMarginResult {
-        val posId = row[StockMarginPositions.id].value
-        val uid = row[StockMarginPositions.uid]
-        val sym = row[StockMarginPositions.symbol]
-        val side = row[StockMarginPositions.side]
-        val lev = row[StockMarginPositions.leverage]
-        val margin = row[StockMarginPositions.marginMdc]
-        val notional = row[StockMarginPositions.notionalMdc]
-        val entryMilli = row[StockMarginPositions.entryPriceMilli]
-        val maintPct = row[StockMarginPositions.maintPct]
-
-        val rawPnlBd = computeRawMarginPnlBd(side, notional, entryMilli, markPriceMilli)
-        val equityBd = BigDecimal.valueOf(margin).add(rawPnlBd)
-        val maintBd = BigDecimal.valueOf(margin)
-            .multiply(BigDecimal.valueOf(maintPct.toLong()))
-            .divide(BigDecimal.valueOf(100L), 6, RoundingMode.HALF_UP)
-
-        val stateRow = StockMarketState.selectAll().where { StockMarketState.id eq "global" }.first()
-        val poolBefore = stateRow[StockMarketState.insurancePoolMdc].coerceAtLeast(0L)
-
-        if (equityBd <= maintBd) {
-            StockMarginPositions.update({ StockMarginPositions.id eq posId }) {
-                it[StockMarginPositions.status] = "LIQUIDATED"
-                it[closePriceMilli] = markPriceMilli
-                it[realizedPnlMdc] = -margin
-                it[settlePayoutMdc] = 0L
-                it[StockMarginPositions.closedReason] = closedReason
-                it[closedAt] = ts
-            }
-            StockMarketState.update({ StockMarketState.id eq "global" }) {
-                it[insurancePoolMdc] = poolBefore + margin
-                it[updatedAt] = ts
-            }
-            StockAudits.insert {
-                it[action] = "MARGIN_LIQ"
-                it[StockAudits.uid] = uid
-                it[StockAudits.symbol] = sym
-                it[qty] = lev.toLong()
-                it[priceMilli] = markPriceMilli
-                it[mdcDelta] = -margin
-                it[feeMdc] = 0L
-                it[detail] = "posId=$posId,$side,${lev}x,margin=$margin,zeroNegBal"
-                it[createdAt] = ts
-            }
-            return StockMarginResult(
-                success = true,
-                code = "liquidated",
-                message = "$sym ${lev}x 仓位已触发强平爆仓，保证金 $margin MDC 已划入风险池（零穿仓）。",
-                positionId = posId,
-                marginMdc = margin,
-                notionalMdc = notional,
-                payoutMdc = 0L,
-                realizedPnlMdc = -margin,
-            )
-        }
-
-        val todayKey = shanghaiDateString(ts)
-        val accRow = StockAccounts.selectAll().where { StockAccounts.id eq uid }.first()
-        val prevProfitDay = accRow[StockAccounts.marginProfitDayKey]
-        val usedProfitToday = if (prevProfitDay == todayKey) {
-            accRow[StockAccounts.dailyMarginNetProfitMdc].coerceAtLeast(0L)
-        } else {
-            0L
-        }
-        val remainingDailyCap = if (maxDailyMarginProfitMdc > 0L) {
-            (maxDailyMarginProfitMdc - usedProfitToday).coerceAtLeast(0L)
-        } else {
-            Long.MAX_VALUE
-        }
-        val rawPnlInt = rawPnlBd.setScale(0, RoundingMode.HALF_UP).longValueExact()
-        val poolOrDailyCap = minOf(poolBefore, remainingDailyCap)
-        val effectivePnl = if (rawPnlInt > 0L) minOf(rawPnlInt, poolOrDailyCap) else rawPnlInt
-        val adlCapped = rawPnlInt > 0L && rawPnlInt > poolBefore && poolBefore <= remainingDailyCap
-        val dailyProfitCapped = rawPnlInt > 0L && !adlCapped && rawPnlInt > remainingDailyCap
-        val grossEquity = (margin + effectivePnl).coerceAtLeast(0L)
-        val maxFeeCap = maxOf(minFeeMdc, (margin * 20L) / 100L)
-        val rawCloseFee = roundHalfUpFeeMdc(notional, marginFeeBps, minFeeMdc).coerceAtMost(maxFeeCap)
-        val actualCloseFee = rawCloseFee.coerceAtMost(grossEquity)
-        val payout = (grossEquity - actualCloseFee).coerceAtLeast(0L)
-        val feeBurned = actualCloseFee / 2L
-        val poolAfter = (poolBefore + margin - payout - feeBurned).coerceAtLeast(0L)
-        val netPnl = payout - margin
-        val newUsedProfitToday = if (netPnl > 0L) usedProfitToday + netPnl else usedProfitToday
-
-        StockMarginPositions.update({ StockMarginPositions.id eq posId }) {
-            it[StockMarginPositions.status] = targetStatus
-            it[closePriceMilli] = markPriceMilli
-            it[realizedPnlMdc] = netPnl
-            it[settlePayoutMdc] = payout
-            it[StockMarginPositions.closedReason] = when {
-                adlCapped -> "$closedReason:ADL"
-                dailyProfitCapped -> "$closedReason:DAILY_CAP"
-                else -> closedReason
-            }
-            it[closedAt] = ts
-        }
-        StockAccounts.update({ StockAccounts.id eq uid }) {
-            with(SqlExpressionBuilder) {
-                it.update(availableMdc, availableMdc + payout)
-                it.update(totalFeesPaidMdc, totalFeesPaidMdc + actualCloseFee)
-            }
-            it[marginProfitDayKey] = todayKey
-            it[dailyMarginNetProfitMdc] = newUsedProfitToday
+        todayKey: String?,
+        nowEpochSec: Long,
+        ts: Instant = now(),
+    ): StockV2AccountRecord {
+        val rec = row.toStockV2AccountRecord()
+        val expired = rec.planTier != "FREE" &&
+            rec.planExpiresAt != null &&
+            rec.planExpiresAt.epochSecond <= nowEpochSec
+        val dayChanged = !todayKey.isNullOrBlank() && rec.dayKey != todayKey
+        if (!expired && !dayChanged) return rec
+        val newTier = if (expired) "FREE" else rec.planTier
+        val newCycle = if (expired) "NONE" else rec.planCycle
+        val newExpires = if (expired) null else rec.planExpiresAt
+        val newFreeRegret = if (expired) 0 else rec.freeRegretLeft
+        val newPaidRegret = if (expired) 0 else rec.paidRegretUsed
+        val newDayKey = if (dayChanged) todayKey!!.take(16) else rec.dayKey
+        val newDayProfit = if (dayChanged) 0L else rec.dayNetProfitMdc
+        StockV2Accounts.update({ StockV2Accounts.id eq rec.uid }) {
+            it[planTier] = newTier
+            it[planCycle] = newCycle
+            it[planExpiresAt] = newExpires
+            it[freeRegretLeft] = newFreeRegret
+            it[paidRegretUsed] = newPaidRegret
+            it[dayKey] = newDayKey
+            it[dayNetProfitMdc] = newDayProfit
             it[updatedAt] = ts
         }
-        StockMarketState.update({ StockMarketState.id eq "global" }) {
-            it[insurancePoolMdc] = poolAfter
-            with(SqlExpressionBuilder) {
-                it.update(burnedFeeMdc, burnedFeeMdc + feeBurned)
-            }
-            it[updatedAt] = ts
-        }
-        StockAudits.insert {
-            it[action] = if (targetStatus == "DAY_SETTLED") "MARGIN_DAY" else "MARGIN_CLOSE"
-            it[StockAudits.uid] = uid
-            it[StockAudits.symbol] = sym
-            it[qty] = lev.toLong()
-            it[priceMilli] = markPriceMilli
-            it[mdcDelta] = payout
-            it[feeMdc] = actualCloseFee
-            it[detail] = "posId=$posId,netPnl=$netPnl,adl=$adlCapped,dailyCap=$dailyProfitCapped"
-            it[createdAt] = ts
-        }
-        val capTag = when {
-            adlCapped -> "（触发保险池ADL封顶赔付）"
-            dailyProfitCapped -> "（已触及单日风险池净盈利上限 $maxDailyMarginProfitMdc MDC）"
-            else -> ""
-        }
-        return StockMarginResult(
-            success = true,
-            code = "ok",
-            message = "$sym ${lev}x 已平仓$capTag：返还 $payout MDC（净盈亏 ${if (netPnl >= 0) "+$netPnl" else "$netPnl"} MDC，平仓费 $actualCloseFee MDC）。",
-            positionId = posId,
-            marginMdc = margin,
-            notionalMdc = notional,
-            feeMdc = actualCloseFee,
-            payoutMdc = payout,
-            realizedPnlMdc = netPnl,
-            adlCapped = adlCapped || dailyProfitCapped,
+        return rec.copy(
+            planTier = newTier,
+            planCycle = newCycle,
+            planExpiresAt = newExpires,
+            freeRegretLeft = newFreeRegret,
+            paidRegretUsed = newPaidRegret,
+            dayKey = newDayKey,
+            dayNetProfitMdc = newDayProfit,
+            updatedAt = ts,
         )
     }
 
-    private fun runStockMarginLiquidationSweepInTx(
-        targetSymbols: Set<String>? = null,
-        autoCloseAboveLev10: Boolean = false,
-        marginFeeBps: Int = 2,
-        minFeeMdc: Long = 1L,
-        maxDailyMarginProfitMdc: Long = 1_500L,
-        ts: Instant = now(),
-    ): Pair<Int, List<StockLiquidationNotice>> {
-        val openRows = StockMarginPositions.selectAll().where {
-            val base = (StockMarginPositions.status eq "OPEN")
-            if (targetSymbols != null && targetSymbols.isNotEmpty()) {
-                base and (StockMarginPositions.symbol inList targetSymbols.toList())
-            } else {
-                base
-            }
-        }.orderBy(StockMarginPositions.id to SortOrder.ASC).toList()
-        if (openRows.isEmpty()) return 0 to emptyList()
+    /** 裁剪单用户已结算记录（status != OPEN），仅保留最新 30 条（settledAt DESC, id DESC）。 */
+    private fun pruneStockV2SettledPositionsInTx(uid: String, keep: Int = STOCK_V2_MAX_SETTLED_KEEP) {
+        val settledIds = StockV2Positions.select(StockV2Positions.id)
+            .where { (StockV2Positions.uid eq uid) and (StockV2Positions.status neq "OPEN") }
+            .orderBy(StockV2Positions.settledAt to SortOrder.DESC, StockV2Positions.id to SortOrder.DESC)
+            .map { it[StockV2Positions.id].value }
+        if (settledIds.size <= keep) return
+        val toDelete = settledIds.drop(keep)
+        StockV2Positions.deleteWhere { StockV2Positions.id inList toDelete }
+    }
 
-        val symsNeeded = openRows.map { it[StockMarginPositions.symbol] }.distinct()
-        val markMap = StockSymbols.selectAll().where { StockSymbols.id inList symsNeeded }
-            .associate {
-                it[StockSymbols.id].value to computeStockMarkPriceMilli(
-                    it[StockSymbols.anchorPriceMilli],
-                )
-            }
+    private fun getPlayerActiveSentRedPacketRemainingMdcInTx(uid: String): Long {
+        if (!isPersistentAccountUid(uid)) return 0L
+        val sumExpr = RedPackets.remainingAmount.sum()
+        // MdtRedPackets.status 实际存储小写 "active"
+        return RedPackets.select(sumExpr)
+            .where { (RedPackets.senderUid eq uid) and (RedPackets.status eq "active") }
+            .firstOrNull()
+            ?.get(sumExpr)
+            ?.toLong()
+            ?.coerceAtLeast(0L)
+            ?: 0L
+    }
 
-        var autoClosedCount = 0
-        val liqNotices = mutableListOf<StockLiquidationNotice>()
-        openRows.forEach { row ->
-            val sym = row[StockMarginPositions.symbol]
-            val mark = markMap[sym] ?: row[StockMarginPositions.entryPriceMilli]
-            val rawPnlBd = computeRawMarginPnlBd(
-                row[StockMarginPositions.side],
-                row[StockMarginPositions.notionalMdc],
-                row[StockMarginPositions.entryPriceMilli],
-                mark,
-            )
-            val margin = row[StockMarginPositions.marginMdc]
-            val equityBd = BigDecimal.valueOf(margin).add(rawPnlBd)
-            val maintBd = BigDecimal.valueOf(margin)
-                .multiply(BigDecimal.valueOf(row[StockMarginPositions.maintPct].toLong()))
-                .divide(BigDecimal.valueOf(100L), 6, RoundingMode.HALF_UP)
-            val shouldLiq = equityBd <= maintBd
-            val lev = row[StockMarginPositions.leverage]
-            if (shouldLiq) {
-                val r = settleMarginRowInTx(
-                    row = row,
-                    markPriceMilli = mark,
-                    targetStatus = "LIQUIDATED",
-                    closedReason = "SWEEP_LIQUIDATION",
-                    marginFeeBps = marginFeeBps,
-                    minFeeMdc = minFeeMdc,
-                    maxDailyMarginProfitMdc = maxDailyMarginProfitMdc,
-                    ts = ts,
-                )
-                if (r.code == "liquidated") {
-                    liqNotices += StockLiquidationNotice(
-                        uid = row[StockMarginPositions.uid],
-                        summary = "$sym ${row[StockMarginPositions.side]} ${lev}x (保证金 ${margin} MDC)",
-                    )
+    private fun readWalletCurrentMdcInTx(uid: String): Int {
+        if (!isPersistentAccountUid(uid)) return 0
+        return TrustProfiles.select(TrustProfiles.currentPoints)
+            .where { TrustProfiles.id eq uid }
+            .firstOrNull()
+            ?.get(TrustProfiles.currentPoints)
+            ?: 0
+    }
+
+    private fun loadStockV2MarketSnapshotInTx(): StockV2MarketSnapshot {
+        ensureStockV2StateRowInTx()
+        val state = StockV2State.selectAll()
+            .where { StockV2State.id eq STOCK_V2_GLOBAL_KEY }
+            .first()
+            .toStockV2StateRecord()
+        val symbols = StockV2Symbols.selectAll()
+            .orderBy(StockV2Symbols.basePriceMilli to SortOrder.ASC, StockV2Symbols.id to SortOrder.ASC)
+            .map { it.toStockV2SymbolRecord() }
+        val netLong = mutableMapOf<String, Long>()
+        var openLevCount = 0
+        StockV2Positions.select(StockV2Positions.symbol, StockV2Positions.side, StockV2Positions.marginMdc, StockV2Positions.leverage)
+            .where { (StockV2Positions.kind eq "LEVERAGE") and (StockV2Positions.status eq "OPEN") }
+            .forEach { row ->
+                openLevCount++
+                val sym = row[StockV2Positions.symbol]
+                val notional = row[StockV2Positions.marginMdc] * row[StockV2Positions.leverage].coerceAtLeast(1).toLong()
+                val signed = if (row[StockV2Positions.side] == "SHORT") -notional else notional
+                netLong[sym] = (netLong[sym] ?: 0L) + signed
+            }
+        return StockV2MarketSnapshot(
+            state = state,
+            symbols = symbols,
+            netLongBySymbol = netLong,
+            openLeverageCount = openLevCount,
+        )
+    }
+
+    private fun computePlayerNetWorthMdcInTx(uid: String, walletCurrentMdc: Int, cashMdc: Long): Long {
+        val priceBySymbol = StockV2Symbols.select(StockV2Symbols.id, StockV2Symbols.lastPriceMilli)
+            .associate { it[StockV2Symbols.id].value to it[StockV2Symbols.lastPriceMilli] }
+        var holdingValue = 0L
+        StockV2Holdings.select(StockV2Holdings.symbol, StockV2Holdings.shares)
+            .where { (StockV2Holdings.uid eq uid) and (StockV2Holdings.shares greater 0L) }
+            .forEach { row ->
+                val price = priceBySymbol[row[StockV2Holdings.symbol]] ?: 0L
+                holdingValue += roundHalfUpSharesValueMdc(row[StockV2Holdings.shares], price)
+            }
+        val marginSumExpr = StockV2Positions.marginMdc.sum()
+        val openMargin = StockV2Positions.select(marginSumExpr)
+            .where {
+                (StockV2Positions.uid eq uid) and
+                    (StockV2Positions.kind eq "LEVERAGE") and
+                    (StockV2Positions.status eq "OPEN")
+            }
+            .firstOrNull()
+            ?.get(marginSumExpr)
+            ?.coerceAtLeast(0L)
+            ?: 0L
+        val redPacket = getPlayerActiveSentRedPacketRemainingMdcInTx(uid)
+        return walletCurrentMdc.toLong().coerceAtLeast(0L) + cashMdc.coerceAtLeast(0L) + holdingValue + openMargin + redPacket
+    }
+
+    /** 1. 确保全局状态行与 8 只标的种子已初始化，并返回完整行情快照。 */
+    fun ensureStockV2Initialized(
+        seeds: List<StockV2SymbolSeed>,
+        defaultPoolFloorMdc: Long,
+        todayKey: String,
+    ): StockV2MarketSnapshot = transaction {
+        val ts = now()
+        val day = todayKey.trim().take(16)
+        ensurePoolFloorInTx(day, defaultPoolFloorMdc, ts)
+        seeds.forEach { seed ->
+            val sym = seed.symbol.trim().uppercase().take(16)
+            val base = seed.basePriceMilli.coerceAtLeast(1_000L)
+            val inserted = StockV2Symbols.insertIgnore {
+                it[id] = sym
+                it[name] = seed.name.take(48)
+                it[tierRequired] = seed.tierRequired.trim().uppercase().take(16)
+                it[basePriceMilli] = base
+                it[lastPriceMilli] = base
+                it[prevPriceMilli] = base
+                it[dayOpenMilli] = base
+                it[dayKey] = day
+                it[updatedAt] = ts
+            }
+            if (inserted.insertedCount == 0) {
+                StockV2Symbols.update({ StockV2Symbols.id eq sym }) {
+                    it[name] = seed.name.take(48)
+                    it[tierRequired] = seed.tierRequired.trim().uppercase().take(16)
+                    it[basePriceMilli] = base
                 }
-            } else if (autoCloseAboveLev10 && lev > 10) {
-                settleMarginRowInTx(
-                    row = row,
-                    markPriceMilli = mark,
-                    targetStatus = "DAY_SETTLED",
-                    closedReason = "DAY_ROLLOVER_AUTO",
-                    marginFeeBps = marginFeeBps,
-                    minFeeMdc = minFeeMdc,
-                    maxDailyMarginProfitMdc = maxDailyMarginProfitMdc,
-                    ts = ts,
-                )
-                autoClosedCount++
             }
         }
-        return autoClosedCount to liqNotices
+        loadStockV2MarketSnapshotInTx()
     }
 
-    fun runStockMarginLiquidationSweep(
-        targetSymbols: Set<String>? = null,
-        marginFeeBps: Int = 2,
-        minFeeMdc: Long = 1L,
-        maxDailyMarginProfitMdc: Long = 1_500L,
-    ): List<StockLiquidationNotice> = transactionWithDeadlockRetry {
-        val open = (StockMarginPositions.status eq "OPEN").let { base ->
-            if (targetSymbols.isNullOrEmpty()) base else base and (StockMarginPositions.symbol inList targetSymbols)
-        }
-        // Do not take a write lock or create a daily quote baseline for an empty sweep.
-        if (StockMarginPositions.select(StockMarginPositions.id).where { open }.limit(1).empty()) {
-            return@transactionWithDeadlockRetry emptyList()
-        }
-        val ts = lockGlobalStockMarketInTx()
-        val openUids = StockMarginPositions.select(StockMarginPositions.uid).withDistinct().where { open }
-            .map { it[StockMarginPositions.uid] }
-        if (openUids.isEmpty()) return@transactionWithDeadlockRetry emptyList()
-        lockStockSubjectsSortedInTx(*openUids.toTypedArray(), ts = ts)
-        runStockMarginLiquidationSweepInTx(
-            targetSymbols = targetSymbols,
-            autoCloseAboveLev10 = false,
-            marginFeeBps = marginFeeBps,
-            minFeeMdc = minFeeMdc,
-            maxDailyMarginProfitMdc = maxDailyMarginProfitMdc,
-            ts = ts,
-        ).second
+    /** 2. 读取行情快照（含全局状态、标的列表、各股净多头与活跃倍率单数）。 */
+    fun loadStockV2MarketSnapshot(): StockV2MarketSnapshot = transaction {
+        loadStockV2MarketSnapshotInTx()
     }
 
-    fun openStockMarginPosition(
+    /** 3. 读取单玩家完整快照，并对已到期订阅做自动降级校正。 */
+    fun loadPlayerStockV2Snapshot(
+        uid: String,
+        isNativeAdmin: Boolean,
+        effectiveLevelCode: String?,
+        todayKey: String,
+        nowEpochSec: Long,
+    ): StockV2PlayerSnapshot = transaction {
+        val ts = now()
+        val wallet = readWalletCurrentMdcInTx(uid)
+        val floor = computeStockWalletFloorInTx(uid, isNativeAdmin, effectiveLevelCode)
+        val redPacket = getPlayerActiveSentRedPacketRemainingMdcInTx(uid)
+        val rawAccount = StockV2Accounts.selectAll().where { StockV2Accounts.id eq uid }.firstOrNull()
+        val account = if (rawAccount != null) {
+            normalizeStockV2AccountInTx(rawAccount, todayKey, nowEpochSec, ts)
+        } else {
+            StockV2AccountRecord(
+                uid = uid,
+                cashMdc = 0L,
+                planTier = "FREE",
+                planCycle = "NONE",
+                planExpiresAt = null,
+                freeRegretLeft = 0,
+                paidRegretUsed = 0,
+                quotaTransferEvents = "",
+                quotaTradeEvents = "",
+                pnlEvents5h = "",
+                dayKey = todayKey.take(16),
+                dayNetProfitMdc = 0L,
+                totalSpentSubMdc = 0L,
+                lastIp = "",
+                updatedAt = ts,
+            )
+        }
+        val holdings = StockV2Holdings.selectAll()
+            .where { (StockV2Holdings.uid eq uid) and (StockV2Holdings.shares greater 0L) }
+            .orderBy(StockV2Holdings.symbol to SortOrder.ASC)
+            .map { it.toStockV2HoldingRecord() }
+        val openPositions = StockV2Positions.selectAll()
+            .where { (StockV2Positions.uid eq uid) and (StockV2Positions.status eq "OPEN") }
+            .orderBy(StockV2Positions.id to SortOrder.DESC)
+            .map { it.toStockV2PositionRecord() }
+        val recentSettled = StockV2Positions.selectAll()
+            .where { (StockV2Positions.uid eq uid) and (StockV2Positions.status neq "OPEN") }
+            .orderBy(StockV2Positions.settledAt to SortOrder.DESC, StockV2Positions.id to SortOrder.DESC)
+            .limit(STOCK_V2_MAX_SETTLED_KEEP)
+            .map { it.toStockV2PositionRecord() }
+        StockV2PlayerSnapshot(
+            uid = uid,
+            walletCurrentMdc = wallet,
+            walletFloorMdc = floor,
+            activeSentRedPacketMdc = redPacket,
+            account = account,
+            holdings = holdings,
+            openPositions = openPositions,
+            recentSettled = recentSettled,
+        )
+    }
+
+    /** 4. 查询玩家已发出且仍活跃（status = "active"）的红包剩余 MDC 总额。 */
+    fun getPlayerActiveSentRedPacketRemainingMdc(uid: String): Long = transaction {
+        getPlayerActiveSentRedPacketRemainingMdcInTx(uid)
+    }
+
+    /** 5. 从主钱包转入模拟盘（校验 5h 划转配额与保级底仓，不锁全局表）。 */
+    fun transferStockV2CashIn(
+        uid: String,
+        amountMdc: Int,
+        isNativeAdmin: Boolean,
+        effectiveLevelCode: String?,
+        transferQuotaCap: Long,
+        nowEpochSec: Long,
+        ip: String,
+    ): StockV2CashOpResult = transactionWithDeadlockRetry {
+        if (!isPersistentAccountUid(uid)) return@transactionWithDeadlockRetry StockV2CashOpResult(false, "请先登录正式账号")
+        if (amountMdc <= 0) return@transactionWithDeadlockRetry StockV2CashOpResult(false, "转入金额必须大于 0")
+        val ts = now()
+        lockTrustProfileForStockInTx(uid, ts)
+        val account = normalizeStockV2AccountInTx(lockStockV2AccountInTx(uid), null, nowEpochSec, ts)
+        val used = sumStockV2AllEvents(account.quotaTransferEvents, nowEpochSec)
+        val cap = transferQuotaCap.coerceAtLeast(0L)
+        if (used + amountMdc.toLong() > cap) {
+            return@transactionWithDeadlockRetry StockV2CashOpResult(
+                ok = false,
+                message = "超出 5 小时划转额度（已用 $used / 上限 $cap MDC）",
+                cashAfter = account.cashMdc,
+                walletAfter = readWalletCurrentMdcInTx(uid),
+                quotaUsed5h = used,
+            )
+        }
+        val floor = computeStockWalletFloorInTx(uid, isNativeAdmin, effectiveLevelCode)
+        val debited = debitCurrentTrustPointsInTx(uid, amountMdc, allowStaffSubject = false, minRemainingPoints = floor)
+        val walletAfter = readWalletCurrentMdcInTx(uid)
+        if (!debited) {
+            val avail = (walletAfter - floor).coerceAtLeast(0)
+            return@transactionWithDeadlockRetry StockV2CashOpResult(
+                ok = false,
+                message = if (floor > 0) "主钱包可转入余额不足（当前 $walletAfter，需保留保级底仓 $floor，可转 $avail MDC）"
+                else "主钱包余额不足（当前 $walletAfter MDC）",
+                cashAfter = account.cashMdc,
+                walletAfter = walletAfter,
+                quotaUsed5h = used,
+            )
+        }
+        val newCash = account.cashMdc + amountMdc.toLong()
+        val newEvents = appendStockV2WindowEvent(account.quotaTransferEvents, nowEpochSec, amountMdc.toLong())
+        StockV2Accounts.update({ StockV2Accounts.id eq uid }) {
+            it[cashMdc] = newCash
+            it[quotaTransferEvents] = newEvents
+            it[lastIp] = ip.take(64)
+            it[updatedAt] = ts
+        }
+        StockV2CashOpResult(
+            ok = true,
+            message = "成功转入 $amountMdc MDC",
+            amountMdc = amountMdc,
+            walletAfter = walletAfter,
+            cashAfter = newCash,
+            quotaUsed5h = used + amountMdc.toLong(),
+        )
+    }
+
+    /** 6. 从模拟盘转出回主钱包（只增 current_points，绝不增 total_points，校验 5h 划转配额）。 */
+    fun transferStockV2CashOut(
+        uid: String,
+        amountMdc: Int,
+        transferQuotaCap: Long,
+        nowEpochSec: Long,
+        ip: String,
+    ): StockV2CashOpResult = transactionWithDeadlockRetry {
+        if (!isPersistentAccountUid(uid)) return@transactionWithDeadlockRetry StockV2CashOpResult(false, "请先登录正式账号")
+        if (amountMdc <= 0) return@transactionWithDeadlockRetry StockV2CashOpResult(false, "转出金额必须大于 0")
+        val ts = now()
+        lockTrustProfileForStockInTx(uid, ts)
+        val account = normalizeStockV2AccountInTx(lockStockV2AccountInTx(uid), null, nowEpochSec, ts)
+        if (account.cashMdc < amountMdc.toLong()) {
+            return@transactionWithDeadlockRetry StockV2CashOpResult(
+                ok = false,
+                message = "模拟盘可用现金不足（当前 ${account.cashMdc} MDC）",
+                cashAfter = account.cashMdc,
+                walletAfter = readWalletCurrentMdcInTx(uid),
+            )
+        }
+        val used = sumStockV2AllEvents(account.quotaTransferEvents, nowEpochSec)
+        val cap = transferQuotaCap.coerceAtLeast(0L)
+        if (used + amountMdc.toLong() > cap) {
+            return@transactionWithDeadlockRetry StockV2CashOpResult(
+                ok = false,
+                message = "超出 5 小时划转额度（已用 $used / 上限 $cap MDC）",
+                cashAfter = account.cashMdc,
+                walletAfter = readWalletCurrentMdcInTx(uid),
+                quotaUsed5h = used,
+            )
+        }
+        val newCash = account.cashMdc - amountMdc.toLong()
+        val newEvents = appendStockV2WindowEvent(account.quotaTransferEvents, nowEpochSec, amountMdc.toLong())
+        StockV2Accounts.update({ StockV2Accounts.id eq uid }) {
+            it[cashMdc] = newCash
+            it[quotaTransferEvents] = newEvents
+            it[lastIp] = ip.take(64)
+            it[updatedAt] = ts
+        }
+        val walletAfter = creditCurrentTrustPointsInTx(uid, amountMdc)
+        StockV2CashOpResult(
+            ok = true,
+            message = "成功转出 $amountMdc MDC 至主钱包",
+            amountMdc = amountMdc,
+            walletAfter = walletAfter,
+            cashAfter = newCash,
+            quotaUsed5h = used + amountMdc.toLong(),
+        )
+    }
+
+    /** 7. 购买/升档/续费 AI 五档订阅（单事务跨钱包原子扣款 + 全口径资产重算 + 水池 40%/60% 拆分）。 */
+    fun purchaseStockV2Subscription(
+        uid: String,
+        targetTier: String,
+        targetCycle: String,
+        durationSeconds: Long,
+        priceMdc: Long,
+        minNetWorthMdc: Long,
+        isNativeAdmin: Boolean,
+        effectiveLevelCode: String?,
+        isUpgrade: Boolean,
+        isMonthRenewal: Boolean,
+        grantFreeRegret: Boolean,
+        refillRatioPct: Int,
+        poolFloorMdc: Long,
+        todayKey: String,
+        nowEpochSec: Long,
+        ip: String,
+    ): StockV2SubResult = transactionWithDeadlockRetry {
+        if (!isPersistentAccountUid(uid)) return@transactionWithDeadlockRetry StockV2SubResult(false, "请先登录正式账号")
+        val normTier = targetTier.trim().uppercase()
+        val normCycle = targetCycle.trim().uppercase()
+        if (stockV2TierOrder(normTier) <= 0 || durationSeconds <= 0L || priceMdc <= 0L) {
+            return@transactionWithDeadlockRetry StockV2SubResult(false, "无效的订阅套餐参数")
+        }
+        val ts = now()
+        lockTrustProfileForStockInTx(uid, ts)
+        val account = normalizeStockV2AccountInTx(lockStockV2AccountInTx(uid), todayKey, nowEpochSec, ts)
+        val walletBefore = readWalletCurrentMdcInTx(uid)
+        val netWorth = computePlayerNetWorthMdcInTx(uid, walletBefore, account.cashMdc)
+        if (netWorth < minNetWorthMdc) {
+            return@transactionWithDeadlockRetry StockV2SubResult(
+                ok = false,
+                message = "全口径总资产不足（当前 $netWorth / 需达 $minNetWorthMdc MDC）",
+                cashAfter = account.cashMdc,
+                walletAfter = walletBefore,
+                netWorthMdc = netWorth,
+            )
+        }
+        val curOrder = stockV2TierOrder(account.planTier)
+        val targetOrder = stockV2TierOrder(normTier)
+        if (curOrder > targetOrder) {
+            return@transactionWithDeadlockRetry StockV2SubResult(
+                ok = false,
+                message = "当前套餐 ${account.planTier} 高于目标档位 $normTier，到期后方可降档",
+                cashAfter = account.cashMdc,
+                walletAfter = walletBefore,
+                netWorthMdc = netWorth,
+            )
+        }
+        if (isMonthRenewal) {
+            val expSec = account.planExpiresAt?.epochSecond ?: 0L
+            val remainingSec = expSec - nowEpochSec
+            if (account.planTier != normTier || account.planCycle != "MONTH" || remainingSec > 7L * 86_400L) {
+                return@transactionWithDeadlockRetry StockV2SubResult(
+                    ok = false,
+                    message = "同档月卡仅剩不足或等于 7 天时才可续费",
+                    cashAfter = account.cashMdc,
+                    walletAfter = walletBefore,
+                    netWorthMdc = netWorth,
+                )
+            }
+        }
+        val fromCash = account.cashMdc.coerceAtLeast(0L).coerceAtMost(priceMdc)
+        val fromWallet = priceMdc - fromCash
+        val floor = computeStockWalletFloorInTx(uid, isNativeAdmin, effectiveLevelCode)
+        var walletAfter = walletBefore
+        if (fromWallet > 0L) {
+            if (fromWallet > Int.MAX_VALUE.toLong()) {
+                return@transactionWithDeadlockRetry StockV2SubResult(false, "主钱包余额不足", cashAfter = account.cashMdc, walletAfter = walletBefore, netWorthMdc = netWorth)
+            }
+            val ok = debitCurrentTrustPointsInTx(uid, fromWallet.toInt(), allowStaffSubject = false, minRemainingPoints = floor)
+            walletAfter = readWalletCurrentMdcInTx(uid)
+            if (!ok) {
+                val avail = (walletAfter - floor).coerceAtLeast(0)
+                return@transactionWithDeadlockRetry StockV2SubResult(
+                    ok = false,
+                    message = "总余额不足：需 $priceMdc MDC（模拟盘 ${account.cashMdc}，主钱包可用 $avail）",
+                    cashAfter = account.cashMdc,
+                    walletAfter = walletAfter,
+                    netWorthMdc = netWorth,
+                )
+            }
+        }
+        val newCash = account.cashMdc - fromCash
+        val baseExpireSec = if (!isUpgrade && account.planTier == normTier && account.planExpiresAt != null && account.planExpiresAt.epochSecond > nowEpochSec) {
+            account.planExpiresAt.epochSecond
+        } else {
+            nowEpochSec
+        }
+        val newExpiresAt = Instant.ofEpochSecond(baseExpireSec + durationSeconds)
+        val newFreeRegret = when {
+            isUpgrade || account.planTier != normTier -> if (grantFreeRegret) 1 else 0
+            grantFreeRegret -> (account.freeRegretLeft + 1).coerceAtMost(1)
+            else -> account.freeRegretLeft
+        }
+        val newPaidRegret = if (isUpgrade || account.planTier != normTier) 0 else account.paidRegretUsed
+        val newTotalSpentSub = account.totalSpentSubMdc + priceMdc
+        StockV2Accounts.update({ StockV2Accounts.id eq uid }) {
+            it[cashMdc] = newCash
+            it[planTier] = normTier.take(16)
+            it[planCycle] = normCycle.take(16)
+            it[planExpiresAt] = newExpiresAt
+            it[freeRegretLeft] = newFreeRegret
+            it[paidRegretUsed] = newPaidRegret
+            it[totalSpentSubMdc] = newTotalSpentSub
+            it[lastIp] = ip.take(64)
+            it[updatedAt] = ts
+        }
+        recycleToPoolInTx(priceMdc, refillRatioPct, todayKey, poolFloorMdc, ts)
+        StockV2SubResult(
+            ok = true,
+            message = "订阅 $normTier 成功",
+            planTier = normTier,
+            planCycle = normCycle,
+            planExpiresAt = newExpiresAt,
+            freeRegretLeft = newFreeRegret,
+            paidRegretUsed = newPaidRegret,
+            cashDelta = -fromCash,
+            cashAfter = newCash,
+            walletDelta = -fromWallet.toInt(),
+            walletAfter = walletAfter,
+            netWorthMdc = netWorth,
+        )
+    }
+
+    /** 8. 现货买入（校验档位、持仓上限、5h 成交额、现金余额；写入 1 脉冲防秒刷锁）。 */
+    fun executeStockV2SpotBuy(
+        uid: String,
+        symbol: String,
+        shares: Long,
+        maxHoldingShares: Long,
+        requiredTierOrder: Int,
+        tradeQuotaCap: Long,
+        nowEpochSec: Long,
+        ip: String,
+    ): StockV2TradeResult = transactionWithDeadlockRetry {
+        if (!isPersistentAccountUid(uid)) return@transactionWithDeadlockRetry StockV2TradeResult(false, "请先登录正式账号")
+        if (shares <= 0L) return@transactionWithDeadlockRetry StockV2TradeResult(false, "买入股数必须大于 0")
+        val sym = symbol.trim().uppercase()
+        val ts = now()
+        val account = normalizeStockV2AccountInTx(lockStockV2AccountInTx(uid), null, nowEpochSec, ts)
+        if (stockV2TierOrder(account.planTier) < requiredTierOrder) {
+            return@transactionWithDeadlockRetry StockV2TradeResult(false, "当前套餐档位不足，请先升级订阅", symbol = sym, cashAfter = account.cashMdc)
+        }
+        val symRow = StockV2Symbols.select(StockV2Symbols.lastPriceMilli)
+            .where { StockV2Symbols.id eq sym }
+            .firstOrNull()
+            ?: return@transactionWithDeadlockRetry StockV2TradeResult(false, "标的不存在：$sym", symbol = sym, cashAfter = account.cashMdc)
+        val priceMilli = symRow[StockV2Symbols.lastPriceMilli].coerceAtLeast(1L)
+        val currentPulse = readStockV2PulseSeqInTx()
+        val holdingRow = StockV2Holdings.selectAll()
+            .where { (StockV2Holdings.uid eq uid) and (StockV2Holdings.symbol eq sym) }
+            .firstOrNull()
+        val existingShares = holdingRow?.get(StockV2Holdings.shares) ?: 0L
+        val existingAvg = holdingRow?.get(StockV2Holdings.avgCostMilli) ?: 0L
+        val newShares = existingShares + shares
+        if (newShares > maxHoldingShares) {
+            return@transactionWithDeadlockRetry StockV2TradeResult(
+                ok = false,
+                message = "超出单股持仓上限（当前 $existingShares / 上限 $maxHoldingShares 股）",
+                symbol = sym,
+                cashAfter = account.cashMdc,
+            )
+        }
+        val cost = roundHalfUpSharesValueMdc(shares, priceMilli).coerceAtLeast(1L)
+        val used = sumStockV2AllEvents(account.quotaTradeEvents, nowEpochSec)
+        val cap = tradeQuotaCap.coerceAtLeast(0L)
+        if (used + cost > cap) {
+            return@transactionWithDeadlockRetry StockV2TradeResult(
+                ok = false,
+                message = "超出 5 小时成交额度（已用 $used / 上限 $cap MDC）",
+                symbol = sym,
+                cashAfter = account.cashMdc,
+            )
+        }
+        if (account.cashMdc < cost) {
+            return@transactionWithDeadlockRetry StockV2TradeResult(
+                ok = false,
+                message = "模拟盘现金不足（需 $cost / 当前 ${account.cashMdc} MDC）",
+                symbol = sym,
+                cashAfter = account.cashMdc,
+            )
+        }
+        val newCash = account.cashMdc - cost
+        val newTradeEvents = appendStockV2WindowEvent(account.quotaTradeEvents, nowEpochSec, cost)
+        StockV2Accounts.update({ StockV2Accounts.id eq uid }) {
+            it[cashMdc] = newCash
+            it[quotaTradeEvents] = newTradeEvents
+            it[lastIp] = ip.take(64)
+            it[updatedAt] = ts
+        }
+        val newAvgMilli = BigDecimal.valueOf(existingShares).multiply(BigDecimal.valueOf(existingAvg))
+            .add(BigDecimal.valueOf(shares).multiply(BigDecimal.valueOf(priceMilli)))
+            .divide(BigDecimal.valueOf(newShares), 0, RoundingMode.HALF_UP)
+            .toLong()
+        val unlockPulse = currentPulse + 1L
+        if (holdingRow == null) {
+            StockV2Holdings.insert {
+                it[StockV2Holdings.uid] = uid
+                it[StockV2Holdings.symbol] = sym
+                it[StockV2Holdings.shares] = newShares
+                it[avgCostMilli] = newAvgMilli
+                it[StockV2Holdings.unlockPulse] = unlockPulse
+                it[updatedAt] = ts
+            }
+        } else {
+            StockV2Holdings.update({ StockV2Holdings.id eq holdingRow[StockV2Holdings.id] }) {
+                it[StockV2Holdings.shares] = newShares
+                it[avgCostMilli] = newAvgMilli
+                it[StockV2Holdings.unlockPulse] = unlockPulse
+                it[updatedAt] = ts
+            }
+        }
+        StockV2TradeResult(
+            ok = true,
+            message = "买入 $sym $shares 股，花费 $cost MDC",
+            symbol = sym,
+            priceMilli = priceMilli,
+            shares = shares,
+            amountMdc = cost,
+            cashAfter = newCash,
+            status = "FILLED",
+        )
+    }
+
+    /** 9. 现货卖出（不消耗 5h 成交额、不受降级限制；校验 1 脉冲解锁；税费 40%/60% 拆分）。 */
+    fun executeStockV2SpotSell(
+        uid: String,
+        symbol: String,
+        shares: Long,
+        feeCalc: (Long) -> Long,
+        refillRatioPct: Int,
+        poolFloorMdc: Long,
+        todayKey: String,
+        nowEpochSec: Long,
+        ip: String,
+        noteBuilder: (Long, Long, Long) -> String,
+    ): StockV2TradeResult = transactionWithDeadlockRetry {
+        if (!isPersistentAccountUid(uid)) return@transactionWithDeadlockRetry StockV2TradeResult(false, "请先登录正式账号")
+        if (shares <= 0L) return@transactionWithDeadlockRetry StockV2TradeResult(false, "卖出股数必须大于 0")
+        val sym = symbol.trim().uppercase()
+        val ts = now()
+        val account = normalizeStockV2AccountInTx(lockStockV2AccountInTx(uid), todayKey, nowEpochSec, ts)
+        val symRow = StockV2Symbols.select(StockV2Symbols.lastPriceMilli)
+            .where { StockV2Symbols.id eq sym }
+            .firstOrNull()
+            ?: return@transactionWithDeadlockRetry StockV2TradeResult(false, "标的不存在：$sym", symbol = sym, cashAfter = account.cashMdc)
+        val priceMilli = symRow[StockV2Symbols.lastPriceMilli].coerceAtLeast(1L)
+        val currentPulse = readStockV2PulseSeqInTx()
+        val holdingRow = StockV2Holdings.selectAll()
+            .where { (StockV2Holdings.uid eq uid) and (StockV2Holdings.symbol eq sym) }
+            .firstOrNull()
+            ?: return@transactionWithDeadlockRetry StockV2TradeResult(false, "未持有 $sym", symbol = sym, cashAfter = account.cashMdc)
+        val curShares = holdingRow[StockV2Holdings.shares]
+        val avgCostMilli = holdingRow[StockV2Holdings.avgCostMilli]
+        val unlockPulse = holdingRow[StockV2Holdings.unlockPulse]
+        if (curShares < shares) {
+            return@transactionWithDeadlockRetry StockV2TradeResult(false, "持仓不足（当前 $curShares 股）", symbol = sym, cashAfter = account.cashMdc)
+        }
+        if (currentPulse < unlockPulse) {
+            return@transactionWithDeadlockRetry StockV2TradeResult(false, "新买入持仓需等待 1 根脉冲解锁后才可卖出", symbol = sym, cashAfter = account.cashMdc)
+        }
+        val gross = roundHalfUpSharesValueMdc(shares, priceMilli)
+        val fee = feeCalc(gross).coerceIn(0L, gross)
+        val net = gross - fee
+        val costBasis = roundHalfUpSharesValueMdc(shares, avgCostMilli)
+        val realizedPnl = net - costBasis
+        val newCash = account.cashMdc + net
+        val newPnlEvents = appendStockV2WindowEvent(account.pnlEvents5h, nowEpochSec, realizedPnl)
+        val newDayProfit = account.dayNetProfitMdc + realizedPnl
+        val remaining = curShares - shares
+        if (remaining <= 0L) {
+            StockV2Holdings.deleteWhere { StockV2Holdings.id eq holdingRow[StockV2Holdings.id] }
+        } else {
+            StockV2Holdings.update({ StockV2Holdings.id eq holdingRow[StockV2Holdings.id] }) {
+                it[StockV2Holdings.shares] = remaining
+                it[updatedAt] = ts
+            }
+        }
+        StockV2Accounts.update({ StockV2Accounts.id eq uid }) {
+            it[cashMdc] = newCash
+            it[pnlEvents5h] = newPnlEvents
+            it[dayNetProfitMdc] = newDayProfit
+            it[lastIp] = ip.take(64)
+            it[updatedAt] = ts
+        }
+        val logId = StockV2Positions.insertAndGetId {
+            it[StockV2Positions.uid] = uid
+            it[StockV2Positions.symbol] = sym
+            it[kind] = "SPOT_LOG"
+            it[side] = "SELL"
+            it[leverage] = 1
+            it[marginMdc] = gross
+            it[entryPriceMilli] = avgCostMilli
+            it[status] = "CLOSED"
+            it[closePriceMilli] = priceMilli
+            it[realizedPnlMdc] = realizedPnl
+            it[payoutMdc] = net
+            it[feeMdc] = fee
+            it[note] = noteBuilder(shares, gross, realizedPnl).take(128)
+            it[createdAt] = ts
+            it[settledAt] = ts
+        }.value
+        pruneStockV2SettledPositionsInTx(uid)
+        recycleToPoolInTx(fee, refillRatioPct, todayKey, poolFloorMdc, ts)
+        StockV2TradeResult(
+            ok = true,
+            message = "卖出 $sym $shares 股，实得 $net MDC（税 $fee）",
+            symbol = sym,
+            priceMilli = priceMilli,
+            shares = shares,
+            amountMdc = gross,
+            feeMdc = fee,
+            realizedPnlMdc = realizedPnl,
+            payoutMdc = net,
+            cashAfter = newCash,
+            positionId = logId,
+            status = "CLOSED",
+        )
+    }
+
+    /** 10. 开立双向倍率单（校验同时仓位、防同股对冲、5h 成交额、保证金余额）。 */
+    fun openStockV2LeveragePosition(
         uid: String,
         symbol: String,
         side: String,
         leverage: Int,
         marginMdc: Long,
-        marginFeeBps: Int = 2,
-        minFeeMdc: Long = 1L,
-        maxSymbolNotionalMdc: Long = 50_000L,
-        minMarginMdc: Long = 10L,
-        maxOpenPositions: Int = 10,
-        clientIp: String = "",
-    ): StockMarginResult {
-        if (!isPersistentAccountUid(uid)) {
-            return StockMarginResult(false, "guest", "请先注册并登录正式账号。")
-        }
-        val normSym = symbol.trim().uppercase()
+        cushion: Double,
+        takeProfitPct: Int,
+        stopLossPct: Int,
+        maxPulses: Long,
+        maxConcurrentOpen: Int,
+        singlePerSymbol: Boolean,
+        tradeQuotaCap: Long,
+        nowEpochSec: Long,
+        ip: String,
+    ): StockV2TradeResult = transactionWithDeadlockRetry {
+        if (!isPersistentAccountUid(uid)) return@transactionWithDeadlockRetry StockV2TradeResult(false, "请先登录正式账号")
+        val sym = symbol.trim().uppercase()
         val normSide = side.trim().uppercase()
-        if (normSide !in setOf("LONG", "SHORT")) {
-            return StockMarginResult(false, "invalid_side", "杠杆方向须为 LONG（做多）或 SHORT（做空）。")
+        if (normSide != "LONG" && normSide != "SHORT") {
+            return@transactionWithDeadlockRetry StockV2TradeResult(false, "无效方向：$side", symbol = sym)
         }
-        val tier = resolveStockMarginTier(leverage)
-            ?: return StockMarginResult(false, "invalid_leverage", "杠杆倍率须处于 1x ~ 1000x 之间。")
-        if (marginMdc < minMarginMdc) {
-            return StockMarginResult(false, "min_margin", "单笔开仓保证金至少为 $minMarginMdc MDC。")
+        if (leverage < 2 || marginMdc <= 0L) {
+            return@transactionWithDeadlockRetry StockV2TradeResult(false, "倍率或保证金参数无效", symbol = sym)
         }
-        if (marginMdc > tier.maxMarginMdc) {
-            return StockMarginResult(
-                false,
-                "tier_margin_cap",
-                "${tier.minLeverage}-${tier.maxLeverage}x 档位单股最大保证金上限为 ${tier.maxMarginMdc} MDC（含同档位已有仓位）。",
+        val ts = now()
+        val account = normalizeStockV2AccountInTx(lockStockV2AccountInTx(uid), null, nowEpochSec, ts)
+        if (maxConcurrentOpen <= 0) {
+            return@transactionWithDeadlockRetry StockV2TradeResult(false, "当前套餐不支持双向倍率单", symbol = sym, cashAfter = account.cashMdc)
+        }
+        val openRows = StockV2Positions.select(StockV2Positions.symbol, StockV2Positions.side)
+            .where {
+                (StockV2Positions.uid eq uid) and
+                    (StockV2Positions.kind eq "LEVERAGE") and
+                    (StockV2Positions.status eq "OPEN")
+            }
+            .toList()
+        if (openRows.size >= maxConcurrentOpen) {
+            return@transactionWithDeadlockRetry StockV2TradeResult(
+                ok = false,
+                message = "已达同时持仓上限（${openRows.size} / $maxConcurrentOpen 笔）",
+                symbol = sym,
+                cashAfter = account.cashMdc,
             )
         }
-        val notionalMdc = runCatching { Math.multiplyExact(marginMdc, leverage.toLong()) }.getOrNull()
-            ?: return StockMarginResult(false, "notional_cap", "开仓名义价值超出系统数值上限。")
-        if (notionalMdc > maxSymbolNotionalMdc) {
-            return StockMarginResult(false, "notional_cap", "单股开仓名义价值上限为 $maxSymbolNotionalMdc MDC。")
+        val sameSymbolRows = openRows.filter { it[StockV2Positions.symbol] == sym }
+        if (singlePerSymbol && sameSymbolRows.isNotEmpty()) {
+            return@transactionWithDeadlockRetry StockV2TradeResult(false, "同一标的仅允许持有 1 笔活跃倍率单", symbol = sym, cashAfter = account.cashMdc)
         }
-
-        return transactionWithDeadlockRetry {
-            val ts = lockGlobalStockMarketInTx()
-            val stateRow = StockMarketState.selectAll().where { StockMarketState.id eq "global" }.firstOrNull()
-                ?: return@transactionWithDeadlockRetry StockMarginResult(false, "not_initialized", "股票市场尚未初始化。")
-            val tradingDay = stateRow[StockMarketState.tradingDay]
-            val symRow = StockSymbols.selectAll().where { StockSymbols.id eq normSym }.firstOrNull()
-                ?: return@transactionWithDeadlockRetry StockMarginResult(false, "unknown_symbol", "未知股票代码：$normSym")
-            if (symRow[StockSymbols.isIndex] || symRow[StockSymbols.status] != "ACTIVE") {
-                return@transactionWithDeadlockRetry StockMarginResult(false, "not_tradable", "${symRow[StockSymbols.name]} 不支持杠杆交易。")
-            }
-            if (symRow[StockSymbols.ipoListedDay] > 0 && symRow[StockSymbols.ipoListedDay] == tradingDay) {
-                return@transactionWithDeadlockRetry StockMarginResult(false, "ipo_day1_forbidden", "$normSym 今日为 IPO 上市首日，禁止开杠杆及做空。")
-            }
-
-            lockStockSubjectsSortedInTx(uid, ts = ts)
-            updateStockAccountIpInTx(uid, clientIp, ts)
-
-            val allOpen = StockMarginPositions.selectAll().where {
-                (StockMarginPositions.uid eq uid) and (StockMarginPositions.status eq "OPEN")
-            }.toList()
-            if (allOpen.size >= maxOpenPositions) {
-                return@transactionWithDeadlockRetry StockMarginResult(false, "max_positions", "最多同时持有 $maxOpenPositions 笔杠杆仓位。")
-            }
-            val symOpen = allOpen.filter { it[StockMarginPositions.symbol] == normSym }
-            val sameTierMargin = symOpen.filter { it[StockMarginPositions.leverage] in tier.minLeverage..tier.maxLeverage }
-                .sumOf { it[StockMarginPositions.marginMdc] }
-            if (sameTierMargin + marginMdc > tier.maxMarginMdc) {
-                return@transactionWithDeadlockRetry StockMarginResult(
-                    false,
-                    "tier_margin_cap",
-                    "$normSym 在 ${tier.minLeverage}-${tier.maxLeverage}x 档位累计保证金已达 $sameTierMargin/${tier.maxMarginMdc} MDC。",
-                )
-            }
-            val curSymNotional = symOpen.sumOf { it[StockMarginPositions.notionalMdc] }
-            if (curSymNotional + notionalMdc > maxSymbolNotionalMdc) {
-                return@transactionWithDeadlockRetry StockMarginResult(
-                    false,
-                    "notional_cap",
-                    "$normSym 累计杠杆名义价值（当前 $curSymNotional + $notionalMdc）超出上限 $maxSymbolNotionalMdc MDC。",
-                )
-            }
-
-            val maxFeeCap = maxOf(minFeeMdc, (marginMdc * 20L) / 100L)
-            val openFee = roundHalfUpFeeMdc(notionalMdc, marginFeeBps, minFeeMdc).coerceAtMost(maxFeeCap)
-            val totalDebit = marginMdc + openFee
-
-            val acc = StockAccounts.selectAll().where { StockAccounts.id eq uid }.first()
-            val curAvail = acc[StockAccounts.availableMdc]
-            if (curAvail < totalDebit) {
-                return@transactionWithDeadlockRetry StockMarginResult(
-                    false,
-                    "insufficient_stock_cash",
-                    "证券可用资金不足（需保证金 $marginMdc + 手续费 $openFee = $totalDebit MDC，可用 $curAvail MDC）。",
-                )
-            }
-
-            val entryMark = computeStockMarkPriceMilli(
-                symRow[StockSymbols.anchorPriceMilli],
-            )
-            val feeBurn = openFee / 2L
-            val feeToPool = openFee - feeBurn
-
-            StockAccounts.update({ StockAccounts.id eq uid }) {
-                it[availableMdc] = curAvail - totalDebit
-                with(SqlExpressionBuilder) {
-                    it.update(totalFeesPaidMdc, totalFeesPaidMdc + openFee)
-                }
-                it[updatedAt] = ts
-            }
-            StockMarketState.update({ StockMarketState.id eq "global" }) {
-                with(SqlExpressionBuilder) {
-                    it.update(insurancePoolMdc, insurancePoolMdc + feeToPool)
-                    it.update(burnedFeeMdc, burnedFeeMdc + feeBurn)
-                }
-                it[updatedAt] = ts
-            }
-            val posId = StockMarginPositions.insertAndGetId {
-                it[StockMarginPositions.uid] = uid
-                it[StockMarginPositions.symbol] = normSym
-                it[StockMarginPositions.side] = normSide
-                it[StockMarginPositions.leverage] = leverage
-                it[StockMarginPositions.marginMdc] = marginMdc
-                it[StockMarginPositions.notionalMdc] = notionalMdc
-                it[StockMarginPositions.entryPriceMilli] = entryMark
-                it[StockMarginPositions.openedDay] = tradingDay
-                it[StockMarginPositions.maintPct] = tier.maintPct
-                it[StockMarginPositions.status] = "OPEN"
-                it[StockMarginPositions.createdAt] = ts
-            }.value
-            StockAudits.insert {
-                it[action] = "MARGIN_OPEN"
-                it[StockAudits.uid] = uid
-                it[StockAudits.symbol] = normSym
-                it[qty] = leverage.toLong()
-                it[priceMilli] = entryMark
-                it[mdcDelta] = -totalDebit
-                it[feeMdc] = openFee
-                it[detail] = "posId=$posId,$normSide,${leverage}x,margin=$marginMdc,notional=$notionalMdc"
-                it[createdAt] = ts
-            }
-            val sideLabel = if (normSide == "LONG") "做多" else "做空"
-            StockMarginResult(
-                success = true,
-                code = "ok",
-                message = "已开立 #$posId $normSym ${leverage}x $sideLabel 逐仓仓位：保证金 $marginMdc MDC，名义价值 $notionalMdc MDC，手续费 $openFee MDC。",
-                positionId = posId,
-                marginMdc = marginMdc,
-                notionalMdc = notionalMdc,
-                feeMdc = openFee,
+        if (sameSymbolRows.any { it[StockV2Positions.side] != normSide }) {
+            return@transactionWithDeadlockRetry StockV2TradeResult(false, "禁止同一标的多空双开对冲", symbol = sym, cashAfter = account.cashMdc)
+        }
+        val used = sumStockV2AllEvents(account.quotaTradeEvents, nowEpochSec)
+        val cap = tradeQuotaCap.coerceAtLeast(0L)
+        if (used + marginMdc > cap) {
+            return@transactionWithDeadlockRetry StockV2TradeResult(
+                ok = false,
+                message = "超出 5 小时成交额度（已用 $used / 上限 $cap MDC）",
+                symbol = sym,
+                cashAfter = account.cashMdc,
             )
         }
+        if (account.cashMdc < marginMdc) {
+            return@transactionWithDeadlockRetry StockV2TradeResult(
+                ok = false,
+                message = "模拟盘现金不足（需 $marginMdc / 当前 ${account.cashMdc} MDC）",
+                symbol = sym,
+                cashAfter = account.cashMdc,
+            )
+        }
+        val symRow = StockV2Symbols.select(StockV2Symbols.lastPriceMilli)
+            .where { StockV2Symbols.id eq sym }
+            .firstOrNull()
+            ?: return@transactionWithDeadlockRetry StockV2TradeResult(false, "标的不存在：$sym", symbol = sym, cashAfter = account.cashMdc)
+        val entryPriceMilli = symRow[StockV2Symbols.lastPriceMilli].coerceAtLeast(1L)
+        val currentPulse = readStockV2PulseSeqInTx()
+        val liqPriceMilli = computeStockV2LiqPriceMilli(entryPriceMilli, normSide, leverage, cushion)
+        val expirePulse = currentPulse + maxPulses.coerceAtLeast(1L)
+        val newCash = account.cashMdc - marginMdc
+        val newTradeEvents = appendStockV2WindowEvent(account.quotaTradeEvents, nowEpochSec, marginMdc)
+        StockV2Accounts.update({ StockV2Accounts.id eq uid }) {
+            it[cashMdc] = newCash
+            it[quotaTradeEvents] = newTradeEvents
+            it[lastIp] = ip.take(64)
+            it[updatedAt] = ts
+        }
+        val posId = StockV2Positions.insertAndGetId {
+            it[StockV2Positions.uid] = uid
+            it[StockV2Positions.symbol] = sym
+            it[kind] = "LEVERAGE"
+            it[StockV2Positions.side] = normSide
+            it[StockV2Positions.leverage] = leverage
+            it[StockV2Positions.marginMdc] = marginMdc
+            it[StockV2Positions.entryPriceMilli] = entryPriceMilli
+            it[StockV2Positions.liqPriceMilli] = liqPriceMilli
+            it[StockV2Positions.takeProfitPct] = takeProfitPct.coerceAtLeast(0)
+            it[StockV2Positions.stopLossPct] = stopLossPct.coerceAtLeast(0)
+            it[openedPulse] = currentPulse
+            it[StockV2Positions.expirePulse] = expirePulse
+            it[status] = "OPEN"
+            it[createdAt] = ts
+        }.value
+        StockV2TradeResult(
+            ok = true,
+            message = "开仓成功：$sym ${if (normSide == "LONG") "买涨" else "买跌"} ${leverage}x，保证金 $marginMdc MDC",
+            symbol = sym,
+            priceMilli = entryPriceMilli,
+            amountMdc = marginMdc,
+            cashAfter = newCash,
+            positionId = posId,
+            status = "OPEN",
+        )
     }
 
-    fun closeStockMarginPosition(
+    /** 11. 手动平仓双向倍率单（不消耗 5h 成交额；校验 1 脉冲防秒平；盈利受全服水池封顶）。 */
+    fun closeStockV2LeveragePosition(
         uid: String,
         positionId: Int,
-        marginFeeBps: Int = 2,
-        minFeeMdc: Long = 1L,
-        minHoldMillis: Long = 120_000L,
-        maxDailyMarginProfitMdc: Long = 1_500L,
-    ): StockMarginResult {
-        if (!isPersistentAccountUid(uid)) {
-            return StockMarginResult(false, "guest", "请先注册并登录正式账号。")
+        taxCalc: (Long) -> Long,
+        refillRatioPct: Int,
+        poolFloorMdc: Long,
+        todayKey: String,
+        nowEpochSec: Long,
+        ip: String,
+        noteBuilder: (String, Long, Long, Long) -> String,
+    ): StockV2TradeResult = transactionWithDeadlockRetry {
+        if (!isPersistentAccountUid(uid)) return@transactionWithDeadlockRetry StockV2TradeResult(false, "请先登录正式账号")
+        val ts = now()
+        val account = normalizeStockV2AccountInTx(lockStockV2AccountInTx(uid), todayKey, nowEpochSec, ts)
+        val posRow = StockV2Positions.selectAll()
+            .where { StockV2Positions.id eq positionId }
+            .forUpdate()
+            .firstOrNull()
+            ?: return@transactionWithDeadlockRetry StockV2TradeResult(false, "仓位不存在", cashAfter = account.cashMdc)
+        if (posRow[StockV2Positions.uid] != uid) {
+            return@transactionWithDeadlockRetry StockV2TradeResult(false, "无权操作他人仓位", cashAfter = account.cashMdc)
         }
-        return transactionWithDeadlockRetry {
-            val ts = lockGlobalStockMarketInTx()
-            lockStockSubjectsSortedInTx(uid, ts = ts)
-            val row = StockMarginPositions.selectAll().where {
-                (StockMarginPositions.id eq positionId) and (StockMarginPositions.uid eq uid)
-            }.firstOrNull() ?: return@transactionWithDeadlockRetry StockMarginResult(false, "not_found", "未找到杠杆仓位 #$positionId。")
-            if (row[StockMarginPositions.status] != "OPEN") {
-                return@transactionWithDeadlockRetry StockMarginResult(false, "already_closed", "杠杆仓位 #$positionId 已结算或已强平。")
+        if (posRow[StockV2Positions.kind] != "LEVERAGE" || posRow[StockV2Positions.status] != "OPEN") {
+            return@transactionWithDeadlockRetry StockV2TradeResult(false, "该仓位已结算", cashAfter = account.cashMdc)
+        }
+        val currentPulse = readStockV2PulseSeqInTx()
+        if (currentPulse < posRow[StockV2Positions.openedPulse] + 1L) {
+            return@transactionWithDeadlockRetry StockV2TradeResult(false, "开仓当根脉冲不可平仓，请等待下一次跳动", cashAfter = account.cashMdc)
+        }
+        val sym = posRow[StockV2Positions.symbol]
+        val side = posRow[StockV2Positions.side]
+        val leverage = posRow[StockV2Positions.leverage]
+        val margin = posRow[StockV2Positions.marginMdc]
+        val entryMilli = posRow[StockV2Positions.entryPriceMilli]
+        val closeMilli = StockV2Symbols.select(StockV2Symbols.lastPriceMilli)
+            .where { StockV2Symbols.id eq sym }
+            .firstOrNull()?.get(StockV2Symbols.lastPriceMilli)?.coerceAtLeast(1L)
+            ?: entryMilli
+        val rawPnl = computeStockV2RawPnlMdc(margin, leverage, side, entryMilli, closeMilli)
+        val fee: Long
+        val payout: Long
+        val realizedPnl: Long
+        var poolCapped = false
+        val recycleAmount: Long
+        if (rawPnl > 0L) {
+            fee = taxCalc(rawPnl).coerceIn(0L, rawPnl)
+            val netCandidate = (rawPnl - fee).coerceAtLeast(0L)
+            val actualGain = withdrawFromPoolAtomicInTx(netCandidate, todayKey, poolFloorMdc, ts)
+            poolCapped = actualGain < netCandidate
+            payout = margin + actualGain
+            realizedPnl = actualGain
+            recycleAmount = fee
+        } else {
+            fee = ((margin + 99L) / 100L).coerceAtLeast(1L)
+            payout = (margin + rawPnl - fee).coerceAtLeast(0L)
+            realizedPnl = payout - margin
+            recycleAmount = (margin - payout).coerceAtLeast(0L)
+        }
+        val newCash = account.cashMdc + payout
+        val newPnlEvents = appendStockV2WindowEvent(account.pnlEvents5h, nowEpochSec, realizedPnl)
+        val newDayProfit = account.dayNetProfitMdc + realizedPnl
+        StockV2Accounts.update({ StockV2Accounts.id eq uid }) {
+            it[cashMdc] = newCash
+            it[pnlEvents5h] = newPnlEvents
+            it[dayNetProfitMdc] = newDayProfit
+            it[lastIp] = ip.take(64)
+            it[updatedAt] = ts
+        }
+        StockV2Positions.update({ StockV2Positions.id eq positionId }) {
+            it[status] = "CLOSED"
+            it[closePriceMilli] = closeMilli
+            it[realizedPnlMdc] = realizedPnl
+            it[payoutMdc] = payout
+            it[feeMdc] = fee
+            it[note] = noteBuilder(sym, closeMilli, realizedPnl, payout).take(128)
+            it[settledAt] = ts
+        }
+        pruneStockV2SettledPositionsInTx(uid)
+        recycleToPoolInTx(recycleAmount, refillRatioPct, todayKey, poolFloorMdc, ts)
+        StockV2TradeResult(
+            ok = true,
+            message = "平仓成功，退回 $payout MDC",
+            symbol = sym,
+            priceMilli = closeMilli,
+            amountMdc = margin,
+            feeMdc = fee,
+            realizedPnlMdc = realizedPnl,
+            payoutMdc = payout,
+            cashAfter = newCash,
+            positionId = positionId,
+            status = "CLOSED",
+            poolCapped = poolCapped,
+        )
+    }
+
+    /** 12. 使用免费后悔卡或临时加购后悔卡（recentPositiveGain5h 取近 5h 所有 > 0 项之和）。 */
+    fun applyStockV2RegretCard(
+        uid: String,
+        positionId: Int,
+        usePaidCard: Boolean,
+        paidCardPriceMdc: Long,
+        maxPaidPerCycle: Int,
+        windowSeconds: Long,
+        refundCalc: (Long) -> Long,
+        isNativeAdmin: Boolean,
+        effectiveLevelCode: String?,
+        refillRatioPct: Int,
+        poolFloorMdc: Long,
+        todayKey: String,
+        nowEpochSec: Long,
+        ip: String,
+    ): StockV2RegretResult = transactionWithDeadlockRetry {
+        if (!isPersistentAccountUid(uid)) return@transactionWithDeadlockRetry StockV2RegretResult(false, "请先登录正式账号")
+        val ts = now()
+        if (usePaidCard) {
+            lockTrustProfileForStockInTx(uid, ts)
+        }
+        val account = normalizeStockV2AccountInTx(lockStockV2AccountInTx(uid), todayKey, nowEpochSec, ts)
+        val walletBefore = readWalletCurrentMdcInTx(uid)
+        val posRow = StockV2Positions.selectAll()
+            .where { StockV2Positions.id eq positionId }
+            .forUpdate()
+            .firstOrNull()
+            ?: return@transactionWithDeadlockRetry StockV2RegretResult(false, "记录不存在", cashAfter = account.cashMdc, walletAfter = walletBefore)
+        if (posRow[StockV2Positions.uid] != uid) {
+            return@transactionWithDeadlockRetry StockV2RegretResult(false, "无权操作他人记录", cashAfter = account.cashMdc, walletAfter = walletBefore)
+        }
+        if (posRow[StockV2Positions.kind] != "LEVERAGE" || posRow[StockV2Positions.status] == "OPEN") {
+            return@transactionWithDeadlockRetry StockV2RegretResult(false, "仅支持已结算的双向倍率单", cashAfter = account.cashMdc, walletAfter = walletBefore)
+        }
+        val realizedPnl = posRow[StockV2Positions.realizedPnlMdc]
+        if (realizedPnl >= 0L) {
+            return@transactionWithDeadlockRetry StockV2RegretResult(false, "该笔订单未亏损，无法使用后悔卡", cashAfter = account.cashMdc, walletAfter = walletBefore)
+        }
+        if (posRow[StockV2Positions.regretUsed]) {
+            return@transactionWithDeadlockRetry StockV2RegretResult(false, "该笔订单已使用过后悔卡", cashAfter = account.cashMdc, walletAfter = walletBefore)
+        }
+        val settledAt = posRow[StockV2Positions.settledAt]
+            ?: return@transactionWithDeadlockRetry StockV2RegretResult(false, "缺少结算时间，无法核验时效", cashAfter = account.cashMdc, walletAfter = walletBefore)
+        if (nowEpochSec - settledAt.epochSecond > windowSeconds.coerceAtLeast(1L)) {
+            return@transactionWithDeadlockRetry StockV2RegretResult(false, "已超过后悔卡有效窗口期", cashAfter = account.cashMdc, walletAfter = walletBefore)
+        }
+        val orderLoss = abs(realizedPnl)
+        val recentPositiveGain5h = sumStockV2PositiveEvents(account.pnlEvents5h, nowEpochSec)
+        val eligibleLoss = (orderLoss - recentPositiveGain5h).coerceAtLeast(0L)
+        if (eligibleLoss <= 0L) {
+            return@transactionWithDeadlockRetry StockV2RegretResult(
+                ok = false,
+                message = "近 5 小时模拟盘正盈利（$recentPositiveGain5h MDC）已覆盖本笔亏损，无法触发后悔返还",
+                positionId = positionId,
+                eligibleLossMdc = 0L,
+                recentPositiveGain5h = recentPositiveGain5h,
+                cashAfter = account.cashMdc,
+                walletAfter = walletBefore,
+            )
+        }
+        val refund = refundCalc(eligibleLoss).coerceIn(0L, orderLoss)
+        if (refund <= 0L) {
+            return@transactionWithDeadlockRetry StockV2RegretResult(
+                ok = false,
+                message = "当前可返还金额为 0 MDC，未消耗卡片",
+                positionId = positionId,
+                eligibleLossMdc = eligibleLoss,
+                recentPositiveGain5h = recentPositiveGain5h,
+                cashAfter = account.cashMdc,
+                walletAfter = walletBefore,
+            )
+        }
+        var fromCash = 0L
+        var fromWallet = 0L
+        var walletAfter = walletBefore
+        var newFreeRegret = account.freeRegretLeft
+        var newPaidRegret = account.paidRegretUsed
+        var cardPrice = 0L
+        if (!usePaidCard) {
+            if (account.freeRegretLeft <= 0) {
+                return@transactionWithDeadlockRetry StockV2RegretResult(
+                    ok = false,
+                    message = "当前无可用免费后悔卡",
+                    positionId = positionId,
+                    cashAfter = account.cashMdc,
+                    walletAfter = walletBefore,
+                )
             }
-            if (minHoldMillis > 0L) {
-                val heldMs = (ts.toEpochMilli() - row[StockMarginPositions.createdAt].toEpochMilli()).coerceAtLeast(0L)
-                if (heldMs < minHoldMillis) {
-                    val remSec = ((minHoldMillis - heldMs) + 999L) / 1000L
-                    return@transactionWithDeadlockRetry StockMarginResult(
-                        false,
-                        "hold_cooldown",
-                        "杠杆开仓需至少持仓 ${minHoldMillis / 1000L} 秒才可手动平仓（还需 ${remSec}s）。",
+            newFreeRegret = account.freeRegretLeft - 1
+        } else {
+            if (maxPaidPerCycle > 0 && account.paidRegretUsed >= maxPaidPerCycle) {
+                return@transactionWithDeadlockRetry StockV2RegretResult(
+                    ok = false,
+                    message = "本周期临时加购后悔卡已达上限（$maxPaidPerCycle 张）",
+                    positionId = positionId,
+                    cashAfter = account.cashMdc,
+                    walletAfter = walletBefore,
+                )
+            }
+            cardPrice = paidCardPriceMdc.coerceAtLeast(1L)
+            if (cardPrice >= refund) {
+                return@transactionWithDeadlockRetry StockV2RegretResult(
+                    ok = false,
+                    message = "本次加购成本（$cardPrice MDC）高于或等于可返还金额（$refund MDC），已拦截防亏双倍",
+                    positionId = positionId,
+                    refundMdc = refund,
+                    eligibleLossMdc = eligibleLoss,
+                    recentPositiveGain5h = recentPositiveGain5h,
+                    usedPaidCard = true,
+                    cardPriceMdc = cardPrice,
+                    cashAfter = account.cashMdc,
+                    walletAfter = walletBefore,
+                )
+            }
+            fromCash = account.cashMdc.coerceAtLeast(0L).coerceAtMost(cardPrice)
+            fromWallet = cardPrice - fromCash
+            if (fromWallet > 0L) {
+                if (fromWallet > Int.MAX_VALUE.toLong()) {
+                    return@transactionWithDeadlockRetry StockV2RegretResult(false, "主钱包余额不足", cashAfter = account.cashMdc, walletAfter = walletBefore)
+                }
+                val floor = computeStockWalletFloorInTx(uid, isNativeAdmin, effectiveLevelCode)
+                val ok = debitCurrentTrustPointsInTx(uid, fromWallet.toInt(), allowStaffSubject = false, minRemainingPoints = floor)
+                walletAfter = readWalletCurrentMdcInTx(uid)
+                if (!ok) {
+                    val avail = (walletAfter - floor).coerceAtLeast(0)
+                    return@transactionWithDeadlockRetry StockV2RegretResult(
+                        ok = false,
+                        message = "余额不足：加购需 $cardPrice MDC（模拟盘 ${account.cashMdc}，主钱包可用 $avail）",
+                        positionId = positionId,
+                        cashAfter = account.cashMdc,
+                        walletAfter = walletAfter,
                     )
                 }
             }
-            val symRow = StockSymbols.selectAll().where { StockSymbols.id eq row[StockMarginPositions.symbol] }.firstOrNull()
-            val mark = if (symRow != null) {
-                computeStockMarkPriceMilli(symRow[StockSymbols.anchorPriceMilli])
-            } else {
-                row[StockMarginPositions.entryPriceMilli]
-            }
-            settleMarginRowInTx(
-                row = row,
-                markPriceMilli = mark,
-                targetStatus = "CLOSED",
-                closedReason = "MANUAL_CLOSE",
-                marginFeeBps = marginFeeBps,
-                minFeeMdc = minFeeMdc,
-                maxDailyMarginProfitMdc = maxDailyMarginProfitMdc,
-                ts = ts,
-            )
+            newPaidRegret = account.paidRegretUsed + 1
         }
-    }
-
-    private fun recordStockNewsInTx(
-        tradingDay: Int,
-        symbol: String,
-        headline: String,
-        impactBps: Int,
-        source: String,
-        ts: Instant,
-    ): StockNewsRecord? {
-        val normSym = symbol.trim().uppercase()
-        val symRow = StockSymbols.selectAll().where {
-            (StockSymbols.id eq normSym) and (StockSymbols.isIndex eq false) and (StockSymbols.status eq "ACTIVE")
-        }.firstOrNull() ?: return null
-        val clampedBps = impactBps.coerceIn(-500, 500)
-        val oldAnchor = symRow[StockSymbols.anchorPriceMilli].coerceAtLeast(10_000L)
-        val basePrice = symRow[StockSymbols.basePriceMilli].coerceAtLeast(10_000L)
-        val minAnchor = (basePrice / 2L).coerceAtLeast(10_000L)
-        val maxAnchor = (basePrice * 3L).coerceAtLeast(minAnchor)
-        val newAnchor = ((oldAnchor * (10_000L + clampedBps)) / 10_000L).coerceIn(minAnchor, maxAnchor)
-        StockSymbols.update({ StockSymbols.id eq normSym }) {
-            it[anchorPriceMilli] = newAnchor
+        // 返还额直接入模拟盘现金，不计入盈利也不增加 total_points
+        val newCash = account.cashMdc - fromCash + refund
+        StockV2Accounts.update({ StockV2Accounts.id eq uid }) {
+            it[cashMdc] = newCash
+            it[freeRegretLeft] = newFreeRegret
+            it[paidRegretUsed] = newPaidRegret
+            it[lastIp] = ip.take(64)
             it[updatedAt] = ts
         }
-        recomputeCompositeIndexInTx(tradingDay, ts)
-        val cleanHeadline = headline.trim().take(128)
-        val cleanSource = source.trim().take(24).ifBlank { "AUTO" }
-        val newsId = StockNews.insertAndGetId {
-            it[StockNews.tradingDay] = tradingDay
-            it[StockNews.symbol] = normSym
-            it[StockNews.headline] = cleanHeadline
-            it[StockNews.impactBps] = clampedBps
-            it[StockNews.oldAnchorMilli] = oldAnchor
-            it[StockNews.newAnchorMilli] = newAnchor
-            it[StockNews.origin] = cleanSource
-            it[StockNews.createdAt] = ts
-        }.value
-        StockAudits.insert {
-            it[action] = "STOCK_NEWS"
-            it[uid] = "system:stock"
-            it[StockAudits.symbol] = normSym
-            it[qty] = clampedBps.toLong()
-            it[priceMilli] = newAnchor
-            it[mdcDelta] = 0L
-            it[feeMdc] = 0L
-            it[detail] = cleanHeadline.take(200)
-            it[createdAt] = ts
+        StockV2Positions.update({ StockV2Positions.id eq positionId }) {
+            it[regretUsed] = true
+            it[regretRefundMdc] = refund
         }
-        return StockNewsRecord(
-            id = newsId,
-            tradingDay = tradingDay,
-            symbol = normSym,
-            headline = cleanHeadline,
-            impactBps = clampedBps,
-            oldAnchorMilli = oldAnchor,
-            newAnchorMilli = newAnchor,
-            source = cleanSource,
-            createdAt = ts,
+        if (cardPrice > 0L) {
+            recycleToPoolInTx(cardPrice, refillRatioPct, todayKey, poolFloorMdc, ts)
+        }
+        StockV2RegretResult(
+            ok = true,
+            message = "后悔卡生效，已挽回 $refund MDC",
+            positionId = positionId,
+            refundMdc = refund,
+            eligibleLossMdc = eligibleLoss,
+            recentPositiveGain5h = recentPositiveGain5h,
+            usedPaidCard = usePaidCard,
+            cardPriceMdc = cardPrice,
+            cashAfter = newCash,
+            walletDelta = -fromWallet.toInt(),
+            walletAfter = walletAfter,
+            freeRegretLeft = newFreeRegret,
+            paidRegretUsed = newPaidRegret,
         )
     }
 
-    fun recordStockNews(
-        symbol: String,
-        headline: String,
-        impactBps: Int,
-        source: String = "AUTO",
-    ): StockNewsRecord? = transactionWithDeadlockRetry {
-        val ts = lockGlobalStockMarketInTx()
-        val stateRow = StockMarketState.selectAll().where { StockMarketState.id eq "global" }.firstOrNull()
-            ?: return@transactionWithDeadlockRetry null
-        recordStockNewsInTx(
-            tradingDay = stateRow[StockMarketState.tradingDay],
-            symbol = symbol,
-            headline = headline,
-            impactBps = impactBps,
-            source = source,
-            ts = ts,
+    /** 13. 原子提交一次行情脉冲（锁 StockV2State("global") -> 按 uid 升序锁受影响账户），按 爆仓 -> 自动止盈/止损 -> 到期 结算。 */
+    fun commitStockV2Pulse(
+        symbolUpdates: List<StockV2PulseSymbolUpdate>,
+        activeRoundMillisDelta: Long,
+        resetRoundMillis: Boolean,
+        appendedEventsJson: String?,
+        taxCalc: (Long) -> Long,
+        refillRatioPct: Int,
+        poolFloorMdc: Long,
+        todayKey: String,
+        nowEpochSec: Long,
+        noteBuilder: (StockV2SettlementNotice) -> String,
+    ): StockV2PulseCommitResult = transactionWithDeadlockRetry {
+        val ts = now()
+        val day = todayKey.trim().take(16)
+        val floor = poolFloorMdc.coerceAtLeast(0L)
+        ensureStockV2StateRowInTx(floor, day)
+        val stateRow = StockV2State.selectAll()
+            .where { StockV2State.id eq STOCK_V2_GLOBAL_KEY }
+            .forUpdate()
+            .first()
+        val newPulseSeq = stateRow[StockV2State.pulseSeq] + 1L
+        val newRoundMillis = if (resetRoundMillis) 0L else (stateRow[StockV2State.activeRoundMillis] + activeRoundMillisDelta).coerceAtLeast(0L)
+        val prevDayKey = stateRow[StockV2State.poolFloorDayKey]
+        var poolBalance = stateRow[StockV2State.payoutPoolMdc].coerceAtLeast(0L)
+        var effectiveDayKey = prevDayKey
+        if (day.isNotEmpty() && prevDayKey != day) {
+            effectiveDayKey = day
+            if (poolBalance < floor) poolBalance = floor
+        }
+        var totalBurned = stateRow[StockV2State.totalBurnedMdc]
+        var totalRecycled = stateRow[StockV2State.totalRecycledMdc]
+        val updateBySymbol = mutableMapOf<String, StockV2PulseSymbolUpdate>()
+        symbolUpdates.forEach { upd ->
+            val sym = upd.symbol.trim().uppercase()
+            updateBySymbol[sym] = upd
+            StockV2Symbols.update({ StockV2Symbols.id eq sym }) {
+                it[lastPriceMilli] = upd.lastPriceMilli.coerceAtLeast(1L)
+                it[prevPriceMilli] = upd.prevPriceMilli.coerceAtLeast(1L)
+                it[dayOpenMilli] = upd.dayOpenMilli.coerceAtLeast(1L)
+                it[dayKey] = upd.dayKey.take(16)
+                it[barsCompact] = upd.barsCompact
+                it[drawQueueCompact] = upd.drawQueueCompact
+                it[lastEventText] = upd.lastEventText.take(128)
+                it[updatedAt] = ts
+            }
+        }
+        val openPositions = StockV2Positions.selectAll()
+            .where { (StockV2Positions.kind eq "LEVERAGE") and (StockV2Positions.status eq "OPEN") }
+            .orderBy(StockV2Positions.id to SortOrder.ASC)
+            .map { it.toStockV2PositionRecord() }
+        val ratio = refillRatioPct.coerceIn(0, 100)
+        val settlements = mutableListOf<StockV2SettlementNotice>()
+        val extraEventJsonItems = mutableListOf<String>()
+        val accountCashDelta = mutableMapOf<String, Long>()
+        val accountPnlList = mutableMapOf<String, MutableList<Long>>()
+        openPositions.forEach { pos ->
+            val upd = updateBySymbol[pos.symbol] ?: return@forEach
+            // 结算顺序：1. 爆仓（low/high 插针） -> 2. 自动止盈/止损（close） -> 3. 最长持仓到期
+            val isLiq = if (pos.side == "SHORT") upd.highMilli >= pos.liqPriceMilli else upd.lowMilli <= pos.liqPriceMilli
+            val rawPnlAtClose = computeStockV2RawPnlMdc(pos.marginMdc, pos.leverage, pos.side, pos.entryPriceMilli, upd.closeMilli)
+            val triggerStatus: String
+            val closeMilli: Long
+            if (isLiq) {
+                triggerStatus = "LIQUIDATED"
+                closeMilli = pos.liqPriceMilli
+            } else if (pos.takeProfitPct > 0 && rawPnlAtClose * 100L >= pos.marginMdc * pos.takeProfitPct.toLong()) {
+                triggerStatus = "AUTO_TP"
+                closeMilli = upd.closeMilli
+            } else if (pos.stopLossPct > 0 && rawPnlAtClose * 100L <= -(pos.marginMdc * pos.stopLossPct.toLong())) {
+                triggerStatus = "AUTO_SL"
+                closeMilli = upd.closeMilli
+            } else if (newPulseSeq >= pos.expirePulse) {
+                triggerStatus = "EXPIRED"
+                closeMilli = upd.closeMilli
+            } else {
+                return@forEach
+            }
+            val fee: Long
+            val payout: Long
+            val realizedPnl: Long
+            var poolCapped = false
+            val recycleAmount: Long
+            if (triggerStatus == "LIQUIDATED") {
+                fee = 0L
+                payout = 0L
+                realizedPnl = -pos.marginMdc
+                recycleAmount = pos.marginMdc
+            } else if (rawPnlAtClose > 0L) {
+                fee = taxCalc(rawPnlAtClose).coerceIn(0L, rawPnlAtClose)
+                val netCandidate = (rawPnlAtClose - fee).coerceAtLeast(0L)
+                val actualGain = netCandidate.coerceAtMost(poolBalance)
+                poolCapped = actualGain < netCandidate
+                poolBalance -= actualGain
+                payout = pos.marginMdc + actualGain
+                realizedPnl = actualGain
+                recycleAmount = fee
+            } else {
+                fee = ((pos.marginMdc + 99L) / 100L).coerceAtLeast(1L)
+                payout = (pos.marginMdc + rawPnlAtClose - fee).coerceAtLeast(0L)
+                realizedPnl = payout - pos.marginMdc
+                recycleAmount = (pos.marginMdc - payout).coerceAtLeast(0L)
+            }
+            if (recycleAmount > 0L) {
+                val toPool = recycleAmount * ratio / 100L
+                val toBurn = recycleAmount - toPool
+                poolBalance += toPool
+                totalBurned += toBurn
+                totalRecycled += recycleAmount
+            }
+            val notice = StockV2SettlementNotice(
+                positionId = pos.id,
+                uid = pos.uid,
+                symbol = pos.symbol,
+                side = pos.side,
+                leverage = pos.leverage,
+                status = triggerStatus,
+                marginMdc = pos.marginMdc,
+                entryPriceMilli = pos.entryPriceMilli,
+                closePriceMilli = closeMilli,
+                realizedPnlMdc = realizedPnl,
+                payoutMdc = payout,
+                feeMdc = fee,
+                poolCapped = poolCapped,
+            )
+            StockV2Positions.update({ StockV2Positions.id eq pos.id }) {
+                it[status] = triggerStatus
+                it[closePriceMilli] = closeMilli
+                it[realizedPnlMdc] = realizedPnl
+                it[payoutMdc] = payout
+                it[feeMdc] = fee
+                it[note] = noteBuilder(notice).take(128)
+                it[settledAt] = ts
+            }
+            settlements += notice
+            accountCashDelta[pos.uid] = (accountCashDelta[pos.uid] ?: 0L) + payout
+            accountPnlList.getOrPut(pos.uid) { mutableListOf() }.add(realizedPnl)
+            if (triggerStatus == "LIQUIDATED") {
+                val sideLabel = if (pos.side == "SHORT") "买跌" else "买涨"
+                val text = "某玩家在 ${pos.symbol} ${pos.leverage}x $sideLabel 触发强平，损失 ${pos.marginMdc} MDC"
+                extraEventJsonItems += "{\"type\":\"LIQ\",\"pulse\":$newPulseSeq,\"symbol\":\"${escapeJsonString(pos.symbol)}\",\"leverage\":${pos.leverage},\"margin\":${pos.marginMdc},\"text\":\"${escapeJsonString(text)}\"}"
+            }
+        }
+        // 按 uid 字典序依次锁定受影响账户，更新现金/盈亏记录并裁剪已结算记录
+        accountPnlList.keys.sorted().forEach { uid ->
+            val acc = normalizeStockV2AccountInTx(lockStockV2AccountInTx(uid), day, nowEpochSec, ts)
+            val cashDelta = accountCashDelta[uid] ?: 0L
+            val pnlEntries = accountPnlList[uid].orEmpty()
+            val pnlEvents = parseStockV2WindowEvents(acc.pnlEvents5h, nowEpochSec)
+            var dayProfit = acc.dayNetProfitMdc
+            pnlEntries.forEach { pnl ->
+                if (pnl != 0L) pnlEvents.add(nowEpochSec to pnl)
+                dayProfit += pnl
+            }
+            val encodedPnl = encodeStockV2WindowEvents(pnlEvents)
+            StockV2Accounts.update({ StockV2Accounts.id eq uid }) {
+                it[cashMdc] = acc.cashMdc + cashDelta
+                it[pnlEvents5h] = encodedPnl
+                it[dayNetProfitMdc] = dayProfit
+                it[updatedAt] = ts
+            }
+            pruneStockV2SettledPositionsInTx(uid)
+        }
+        val mergedEventsJson = mergeStockV2RecentEventsJson(
+            existingJson = stateRow[StockV2State.recentEventsJson],
+            appendedJson = appendedEventsJson,
+            extraItems = extraEventJsonItems,
+            maxItems = STOCK_V2_MAX_RECENT_EVENTS,
+        )
+        StockV2State.update({ StockV2State.id eq STOCK_V2_GLOBAL_KEY }) {
+            it[pulseSeq] = newPulseSeq
+            it[activeRoundMillis] = newRoundMillis
+            it[payoutPoolMdc] = poolBalance
+            it[poolFloorDayKey] = effectiveDayKey
+            it[totalBurnedMdc] = totalBurned
+            it[totalRecycledMdc] = totalRecycled
+            it[recentEventsJson] = mergedEventsJson
+            it[updatedAt] = ts
+        }
+        StockV2PulseCommitResult(
+            pulseSeq = newPulseSeq,
+            activeRoundMillis = newRoundMillis,
+            payoutPoolMdc = poolBalance,
+            totalBurnedMdc = totalBurned,
+            totalRecycledMdc = totalRecycled,
+            recentEventsJson = mergedEventsJson,
+            settlements = settlements,
         )
     }
 
-    fun createStockIpoOffer(
-        symbol: String,
-        name: String,
-        sector: String,
-        issuePriceMilli: Long,
-        offerShares: Long,
-        durationDays: Int = 1,
-    ): StockIpoResult {
-        val normSym = symbol.trim().uppercase()
-        if (!normSym.matches(Regex("^[A-Z0-9]{2,12}$"))) {
-            return StockIpoResult(false, "invalid_symbol", "IPO 代码需为 2~12 位大写字母或数字。")
-        }
-        if (issuePriceMilli !in 10_000L..10_000_000_000L) {
-            return StockIpoResult(false, "invalid_price", "IPO 发行价须处于 10.000 ~ 10,000,000.000 MDC 之间。")
-        }
-        if (offerShares !in 100L..100_000_000L) {
-            return StockIpoResult(false, "invalid_shares", "IPO 发行股数须处于 100 ~ 100,000,000 股之间。")
-        }
-        if (safeRoundHalfUpMdcOrNull(offerShares, issuePriceMilli) == null) {
-            return StockIpoResult(false, "overflow", "IPO 发行总市值超出计算上限。")
-        }
-        val cleanName = name.trim().take(48).ifBlank { "$normSym 科创" }
-        val cleanSector = sector.trim().take(32).ifBlank { "新股IPO" }
-        val totalSupply = offerShares * 2L
-
-        return transactionWithDeadlockRetry {
+    /** 14a. 更新指定标的的手绘预设队列（核心 4 级调试用）。 */
+    fun updateStockV2DrawQueue(symbol: String, queueCompact: String) {
+        transaction {
+            val sym = symbol.trim().uppercase()
             val ts = now()
-            val stateRow = StockMarketState.selectAll().where { StockMarketState.id eq "global" }.firstOrNull()
-                ?: return@transactionWithDeadlockRetry StockIpoResult(false, "not_initialized", "股票市场尚未初始化。")
-            val curDay = stateRow[StockMarketState.tradingDay]
-            if (StockSymbols.selectAll().where { StockSymbols.id eq normSym }.any()) {
-                return@transactionWithDeadlockRetry StockIpoResult(false, "symbol_exists", "股票代码 $normSym 已上市。")
+            StockV2Symbols.update({ StockV2Symbols.id eq sym }) {
+                it[drawQueueCompact] = queueCompact
+                it[updatedAt] = ts
             }
-            if (StockIpoOffers.selectAll().where { (StockIpoOffers.symbol eq normSym) and (StockIpoOffers.status eq "OPEN") }.any()) {
-                return@transactionWithDeadlockRetry StockIpoResult(false, "ipo_exists", "股票代码 $normSym 已有正在招股的 IPO。")
-            }
-            val endDay = curDay + durationDays.coerceIn(1, 7)
-            val offerId = StockIpoOffers.insertAndGetId {
-                it[StockIpoOffers.symbol] = normSym
-                it[StockIpoOffers.name] = cleanName
-                it[StockIpoOffers.sector] = cleanSector
-                it[StockIpoOffers.issuePriceMilli] = issuePriceMilli
-                it[StockIpoOffers.offerShares] = offerShares
-                it[StockIpoOffers.totalShares] = totalSupply
-                it[StockIpoOffers.startDay] = curDay
-                it[StockIpoOffers.endDay] = endDay
-                it[StockIpoOffers.status] = "OPEN"
-                it[StockIpoOffers.createdAt] = ts
-            }.value
-            StockNews.insert {
-                it[StockNews.tradingDay] = curDay
-                it[StockNews.symbol] = normSym
-                it[StockNews.headline] = "新股招股：$normSym ($cleanName) 发行价 ${roundMilliToIntMdc(issuePriceMilli)} MDC，第 $endDay 交易日配售上市！"
-                it[StockNews.impactBps] = 0
-                it[StockNews.oldAnchorMilli] = issuePriceMilli
-                it[StockNews.newAnchorMilli] = issuePriceMilli
-                it[StockNews.origin] = "IPO"
-                it[StockNews.createdAt] = ts
-            }
-            StockIpoResult(
-                success = true,
-                code = "ok",
-                message = "已开启 IPO #$offerId：$normSym ($cleanName)，发行 $offerShares 股，第 $endDay 交易日上市。",
-                offerId = offerId,
-                symbol = normSym,
-            )
         }
     }
 
-    fun subscribeStockIpo(
-        uid: String,
-        playerName: String,
-        offerId: Int,
-        amountMdc: Long,
-        minSubMdc: Long = 100L,
-        clientIp: String = "",
-    ): StockIpoResult {
-        if (!isPersistentAccountUid(uid)) {
-            return StockIpoResult(false, "guest", "请先注册并登录正式账号。")
-        }
-        if (amountMdc !in minSubMdc..100_000_000_000L) {
-            return StockIpoResult(false, "min_sub", "单笔 IPO 申购认缴金额须在 $minSubMdc ~ 100,000,000,000 MDC 之间。")
-        }
-        val cleanName = playerName.trim().take(64).ifBlank { uid }
-        return transactionWithDeadlockRetry {
-            val ts = lockGlobalStockMarketInTx()
-            val offerRow = StockIpoOffers.selectAll().where { StockIpoOffers.id eq offerId }.firstOrNull()
-                ?: return@transactionWithDeadlockRetry StockIpoResult(false, "not_found", "未找到 IPO 发行标的 #$offerId。")
-            if (offerRow[StockIpoOffers.status] != "OPEN") {
-                return@transactionWithDeadlockRetry StockIpoResult(false, "offer_closed", "该 IPO 已结束申购。")
+    /** 14b. 清空全部标的的手绘预设队列（核心 4 级调试用）。 */
+    fun clearAllStockV2DrawQueues() {
+        transaction {
+            val ts = now()
+            StockV2Symbols.update({ StockV2Symbols.drawQueueCompact neq "" }) {
+                it[drawQueueCompact] = ""
+                it[updatedAt] = ts
             }
-            val sym = offerRow[StockIpoOffers.symbol]
-            val issueMilli = offerRow[StockIpoOffers.issuePriceMilli]
-            val offerShares = offerRow[StockIpoOffers.offerShares]
-            val maxPlayerCommit = roundHalfUpMdc(offerShares, issueMilli).coerceAtLeast(minSubMdc)
+        }
+    }
 
-            lockStockSubjectsSortedInTx(uid, ts = ts)
-            updateStockAccountIpInTx(uid, clientIp, ts)
-
-            val existingSub = StockIpoSubs.selectAll().where {
-                (StockIpoSubs.offerId eq offerId) and (StockIpoSubs.uid eq uid) and (StockIpoSubs.status eq "PENDING")
-            }.firstOrNull()
-            val prevCommit = existingSub?.get(StockIpoSubs.committedMdc) ?: 0L
-            if (prevCommit + amountMdc > maxPlayerCommit) {
-                return@transactionWithDeadlockRetry StockIpoResult(
-                    false,
-                    "sub_cap_exceeded",
-                    "个人单只 IPO 认缴总额不得超过当期公开发行市值（上限 $maxPlayerCommit MDC）。",
+    /** 15. 加载 `/stock` 内部趣味榜（今日收益 TopN + 高档订阅排面），仅查 StockV2Accounts 不锁全局表。 */
+    fun loadStockV2InternalBoards(todayKey: String, limit: Int = 10): StockV2InternalBoards = transaction {
+        val safeLimit = limit.coerceIn(1, 50)
+        val day = todayKey.trim().take(16)
+        val currentTs = now()
+        val profitTop = StockV2Accounts.join(
+            PlayerSubjects,
+            JoinType.LEFT,
+            onColumn = StockV2Accounts.id,
+            otherColumn = PlayerSubjects.id,
+        )
+            .select(StockV2Accounts.id, PlayerSubjects.lastName, StockV2Accounts.dayNetProfitMdc, StockV2Accounts.planTier)
+            .where { (StockV2Accounts.dayKey eq day) and (StockV2Accounts.dayNetProfitMdc greater 0L) }
+            .orderBy(StockV2Accounts.dayNetProfitMdc to SortOrder.DESC)
+            .limit(safeLimit)
+            .map { row ->
+                val uid = row[StockV2Accounts.id].value
+                StockV2BoardEntry(
+                    uid = uid,
+                    name = row.getOrNull(PlayerSubjects.lastName)?.ifBlank { uid } ?: uid,
+                    valueMdc = row[StockV2Accounts.dayNetProfitMdc],
+                    planTier = row[StockV2Accounts.planTier],
                 )
             }
-            val acc = StockAccounts.selectAll().where { StockAccounts.id eq uid }.first()
-            val curAvail = acc[StockAccounts.availableMdc]
-            val curFrozen = acc[StockAccounts.frozenMdc]
-            if (curAvail < amountMdc) {
-                return@transactionWithDeadlockRetry StockIpoResult(
-                    false,
-                    "insufficient_stock_cash",
-                    "证券可用资金不足（需冻结 $amountMdc MDC，当前可用 $curAvail MDC）。",
+        val highTiers = listOf("ULTRA", "PRO", "PLUS")
+        val subRows = StockV2Accounts.join(
+            PlayerSubjects,
+            JoinType.LEFT,
+            onColumn = StockV2Accounts.id,
+            otherColumn = PlayerSubjects.id,
+        )
+            .select(
+                StockV2Accounts.id,
+                PlayerSubjects.lastName,
+                StockV2Accounts.planTier,
+                StockV2Accounts.planExpiresAt,
+                StockV2Accounts.totalSpentSubMdc,
+            )
+            .where { StockV2Accounts.planTier inList highTiers }
+            .mapNotNull { row ->
+                val exp = row[StockV2Accounts.planExpiresAt]
+                if (exp != null && !exp.isAfter(currentTs)) return@mapNotNull null
+                val uid = row[StockV2Accounts.id].value
+                val tier = row[StockV2Accounts.planTier]
+                StockV2BoardEntry(
+                    uid = uid,
+                    name = row.getOrNull(PlayerSubjects.lastName)?.ifBlank { uid } ?: uid,
+                    valueMdc = row[StockV2Accounts.totalSpentSubMdc],
+                    planTier = tier,
                 )
             }
-
-            StockAccounts.update({ StockAccounts.id eq uid }) {
-                it[availableMdc] = curAvail - amountMdc
-                it[frozenMdc] = curFrozen + amountMdc
-                it[updatedAt] = ts
-            }
-            if (existingSub == null) {
-                StockIpoSubs.insert {
-                    it[StockIpoSubs.offerId] = offerId
-                    it[StockIpoSubs.uid] = uid
-                    it[StockIpoSubs.playerName] = cleanName
-                    it[StockIpoSubs.committedMdc] = amountMdc
-                    it[StockIpoSubs.status] = "PENDING"
-                    it[StockIpoSubs.createdAt] = ts
-                    it[StockIpoSubs.updatedAt] = ts
-                }
-            } else {
-                StockIpoSubs.update({ StockIpoSubs.id eq existingSub[StockIpoSubs.id] }) {
-                    it[committedMdc] = prevCommit + amountMdc
-                    it[StockIpoSubs.playerName] = cleanName
-                    it[updatedAt] = ts
-                }
-            }
-            StockIpoOffers.update({ StockIpoOffers.id eq offerId }) {
-                with(SqlExpressionBuilder) {
-                    it.update(totalSubscribedMdc, totalSubscribedMdc + amountMdc)
-                }
-            }
-            StockAudits.insert {
-                it[action] = "IPO_SUB"
-                it[StockAudits.uid] = uid
-                it[StockAudits.symbol] = sym
-                it[qty] = 0L
-                it[priceMilli] = issueMilli
-                it[mdcDelta] = -amountMdc
-                it[feeMdc] = 0L
-                it[detail] = "offerId=$offerId,frozen=$amountMdc"
-                it[createdAt] = ts
-            }
-            StockIpoResult(
-                success = true,
-                code = "ok",
-                message = "已冻结 $amountMdc MDC 参与新股 $sym 申购（待配售结果）。",
-                offerId = offerId,
-                symbol = sym,
-            )
-        }
-    }
-
-    private fun settleStockIpoOfferInTx(offerRow: ResultRow, listingDay: Int, ts: Instant): StockIpoResult {
-        val offerId = offerRow[StockIpoOffers.id].value
-        val sym = offerRow[StockIpoOffers.symbol]
-        val symName = offerRow[StockIpoOffers.name]
-        val sector = offerRow[StockIpoOffers.sector]
-        val issueMilli = offerRow[StockIpoOffers.issuePriceMilli]
-        val offerShares = offerRow[StockIpoOffers.offerShares]
-        val totalSupply = offerRow[StockIpoOffers.totalShares]
-
-        val subs = StockIpoSubs.selectAll().where {
-            (StockIpoSubs.offerId eq offerId) and (StockIpoSubs.status eq "PENDING")
-        }.orderBy(StockIpoSubs.id to SortOrder.ASC).toList()
-
-        data class SubCalc(
-            val subId: Int,
-            val uid: String,
-            val committedMdc: Long,
-            val maxShares: Long,
-            var allocShares: Long,
-            val fracScore: Double,
-        )
-
-        val calcs = subs.map { row ->
-            val committed = row[StockIpoSubs.committedMdc].coerceAtLeast(0L)
-            var maxSh = BigDecimal.valueOf(committed)
-                .multiply(BigDecimal.valueOf(1000L))
-                .divide(BigDecimal.valueOf(issueMilli.coerceAtLeast(1L)), 0, RoundingMode.DOWN)
-                .toLong()
-                .coerceAtLeast(0L)
-            while (maxSh > 0L && roundHalfUpMdc(maxSh, issueMilli) > committed) {
-                maxSh--
-            }
-            SubCalc(row[StockIpoSubs.id].value, row[StockIpoSubs.uid], committed, maxSh, 0L, 0.0)
-        }
-
-        val totalMaxReq = calcs.sumOf { it.maxShares }
-        val totalCommitted = calcs.sumOf { it.committedMdc }.coerceAtLeast(1L)
-        val allocatedCalcs = if (totalMaxReq <= offerShares) {
-            calcs.map { c -> c.copy(allocShares = c.maxShares) }
-        } else {
-            val tmp = calcs.map { c ->
-                val exact = offerShares.toDouble() * c.committedMdc.toDouble() / totalCommitted.toDouble()
-                val baseAlloc = exact.toLong().coerceIn(0L, c.maxShares)
-                c.copy(allocShares = baseAlloc, fracScore = exact - baseAlloc)
-            }
-            var rem = (offerShares - tmp.sumOf { it.allocShares }).coerceAtLeast(0L)
-            val orderedForLottery = tmp.sortedWith(
-                compareByDescending<SubCalc> { it.fracScore }
-                    .thenBy { sha256Hex("$offerId:${it.uid}") },
-            )
-            for (item in orderedForLottery) {
-                if (rem <= 0L) break
-                if (item.allocShares < item.maxShares) {
-                    item.allocShares += 1L
-                    rem--
-                }
-            }
-            tmp
-        }
-
-        var totalAllocatedShares = 0L
-        var totalSpentAllMdc = 0L
-        var totalRefundedAllMdc = 0L
-
-        allocatedCalcs.forEach { calc ->
-            val alloc = calc.allocShares.coerceAtLeast(0L)
-            val spent = if (alloc > 0L) roundHalfUpMdc(alloc, issueMilli).coerceAtMost(calc.committedMdc) else 0L
-            val refund = (calc.committedMdc - spent).coerceAtLeast(0L)
-            totalAllocatedShares += alloc
-            totalSpentAllMdc += spent
-            totalRefundedAllMdc += refund
-
-            val acc = StockAccounts.selectAll().where { StockAccounts.id eq calc.uid }.first()
-            StockAccounts.update({ StockAccounts.id eq calc.uid }) {
-                it[frozenMdc] = (acc[frozenMdc] - calc.committedMdc).coerceAtLeast(0L)
-                it[availableMdc] = acc[availableMdc] + refund
-                it[updatedAt] = ts
-            }
-
-            if (alloc > 0L) {
-                val pos = StockPositions.selectAll().where {
-                    (StockPositions.uid eq calc.uid) and (StockPositions.symbol eq sym)
-                }.firstOrNull()
-                if (pos == null) {
-                    StockPositions.insert {
-                        it[StockPositions.uid] = calc.uid
-                        it[StockPositions.symbol] = sym
-                        it[totalShares] = alloc
-                        it[frozenShares] = 0L
-                        it[t1LockedShares] = 0L
-                        it[unlockDay] = listingDay
-                        it[avgCostMilli] = issueMilli
-                        it[updatedAt] = ts
-                    }
-                } else {
-                    val prevSh = pos[StockPositions.totalShares]
-                    val newSh = prevSh + alloc
-                    val newAvg = ((prevSh * pos[StockPositions.avgCostMilli]) + (alloc * issueMilli)) / newSh.coerceAtLeast(1L)
-                    StockPositions.update({ StockPositions.id eq pos[StockPositions.id] }) {
-                        it[totalShares] = newSh
-                        it[avgCostMilli] = newAvg
-                        it[updatedAt] = ts
-                    }
-                }
-            }
-
-            StockIpoSubs.update({ StockIpoSubs.id eq calc.subId }) {
-                it[allocatedShares] = alloc
-                it[spentMdc] = spent
-                it[refundedMdc] = refund
-                it[status] = if (alloc > 0L) "ALLOCATED" else "REFUNDED"
-                it[updatedAt] = ts
-            }
-            StockAudits.insert {
-                it[action] = "IPO_ALLOC"
-                it[StockAudits.uid] = calc.uid
-                it[StockAudits.symbol] = sym
-                it[qty] = alloc
-                it[priceMilli] = issueMilli
-                it[mdcDelta] = refund - calc.committedMdc
-                it[feeMdc] = 0L
-                it[detail] = "offerId=$offerId,spent=$spent,refund=$refund"
-                it[createdAt] = ts
-            }
-        }
-
-        val poolReserve = (totalSpentAllMdc * 10L) / 100L
-        val issuerSink = totalSpentAllMdc - poolReserve
-        if (totalSpentAllMdc > 0L) {
-            StockMarketState.update({ StockMarketState.id eq "global" }) {
-                with(SqlExpressionBuilder) {
-                    it.update(insurancePoolMdc, insurancePoolMdc + poolReserve)
-                    it.update(burnedFeeMdc, burnedFeeMdc + issuerSink)
-                }
-                it[updatedAt] = ts
-            }
-        }
-
-        val finalMakerShares = (totalSupply - totalAllocatedShares).coerceAtLeast(0L)
-        StockSymbols.insertIgnore {
-            it[StockSymbols.id] = sym
-            it[StockSymbols.name] = symName
-            it[StockSymbols.sector] = sector
-            it[StockSymbols.isIndex] = false
-            it[StockSymbols.totalShares] = totalSupply
-            it[StockSymbols.makerShares] = finalMakerShares
-            it[StockSymbols.basePriceMilli] = issueMilli
-            it[StockSymbols.lastPriceMilli] = issueMilli
-            it[StockSymbols.anchorPriceMilli] = issueMilli
-            it[StockSymbols.prevCloseMilli] = issueMilli
-            it[StockSymbols.dayOpenMilli] = issueMilli
-            it[StockSymbols.dayHighMilli] = issueMilli
-            it[StockSymbols.dayLowMilli] = issueMilli
-            it[StockSymbols.ipoListedDay] = listingDay
-            it[StockSymbols.updatedAt] = ts
-        }
-        upsertStockBarInTx(sym, listingDay, issueMilli, issueMilli, issueMilli, issueMilli, 0L, 0L, ts)
-        StockIpoOffers.update({ StockIpoOffers.id eq offerId }) {
-            it[status] = "SETTLED"
-            it[listedDay] = listingDay
-            it[settledAt] = ts
-        }
-        StockNews.insert {
-            it[StockNews.tradingDay] = listingDay
-            it[StockNews.symbol] = sym
-            it[StockNews.headline] = "新股上市：$sym ($symName) 今日正式上市交易（配售 $totalAllocatedShares 股，首日 ±20% 限幅）！"
-            it[StockNews.impactBps] = 0
-            it[StockNews.oldAnchorMilli] = issueMilli
-            it[StockNews.newAnchorMilli] = issueMilli
-            it[StockNews.origin] = "IPO"
-            it[StockNews.createdAt] = ts
-        }
-        recomputeCompositeIndexInTx(listingDay, ts)
-
-        return StockIpoResult(
-            success = true,
-            code = "ok",
-            message = "IPO #$offerId ($sym) 已于第 $listingDay 交易日挂牌上市：配售 $totalAllocatedShares 股，退款 $totalRefundedAllMdc MDC。",
-            offerId = offerId,
-            symbol = sym,
-            allocatedShares = totalAllocatedShares,
-            spentMdc = totalSpentAllMdc,
-            refundedMdc = totalRefundedAllMdc,
+            .sortedWith(compareByDescending<StockV2BoardEntry> { stockV2TierOrder(it.planTier) }.thenByDescending { it.valueMdc })
+            .take(safeLimit)
+        StockV2InternalBoards(
+            todayProfitTop = profitTop,
+            topSubscribers = subRows,
         )
     }
 
-    fun settleStockIpoOffer(offerId: Int): StockIpoResult = transactionWithDeadlockRetry {
-        val ts = lockGlobalStockMarketInTx()
-        val offerRow = StockIpoOffers.selectAll().where { StockIpoOffers.id eq offerId }.firstOrNull()
-            ?: return@transactionWithDeadlockRetry StockIpoResult(false, "not_found", "未找到 IPO #$offerId。")
-        if (offerRow[StockIpoOffers.status] != "OPEN") {
-            return@transactionWithDeadlockRetry StockIpoResult(false, "already_settled", "IPO #$offerId 已结束或已上市。")
-        }
-        val stateRow = StockMarketState.selectAll().where { StockMarketState.id eq "global" }.firstOrNull()
-            ?: return@transactionWithDeadlockRetry StockIpoResult(false, "not_initialized", "股票市场尚未初始化。")
-        val curDay = stateRow[StockMarketState.tradingDay]
-        val subUids = StockIpoSubs.select(StockIpoSubs.uid)
-            .where { (StockIpoSubs.offerId eq offerId) and (StockIpoSubs.status eq "PENDING") }
-            .map { it[StockIpoSubs.uid] }
-        lockStockSubjectsSortedInTx(*subUids.toTypedArray(), ts = ts)
-        settleStockIpoOfferInTx(offerRow, curDay, ts)
+    /** 16. 检查玩家是否存在未结清的模拟盘资产（现金、持仓或活跃倍率单），供注销账号拦截。 */
+    fun hasActiveStockV2Commitments(uid: String): Boolean = transaction {
+        val hasCash = StockV2Accounts.select(StockV2Accounts.cashMdc)
+            .where { (StockV2Accounts.id eq uid) and (StockV2Accounts.cashMdc greater 0L) }
+            .limit(1)
+            .any()
+        if (hasCash) return@transaction true
+        val hasHoldings = StockV2Holdings.select(StockV2Holdings.id)
+            .where { (StockV2Holdings.uid eq uid) and (StockV2Holdings.shares greater 0L) }
+            .limit(1)
+            .any()
+        if (hasHoldings) return@transaction true
+        StockV2Positions.select(StockV2Positions.id)
+            .where { (StockV2Positions.uid eq uid) and (StockV2Positions.status eq "OPEN") }
+            .limit(1)
+            .any()
     }
 
-    fun advanceStockTradingDay(
-        anchorTargetMilliBySymbol: Map<String, Long>,
-        minEffectiveRoundMillis: Long = 15L * 60_000L,
-        forceAdvance: Boolean = false,
-        limitBps: Int = 1000,
-        ipoLimitBps: Int = 2000,
-        marginFeeBps: Int = 2,
-        minMarginFeeMdc: Long = 1L,
-        maxDailyMarginProfitMdc: Long = 1_500L,
-    ): StockDayRolloverResult = transactionWithDeadlockRetry {
-        val ts = lockGlobalStockMarketInTx()
-        val stateRow = StockMarketState.selectAll().where { StockMarketState.id eq "global" }.first()
-        val curDay = stateRow[StockMarketState.tradingDay]
-        val curAccumulated = stateRow[StockMarketState.activeRoundMillis]
-        if (!forceAdvance && curAccumulated < minEffectiveRoundMillis) {
-            val idxRow = StockSymbols.selectAll().where { StockSymbols.id eq "MDTIDX" }.firstOrNull()
-            val idxVal = idxRow?.get(StockSymbols.lastPriceMilli) ?: 100_000L
-            val prevIdx = idxRow?.get(StockSymbols.prevCloseMilli) ?: idxVal
-            val pct = if (prevIdx > 0L) (idxVal - prevIdx) * 100.0 / prevIdx else 0.0
-            return@transactionWithDeadlockRetry StockDayRolloverResult(false, curDay, curAccumulated, idxVal, pct)
-        }
-
-        val newDay = curDay + 1
-        // 锁定即将日结强平/自动平仓的杠杆持仓玩家、到期 IPO 申购玩家以及所有在途挂单玩家，杜绝死锁与丢更新
-        val openMarginUids = StockMarginPositions.select(StockMarginPositions.uid)
-            .where { StockMarginPositions.status eq "OPEN" }
-            .map { it[StockMarginPositions.uid] }
-        val dueIpos = StockIpoOffers.selectAll().where {
-            (StockIpoOffers.status eq "OPEN") and (StockIpoOffers.endDay lessEq newDay)
-        }.toList()
-        val dueIpoIds = dueIpos.map { it[StockIpoOffers.id].value }
-        val dueIpoUids = if (dueIpoIds.isEmpty()) {
-            emptyList()
-        } else {
-            StockIpoSubs.select(StockIpoSubs.uid)
-                .where { (StockIpoSubs.offerId inList dueIpoIds) and (StockIpoSubs.status eq "PENDING") }
-                .map { it[StockIpoSubs.uid] }
-        }
-        val openOrderUids = StockOrders.select(StockOrders.uid)
-            .where { StockOrders.status inList listOf("OPEN", "PARTIAL") }
-            .map { it[StockOrders.uid] }
-        lockStockSubjectsSortedInTx(*(openMarginUids + dueIpoUids + openOrderUids).distinct().toTypedArray(), ts = ts)
-
-        // 先按当期基本面推进各上市股票锚定价，再按新基本面标记价强平与日结 >10x 高倍杠杆仓位
-        val stocks = StockSymbols.selectAll().where { StockSymbols.isIndex eq false }.toList()
-        stocks.forEach { row ->
-            val sym = row[StockSymbols.id].value
-            val prevLast = row[StockSymbols.lastPriceMilli]
-            val newAnchor = (anchorTargetMilliBySymbol[sym] ?: row[StockSymbols.anchorPriceMilli]).coerceAtLeast(10_000L)
-            StockSymbols.update({ StockSymbols.id eq sym }) {
-                it[prevCloseMilli] = prevLast
-                it[anchorPriceMilli] = newAnchor
-                it[dayOpenMilli] = prevLast
-                it[dayHighMilli] = prevLast
-                it[dayLowMilli] = prevLast
-                it[dayVolume] = 0L
-                it[dayTurnoverMdc] = 0L
-                it[updatedAt] = ts
-            }
-            upsertStockBarInTx(sym, newDay, prevLast, prevLast, prevLast, prevLast, 0L, 0L, ts)
-        }
-
-        val (autoClosedCount, liqList) = runStockMarginLiquidationSweepInTx(
-            targetSymbols = null,
-            autoCloseAboveLev10 = true,
-            marginFeeBps = marginFeeBps,
-            minFeeMdc = minMarginFeeMdc,
-            maxDailyMarginProfitMdc = maxDailyMarginProfitMdc,
-            ts = ts,
-        )
-
-        // 仅清理仍带 T+1 锁仓数的跨日持仓，避免每日扫描全历史 0 锁仓行
-        StockPositions.update({ (StockPositions.unlockDay lessEq newDay) and (StockPositions.t1LockedShares greater 0L) }) {
-            it[t1LockedShares] = 0L
-            it[updatedAt] = ts
-        }
-
-        val settledIpoSyms = mutableListOf<String>()
-        dueIpos.forEach { offerRow ->
-            val res = settleStockIpoOfferInTx(offerRow, newDay, ts)
-            if (res.success && res.symbol != null) settledIpoSyms += res.symbol
-        }
-
-        // 日结强制撤销超出新交易日涨跌停区间的隔夜残留限价挂单，并原数退还冻结资金或解锁股份
-        val newBandsBySym = StockSymbols.selectAll().where { StockSymbols.isIndex eq false }.associate { sRow ->
-            val sym = sRow[StockSymbols.id].value
-            val effBps = effectiveStockLimitBps(
-                isIndex = false,
-                ipoListedDay = sRow[StockSymbols.ipoListedDay],
-                tradingDay = newDay,
-                normalLimitBps = limitBps,
-                ipoDay1LimitBps = ipoLimitBps,
-            )
-            sym to computeLimitBoundsMilli(sRow[StockSymbols.prevCloseMilli], effBps)
-        }
-        val activeResting = StockOrders.selectAll()
-            .where { StockOrders.status inList listOf("OPEN", "PARTIAL") }
-            .toList()
-        activeResting.forEach { oRow ->
-            val sym = oRow[StockOrders.symbol]
-            val band = newBandsBySym[sym] ?: return@forEach
-            val ordPrice = oRow[StockOrders.limitPriceMilli]
-            if (ordPrice in band.first..band.second) return@forEach
-
-            val ordId = oRow[StockOrders.id].value
-            val oUid = oRow[StockOrders.uid]
-            val oSide = oRow[StockOrders.side]
-            val remQty = (oRow[StockOrders.qty] - oRow[StockOrders.filledQty]).coerceAtLeast(0L)
-            val remFrozenCash = oRow[StockOrders.frozenRemainingMdc]
-
-            if (oSide == "BUY" && remFrozenCash > 0L) {
-                StockAccounts.update({ StockAccounts.id eq oUid }) {
-                    with(SqlExpressionBuilder) {
-                        it.update(StockAccounts.availableMdc, StockAccounts.availableMdc + remFrozenCash)
-                        it.update(StockAccounts.frozenMdc, StockAccounts.frozenMdc - remFrozenCash)
-                    }
-                    it[StockAccounts.updatedAt] = ts
-                }
-            } else if (oSide == "SELL" && remQty > 0L) {
-                val pos = StockPositions.selectAll().where {
-                    (StockPositions.uid eq oUid) and (StockPositions.symbol eq sym)
-                }.firstOrNull()
-                if (pos != null) {
-                    StockPositions.update({ StockPositions.id eq pos[StockPositions.id] }) {
-                        it[StockPositions.frozenShares] = (pos[StockPositions.frozenShares] - remQty).coerceAtLeast(0L)
-                        it[StockPositions.updatedAt] = ts
-                    }
-                }
-            }
-            StockOrders.update({ StockOrders.id eq ordId }) {
-                it[StockOrders.status] = "CANCELLED"
-                it[StockOrders.frozenRemainingMdc] = 0L
-                it[StockOrders.updatedAt] = ts
-            }
-            StockAudits.insert {
-                it[action] = "ORDER_CANCEL"
-                it[StockAudits.uid] = oUid
-                it[StockAudits.symbol] = sym
-                it[StockAudits.qty] = remQty
-                it[priceMilli] = ordPrice
-                it[mdcDelta] = remFrozenCash
-                it[feeMdc] = 0L
-                it[detail] = "orderId=$ordId,reason=DAY_LIMIT_EXPIRED,day=$newDay"
-                it[createdAt] = ts
-            }
-        }
-
-        val idxRow = StockSymbols.selectAll().where { StockSymbols.id eq "MDTIDX" }.firstOrNull()
-        val oldIdxPrev = idxRow?.get(StockSymbols.lastPriceMilli) ?: 100_000L
-        if (idxRow != null) {
-            StockSymbols.update({ StockSymbols.id eq "MDTIDX" }) {
-                it[prevCloseMilli] = oldIdxPrev
-                it[dayOpenMilli] = oldIdxPrev
-                it[dayHighMilli] = oldIdxPrev
-                it[dayLowMilli] = oldIdxPrev
-                it[dayVolume] = 0L
-                it[dayTurnoverMdc] = 0L
-                it[updatedAt] = ts
-            }
-        }
-        val newIdx = recomputeCompositeIndexInTx(newDay, ts)
-
-        StockMarketState.update({ StockMarketState.id eq "global" }) {
-            it[tradingDay] = newDay
-            it[activeRoundMillis] = 0L
-            it[lastMakerDay] = newDay
-            it[makerDailyNetSpentMdc] = 0L
-            it[updatedAt] = ts
-        }
-        StockAudits.insert {
-            it[action] = "DAY_CLOSE"
-            it[uid] = "system:stock"
-            it[symbol] = "MDTIDX"
-            it[qty] = 0L
-            it[priceMilli] = newIdx
-            it[mdcDelta] = 0L
-            it[feeMdc] = 0L
-            it[detail] = "day=$curDay->$newDay,elapsedMs=$curAccumulated,autoLev=$autoClosedCount,liq=${liqList.size}"
-            it[createdAt] = ts
-        }
-        val auditCutoff = ts.minusSeconds(KEEP_STOCK_AUDITS_DAYS * 86_400L)
-        StockAudits.deleteWhere { StockAudits.createdAt less auditCutoff }
-        val pct = if (oldIdxPrev > 0L) (newIdx - oldIdxPrev) * 100.0 / oldIdxPrev else 0.0
-        StockDayRolloverResult(
-            advanced = true,
-            newTradingDay = newDay,
-            activeRoundMillis = 0L,
-            indexMilli = newIdx,
-            indexChangePct = pct,
-            autoClosedMarginCount = autoClosedCount,
-            liquidatedMarginCount = liqList.size,
-            liquidatedNotices = liqList,
-            settledIpoSymbols = settledIpoSyms,
-        )
+    /** 17. 在既有事务中删除单用户的模拟盘 v2 业务数据（不锁全局表）。 */
+    fun deleteStockV2PlayerDataInTx(uid: String) {
+        StockV2Positions.deleteWhere { StockV2Positions.uid eq uid }
+        StockV2Holdings.deleteWhere { StockV2Holdings.uid eq uid }
+        StockV2Accounts.deleteWhere { StockV2Accounts.id eq uid }
     }
 }

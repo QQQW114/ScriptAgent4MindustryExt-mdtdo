@@ -289,6 +289,6 @@ pwsh -NoProfile -File tools/db-migration/Invoke-MdtPgMigration.ps1 `
 ## 维护边界
 
 - 功能脚本负责晋升、成就、赞踩限制等业务规则，存储层负责表和事务。`MdtSettings` 用于小型全局设置，结构化业务数据使用独立表。排行榜以联表和 SQL 聚合读取批量结果。
-- 新增游戏内邮件、背包或玩家股票交易时，各业务使用独立表。按账号、对象 ID、状态和时间等实际查询条件建立索引，同一个业务单号用唯一约束做幂等控制。
+- 新增游戏内邮件、背包或扩展经济玩法时，各业务使用独立表（例如社区模拟盘使用 `MdtStockV2State`、`MdtStockV2Symbols`、`MdtStockV2Accounts`、`MdtStockV2Holdings`、`MdtStockV2Positions` 五张轻量表，详见 [模拟盘文档](stock-market.md)）。按账号、对象 ID、状态和时间等实际查询条件建立索引，同一个业务单号用唯一约束做幂等控制。
 - 涉及 MDC、物品或持仓的业务应将流水与当前余额分开存储。扣款使用数据库条件更新，例如 `UPDATE ... SET balance = balance - :cost WHERE ... AND balance >= :cost`，以受影响行数判断成功。在同一个事务中扣减余额并写入唯一单号流水，重复单号不得再次扣款。
 - 门户使用专用 `web_readonly` 角色查询公开排行榜视图，见 [门户 Web](web-portal.md)。
