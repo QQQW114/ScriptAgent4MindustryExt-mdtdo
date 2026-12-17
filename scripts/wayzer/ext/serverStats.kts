@@ -1,3 +1,4 @@
+@file:Depends("coreLibrary/db", "统计区间聚合")
 @file:Depends("wayzer/mdtDatabase", "MDT数据库持久化")
 @file:Depends("wayzer/user/trustLevel", "MDT信任等级")
 
@@ -25,6 +26,9 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.jetbrains.exposed.sql.Transaction
+import org.jetbrains.exposed.sql.and
+import org.jetbrains.exposed.sql.count
 
 /**
  * 服务器状态统计（可分离设计）：
@@ -392,10 +396,29 @@ private fun mergedDaily(days: Int): Map<String, MdtStorage.StatsDailyRecord> {
     return merged
 }
 
-private fun dailyActiveCount(date: String): Long {
-    if (date == todayDateString()) return stats.todayPlayers
-    return runCatching { MdtStorage.countStatsActivePlayers(date) }.getOrDefault(0L)
+private fun Transaction.queryHistoricalActiveCounts(fromInclusive: LocalDate, untilExclusive: LocalDate): Map<String, Long> {
+    val table = MdtStorage.StatsActivePlayers
+    val date = table.date
+    val count = table.uid.count() // subject_uid 非空；与单日 COUNT(*) 等价。
+    val oldest = fromInclusive.toString()
+    val today = untilExclusive.toString()
+    return table.select(date, count)
+        .where { (date greaterEq oldest) and (date less today) }
+        .groupBy(date)
+        .associate { row -> row[date] to row[count] }
 }
+
+private fun historicalActiveCounts(fromInclusive: LocalDate, untilExclusive: LocalDate): Map<String, Long> =
+    runCatching {
+        MdtStorage.inTransaction { queryHistoricalActiveCounts(fromInclusive, untilExclusive) }
+    }.getOrElse { error ->
+        logger.warning("服务器状态统计读取区间活跃人数失败，回退到逐日读取: ${error.javaClass.simpleName}")
+        // 保留原有的逐日容错：部分日期能查到时仍然显示；单日失败由 0 填补。
+        generateSequence(fromInclusive) { it.plusDays(1) }.takeWhile { it < untilExclusive }.associate { date ->
+            val key = date.toString()
+            key to runCatching { MdtStorage.countStatsActivePlayers(key) }.getOrDefault(0L)
+        }
+    }
 
 private fun buildStatsJson(): String {
     val snap = latestSnapshot
@@ -406,6 +429,8 @@ private fun buildStatsJson(): String {
 
     // 近 N 天曲线：固定补齐缺失日期（没有数据的日子显示 0，而不是断线）。
     val todayDate = runCatching { LocalDate.parse(today) }.getOrNull() ?: LocalDate.now()
+    val windowStart = todayDate.minusDays((days - 1).toLong())
+    val historicalPlayers = historicalActiveCounts(windowStart, todayDate)
 
     val series = (days - 1 downTo 0).map { offset ->
         val date = todayDate.minusDays(offset.toLong())
@@ -413,7 +438,7 @@ private fun buildStatsJson(): String {
         val row = merged[key]
         DaySeriesPoint(
             label = date.format(DAY_LABEL_FORMATTER),
-            players = dailyActiveCount(key),
+            players = if (key == today) stats.todayPlayers else historicalPlayers[key] ?: 0L,
             joins = row?.joins ?: 0L,
             chat = row?.chatMessages ?: 0L,
             playMillis = row?.playMillis ?: 0L,
@@ -421,7 +446,7 @@ private fun buildStatsJson(): String {
     }
 
     val communityDaily = stats.communityDaily
-    val windowCutoff = todayDate.minusDays((days - 1).toLong()).toString()
+    val windowCutoff = windowStart.toString()
     var windowPosts = 0L
     var windowComments = 0L
     var windowLikes = 0L
@@ -549,11 +574,12 @@ private fun buildStatusText(): String {
         return "[yellow]服务器状态统计已关闭[gray]（/serverstats on 开启；Web 仍可展示最后一次写入的数据）"
     }
     val snap = latestSnapshot
+    val today = mergedDaily(2)[stats.date]
     return """
         |[green]服务器状态统计[]
         |[cyan]输出文件：[white]${statsOutputFile().path}
         |[cyan]统计日期：[white]${stats.date}[gray]（每日明细起始 ${stats.firstRecordedDate.ifEmpty { "尚未写入" }}）
-        |[cyan]今日：[white]${stats.todayPlayers}[cyan] 人游玩，人流量 [white]${mergedDaily(2)[stats.date]?.joins ?: 0L}[cyan]，聊天 [white]${mergedDaily(2)[stats.date]?.chatMessages ?: 0L}[cyan] 条，峰值在线 [white]${stats.pendingPeakOnline}
+        |[cyan]今日：[white]${stats.todayPlayers}[cyan] 人游玩，人流量 [white]${today?.joins ?: 0L}[cyan]，聊天 [white]${today?.chatMessages ?: 0L}[cyan] 条，峰值在线 [white]${stats.pendingPeakOnline}
         |[cyan]累计：[white]${stats.totalPlayers}[cyan] 人游玩，人流量 [white]${stats.totalFlow}[cyan]，聊天 [white]${stats.totalChat}[cyan] 条，在线时长 [white]${stats.totalPlayMillis / 3_600_000L}[cyan] 小时
         |[cyan]社区累计：[white]帖子 ${stats.totalForumPosts}[gray]|[white]评论 ${stats.totalForumComments}[gray]|[white]赞 ${stats.totalLikes}[gray]|[white]踩 ${stats.totalDislikes}[gray]|[white]认可 ${stats.totalRecognitions}
         |[cyan]等级分布(累计)：[white]0级 ${stats.rank0}[gray]|[white]1级 ${stats.rank1}[gray]|[white]2级 ${stats.rank2}[gray]|[white]3级 ${stats.rank3}[gray]|[white]3+级 ${stats.rank3plus}

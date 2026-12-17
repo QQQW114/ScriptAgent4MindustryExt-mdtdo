@@ -30,6 +30,10 @@ import mindustry.gen.Call
 import mindustry.gen.Groups
 import mindustry.gen.Player
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.attribute.BasicFileAttributes
+import java.nio.file.attribute.FileTime
 import java.util.Arrays
 import kotlin.time.Duration.Companion.seconds
 
@@ -53,6 +57,18 @@ private var lastPlayAt = 0L
 private val syncedSoundAssets = mutableMapOf<String, MutableSet<String>>()
 private val recentJoinAt = mutableMapOf<String, Long>()
 private var lastDiskSoundWarnings: List<String> = emptyList()
+private val diskSoundCache = HashMap<Path, CachedDiskSound>()
+
+private data class DiskSoundStamp(
+    val canonicalPath: Path,
+    val size: Long,
+    val lastModified: FileTime,
+    val created: FileTime,
+    val fileKey: Any?,
+)
+
+private data class CachedDiskSound(val stamp: DiskSoundStamp, val hash: ByteArray)
+private data class DiskSoundFile(val file: File, val issue: String?, val hash: ByteArray?)
 
 private data class SoundEffectEntry(
     val index: Int,
@@ -131,13 +147,7 @@ private fun relativeSoundAssetPath(file: File): String =
     soundAssetDir().toPath().relativize(file.toPath()).toString().replace('\\', '/')
 
 private fun soundFileIssue(file: File): String? {
-    val header = runCatching {
-        file.inputStream().use { input ->
-            val buffer = ByteArray(16)
-            val len = input.read(buffer)
-            if (len <= 0) ByteArray(0) else buffer.copyOf(len)
-        }
-    }.getOrNull() ?: return null
+    val header = file.inputStream().use { input -> input.readNBytes(16) }
     val ext = file.extension.lowercase()
     val isOgg = header.size >= 4 && header[0] == 'O'.code.toByte() && header[1] == 'g'.code.toByte() &&
         header[2] == 'g'.code.toByte() && header[3] == 'S'.code.toByte()
@@ -153,6 +163,43 @@ private fun soundFileIssue(file: File): String? {
         ext == "mp3" && !isMp3 -> "${file.name} 扩展名为 .mp3，但文件头不像 MP3；若客户端无声，请重新转码。"
         else -> null
     }
+}
+
+private fun diskSoundStamp(file: File): DiskSoundStamp? = runCatching {
+    val canonical = file.canonicalFile.toPath()
+    val attr = Files.readAttributes(canonical, BasicFileAttributes::class.java)
+    if (!attr.isRegularFile) return null
+    DiskSoundStamp(canonical, attr.size(), attr.lastModifiedTime(), attr.creationTime(), attr.fileKey())
+}.getOrNull()
+
+private fun inspectDiskSounds(
+    root: File,
+    cache: MutableMap<Path, CachedDiskSound>,
+    force: Boolean,
+): List<DiskSoundFile> = synchronized(cache) {
+    val seen = HashSet<Path>()
+    val files = audioFiles(root).map { file ->
+        // 用实际条目作键，避免不同文件名或扩展名的链接共享文件头判定。
+        val key = file.absoluteFile.toPath().normalize()
+        seen.add(key)
+        val stamp = diskSoundStamp(file)
+        val cached = if (!force && stamp != null) cache[key]?.takeIf { it.stamp == stamp } else null
+        if (cached != null) {
+            DiskSoundFile(file, null, cached.hash)
+        } else {
+            cache.remove(key)
+            val check = runCatching { soundFileIssue(file) }
+            val issue = check.getOrNull()
+            val hash = if (issue == null) runCatching { Fi(file).sha256() }.getOrNull() else null
+            // 读取失败或读取中被替换时不留下缓存，请求仍沿用原有兜底。
+            if (check.isSuccess && issue == null && hash != null && stamp != null && diskSoundStamp(file) == stamp) {
+                cache[key] = CachedDiskSound(stamp, hash)
+            }
+            DiskSoundFile(file, issue, hash)
+        }
+    }
+    cache.keys.retainAll(seen)
+    files
 }
 
 private fun sfxAssetName(name: String): String = "sfx-$name"
@@ -200,10 +247,9 @@ private fun registerAudioAssetFromFile(
     return true
 }
 
-private fun ensureSoundAssetsFromDisk(): Int {
+private fun ensureSoundAssetsFromDisk(files: List<DiskSoundFile>): Int {
     val soundSeq = loadedSoundSeq() ?: return 0
     val musicSeq = loadedMusicSeq()
-    val files = audioFiles(soundAssetDir())
     if (files.isEmpty()) {
         lastDiskSoundWarnings = emptyList()
         return 0
@@ -211,7 +257,8 @@ private fun ensureSoundAssetsFromDisk(): Int {
 
     var changed = 0
     val warnings = mutableListOf<String>()
-    files.forEach { file ->
+    files.forEach { inspected ->
+        val file = inspected.file
         val path = relativeSoundAssetPath(file)
         val name = file.nameWithoutExtension
         val assetName = sfxAssetName(name)
@@ -219,7 +266,7 @@ private fun ensureSoundAssetsFromDisk(): Int {
         // 因此 music path 必须让文件名本身带 sfx- 前缀，不能只放进 sfx/ 子目录。
         val musicPath = "$assetName.${file.extension.lowercase()}"
         val legacyMusicPath = "sfx/$path"
-        val issue = soundFileIssue(file)
+        val issue = inspected.issue
         if (issue != null) {
             warnings += issue
             var removed = false
@@ -238,7 +285,7 @@ private fun ensureSoundAssetsFromDisk(): Int {
             return@forEach
         }
 
-        val hash = runCatching { Fi(file).sha256() }.getOrNull()
+        val hash = inspected.hash
         if (registerAudioAssetFromFile(soundSeq, "mindustry.mod.data.SoundAsset", path, name, file, hash)) {
             changed++
         }
@@ -264,7 +311,9 @@ private fun ensureSoundAssetsFromDisk(): Int {
 }
 
 private fun ensureSoundAssetsForWorld(reason: String = "manual"): Int =
-    runCatching { ensureSoundAssetsFromDisk() }.getOrElse {
+    runCatching {
+        if (loadedSoundSeq() == null) 0 else ensureSoundAssetsFromDisk(inspectDiskSounds(soundAssetDir(), diskSoundCache, force = true))
+    }.getOrElse {
         logger.warning("刷新服务器小音效资产失败($reason): ${it.stackTraceToString()}")
         0
     }
@@ -283,12 +332,17 @@ private fun normalizeSoundKey(text: String): String {
 }
 
 private fun loadedSoundEffects(): List<SoundEffectEntry> {
-    runCatching { ensureSoundAssetsFromDisk() }.onFailure {
+    if (currentDataManager() == null) return emptyList()
+    val diskFiles = inspectDiskSounds(soundAssetDir(), diskSoundCache, force = false)
+    runCatching { ensureSoundAssetsFromDisk(diskFiles) }.onFailure {
         logger.warning("热注册服务器小音效资产失败: ${it.stackTraceToString()}")
     }
+    return soundEntriesFromLoadedAssets(diskFiles)
+}
+
+private fun soundEntriesFromLoadedAssets(diskFiles: List<DiskSoundFile>): List<SoundEffectEntry> {
     val data = currentDataManager() ?: return emptyList()
     val sounds = (callNoArg(data, "getSounds") as? Iterable<*>) ?: return emptyList()
-    val diskFiles = audioFiles(soundAssetDir())
     val entries = mutableListOf<SoundEffectEntry>()
     var nextId = dataAssetSoundIdOffset + 1
     val soundAssetByKey = mutableMapOf<String, Triple<Int, String?, Sound>>()
@@ -308,8 +362,9 @@ private fun loadedSoundEffects(): List<SoundEffectEntry> {
         soundAssetByKey[name] = Triple(id, hash, sound)
     }
 
-    diskFiles.forEach { file ->
-        if (soundFileIssue(file) != null) return@forEach
+    diskFiles.forEach { inspected ->
+        if (inspected.issue != null) return@forEach
+        val file = inspected.file
         val path = relativeSoundAssetPath(file)
         val name = file.nameWithoutExtension
         val resolved = soundAssetByKey[path] ?: soundAssetByKey[name] ?: return@forEach
@@ -345,8 +400,7 @@ private fun resolveSoundEffect(input: String?): SoundEffectEntry? {
     }
 }
 
-private fun soundEffectListText(): String {
-    val entries = loadedSoundEffects()
+private fun soundEffectListText(entries: List<SoundEffectEntry> = loadedSoundEffects()): String {
     return buildString {
         appendLine("[cyan]服务器小音效列表")
         appendLine("[gray]目录：[white]${soundAssetDir().absolutePath}")
@@ -1089,10 +1143,13 @@ command("sfx", "管理指令：播放服务器预置小音效") {
             "list", "列表" -> reply(soundEffectListText().with())
             "dir", "目录" -> reply("[cyan]小音效目录：[white]${soundAssetDir().absolutePath}".with())
             "reload", "重载", "刷新资产" -> {
-                val changed = runCatching { ensureSoundAssetsFromDisk() }.getOrElse {
+                val (changed, entries) = runCatching {
+                    val diskFiles = inspectDiskSounds(soundAssetDir(), diskSoundCache, force = true)
+                    ensureSoundAssetsFromDisk(diskFiles) to soundEntriesFromLoadedAssets(diskFiles)
+                }.getOrElse {
                     returnReply("[red]刷新小音效资产失败：[white]${it.message ?: it.javaClass.simpleName}".with())
                 }
-                reply("[green]已刷新小音效资产，变更 $changed 个。\n${soundEffectListText()}".with())
+                reply("[green]已刷新小音效资产，变更 $changed 个。\n${soundEffectListText(entries)}".with())
             }
             "sync", "同步", "同步资产" -> {
                 syncSoundAssetsToPlayers(p?.name ?: "控制台", p)
