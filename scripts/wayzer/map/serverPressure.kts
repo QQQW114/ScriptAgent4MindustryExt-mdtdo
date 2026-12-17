@@ -239,15 +239,17 @@ private fun stabilizeTrafficLevel(mode: String, rawTraffic: Int): Int {
         trafficUpgradeSamples = 0
         return trafficLevelState
     }
-    // 升档需要连续多次采样确认，避免单次瞬时上行毛刺引发 L1/L2 横跳或误进 L3。
-    if (trafficUpgradeCandidateLevel != rawTraffic) {
+    // 只要连续采样均高于当前等级即累计确认，并取窗口内最低目标等级，
+    // 避免 L2/L3 交替波动把防抖计数器反复清零导致无法升档。
+    if (trafficUpgradeSamples <= 0) {
         trafficUpgradeCandidateLevel = rawTraffic
         trafficUpgradeSamples = 1
     } else {
+        trafficUpgradeCandidateLevel = minOf(trafficUpgradeCandidateLevel, rawTraffic)
         trafficUpgradeSamples++
     }
     if (trafficUpgradeSamples >= required) {
-        trafficLevelState = rawTraffic
+        trafficLevelState = trafficUpgradeCandidateLevel
         trafficUpgradeCandidateLevel = 0
         trafficUpgradeSamples = 0
     }
@@ -373,10 +375,13 @@ private fun syncTrafficPressureLevel(mode: String, syncTrafficAvg: Double, budge
 private fun networkPressureLevel(totalAvg: Double, budget: Double): Int {
     if (budget <= 0.0) return 0
     val n = with(trafficMonitor) { networkTransferSnapshot() }
+    // 单个半开/弱网僵尸连接在空闲低流量下不应把全服网络保护推到 L2/L3；
+    // 仅当总上行已过半或同时积压多名入服连接时，才把待加入等待时长计入网络压力。
+    val joinWaitRelevant = totalAvg >= budget * 0.50 || n.joiningConnections >= 3
     return when {
-        totalAvg >= budget * trafficCriticalRatio || n.congestedConnections >= 2 || n.oldestJoiningMillis >= 60_000L -> 3
-        totalAvg >= budget * trafficLimitRatio || n.congestedConnections >= 1 || n.oldestJoiningMillis >= 30_000L -> 2
-        totalAvg >= budget * trafficWarnRatio || (n.activeStreams > 0 && n.oldestJoiningMillis >= 12_000L) -> 1
+        totalAvg >= budget * trafficCriticalRatio || n.congestedConnections >= 2 || (joinWaitRelevant && n.oldestJoiningMillis >= 60_000L) -> 3
+        totalAvg >= budget * trafficLimitRatio || n.congestedConnections >= 1 || (joinWaitRelevant && n.oldestJoiningMillis >= 30_000L) -> 2
+        totalAvg >= budget * trafficWarnRatio || (joinWaitRelevant && n.activeStreams > 0 && n.oldestJoiningMillis >= 12_000L) -> 1
         else -> 0
     }
 }

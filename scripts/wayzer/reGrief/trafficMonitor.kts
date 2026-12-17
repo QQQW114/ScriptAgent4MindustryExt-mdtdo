@@ -27,6 +27,7 @@ private val historySamples by config.key(30, "上行统计保留采样数")
 private val averageSamples by config.key(3, "上行显示滑动平均采样数")
 private val worldLoadTransferWindowMillis by config.key(20_000L, "换图后世界流保护窗口时长(ms)")
 private val transferWindowTailMillis by config.key(8_000L, "入服或重同步结束后的传输尾波缓冲时长(ms)")
+private val maxActiveJoinAgeMillis by config.key(25_000L, "单个入服或资产连接计入传输保护窗口的最长时长(ms)，防止半开僵尸连接长期锁死压力判定")
 
 // 上行统计来源：Windows 网卡累计 Sent 字节（netstat -e）。
 // 本系统仅支持 Windows（生产与开发均为 Windows，不支持 Linux）。
@@ -261,8 +262,11 @@ private fun liveNetworkSnapshot(): NetworkTransferSnapshot {
     var tcpMax = 0
     var congested = 0
     var joiningCount = 0
+    var freshJoiningCount = 0
     var oldestJoining = 0L
     var assetStreams = 0
+    var freshAssetStreams = 0
+    val maxJoinAge = maxActiveJoinAgeMillis.coerceAtLeast(5_000L)
 
     for (con in connections) {
         val q = tcpQueueBytes(con)
@@ -271,13 +275,16 @@ private fun liveNetworkSnapshot(): NetworkTransferSnapshot {
         // B477+ 服务端 TCP write buffer 默认 32768B，超过 24KB 视为明显积压。
         if (q >= 24 * 1024) congested++
         if (!con.hasDisconnected) {
+            val waitMs = (now - con.connectTime).coerceAtLeast(0L)
             if (con.hasBegunConnecting && !con.hasConnected) {
                 joiningCount++
-                val waitMs = (now - con.connectTime).coerceAtLeast(0L)
                 if (waitMs > oldestJoining) oldestJoining = waitMs
+                // 超时半开/卡握手连接（如弱网丢包）仍计入观测，但不应无限期延长传输保护窗口。
+                if (waitMs <= maxJoinAge) freshJoiningCount++
             }
             if (con.determiningAssets || con.receivingAssets) {
                 assetStreams++
+                if (con.hasConnected || waitMs <= maxJoinAge) freshAssetStreams++
             }
         }
     }
@@ -286,11 +293,12 @@ private fun liveNetworkSnapshot(): NetworkTransferSnapshot {
     val resyncActive = coordinator.enabled &&
         (coordinator.activeReason != null || now < coordinator.recoveryUntilMillis)
     val activeStreams = assetStreams + if (resyncActive) 1 else 0
+    val freshTransferActive = freshJoiningCount > 0 || freshAssetStreams > 0 || resyncActive
 
     val worldLoadActive: Boolean
     val tailActive: Boolean
     synchronized(lock) {
-        if (joiningCount > 0 || activeStreams > 0) {
+        if (freshTransferActive) {
             lastTransferActivityMillis = maxOf(lastTransferActivityMillis, now)
         }
         worldLoadActive = now < worldLoadTransferUntilMillis
@@ -303,8 +311,8 @@ private fun liveNetworkSnapshot(): NetworkTransferSnapshot {
     val reason = when {
         worldLoadActive -> "换图世界流"
         resyncActive -> coordinator.activeReason?.let { "内部重同步:$it" } ?: "内部重同步恢复"
-        assetStreams > 0 -> "资产传输"
-        joiningCount > 0 -> "玩家入服世界流"
+        freshAssetStreams > 0 -> "资产传输"
+        freshJoiningCount > 0 -> "玩家入服世界流"
         tailActive -> "传输尾波"
         else -> ""
     }
