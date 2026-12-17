@@ -272,9 +272,9 @@ private fun priceChangePct(current: Long, base: Long): Double? =
 
 private fun quoteDeltaText(current: Long, base: Long): String = when {
     priceChangePct(current, base) == null -> "暂无昨收"
-    current == base -> "0.00% 持平"
-    current > base -> "${formatPct(current, base)} 上涨"
-    else -> "${formatPct(current, base)} 下跌"
+    current == base -> "较昨收 0.00% 持平"
+    current > base -> "较昨收 ${formatPct(current, base)} 上涨"
+    else -> "较昨收 ${formatPct(current, base)} 下跌"
 }
 
 private data class MarketTrendPoint(val day: Int, val pct: Double)
@@ -1442,12 +1442,8 @@ suspend fun openStockMarketMenu(player: Player) {
                         breadcrumbBar("社区生态模拟盘")
                         row()
                     }
-                    table(cell = { growX(); padBottom(4f) }) {
-                        table(align = "left", cell = { growX() }) {
-                            label("[gold]社区模拟盘[]", align = "left", wrap = true, cell = { growX(); minWidth(0f) })
-                            row()
-                            label("[#9eafc4]虚拟 MDC，仅供游戏娱乐，无现实价值。[]", align = "left", wrap = true, cell = { growX(); minWidth(0f); padTop(2f) })
-                        }
+                    table(cell = { growX(); minWidth(0f); padBottom(4f) }) {
+                        label("[gold]MDT DO 社区生态模拟盘[]", align = "left", wrap = true, cell = { growX(); minWidth(0f) })
                         iconTextButton(
                             text = MenuV4Theme.tint(MenuV4Theme.INFO, "刷新行情"),
                             icon = "refresh",
@@ -1461,6 +1457,12 @@ suspend fun openStockMarketMenu(player: Player) {
                             cell = { align("right"); height(36f) },
                         )
                     }
+                    row()
+                    label("[yellow]非盈利社区生态模拟盘 · 纯虚构娱乐积分 · 无现实价值",
+                        align = "left", wrap = true, cell = { growX(); minWidth(0f); padBottom(2f) })
+                    row()
+                    label("[lightgray]系统基准价撮合 · 整数MDC四舍五入 · 保级底仓护航 · PvP模式休市",
+                        align = "left", wrap = true, cell = { growX(); minWidth(0f); padBottom(4f) })
                     row()
                     StockTab.entries.chunked(4).forEach { chunk ->
                         table(cell = { growX(); padBottom(3f) }) {
@@ -1509,7 +1511,7 @@ suspend fun openStockMarketMenu(player: Player) {
                         compareByDescending<MdtStorage.StockSymbolRecord> {
                             priceChangePct(it.lastPriceMilli, it.prevCloseMilli) ?: Double.NEGATIVE_INFINITY
                         }.thenBy { it.symbol }
-                    ) else listedSymbols
+                    ) else listedSymbols.sortedBy { it.symbol }
                     val marketSortAct = action("stk_mkt_sort") {
                         if (!checkSessionUid()) return@action
                         rankMarketByChange = !rankMarketByChange
@@ -1958,7 +1960,7 @@ suspend fun openStockMarketMenu(player: Player) {
                                             table(align = "right", margin = 8f, cell = { minWidth(0f); align("right") }) {
                                                 label("[white]${formatPrice(sym.lastPriceMilli)} MDC[]", align = "right", cell = { growX(); minWidth(0f) })
                                                 row()
-                                                label("[$col]$pct[]", align = "right", cell = { growX(); minWidth(0f) })
+                                                label("[$col]$pct[]", align = "right", wrap = true, cell = { growX(); minWidth(0f) })
                                             }
                                         }
                                         row()
