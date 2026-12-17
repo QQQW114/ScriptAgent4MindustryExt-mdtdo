@@ -66,7 +66,7 @@ import kotlin.random.Random
 
 private val skillsCore = contextScript<Skills>()
 private fun levelError(player: Player, required: String): String? = skillsCore.levelError(player, required)
-private fun spendSkillCost(player: Player, cost: Int, code: String): Boolean = skillsCore.spendSkillCost(player, cost, code)
+private suspend fun spendSkillCost(player: Player, cost: Int, code: String): Boolean = skillsCore.spendSkillCost(player, cost, code)
 private val playerTitle get() = skillsCore.playerTitle
 private val skillHealColor: Color get() = skillsCore.skillHealColor
 private fun setCoreZone(player: Player, range: IntRange) = skillsCore.setCoreZone(player, range)

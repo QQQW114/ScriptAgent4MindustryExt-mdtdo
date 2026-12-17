@@ -347,7 +347,7 @@ private suspend fun spendUseCost(player: Player, def: SkillShopDefinition): Bool
         return true
     }
     val playerUid = uid(player)
-    return db { with(trustPoint) { spendTrustPoints(playerUid, cost, "Skill:${def.code}") } }
+    return with(trustPoint) { spendTrustPoints(playerUid, cost, "Skill:${def.code}") }
 }
 
 private suspend fun prepareUseError(player: Player, def: SkillShopDefinition): String? {
@@ -381,7 +381,10 @@ private suspend fun buySkill(player: Player, def: SkillShopDefinition): Boolean 
     }
     val playerUid = uid(player)
     val purchase = playerUid to def.code
-    if (!skillPurchasesInProgress.add(purchase)) return false
+    if (!skillPurchasesInProgress.add(purchase)) {
+        player.sendMessage("[yellow]上一笔购买正在结算，请稍候。")
+        return false
+    }
     try {
         val requirementError = db {
             if (def.code in loadOwnedSkillCodesCached(playerUid)) {
@@ -409,19 +412,14 @@ private suspend fun buySkill(player: Player, def: SkillShopDefinition): Boolean 
         }
 
         if (uid(player) != playerUid) return false
-        val changed = db {
-            if (!with(shopCore) { completeShopPurchase(player, SkillShopConfig.SHOP_CODE, def.id, def.displayName, def.buyPrice) }) {
-                return@db null
+        val purchased = with(shopCore) {
+            completeShopPurchase(player, playerUid, SkillShopConfig.SHOP_CODE, def.id, def.displayName, def.buyPrice) { uid ->
+                MdtStorage.grantPlayerSkill(uid, def.code, "skillShop:${def.id}")
             }
-            MdtStorage.grantPlayerSkill(playerUid, def.code, "skillShop:${def.id}").also {
-                invalidateOwnedSkillCache(playerUid)
-            }
-        } ?: return false
-        if (changed) {
-            player.sendMessage("[green]已解锁技能：[white]${def.displayName}[]，可在 [gold]/skill[] -> [gold]特殊/商店技能[] 中使用")
-        } else {
-            player.sendMessage("[yellow]购买已完成，但技能已存在；如有疑问请联系管理员")
         }
+        invalidateOwnedSkillCache(playerUid)
+        if (!purchased) return false
+        player.sendMessage("[green]已解锁技能：[white]${def.displayName}[]，可在 [gold]/skill[] -> [gold]特殊/商店技能[] 中使用")
         return true
     } finally {
         skillPurchasesInProgress.remove(purchase)

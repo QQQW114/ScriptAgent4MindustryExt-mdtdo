@@ -23,6 +23,7 @@ import coreMindustry.lib.responsiveListColumn
 import coreMindustry.lib.responsiveModal
 import com.google.common.cache.Cache
 import com.google.common.cache.CacheBuilder
+import com.google.common.util.concurrent.Striped
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import wayzer.lib.DatabaseFeature
@@ -39,6 +40,7 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.concurrent.withLock
 import kotlin.time.Duration.Companion.seconds
 
 private val trustLevel = contextScript<TrustLevel>()
@@ -66,6 +68,7 @@ private val totalPointCache: Cache<String, Int> = CacheBuilder.newBuilder()
     .maximumSize(4096)
     .build()
 private val uidCacheEpoch = ConcurrentHashMap<String, AtomicLong>()
+private val pointCacheLocks = Striped.lock(64)
 
 private fun currentCacheEpoch(uid: String): Long =
     uidCacheEpoch.computeIfAbsent(uid) { AtomicLong(0L) }.get()
@@ -137,10 +140,12 @@ private fun getCachedPointsInternal(uid: String, allowMailStaff: Boolean): Int {
 private fun loadTrustPointCacheSync(uid: String, allowMailStaff: Boolean = false): MdtStorage.TrustPointCounts {
     val epochBefore = currentCacheEpoch(uid)
     val counts = if (allowMailStaff) MdtStorage.getMailMdcPointCounts(uid) else MdtStorage.getTrustPointCounts(uid)
-    val epochRef = uidCacheEpoch.computeIfAbsent(uid) { AtomicLong(0L) }
-    if (epochRef.compareAndSet(epochBefore, epochBefore + 1L)) {
-        currentPointCache.put(uid, counts.current)
-        totalPointCache.put(uid, counts.total)
+    pointCacheLocks.get(uid).withLock {
+        val epochRef = uidCacheEpoch.computeIfAbsent(uid) { AtomicLong(0L) }
+        if (epochRef.compareAndSet(epochBefore, epochBefore + 1L)) {
+            currentPointCache.put(uid, counts.current)
+            totalPointCache.put(uid, counts.total)
+        }
     }
     return counts
 }
@@ -247,8 +252,10 @@ private fun notifyMdcChanged(uid: String, amount: Int, desc: String, newPoints: 
 }
 
 private fun setCachedTrustPoints(uid: String, value: Int) {
-    bumpCacheEpoch(uid)
-    currentPointCache.put(uid, value)
+    pointCacheLocks.get(uid).withLock {
+        bumpCacheEpoch(uid)
+        currentPointCache.put(uid, value)
+    }
 }
 
 private fun bumpCachedTotalTrustPoints(uid: String, delta: Int) {
@@ -270,18 +277,36 @@ private fun addTrustPointsInternal(uid: String, amount: Int, desc: String, allow
     return newPoints
 }
 
-private fun spendTrustPointsInternal(uid: String, amount: Int, desc: String, allowMailStaff: Boolean): Boolean {
-    if (amount <= 0) return true
-    if (!isEligibleUid(uid, allowMailStaff)) return false
-    val oldPoints = getCachedPointsInternal(uid, allowMailStaff)
-    val success = if (allowMailStaff) MdtStorage.spendMailMdcPoints(uid, amount) else MdtStorage.spendTrustPoints(uid, amount)
-    if (success) {
-        val newPoints = (oldPoints - amount).coerceAtLeast(0)
-        setCachedTrustPoints(uid, newPoints)
-        notifyMdcChanged(uid, -amount, desc, newPoints)
+// The callback returns a balance only after its database transaction commits.
+suspend fun settleMdcSpend(
+    uid: String,
+    amount: Int,
+    desc: String,
+    allowMailStaff: Boolean = false,
+    settle: () -> Int?,
+): Int? = withContext(Dispatchers.IO) {
+    val epochBefore = currentCacheEpoch(uid)
+    val balance = settle() ?: return@withContext null
+    if (amount > 0) {
+        val refresh = pointCacheLocks.get(uid).withLock {
+            val unchanged = currentCacheEpoch(uid) == epochBefore
+            bumpCacheEpoch(uid)
+            if (unchanged) currentPointCache.put(uid, balance) else currentPointCache.invalidate(uid)
+            !unchanged
+        }
+        if (refresh) preloadTrustPointCacheAsync(uid, allowMailStaff)
+        notifyMdcChanged(uid, -amount, desc, balance)
         emitTrustPointChanged(uid)
     }
-    return success
+    balance
+}
+
+private suspend fun spendTrustPointsInternal(uid: String, amount: Int, desc: String, allowMailStaff: Boolean): Boolean {
+    if (amount <= 0) return true
+    if (!isEligibleUid(uid, allowMailStaff)) return false
+    return settleMdcSpend(uid, amount, desc, allowMailStaff) {
+        MdtStorage.spendTrustPointsWithBalance(uid, amount, allowMailStaff)
+    } != null
 }
 
 fun addTrustPoints(uid: String, amount: Int, desc: String = ""): Int =
@@ -311,7 +336,7 @@ fun addCurrentTrustPoints(uid: String, amount: Int, desc: String = ""): Int {
     return newPoints
 }
 
-fun spendTrustPoints(uid: String, amount: Int, desc: String = ""): Boolean =
+suspend fun spendTrustPoints(uid: String, amount: Int, desc: String = ""): Boolean =
     spendTrustPointsInternal(uid, amount, desc, allowMailStaff = false)
 
 /**
@@ -360,7 +385,7 @@ fun getCachedMailMdcPoints(uid: String): Int = getCachedPointsInternal(uid, allo
 fun addMailMdcPoints(uid: String, amount: Int, desc: String = "Mail:reward"): Int =
     addTrustPointsInternal(uid, amount, desc, allowMailStaff = true)
 
-fun spendMailMdcPoints(uid: String, amount: Int, desc: String = "Mail:spend"): Boolean =
+suspend fun spendMailMdcPoints(uid: String, amount: Int, desc: String = "Mail:spend"): Boolean =
     spendTrustPointsInternal(uid, amount, desc, allowMailStaff = true)
 
 fun addCurrentMailMdcPoints(uid: String, amount: Int, desc: String = "Mail:reward"): Int {

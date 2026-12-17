@@ -181,6 +181,9 @@ private enum class StockTab(val code: String, val label: String) {
 }
 
 private val marketMutex = Mutex()
+private var lastMarketSnapshotNanos: Long? = null
+private val manualMarketRefreshWindowNanos = 2_000_000_000L
+private val accountNavigationRefreshWindowNanos = 10_000_000_000L
 @Volatile private var cachedMarketSnapshot = MdtStorage.StockMarketSnapshot()
 @Volatile private var gameRoundGeneration = 0L
 @Volatile private var settledThisRound = false
@@ -527,6 +530,7 @@ private fun writeStockMarketJsonFile(snap: MdtStorage.StockMarketSnapshot, statu
 private suspend fun refreshMarketSnapshotLocked() {
     val snap = MdtStorage.getStockMarketSnapshot(dailyLimitBps, makerBaseSpreadBps, makerDailyCapMdc)
     cachedMarketSnapshot = snap
+    lastMarketSnapshotNanos = System.nanoTime()
     writeStockMarketJsonFile(snap)
 }
 
@@ -690,12 +694,13 @@ private suspend fun loadPlayerSnapshotForUi(player: Player): MdtStorage.PlayerSt
     }
     val effectiveLevel = with(trustLevel) { getTrustLevelCode(uid, player) }
     val dayKey = MdtStorage.shanghaiDateString()
+    val nativeAdmin = player.admin
     return withContext(Dispatchers.IO) {
         MdtStorage.getPlayerStockSnapshot(
             uid = uid,
             dailyCapMdc = dailyTransferInCapMdc,
             dayKey = dayKey,
-            isNativeAdmin = player.admin,
+            isNativeAdmin = nativeAdmin,
             effectiveLevelCode = effectiveLevel,
             dailyTransferOutCapMdc = dailyTransferOutCapMdc,
             transferOutCooldownSeconds = transferOutCooldownSeconds,
@@ -1310,6 +1315,7 @@ suspend fun openStockMarketMenu(player: Player) {
     var transferAmtText = "500"
     var ipoAmtText = "500"
     var pSnap = loadPlayerSnapshotForUi(player)
+    var accountSnapshotNanos = System.nanoTime()
     val openGen = gameRoundGeneration
     var openedMenu: MenuV4? = null
 
@@ -1332,10 +1338,14 @@ suspend fun openStockMarketMenu(player: Player) {
                 return false
             }
 
-            suspend fun reloadBody(fullRefresh: Boolean = false) {
-                if (!Groups.player.contains(player)) return
-                if (!checkSessionUid()) return
-                pSnap = loadPlayerSnapshotForUi(player)
+            suspend fun reloadBody(fullRefresh: Boolean = false, refreshAccount: Boolean = true) {
+                if (!Groups.player.contains(player) || selfMenu.isClosed || !checkSessionUid()) return
+                if (refreshAccount || System.nanoTime() - accountSnapshotNanos >= accountNavigationRefreshWindowNanos) {
+                    val updated = loadPlayerSnapshotForUi(player)
+                    if (selfMenu.isClosed || !checkSessionUid(notify = false)) return
+                    pSnap = updated
+                    accountSnapshotNanos = System.nanoTime()
+                }
                 if (!selfMenu.isClosed) {
                     if (fullRefresh) selfMenu.refresh() else selfMenu.updateRegion("stockBody")
                 }
@@ -1345,7 +1355,12 @@ suspend fun openStockMarketMenu(player: Player) {
                 val refreshAct = action("stk_main_refresh") {
                     if (!checkSessionUid()) return@action
                     withContext(Dispatchers.IO) {
-                        marketMutex.withLock { refreshMarketSnapshotLocked() }
+                        marketMutex.withLock {
+                            val last = lastMarketSnapshotNanos
+                            if (last == null || System.nanoTime() - last >= manualMarketRefreshWindowNanos) {
+                                refreshMarketSnapshotLocked()
+                            }
+                        }
                     }
                     reloadBody()
                     MenuV4Toast.info(player, "[cyan]已刷新最新行情与账户快照。", 1.6f)
@@ -1355,7 +1370,7 @@ suspend fun openStockMarketMenu(player: Player) {
                         if (!checkSessionUid()) return@action
                         currentTab = tab
                         page = 0
-                        reloadBody(fullRefresh = true)
+                        reloadBody(fullRefresh = true, refreshAccount = tab == StockTab.TRANSFER)
                     }
                 }
 
@@ -1439,8 +1454,8 @@ suspend fun openStockMarketMenu(player: Player) {
                             openStockDetailModal(player, uid, sym.symbol, openGen) { reloadBody() }
                         }
                     }
-                    val mktPrevAct = action("stk_mkt_prev") { page = (mktSafePage - 1).coerceAtLeast(0); reloadBody() }
-                    val mktNextAct = action("stk_mkt_next") { page = (mktSafePage + 1).coerceAtMost(mktMaxPage); reloadBody() }
+                    val mktPrevAct = action("stk_mkt_prev") { page = (mktSafePage - 1).coerceAtLeast(0); reloadBody(refreshAccount = false) }
+                    val mktNextAct = action("stk_mkt_next") { page = (mktSafePage + 1).coerceAtMost(mktMaxPage); reloadBody(refreshAccount = false) }
 
                     val posPageSize = 4
                     val posMaxPage = ((pSnap.positions.size - 1).coerceAtLeast(0)) / posPageSize
@@ -1452,8 +1467,8 @@ suspend fun openStockMarketMenu(player: Player) {
                             openStockDetailModal(player, uid, pos.symbol, openGen) { reloadBody() }
                         }
                     }
-                    val posPrevAct = action("stk_pos_prev") { page = (posSafePage - 1).coerceAtLeast(0); reloadBody() }
-                    val posNextAct = action("stk_pos_next") { page = (posSafePage + 1).coerceAtMost(posMaxPage); reloadBody() }
+                    val posPrevAct = action("stk_pos_prev") { page = (posSafePage - 1).coerceAtLeast(0); reloadBody(refreshAccount = false) }
+                    val posNextAct = action("stk_pos_next") { page = (posSafePage + 1).coerceAtMost(posMaxPage); reloadBody(refreshAccount = false) }
 
                     val mgnPageSize = 4
                     val mgnMaxPage = ((pSnap.marginPositions.size - 1).coerceAtLeast(0)) / mgnPageSize
@@ -1516,8 +1531,8 @@ suspend fun openStockMarketMenu(player: Player) {
                             reloadBody()
                         }
                     }
-                    val mgnPrevAct = action("stk_mgn_prev") { page = (mgnSafePage - 1).coerceAtLeast(0); reloadBody() }
-                    val mgnNextAct = action("stk_mgn_next") { page = (mgnSafePage + 1).coerceAtMost(mgnMaxPage); reloadBody() }
+                    val mgnPrevAct = action("stk_mgn_prev") { page = (mgnSafePage - 1).coerceAtLeast(0); reloadBody(refreshAccount = false) }
+                    val mgnNextAct = action("stk_mgn_next") { page = (mgnSafePage + 1).coerceAtMost(mgnMaxPage); reloadBody(refreshAccount = false) }
 
                     val ordPageSize = 4
                     val ordMaxPage = ((pSnap.openOrders.size - 1).coerceAtLeast(0)) / ordPageSize
@@ -1574,8 +1589,8 @@ suspend fun openStockMarketMenu(player: Player) {
                             reloadBody()
                         }
                     }
-                    val ordPrevAct = action("stk_ord_prev") { page = (ordSafePage - 1).coerceAtLeast(0); reloadBody() }
-                    val ordNextAct = action("stk_ord_next") { page = (ordSafePage + 1).coerceAtMost(ordMaxPage); reloadBody() }
+                    val ordPrevAct = action("stk_ord_prev") { page = (ordSafePage - 1).coerceAtLeast(0); reloadBody(refreshAccount = false) }
+                    val ordNextAct = action("stk_ord_next") { page = (ordSafePage + 1).coerceAtMost(ordMaxPage); reloadBody(refreshAccount = false) }
 
                     val ipoOfferSlice = mSnap.openIpos.take(4)
                     val ipoSubActions = ipoOfferSlice.filter { it.status == "OPEN" }.associate { offer ->
@@ -1639,15 +1654,15 @@ suspend fun openStockMarketMenu(player: Player) {
                     val newsMaxPage = ((mSnap.recentNews.size - 1).coerceAtLeast(0)) / newsPageSize
                     val newsSafePage = page.coerceIn(0, newsMaxPage)
                     val newsSlice = mSnap.recentNews.drop(newsSafePage * newsPageSize).take(newsPageSize)
-                    val newsPrevAct = action("stk_news_prev") { page = (newsSafePage - 1).coerceAtLeast(0); reloadBody() }
-                    val newsNextAct = action("stk_news_next") { page = (newsSafePage + 1).coerceAtMost(newsMaxPage); reloadBody() }
+                    val newsPrevAct = action("stk_news_prev") { page = (newsSafePage - 1).coerceAtLeast(0); reloadBody(refreshAccount = false) }
+                    val newsNextAct = action("stk_news_next") { page = (newsSafePage + 1).coerceAtMost(newsMaxPage); reloadBody(refreshAccount = false) }
 
                     val audPageSize = 5
                     val audMaxPage = ((pSnap.recentAudits.size - 1).coerceAtLeast(0)) / audPageSize
                     val audSafePage = page.coerceIn(0, audMaxPage)
                     val audSlice = pSnap.recentAudits.drop(audSafePage * audPageSize).take(audPageSize)
-                    val audPrevAct = action("stk_aud_prev") { page = (audSafePage - 1).coerceAtLeast(0); reloadBody() }
-                    val audNextAct = action("stk_aud_next") { page = (audSafePage + 1).coerceAtMost(audMaxPage); reloadBody() }
+                    val audPrevAct = action("stk_aud_prev") { page = (audSafePage - 1).coerceAtLeast(0); reloadBody(refreshAccount = false) }
+                    val audNextAct = action("stk_aud_next") { page = (audSafePage + 1).coerceAtMost(audMaxPage); reloadBody(refreshAccount = false) }
 
                     suspend fun executeTransfer(isIn: Boolean, amount: Int) {
                         if (!checkSessionUid()) return
@@ -1705,7 +1720,7 @@ suspend fun openStockMarketMenu(player: Player) {
                         val dayKey = MdtStorage.shanghaiDateString()
                         val effLevel = with(trustLevel) { getTrustLevelCode(uid, player) }
                         val ip = clientIpOf(player)
-                        val (res, latestWallet) = withContext(Dispatchers.IO) {
+                        val res = withContext(Dispatchers.IO) {
                             marketMutex.withLock {
                                 val stNow = currentMarketStatus()
                                 val r = if (isIn && stNow != MarketStatus.OPEN) {
@@ -1730,13 +1745,8 @@ suspend fun openStockMarketMenu(player: Player) {
                                         bypassLimits = stNow == MarketStatus.CLOSED_ADMIN,
                                     )
                                 }
-                                val freshWallet = if (r.success) {
-                                    refreshMarketSnapshotLocked()
-                                    MdtStorage.getTrustPoints(uid)
-                                } else {
-                                    r.walletAfter
-                                }
-                                r to freshWallet
+                                // Transfers change private balances, not market depth or quotes.
+                                r
                             }
                         }
                         if (res.success) {
@@ -1745,7 +1755,7 @@ suspend fun openStockMarketMenu(player: Player) {
                                 onStockMdcSettled(
                                     uid = uid,
                                     delta = delta,
-                                    newCurrentPoints = latestWallet,
+                                    newCurrentPoints = res.walletAfter,
                                     desc = if (isIn) "Stock:transferIn" else "Stock:transferOut",
                                 )
                             }
@@ -2483,6 +2493,7 @@ onEnable {
                 makerDailyCapMdc = makerDailyCapMdc,
             )
             cachedMarketSnapshot = snap
+            lastMarketSnapshotNanos = System.nanoTime()
             writeStockMarketJsonFile(snap)
         }
     }
