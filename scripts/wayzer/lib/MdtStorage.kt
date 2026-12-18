@@ -7118,6 +7118,8 @@ object MdtStorage {
         val positionId: Int = 0,
         val status: String = "",
         val poolCapped: Boolean = false,
+        val side: String = "",
+        val leverage: Int = 0,
     )
 
     data class StockV2RegretResult(
@@ -7165,6 +7167,10 @@ object MdtStorage {
         val payoutMdc: Long,
         val feeMdc: Long,
         val poolCapped: Boolean,
+        val candleOpenMilli: Long = 0L,
+        val candleHighMilli: Long = 0L,
+        val candleLowMilli: Long = 0L,
+        val candleCloseMilli: Long = 0L,
     )
 
     data class StockV2PulseCommitResult(
@@ -7260,12 +7266,13 @@ object MdtStorage {
     ): Long {
         if (marginMdc <= 0L || entryPriceMilli <= 0L) return 0L
         val signedMove = if (side == "SHORT") (entryPriceMilli - closePriceMilli) else (closePriceMilli - entryPriceMilli)
+        val maxRawGain = if (leverage > 20) marginMdc else (marginMdc * 3L) / 2L
         return BigDecimal.valueOf(marginMdc)
             .multiply(BigDecimal.valueOf(leverage.coerceAtLeast(1).toLong()))
             .multiply(BigDecimal.valueOf(signedMove))
             .divide(BigDecimal.valueOf(entryPriceMilli), 0, RoundingMode.HALF_UP)
             .toLong()
-            .coerceAtLeast(-marginMdc)
+            .coerceIn(-marginMdc, maxRawGain)
     }
 
     private fun parseStockV2WindowEvents(raw: String, nowEpochSec: Long): MutableList<Pair<Long, Long>> {
@@ -8556,6 +8563,8 @@ object MdtStorage {
             cashAfter = newCash,
             positionId = posId,
             status = "OPEN",
+            side = normSide,
+            leverage = leverage,
         )
     }
 
@@ -8660,6 +8669,8 @@ object MdtStorage {
             positionId = positionId,
             status = "CLOSED",
             poolCapped = poolCapped,
+            side = side,
+            leverage = leverage,
         )
     }
 
@@ -9057,6 +9068,7 @@ object MdtStorage {
                 nextTotalBurned += toBurn
                 nextTotalRecycled += recycleAmount
             }
+            val upd = updateBySymbol[pos.symbol]
             val notice = StockV2SettlementNotice(
                 positionId = pos.id,
                 uid = pos.uid,
@@ -9071,6 +9083,10 @@ object MdtStorage {
                 payoutMdc = payout,
                 feeMdc = fee,
                 poolCapped = poolCapped,
+                candleOpenMilli = upd?.openMilli ?: 0L,
+                candleHighMilli = upd?.highMilli ?: 0L,
+                candleLowMilli = upd?.lowMilli ?: 0L,
+                candleCloseMilli = upd?.closeMilli ?: 0L,
             )
             val updated = StockV2Positions.update({
                 (StockV2Positions.id eq pos.id) and (StockV2Positions.status eq "OPEN")
