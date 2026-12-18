@@ -1,122 +1,210 @@
-# 社区生态模拟盘系统（`stockMarket`）
+# 社区模拟盘系统（`stockMarket`）
 
-> 权威脚本：`scripts/wayzer/user/stockMarket.kts`（唯一新增游戏插件）<br>
-> 核心持久化与风控账本：`scripts/wayzer/lib/MdtStorage.kt`、`scripts/wayzer/lib/DatabaseFeatureSettings.kt`（`DatabaseFeature.StockMarket`）<br>
-> 18+ 授权协议：`scripts/wayzer/user/riskAgreement.kts`（`wayzer/user/riskAgreement`）<br>
-> 关联展示：`scoreboard.ext.stock`、`stats-web/markets.html`（`GET /api/markets` ← `config/stats/stock-market.json`）
+> 权威脚本：`scripts/wayzer/user/stockMarket.kts`（单文件实现，支持热重载）<br>
+> 核心持久化与开关：`scripts/wayzer/lib/MdtStorage.kt`、`scripts/wayzer/lib/DatabaseFeatureSettings.kt`（`DatabaseFeature.StockMarket`）<br>
+> 18+ 授权协议：`scripts/wayzer/user/riskAgreement.kts`（`/agreement`）<br>
+> 交互入口：`/stock`（4 页签 `MenuV4` 原生终端）及 `/playerinfo` 个人中心「社区模拟盘」
 
 ---
 
 ## 1. 定位与核心约束
 
-社区生态模拟盘是接入服内 MDC 经济、生态活跃事件与对局生命周期的**非盈利社区娱乐玩法**：MDC 仅为纯虚构娱乐积分，无现实价值，服务器不设充值、提现或现实货币兑换。允许符合门槛的正式账号玩家在标准对战局内体验模拟标的现货、逐仓杠杆多空与模拟 IPO 申购，同时以严格风控保障 Trust 等级、MDC 总量与对局公平性：
+社区模拟盘是面向服内 MDC 经济与社区活跃事件的**非盈利娱乐玩法**：MDC 为纯虚构娱乐积分，无现实价值，不设充值、提现或现实货币兑换。系统完全收口于游戏内 `MenuV4` 面板，**不占用** `scoreboard` 记分板、**不写入** `/rank` 全服榜单，也**不导出**门户 Web JSON 文件。
 
-1. **18+ 扩展玩法授权**：脚本依赖并接入 `wayzer/user/riskAgreement`（`@file:Depends("wayzer/user/riskAgreement", "扩展玩法18+授权协议")`），首次进入模拟盘前须通过 `ensureRiskAgreementAccepted` 确认已年满 18 周岁并同意游戏内 `/agreement` 协议；拒绝或撤销协议仅停用该扩展玩法，不影响常规联机对局与基础玩法。
-2. **极简插件架构**：游戏侧仅新增 `scripts/wayzer/user/stockMarket.kts` 单一插件脚本；原子资金与持仓事务统一收敛于 `MdtStorage.kt`。
-3. **整数 MDC 与四舍五入结算**：行情报价、锚定价值与强平判定内部保留千分位毫 MDC 精度（`1 MDC = 1000 mMDC`），**反映到玩家钱包、证券余额、成交清算、手续费、保证金、盈亏与退还的全部 MDC 一律为整数，统一按 `RoundingMode.HALF_UP` 四舍五入落账**；配合 `minOrderNotionalMdc >= 100` 与 `minOrderFeeMdc >= 1`（以及限价单分拆舍入缓冲冻结），杜绝拆单零费或舍入套利。
-4. **保级底仓锁定（爆仓不掉级，可归零不可负债）**：遵循全服「MDC 可归零不可负债」刚性底线，从主钱包转入证券账户时，依据 `trustPromotion.kts` 的未锁定降级线保留主钱包最低现存 MDC（`3+` 留 `101 MDC`、`3` 留 `51 MDC`，`0/1/2/3++/4` 及锁定账号或原生 `admin` 留 `0`）；证券亏损/强平最多使证券可用余额归零且不负债、不倒扣主钱包，盈利转出回主钱包仅增加 `current_points`（**绝不增加 `total_points`**）。
-5. **PvP 与沙盒休市停盘**：地图满足 `state.rules.pvp || MapManager.current.mode == Gamemode.pvp` 或处于沙盒/编辑器/`@unlimited` 模式时，市场自动进入休市停盘状态，禁止一切买入、卖出、撤单、开平仓、IPO 申购、资金转入、强平扫描与交易日计时（仅允许只读看盘与将已解冻证券现金转出回主钱包）。
-
----
-
-## 2. 准入、标的与撮合机制
-
-### 2.1 开户与交易门槛
-- **强制正式账号登录**：未登录游客与临时 `staff:<uuid>` 主体只可只读看盘，禁止资金划转与交易。
-- **资历与 18+ 门槛**：要求已登录账号满足 `资历等级 >= requiredSeniorityLevel`（默认 `2` 级，`trust4` 与原生 `admin` 豁免），并在首次进入时完成 18+ 协议确认。
-- **注销拦截**：账号持有任意正证券资金、现货持仓、未结限价单、未平仓杠杆持仓或待配售 IPO 申购时，`accountAuth.kts` 自助删号将被安全拦截；管理员清理账号时会按 `cleanupStockSubjectInTx` 回收股本与保证金，保持总股本守恒。
-
-### 2.2 上市标的与基本面采集
-| 代码 | 名称 | 板块 | 默认基准价 | 驱动来源（仅 `OPEN` 状态采集） |
-|---|---|---|---|---|
-| `MDTIDX` | MDT 综合指数 | 综合大盘 | `100.000` | 成分股总市值加权（只读参考，不可交易） |
-| `LOTT` | 幸运补给工坊 | 社区抽奖 | `120.000` | `LotteryDrawnEvent` 抽奖次数与高稀有命中 |
-| `KRMI` | 久留美签到驿站 | 社区签到 | `150.000` | `SignInTodayStats` 签到活跃度 |
-| `MILT` | 星际军工重工 | 技能战备 | `200.000` | `ShopPurchaseEvent` 商店采购与在线人数刻度 |
-| `MEDI` | 社区文娱传媒 | 论坛口碑 | `100.000` | 发帖、点赞、认可、红包事件活跃度 |
-| `INFRA` | 基建能源资源 | 对局建设 | `180.000` | 非拆除有效建造事件（`BlockBuildEndEvent`）与在线时长 |
-
-### 2.3 交易规则与撮合模型
-- **系统做市商锚定成交（默认）**：默认关闭玩家间限价挂单撮合（`allowPlayerOrderBookMatching = false`），成交统一走系统做市商基本面锚定报价；做市商按库存偏离动态调节买卖报价，买盘展示深度受当日剩余 `makerDailyCapMdc` 净买出预算约束，预设 6 股总股本 `100,000` 中 `60%` 即 `60,000` 股为做市初始库存、其余 `40%` 为未发行战略储备锁仓股。
-- **玩家间限价撮合（可选）**：开启 `allowPlayerOrderBookMatching = true` 后，同价位按价格优先、时间优先撮合真实玩家限价盘口，并叠加 `±2%` 锚定基本面价偏离保护（`maxLimitDeviationBps = 200`），防止对敲拉抬或砸盘。
-- **24 小时同 IP 对敲拦截**：结合 `MdtStockAccounts.last_ip`（24h 内）与 `MdtIpAccountBindings`，撮合时自动跳过同一 IP 关联小号挂出的对手单并写入 `WASH_SKIP` 审计，防止自成交刷量或操纵价位。
-- **资金划转风控**：默认单日转入上限 `5,000 MDC`（`dailyTransferInCapMdc`）、单日转出上限 `10,000 MDC`（`dailyTransferOutCapMdc`）、转出冷却 `300s`（`transferOutCooldownSeconds`），三项均通过 `config.key` 配置；证券转出仅增加 `current_points`，不计入累计经验/等级（`total_points`）。
-- **现货风控**：
-  - 实行 **T+1 锁仓**：当日买入股份需待下一有效交易日日结后解锁可卖；
-  - 涨跌幅限制：常规交易日 `±10%`（`dailyLimitBps = 1000`），IPO 上市首日 `±20%`（`ipoDay1LimitBps = 2000`）；切日切换涨跌停带宽时，超出新交易日有效价格带的历史未成交限价挂单将自动撤单退还资金或解锁股份（写 `DAY_LIMIT_EXPIRED` 审计）；
-  - 现货单人单股总持仓上限 `15%`（`maxHoldingPctBps = 1500`，含未成交买单），单人单股最多同时保留 `10` 笔活跃限价挂单，撤单冷却 `3s`；新股 IPO 一级市场认缴与配售**豁免 15% 上限**（单人最高可申购当期公开发行量 `offerShares`）。
+1. **18+ 扩展玩法授权**：依赖 `wayzer/user/riskAgreement`，首次进入前须完成 18 周岁确认并同意 `/agreement`；拒绝或撤销仅停用本玩法，不影响常规联机对局。
+2. **准入与只读态**：未登录游客仅可只读看盘；已登录正式账号满足 `资历等级 >= requiredSeniorityLevel`（默认 `0`）且签署 18+ 协议即可交易。
+3. **精度与舍入口径**：行情价格内部以整数毫 MDC 存储（`1 MDC = 1000 mMDC`）；玩家资金、税费与盈亏均为整数 MDC。全口径持仓市值按 `HALF_UP` 四舍五入；**现货买入按 `CEILING` 向上取整、现货卖出按 `FLOOR` 向下取整**（杜绝 1 股拆单舍入套利）；订阅价、后悔卡价、后悔返还、印花税与亏损手续费按 `ceil` 向上取整。
+4. **红涨绿跌**：全插件统一使用高对比珊瑚红涨（`#ff6b72`）、翡翠绿跌（`#3ee382`）、灰蓝平（`#8896ad`），采用原生 OHLC 脉冲 K 线展示（桌面 20 根、手机 12 根）。
+5. **休市与退场态**：
+   - **自动休市**：PvP、沙盒、编辑器、任意队伍开启无限资源/作弊（含 `/vote infinitefirepromax`）或地图描述含 `@unlimited`（忽略大小写）均自动休市，脉冲与倍率单到期计数均冻结；禁止交易、转入与订阅，仍可只读看盘与转出现金。空服或对局结束期间同样暂停脉冲。
+   - **管理停用（`CLOSED_ADMIN`）**：通过 `/stocktoggle` 停用后进入退场态，禁止买入、开仓、转入与订阅，仍允许卖出、平仓与转出（退场态跳过 1 脉冲解锁/防秒平、5 小时转出配额及资历等级门槛限制，仅要求已登录正式账号）。
+6. **注销与跨系统防套利保护**：
+   - 账号持有模拟盘现金、现货持仓或未平仓倍率单时，`accountAuth.kts` 拦截自助注销（提示先在 `/stock` 平仓、卖出并提现）。管理删号通过 `deleteStockV2PlayerDataInTx` 清理单用户行，不锁全局市场表。
+   - 若账号在模拟盘内持有未结清资产且主钱包低于 `100 × baseMdc`，`signIn.kts` 拦截「久留美」高风险签到模式，防止将模拟盘当作无损保险箱绕过签到惩罚。
+7. **反赌警醒通知策略（仅播报大亏、永不播报盈利）**：
+   - 默认关闭通用市场快讯全服广播（`enableGlobalBroadcast = false`）；已登录且签署 18+ 协议的玩家可通过 `/stock alert on|off` 或榜单页开关个人私发快讯提醒。
+   - 默认开启**大亏/爆仓全服警醒播报**（`enableBigLossBroadcast = true`，默认阈值 `bigLossBroadcastMinMdc = 300`，爆仓单 `≥ 100 MDC` 即触发，单玩家 45 秒冷却）：**严格只播报单笔大额亏损与爆仓，永不播报任何盈利**，配合榜单默认「单笔惨案榜」与底栏/说明弹窗的负期望风险提示，构建反幸存者偏差警醒氛围。
+8. **自愿「2 小时防上头冷静锁」**：玩家可在「后悔卡中心」、爆仓警示弹窗或深度亏损提示条中自愿开启 2 小时冷静锁（持久化于 `config/scripts/data/stock-v2-cooldown.txt`），锁定期间禁止转入、买入、新开杠杆与订阅，但**随时允许卖出、平仓与转出回主钱包**。
 
 ---
 
-## 3. 交易日推进、1000x 逐仓杠杆与 IPO/新闻
+## 2. 保级底仓与资金安全
 
-### 3.1 有效对局交易日
-- 仅当市场处于 `OPEN` 且存在在线玩家时每 10 秒累计有效时长。
-- **15 分钟有效日结**：在 `GameOverEvent` 或 `MapChangeEvent` 时，若跨局累计有效时长达到 `minEffectiveRoundMinutes`（默认 `15` 分钟），自动执行日结并推进 `tradingDay + 1`（短局时长自动并入下一局）；长局连续开启达 `autoRolloverRoundMinutes`（默认 `90` 分钟）时强制触发盘中自动切日。
+- **可归零不可负债**：亏损与爆仓仅在模拟盘账户内结算，最多归零，绝不倒扣主钱包。
+- **保级底仓锁定**：从主钱包转入，或订阅套餐、加购后悔卡触发跨钱包扣款时，未锁定账号须保留主钱包最低现存 MDC：
+  - 信任等级 `3` 级保留 **`51 MDC`**；
+  - 信任等级 `3+` 级保留 **`101 MDC`**；
+  - `0/1/2/3++/4-/4` 级、已锁定等级账号及原生 `admin` 保留 **`0 MDC`**。
+- **累计积分隔离**：资金转出回主钱包仅增加 `current_points`，**绝不增加 `total_points`**，避免通过划转影响资历与累计排行。
 
-### 3.2 最高 `1000x` 逐仓杠杆与零穿仓保护
-- **逐仓阶梯本金上限**：单笔最低保证金 `10 MDC`，单股总杠杆名义价值不超过 `50,000 MDC`；各档位每档最多允许本金（保证金）与维持率如下：
+---
 
-| 杠杆档位 | 每档最多允许本金 | 维持率 |
+## 3. 分层标的（8 只）
+
+全部战局与社区驱动因子使用 O(1) 原子计数器，严禁扫描地图方块或遍历全量实体；`KRMI` 签到统计在 IO 线程读取。高档标的在行情页橱窗可见实时走势，未达档位时锁定下单。
+
+| 代码 | 名称 | 解锁档位 | 初价 (MDC) | 持仓上限 | 单脉冲 `sigma` | `wickFactor` | 风格与驱动因子 |
+|---|---|---|---:|---:|---|---:|---|
+| `TI00` | 缺钛新材 | `FREE` | `12` | `30` | `1.5%–4.0%` | `0.5` | 温和；脉冲平均在线人数 + 波次事件（仅对称放大振幅 `1.0..1.22x`） |
+| `NEKO` | 猫娘智算 | `FREE` | `25` | `20` | `2.0%–5.0%` | `0.5` | 活泼；抽奖、点赞、发帖与随机形态（仅对称放大振幅 `1.0..1.22x`） |
+| `KRMI` | 久留美数科 | `GO` | `80` | `25` | `2.5%–6.5%` | `0.8` | 中盘；今日签到新增（IO 读取，仅对称放大振幅 `1.0..1.22x`） |
+| `HYBD` | 杂交微电 | `GO` | `140` | `20` | `3.0%–7.0%` | `0.8` | 中高波；商店采购 + 单位摧毁（仅对称放大振幅 `1.0..1.25x`） |
+| `GPTX` | 嘉豪云算 | `PLUS` | `280` | `30` | `4.0%–9.0%` | `1.1` | 高波震荡；社区活跃增量仅对称放大振幅（图标 `block-hyper-processor-ui`） |
+| `ANUK` | Anuke 半导体 | `PRO` | `450` | `40` | `4.0%–10.0%` | `1.1` | 硬核高波；高阶建筑建/拆计数仅对称放大振幅 |
+| `SING` | 奇点算力控股 | `ULTRA` | `680` | `60` | `6.0%–15.0%` | `1.6` | 18% 概率暴拉（`+6%..+12%`）+ 82% 偏空回撤 + 宽插针 + 控水（图标 `block-impact-reactor-ui`） |
+| `THOR` | 钍核超算光电 | `ULTRA` | `999` | `60` | `8.0%–22.0%` | `1.6` | 极端过山车 + 偏空漂移 + 双面宽插针 + 控水（图标 `block-thorium-reactor-ui`） |
+
+> `ANUK` 白名单高阶建筑：`impact-reactor`、`thorium-reactor`、`overdrive-dome`、`surge-smelter`、`phase-weaver`、`foreshadow`、`meltdown`、`spectre`、`launch-pad`（建与拆均累加绝对活动度，不提供单边涨跌方向）。全部外部 O(1) 计数器均在**每根脉冲结束后清零**，且界面仅展示「上一根已结算脉冲」快照，彻底杜绝刷事件或抢跑套利。
+
+---
+
+## 4. 脉冲定价与 15 分钟大事件
+
+- **随机抖动推进节奏**：以 `pulseIntervalSeconds`（默认 `180s`）为基准并施加 **`±18%` 随机周期抖动**，仅当 `OPEN` 且有人在线且未处于对局结束态时推进 1 根脉冲；前端不暴露精确秒级倒计时，杜绝 `T-5s` 压哨抢跑。无论有无成交均推进，`open = prevClose`；`barsCompact` 保留最新 24 根，跨上海自然日重置 `dayOpenMilli`。
+- **15 分钟大事件**：开市有人时累计 `activeRoundMillis`，满 `effectiveRoundMinutes`（默认 `15` 分钟）或正常对局结束累计满时，从内置 ≥20 条社区梗剧本库中抽取 1 只标的施加 `±3%~±12%` 冲击，写入快讯与该股 `lastEventText`，并归零计时。
+- **手绘队列优先**：若标的 `drawQueueCompact` 非空，优先弹出队头执行：`pct:<bps>` 按相对涨跌幅计算 `close`，`abs:<milli>` 直接设目标 `close`（插针型自动拉长影线）。
+- **柔边界弱回归与负期望赔率**：价格边界为 `[max(1_000 mMDC, round(base * 0.45)), round(base * 2.20)]`；回归拉力收敛在 `[-0.6%, +0.6%]`（绝不超过交易成本，杜绝极值抄底/摸顶印钞），且各档标的内置温和偏空漂移，高档与 Ultra 妖股长期赔本概率高于盈利。
+- **影线与水池控水**：上下影线为 `open * rng(0.0, max(0.20 * sigma, wickFactor * sigma))` 并钳位在价格区间内。当赔付水池 `payoutPoolMdc < poolLowThresholdMdc`（默认 `1,000`）时，高价/妖股收紧正幅系数并放大双向影线，避免形成单边下跌。
+
+---
+
+## 5. AI 五档订阅与 5 小时滑动配额
+
+### 5.1 全口径总资产与周期系数
+
+`Pro` / `Ultra` 门槛与动态价格按**全口径总资产**实时计算（防并发藏钱）：
+
+```text
+netWorth = walletCurrentMdc + stockCashMdc + sum(roundHalfUp(shares * lastPriceMilli / 1000))
+         + sum(openLev.marginMdc) + min(payoutPoolMdc, sum(max(0, openLevUnrealizedPnl)))
+         + activeSentRedPacketRemainingMdc
+```
+
+其中 `activeSentRedPacketRemainingMdc` 汇总本人 `status = "active"` 的未领完发出红包总额，未平仓杠杆正浮盈同步计入（受水池封顶），防止开仓浮盈藏资产压低订阅价。周期系数统一按 `ceil` 向上取整：`MONTH(30d) = 1.0`、`WEEK(7d) = 14/30`、`DAY(1d) = 4/30`。
+
+### 5.2 五档权益与价格表
+
+| 档位 | 资产门槛 | 月 / 周 / 日价 (MDC) | 5h 划转 / 成交额度 | 倍率与单笔保证金上限 | 同时持仓 | 后悔卡权益（日卡不支持加购 / 周卡限 1 / 月卡赠 1 限 2） |
+|---|---:|---|---|---|---|---|
+| `FREE` | `0` | `0 / 0 / 0` | `300 / 600` | 无倍率 | `0` | 无 |
+| `GO` | `0` | `500 / 240 / 70` | `1,500 / 3,000` | `5x`（≤ `500`） | `1` 笔 | 无 |
+| `PLUS` | `0` | `1,000 / 470 / 135` | `4,000 / 8,000` | `20x`（≤ `2,000`） | `2` 笔 | 月卡赠 1 次；加购 `max(350, 20% 亏损)` |
+| `PRO` | `4,000` | 月 `max(ceil(nw×0.20), 1,500)`（周底 `700` / 日底 `200`） | `12,000 / 25,000` | `50x`（≤ `5,000`） | `2` 笔 | 月卡赠 1 次；加购 `max(1,200, 45% 亏损)` |
+| `ULTRA` | `6,000` | 月 `max(ceil(nw/3), 2,250)`（周底 `1,050` / 日底 `300`） | `40,000 / 100,000` | `100x`（≤ `20,000`） | `3` 笔 | 月卡赠 1 次；加购 `max(15% 含损总资产, 75% 亏损, 800)` |
+
+### 5.3 配额、扣款与升降续费
+
+- **5 小时滑动窗口（`18,000s`）**：转入与转出计入划转额度，买入与开仓计入成交额度；**卖出与平仓不消耗额度**（满额或降级后始终可卖出旧持仓、平掉旧仓位，但禁止加仓或新开）。
+- **跨钱包扣款**：订阅与加购后悔卡优先扣模拟盘现金，差额从主钱包超底仓部分原子扣除。
+- **升档与续费**：升档立即生效，不退旧天数；**仅月卡（开通/升档/续费）或过期后重订才重置 `paidRegretUsed`**，同有效期内切日/周卡不会清零加购计数（防止日/周卡连买刷卡）。同档有效期内禁止叠加日/周卡，同档日/周卡可直接转月卡（重新起算 30 天并重置后悔次数），同档月卡仅剩余 `≤ 7` 天可续费（到期时间顺延、`freeRegretLeft = 1` 且 `paidRegretUsed` 清零）。
+
+---
+
+## 6. 现货交易、双向倍率单与三档后悔卡
+
+### 6.1 现货交易
+
+- **锁仓与舍入**：买入按 `CEILING` 向上取整并写入 `unlockPulse = currentPulse + 1`（下一脉冲解锁可卖）；卖出按 `FLOOR` 向下取整，**净盈利受全服赔付水池余额封顶**（杜绝现货无池印钞），亏损与印花税按 `40% 进池 / 60% 销毁` 回收。
+- **整仓阶梯印花税**（按 `max(本次卖出额, 整仓市值)` 确定税档并 `ceil` 向上取整，杜绝拆单避税；最低 `1 MDC` 且不超过成交额）：
+  - `≤ 300`：`1.0%` | `301..2,000`：`2.0%` | `2,001..10,000`：`3.5%` | `> 10,000`：`5.0%`。
+
+### 6.2 双向倍率单
+
+- **开平限制与同 IP 防对敲**：同股最多持有 1 笔活跃杠杆单，且**拦截同公网 IP 其他账号同时持有同股反向杠杆仓位**（本机回环开发地址除外）；手动平仓须满足 `currentPulse >= openedPulse + 1`。下单支持勾选自动止盈（`+30%`）与自动止损（`-20%`）。
+- **爆仓线与最长持仓**：`moveRatio = cushion / leverage`，做多爆仓 `round(entry * (1 - moveRatio))`，做空爆仓 `round(entry * (1 + moveRatio))`。
+
+| 倍率区间 | 爆仓系数 `cushion` | 最长持仓脉冲 |
+|---|---:|---:|
+| `2..5x` | `0.90` | `480`（约 24h） |
+| `6..20x` | `0.84` | `80`（约 4h） |
+| `21..50x` | `0.80` | `40`（约 2h） |
+| `51..100x` | `0.75` | `40`（约 2h） |
+
+- **脉冲结算优先级**：同脉冲结算按「爆仓与亏损单优先回流进池 → 盈利单后兑付」排序；单笔判定顺序为 ① 爆仓（`low`/`high` 击穿）→ ② 自动止盈/止损（按 `close`）→ ③ 到期平仓（`currentPulse >= expirePulse`）。
+- **盈利抽成与亏损费用**：
+  - 盈利按超额累进阶梯抽成：`0..500` 为 `1%`（保底 `1 MDC`）、`501..2,000` 为 `10%`、`2,001..10,000` 为 `25%`、`> 10,000` 为 `45%`；最终兑付净盈利受全服水池余额封顶，封顶时在结算消息与备注中明确提示。
+  - 亏损平仓手续费 `max(1, ceil(margin * 0.01))`，绝不穿仓。
+
+### 6.3 三档后悔卡
+
+- **使用条件**：仅限本人已结算的亏损倍率单（`LEVERAGE`）、未使用过、且在结算后 `regretWindowSeconds`（默认 `600s`）内。
+- **真实净亏口径**：`eligibleLoss = max(0, orderLoss - recentPositiveGain5h - openUnrealizedGain)`，同时扣除近 5 小时正盈利与当前未平仓杠杆正浮盈（防止先赚后亏或同号双向对敲套利）。
+- **三段返还比例与严格池上限**（按 `0..5,000` / `5,001..10,000` / `> 10,000` 分段，`ceil` 向上取整，受档位封顶、`orderLoss` 与**当前全服赔付水池余额**三重上限，返还全额从水池扣除，零无池凭空增发）：
+  - `PLUS`：`30% / 10% / 1%`，封顶 `5,000 MDC`；
+  - `PRO`：`60.6% / 18% / 2%`，封顶 `10,000 MDC`；
+  - `ULTRA`：`91% / 25% / 3%`，封顶 `15,000 MDC`（`ultraRegretMaxRefundMdc`）。
+- **加购周期上限与负期望拦截**：日卡不支持加购、周卡限 `1` 张、月卡限 `2` 张；加购费 **100% 永久销毁**（不回流全服水池）。`PLUS` 加购 `max(350, ceil(loss×20%))`，`PRO` 加购 `max(1,200, ceil(loss×45%))`，`ULTRA` 加购 `max(ceil((netWorth + orderLoss) × 15%), ceil(orderLoss × 75%), 800)`；若 `cardPrice >= refund` 直接拦截防亏双倍。
+
+---
+
+## 7. 全服赔付水池
+
+- **40% 进池 / 60% 销毁**：订阅费、现货卖出亏损与印花税、倍率单盈利抽成、亏损手续费与爆仓保证金按 `poolRefillRatioPct` 拆分——默认 **`40%`（向下取整）注入 `payoutPoolMdc`，`60%` 永久销毁并计入 `totalBurnedMdc`**；后悔卡加购费全额计入永久销毁；**现货净盈利、杠杆净盈利与后悔卡返还均严格从 `payoutPoolMdc` 扣除并受水池余额封顶**，保证系统长期净通缩。
+- **每日保底**：跨上海自然日时，若 `payoutPoolMdc < dailyPoolFloorMdc`（默认 `300 MDC`），自动抬升至保底值。
+
+---
+
+## 8. 界面、核心 4 级手绘 K 线与指令
+
+### 8.1 主界面四页签、常驻「后悔卡中心」与实时看盘
+
+- **赛普罗交易所宽屏终端**：主界面支持 **60 分钟长时看盘**（子弹窗 15 分钟）与顶栏「实时：开/关」脉冲自动刷新；顶栏保留交易状态、粗粒度跳价节奏（不暴露精确秒级倒计时防抢跑）、个人余额/档位、常驻「后悔卡」入口与「玩法说明」入口；底部常驻显式反赌与负期望风险警示。
+- **常驻「后悔卡中心」弹窗**：可从顶栏、「我的持仓」工具条及「套餐与资金」页随时打开；常驻展示当前档位/周期、免费余次、本周期加购进度、三段挽回比例与水池状态，并列出最近 8 笔杠杆亏损单（可申请显示一键挽回/加购，不可申请明确标注已挽回/已超时/次数用尽/成本倒挂等原因），同时内置「2 小时防上头冷静锁」开关。
+- **行情交易**：桌面端采用左右分栏交易驾驶舱（左侧 8 只等宽对齐标的列表配原版方块/资源图标与持仓冷青色徽标，右侧常驻 20 根大屏 OHLC K 线走势、独立的冷青色「我的本股持仓」状态卡与清爽单层三选一「委托下单」舱）；图下展示「日开」与上一轮驱动快照，杠杆爆仓距小于常见振幅时提示高危红字，当日大亏或冷静锁期间展示温和提醒与冷静锁状态；首次切换至「双向杠杆」自动弹出 1 分钟概念入门教程；任意下单、划转、套餐开通或后悔卡失败均弹出明确失败提示弹窗与排查指引；移动端使用等宽单列列表点击进入共享交易弹窗。
+- **我的持仓**：顶部 4 格核心资产汇总、常驻「后悔卡中心 & 防上头保护」工具条、活跃双向倍率单（安全度血条与一键平仓 / 跳看 K 线）、现货持仓与近期结算记录。
+- **套餐与资金**：桌面两栏资金划转舱与 5h 剩余额度条、五档会员色条暗玻卡片（配白话权益摘要、「后悔卡中心」与「计价与后悔卡规则」入口）。
+- **榜单与快讯**：左栏展示反赌警醒机制说明、匿名爆仓警示墙与赛普罗实时快讯流（支持一键开关快讯私发提醒）；右栏采用签到风格三视角单笔排行榜——默认**「单笔惨案榜」**，可切换「单笔成交榜」与「今日收益榜」，下方展示高档会员排面。
+
+### 8.2 指令清单与权限边界
+
+| 指令 | 别名 | 权限 / 说明 |
 |---|---|---|
-| `1–10x` | 最多 `5,000 MDC` | `20%` |
-| `11–100x` | 最多 `500 MDC` | `30%` |
-| `101–500x` | 最多 `100 MDC` | `40%` |
-| `501–1000x` | 最多 `50 MDC` | `50%` |
+| `/stock [alert on\|off]` | `/股市`、`/股票`、`/stockmarket` | 打开模拟盘菜单（游客只读），或开关个人私发提醒 |
+| `/stocktoggle` | `/股市开关` | 启用/停用 `DatabaseFeature.StockMarket`（停用进入退场态） |
+| `/stockadmin status` | `/股市管理`、`/股票管理` | 查看市场状态、水池、销毁总量与活跃手绘队列摘要 |
+| `/stockadmin step [1..5]` | 同上 | 立即手动步进 1–5 根脉冲 |
+| `/stockadmin draw <代码> <序列\|clear>` | 同上 | 向手绘队列追加 `pct:<bps>` / `abs:<milli>` 或清空本股；`draw clearall` 清空全部 |
+| `/stockadmin event [代码]` | 同上 | 触发一次大事件脉冲冲击 |
 
-- **标记价与强平**：杠杆开仓、平仓与强平的标记价 `markPriceMilli` 统一锚定基本面价值 `anchorPriceMilli`（**彻底与单笔现货成交价 `lastPriceMilli` 脱钩**），杜绝单账号 1 股做市价差或两人对敲操控杠杆强平与套利；并设开仓后最短手动平仓冷静期（`minMarginHoldSeconds = 120s`，风控强平与日结不受此限）。突发新闻与周期强平巡检触发 `runStockMarginLiquidationSweepInTx`：触及维持率即按 `0` 返还强平并把保证金全额划入 `insurancePoolMdc`，**绝对零穿仓且不扣除可用余额或主钱包资金**。
-- **保险池与 ADL/日上限封顶**：开平仓手续费（`marginFeeBps = 2`，保底 `1 MDC`、上限 `<= 保证金 20%`）50% 销毁、50% 注入风险保险池；盈利平仓收益由风险保险池兑付，超出池内余额触发 ADL 封顶赔付，同时单个账号每日从风险池净盈利受 `maxDailyMarginProfitMdc`（默认 `1,500 MDC/日`）上限约束；系统做市商每日受 `makerDailyCapMdc`（默认 `50,000 MDC`）有限净买出额度约束。
-- **日结规则与 IPO 限制**：日结先更新当期基本面目标锚定价 `anchorPriceMilli`，再对 `>10x` 高倍杠杆仓位按最新标记价自动平仓结算；IPO 上市首日与指数 `MDTIDX` 禁止开杠杆与做空。
-
-### 3.3 突发快讯与模拟 IPO
-- **突发快讯**：对局内抽奖/商店采购/发帖/点赞/红包/有效基建事件只作有界基本面增量统计（未切日时保留计数，仅在真正日结后扣减）；盘中在 `OPEN` 且有人在线时每隔 `newsCooldownMs`（默认 3 分钟）按随机双向宏观情绪配合均值回归触发有界新闻冲击（`±220 bps` 内，彻底移除可预测正模数刷单触发）并联动强平巡检；管理员也可通过 `/stockadmin news` 手动发布。
-- **模拟 IPO**：支持管理员开启 IPO 招股，玩家在 `MenuV4`「IPO」页签冻结整数 MDC 认缴；到期或手动结算时，超募按认缴比例分配加确定性余股抽签，未中签资金原数整额解冻退回可用余额，新股随即按 `ipoListedDay = listingDay` 挂牌上市。
+- **核心 4 级隔离**：`/stockadmin`（节点 `wayzer.admin.stockMarket`）写操作与顶栏「4级操盘台」**仅限核心 `4` 级或控制台**（复用全服 `isTrustAdmin(player)`），未登录原生 `player.admin`、`4-` 常务管理与 `3++` 协管均被拦截（已登录原生 `admin` 按全服 `trustLevel` 口径视同 `4` 级）。
+- **4 级操盘台**：集中展示后台运营指标（全服水池余额、累计销毁/回收、本局有效时长累计），并支持切换标的、预览历史/待走 K 线柱、快捷追加涨跌与插针（`+2%` / `+6%` / `+12%` / `-2%` / `-6%` / `-12%`）、触发本股事件、立即步进、撤销末根、清空本股与清空全部。
 
 ---
 
-## 4. 指令、通知与三端联动
+## 9. 关键配置项（`config.key`）
 
-### 4.1 指令清单
-- 玩家指令：
-  - `/stock`（别名 `/股市`、`/股票`、`/stockmarket`）：打开 8 标签 `MenuV4` 交易终端（`大盘 / 现货 / 杠杆 / 挂单 / IPO / 快讯 / 转账 / 流水`）。
-  - `/stock alert [on|off]`：主动订阅或取消模拟盘快讯私发通知。
-  - `/playerinfo` 个人中心亦可直接跳转进入「社区生态模拟盘」。
-- 管理指令（`wayzer.admin.stockMarket` 默认 `@admin`、`wayzer.admin.serverFeatures`）：
-  - `/stocktoggle`（`/股市开关`）：启用/停用 `DatabaseFeature.StockMarket`。停用进入 `CLOSED_ADMIN` **控制退场**模式：禁止资金转入、现货买卖下单、新开杠杆仓与 IPO 打新，但仍允许只读看盘、撤回未成交限价单、平掉已有杠杆仓位与资金转出回主钱包。
-  - `/stockadmin status`：查看当前市场状态、交易日、累计时长、指数、保险池与销毁总量。
-  - `/stockadmin nextday`：强制推进一次交易日日结。
-  - `/stockadmin ipo <demo|create|settle>`：发起或手动结算 IPO 新股发行。
-  - `/stockadmin news <代码> <标题> [bps]`：发布突发新闻（`bps` 钳位 `-500..500`）。
-  - `/stockadmin sweep`：手动执行一次全市场杠杆强平扫描。
-  - **写操作权限**：`/stockadmin` 写操作仅核心 `4` 级管理员或控制台可执行；`4-` 常务管理员与普通管理员不可执行。
-
-### 4.2 通知与广播策略
-- 默认关闭全服公屏广播（`enableGlobalBroadcast = false`）；大单、财经新闻与日结等快讯统一在 `/stock` 面板「快讯」页查看。
-- 玩家可通过 `/stock alert on` 主动订阅快讯私发；杠杆强平结果仅私发给被强平玩家本人，不进入公屏播报。
-
-### 4.3 记分板与 `stats-web` 只读看板
-- **`scoreboard.ext.stock`**：接入 `coreMindustry/scoreboard.kts` 的 `{listPrefix scoreboard.ext|joinLines}`，开市时单行显示当日 MDT 指数与涨跌幅，PvP/沙盒模式下直接提示休市停盘。
-- **行情与账户快照**：翻页和普通标签在十秒内复用账户快照，转账页、手动刷新和交易后重新读取私有数据；两秒内的手动全局行情刷新复用同一份已发布快照。无未平仓仓位时，定时强平检查只做存在性查询，不写全局市场记录。
-- **`stats-web` 纯只读展示**：`stockMarket.kts` 在 `Dispatchers.IO` 原子导出脱敏快照至 `config/stats/stock-market.json`；门户后端通过 `GET /api/markets` 与白名单页面 `/markets.html`（`stats-web/markets.html` + `assets/js/markets.js`）提供只读日线 K 线蜡烛图、成交量、五档盘口、模拟 IPO 与快讯展示，页面显著标明「非盈利社区生态模拟盘 · 纯虚构娱乐积分 · 无现实价值」、18+ `/agreement` 提示与杠杆各档位本金上限，不含任何登录或资金写接口。
-
-### 4.4 `mdc-do` 分服调参提示
-`stockMarket.kts` 通过 `config.key(...)` 暴露资金划转风控（`dailyTransferInCapMdc` 默认 `5,000 MDC`、`dailyTransferOutCapMdc` 默认 `10,000 MDC`、`transferOutCooldownSeconds` 默认 `300s`）、撮合与偏离保护（`allowPlayerOrderBookMatching` 默认 `false`、`maxLimitDeviationBps` 默认 `200`）、全局广播开关（`enableGlobalBroadcast` 默认 `false`）、手续费万分比（`spotFeeBps`/`marginFeeBps`）、单笔门槛（`minOrderNotionalMdc`/`minOrderFeeMdc`）、做市额度（`makerDailyCapMdc`）与杠杆名义上限（`maxMarginNotionalMdc`），分服可直接按自身 MDC 产率调参而无需改动脚本代码。
+| 配置键 | 默认值 | 说明 |
+|---|---:|---|
+| `pulseIntervalSeconds` | `180` | 脉冲推进间隔（秒） |
+| `effectiveRoundMinutes` | `15` | 触发大事件的累计有效对局时长（分钟） |
+| `dailyPoolFloorMdc` | `300` | 全服赔付水池每日保底（MDC） |
+| `poolRefillRatioPct` | `40` | 回收资金注入水池比例（%），其余销毁 |
+| `poolLowThresholdMdc` | `1000` | 触发高价/妖股控水的水池低位阈值（MDC） |
+| `requiredSeniorityLevel` | `0` | 交易最低资历等级 |
+| `pvpMarketHalted` | `true` | PvP 地图是否自动休市 |
+| `enableGlobalBroadcast` | `false` | 是否开启通用快讯全服公屏广播（默认关闭） |
+| `enableBigLossBroadcast` | `true` | 是否开启单笔大亏/爆仓全服警醒播报（严格不播报盈利） |
+| `bigLossBroadcastMinMdc` | `300` | 单笔非爆仓亏损触发全服警醒播报的最小金额（MDC） |
+| `goMonthlyMdc` / `plusMonthlyMdc` | `500` / `1000` | `GO` / `PLUS` 月卡价格（MDC） |
+| `proMinAssetMdc` / `proMinMonthlyMdc` | `4000` / `1500` | `PRO` 资产门槛与月卡保底价（MDC） |
+| `ultraMinAssetMdc` / `ultraMinMonthlyMdc` | `6000` / `2250` | `ULTRA` 资产门槛与月卡保底价（MDC） |
+| `ultraRegretMaxRefundMdc` | `15000` | `ULTRA` 后悔卡单笔返还封顶（MDC） |
+| `regretWindowSeconds` | `600` | 后悔卡有效申请窗口（秒） |
+| `ultraMaxPaidRegretPerCycle` | `2` | `ULTRA` 每周期加购上限（默认 `2`，`0` 为禁止加购） |
 
 ---
 
-## 5. 数据库持久化（PostgreSQL / H2）
+## 10. 数据库持久化（PostgreSQL / H2）
 
-全系列表均禁用级联删除外键，由 `MdtStorage` 统一注册与事务保护（并发按 UID 升序加锁并配死锁重试）：
+共注册 5 张 `MdtStockV2*` 轻量表，全部禁用级联删除外键，由 `MdtStorage` 统一管理（升级时不执行破坏性 `DROP TABLE`，旧表自然隔离不冲突）。涉及 `MdtStorage.kt` 变更须停服清缓存冷启动。
 
-| 表名 | 用途 |
-|---|---|
-| `MdtStockMarketState` | 全局交易日、有效局累计毫秒、做市单日净投入、风险保险池与累计销毁 |
-| `MdtStockSymbols` | 上市标的/指数、`total_shares` / `maker_shares`、`ipo_listed_day` 与日内开高低收量（`WithUpgrade v2`） |
-| `MdtStockAccounts` | 玩家整数证券可用/冻结余额、单日转入与杠杆风险池净盈利限额、24h 最近交易 IP（`WithUpgrade v3`） |
-| `MdtStockPositions` | 现货持仓股数、挂单冻结数、T+1 锁仓数与解锁交易日（仅更新含锁仓行） |
-| `MdtStockOrders` | 限价/市价委托、成交统计、手续费、冻结预算与幂等请求号 |
-| `MdtStockBars` | 标的每日 OHLCV 日线 K 线历史（含 `trading_day` 索引，`WithUpgrade v2`） |
-| `MdtStockMarginPositions` | `1–1000x` 逐仓杠杆多空持仓、强平维持率与结算盈亏 |
-| `MdtStockNews` | 突发快讯、基本面锚定冲击 `bps` 与历史 |
-| `MdtStockIpoOffers` / `MdtStockIpoSubs` | IPO 招股发行配置、玩家整数冻结认缴及配售/退款明细 |
-| `MdtStockAudits` | 银证划转、撮合成交、同 IP 对敲拦截、杠杆强平、IPO 与日结全量审计流水（随日结自动清理 >90 天历史流水） |
+| 表名 | 主键 | 核心用途 |
+|---|---|---|
+| `MdtStockV2State` | `key`（`"global"`） | 全局 `pulse_seq`、有效局累计毫秒、水池余额、保底日期、累计销毁/回收、最近 20 条快讯与警示 JSON |
+| `MdtStockV2Symbols` | `symbol` | 8 只标的基准/最新/前收/日开毫 MDC 价、紧凑 K 线串（最多 24 根）、手绘队列串（最多 24 项）与最新事件 |
+| `MdtStockV2Accounts` | `uid` | 模拟盘现金、订阅档位/周期/到期、后悔卡余次与已购次、5h 划转/成交/盈亏事件串、日净收益与 `last_ip` |
+| `MdtStockV2Holdings` | 自增 ID | 现货持仓股数、加权均价（毫 MDC）与解锁脉冲（`uniqueIndex(uid, symbol)`、`index(symbol)`） |
+| `MdtStockV2Positions` | 自增 ID | 双向倍率单（`LEVERAGE`）与现货简记（`SPOT_LOG`）、状态、强平/止盈止损、后悔卡标记与中文白话备注 |
+
+- **锁序约束**：全模块统一无环锁序 `MdtStockV2State("global")` → `Accounts(id)` → `TrustProfiles(uid 升序)` → `MdtStockV2Accounts(uid 升序)` → `MdtStockV2Positions(id 升序)`；涉及读写 `MdtStockV2State` 的写事务均在最外层先锁全局状态行，删号事务不锁 `MdtStockV2State`。
+- **自动裁剪**：每次新增已结算记录后，按 `uid` 仅保留最新 30 条 `status != "OPEN"` 记录。

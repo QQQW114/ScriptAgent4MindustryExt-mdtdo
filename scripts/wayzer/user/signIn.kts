@@ -519,6 +519,12 @@ private suspend fun startDailySignInFlow(
                         player.sendMessage("[red]余额在开奖前已低于门槛（需 $minNeed MDC），本次签到已取消。")
                     }
                 }
+                "stock_vault_blocked" -> {
+                    val fullNeed = 100 * view.baseDailyMdc
+                    if (Groups.player.contains(player)) {
+                        player.sendMessage("[red]检测到你在社区模拟盘持有资金或持仓，且主钱包余额不足久留美最大可能扣额（需 $fullNeed MDC）。请先将模拟盘资金转回主钱包，或改选稳妥/波动签到。")
+                    }
+                }
                 "already_signed" -> {
                     if (Groups.player.contains(player)) {
                         player.sendMessage("[yellow]你今天已经完成过每日签到了。")
