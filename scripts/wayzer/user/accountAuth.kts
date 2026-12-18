@@ -1858,7 +1858,7 @@ private suspend fun adminDeleteAccount(operator: Player?, target: String, confir
         return denySeniorAdminOnLevel4(operator, "删除")
     }
     val hasStock = withContext(Dispatchers.IO) {
-        MdtStorage.hasActiveStockCommitments(MdtStorage.accountSubjectUid(account.id))
+        MdtStorage.hasActiveStockV2Commitments(MdtStorage.accountSubjectUid(account.id))
     }
     if (operator != null) {
         val promptTitle = if (hasStock) "确认管理删除账号（含模拟盘资产回收）" else "确认管理删除账号"
@@ -1872,7 +1872,7 @@ private suspend fun adminDeleteAccount(operator: Player?, target: String, confir
         return false
     }
     if (hasStock) {
-        logger.warning("正在删除含活跃证券资产账号 ${account.qq} (account:${account.id})，将按全局锁序回收股本并充公未平保证金至风险池。")
+        logger.warning("正在删除含活跃模拟盘资产账号 ${account.qq} (account:${account.id})，将清理该账号的模拟盘余额、持仓与未平倍率单。")
     }
     val deleted = withContext(Dispatchers.IO) { MdtStorage.deleteAccount(account.id) }
     if (!deleted) {
@@ -1892,10 +1892,10 @@ suspend fun deleteOwnAccountFlow(player: Player) {
         return
     }
     val hasStockCommitments = withContext(Dispatchers.IO) {
-        MdtStorage.hasActiveStockCommitments(MdtStorage.accountSubjectUid(account.id))
+        MdtStorage.hasActiveStockV2Commitments(MdtStorage.accountSubjectUid(account.id))
     }
     if (hasStockCommitments) {
-        player.sendMessage("[red]检测到你的证券账户仍有未转出资金、持仓或活跃挂单，请先在 [gold]/stock[] 撤单、卖出并提现后再注销账号")
+        player.sendMessage("[red]检测到你的模拟盘账户仍有未转出资金、持仓或未平倍率单，请先在 [gold]/stock[] 平仓、卖出并提现后再注销账号")
         return
     }
     val password = askPassword(player, "注销账号", "请输入当前密码以确认身份。\n此操作会删除账号登录记录并退出登录。") ?: return
@@ -1914,10 +1914,19 @@ suspend fun deleteOwnAccountFlow(player: Player) {
         player.sendMessage("[red]登录状态或密码校验已失效，请重新登录后再注销账号")
         return
     }
-    val deleted = withContext(Dispatchers.IO) { MdtStorage.deleteAccount(latestAccount.id) }
-    if (!deleted) {
-        player.sendMessage("[red]注销账号失败，请联系管理员")
-        return
+    val outcome = withContext(Dispatchers.IO) {
+        MdtStorage.deleteAccountWithOutcome(latestAccount.id, rejectIfHasStockCommitments = true)
+    }
+    when (outcome) {
+        MdtStorage.DeleteAccountOutcome.HAS_STOCK_COMMITMENTS -> {
+            player.sendMessage("[red]检测到你的模拟盘账户仍有未转出资金、持仓或未平倍率单，请先在 [gold]/stock[] 平仓、卖出并提现后再注销账号")
+            return
+        }
+        MdtStorage.DeleteAccountOutcome.NOT_FOUND -> {
+            player.sendMessage("[red]注销账号失败，请联系管理员")
+            return
+        }
+        MdtStorage.DeleteAccountOutcome.DELETED -> Unit
     }
     logoutDeletedAccount(latestAccount.id, latestAccount.qq, "注销")
 }

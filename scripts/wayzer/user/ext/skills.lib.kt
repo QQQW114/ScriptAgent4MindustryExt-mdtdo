@@ -17,6 +17,7 @@ import mindustry.gen.Player
 import java.io.ByteArrayOutputStream
 import java.io.DataOutputStream
 import java.time.Duration
+import java.util.concurrent.ConcurrentHashMap
 
 
 object SkillPrecheck : CommandHandler {
@@ -224,11 +225,20 @@ object SkillCostManager {
 
 @CommandInfo.CommandBuilder
 fun CommandInfo.skillBody(body: suspend context(CommandContext) SkillCommands.SkillScope.() -> Unit) {
+    val pendingPlayers = ConcurrentHashMap.newKeySet<String>()
     body {
         val commandContext = this
-        body.invoke(commandContext, SkillCommands.SkillScope(player!!, commandContext.arg))
-        attrs.filterIsInstance<SkillCooldown>().singleOrNull()?.let { cooldown ->
-            with(cooldown) { commandContext.setCoolDown() }
+        val caller = player!!
+        val uuid = caller.uuid()
+        // The command may suspend for MDC settlement before recording its normal cooldown.
+        if (!pendingPlayers.add(uuid)) returnReply("[yellow]技能正在结算，请稍候".with())
+        try {
+            body.invoke(commandContext, SkillCommands.SkillScope(caller, commandContext.arg))
+            attrs.filterIsInstance<SkillCooldown>().singleOrNull()?.let { cooldown ->
+                with(cooldown) { commandContext.setCoolDown() }
+            }
+        } finally {
+            pendingPlayers.remove(uuid)
         }
     }
 }

@@ -318,6 +318,19 @@ fun mindustry.gen.Unit.owner(): String? {
     return unitOwner.getOrDefault(this, null)
 }
 
+private fun collectLordUnitCounts(counts: ObjectIntMap<String>) {
+    counts.clear()
+    Groups.unit.each { unit ->
+        unit.owner()?.let { counts.increment(it) }
+    }
+}
+
+private fun hasLordUnitCapacity(owner: String, cap: Int): Boolean {
+    if (cap <= 0) return false
+    var remaining = cap
+    return Groups.unit.find { unit -> unit.owner() == owner && --remaining == 0 } == null
+}
+
 val playerUnit: MutableMap<String, UnitType?> by autoInit { mutableMapOf() }//玩家统领单位类型
 fun Player.unitType(): UnitType? {
     return playerUnit[uuid()]
@@ -792,7 +805,7 @@ fun Int.levelText(): Char {
 }
 
 fun Player.createUnit(core: Posc, unitType: UnitType? = unitType(), team: Team = team()): Boolean {
-    if (unitType == null || Groups.unit.filter { u -> u.owner() == uuid() }.size >= unitCap()) return false
+    if (unitType == null || !hasLordUnitCapacity(uuid(), unitCap())) return false
     var times = 0
     val spawnRadius = 5
     val unit = unitType.create(team)
@@ -3905,16 +3918,19 @@ onEnable {
         }
         delay(1000)
     }
+    val ownedHudCounts = ObjectIntMap<String>()
     loop(Dispatchers.game) {
+        if (Groups.player.size() == 0) {
+            delay(100)
+            return@loop
+        }
+        // 此轮 HUD 与金币更新都在游戏线程完成，不改变单位归属。
+        collectLordUnitCounts(ownedHudCounts)
         Groups.player.forEach {
             val text = buildString {
                 appendLine("[#${it.team().color}]金币:${Iconc.blockCliff}${it.coins()}")
                 appendLine("军团等级:${it.unitType().level()}")
-                appendLine(
-                    "单位上限:${
-                        Groups.unit.toList().filter { u -> u.owner() == it.uuid() }.size
-                    }/${it.unitCap()}"
-                )
+                appendLine("单位上限:${ownedHudCounts.get(it.uuid())}/${it.unitCap()}")
                 if (!it.checkCooldown())
                     append("[red]收取资源冷却时间:${cooldown[it.uuid()] / 1000 - Time.timeSinceMillis(startTime) / 1000}s")
                 else

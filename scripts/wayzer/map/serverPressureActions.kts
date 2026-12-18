@@ -28,6 +28,7 @@ import wayzer.VoteEvent
 import wayzer.lib.MdtStorage
 import wayzer.user.TrustLevel
 import java.time.Duration
+import java.util.PriorityQueue
 
 name = "服务器压力措施执行"
 
@@ -365,56 +366,78 @@ private fun unitRolePriority(unit: MindustryUnit, isPlayerTeam: Boolean): Int {
     }
 }
 
-private fun removePressureUnits(maxRemove: Int, includePlayerTeams: Boolean = false, maxTier: Int = 1): Int {
-    if (maxRemove <= 0) return 0
-    val playerTeams = playerTeams()
-    val tierLimit = maxTier.coerceIn(1, 5)
-    val pool = ArrayList<MindustryUnit>()
+private enum class PressureRanking { STANDARD, TRAFFIC, TOP_TYPES }
+
+private data class RankedPressureUnit(
+    val unit: MindustryUnit,
+    val team: Int,
+    val role: Int,
+    val tier: Int,
+    val health: Float,
+    val hitSize: Float,
+    val id: Int,
+    val order: Int,
+)
+
+private val pressureRankOrder = compareBy<RankedPressureUnit> { it.team }
+    .thenBy { it.role }
+    .thenBy { it.tier }
+    .thenBy { it.health }
+    .thenBy { it.hitSize }
+    .thenBy { it.id }
+    .thenBy { it.order }
+
+private fun rankPressureUnits(
+    limit: Int,
+    ranking: PressureRanking,
+    playerTeams: Set<Team>,
+    eligible: (MindustryUnit, Int) -> Boolean,
+): List<MindustryUnit> {
+    if (limit <= 0) return emptyList()
+    val best = PriorityQueue(limit.coerceAtMost(64), pressureRankOrder.reversed())
+    var order = 0
+    // 只维护本轮能入队的前 K 个候选，避免高压时对全场做排序。平分时仍按原遍历顺序。
     Groups.unit.each { unit ->
         if (!isPressureUnitCandidate(unit)) return@each
-        val inPlayerTeam = unit.team() in playerTeams && unit.team() != state.rules.waveTeam
-        if (!includePlayerTeams && inPlayerTeam) return@each
-        if (unitTier(unit.type()) <= tierLimit) {
-            pool.add(unit)
+        val tier = if (ranking == PressureRanking.TOP_TYPES) 0 else unitTier(unit.type())
+        if (!eligible(unit, tier)) return@each
+        val candidate = RankedPressureUnit(
+            unit,
+            unitTeamPriority(unit, playerTeams),
+            if (ranking == PressureRanking.TOP_TYPES) 0
+            else unitRolePriority(unit, unit.team() in playerTeams && unit.team() != state.rules.waveTeam),
+            tier,
+            unit.health,
+            if (ranking == PressureRanking.STANDARD) unit.type().hitSize else 0f,
+            if (ranking == PressureRanking.STANDARD) unit.id() else 0,
+            order++,
+        )
+        if (best.size < limit) best.add(candidate)
+        else if (pressureRankOrder.compare(candidate, best.peek()) < 0) {
+            best.poll()
+            best.add(candidate)
         }
     }
-    if (pool.isEmpty()) return 0
+    return best.sortedWith(pressureRankOrder).map { it.unit }
+}
 
-    val candidates = pool
-        .sortedWith(
-            compareBy<MindustryUnit> { unitTeamPriority(it, playerTeams) }
-                .thenBy { unitRolePriority(it, it.team() in playerTeams && it.team() != state.rules.waveTeam) }
-                .thenBy { unitTier(it.type()) }
-                .thenBy { it.health }
-                .thenBy { it.type().hitSize }
-                .thenBy { it.id() }
-        )
-        .take(maxRemove)
-
-    // 放入分帧击杀队列，走原版 kill() 同步链路同时平滑单帧 TCP 死亡包压力。
+private fun removePressureUnits(maxRemove: Int, includePlayerTeams: Boolean = false, maxTier: Int = 1): Int {
+    val playerTeams = playerTeams()
+    val tierLimit = maxTier.coerceIn(1, 5)
+    val remaining = (MAX_PENDING_KILLS - pendingKillQueue.size).coerceAtMost(maxRemove)
+    val candidates = rankPressureUnits(remaining, PressureRanking.STANDARD, playerTeams) { unit, tier ->
+        val inPlayerTeam = unit.team() in playerTeams && unit.team() != state.rules.waveTeam
+        (includePlayerTeams || !inPlayerTeam) && tier <= tierLimit
+    }
+    // 保留原版 kill() 和已有分帧逻辑；这里只改变候选查找算法。
     return enqueueUnitKills(candidates)
 }
 
-private fun enqueuePressureUnitsWhere(maxRemove: Int, predicate: (MindustryUnit) -> Boolean): Int {
-    if (maxRemove <= 0) return 0
-    val playerTeams = playerTeams()
-    val pool = ArrayList<MindustryUnit>()
-    Groups.unit.each { unit ->
-        if (isPressureUnitCandidate(unit) && predicate(unit)) {
-            pool.add(unit)
-        }
-    }
-    if (pool.isEmpty()) return 0
-    val selected = pool
-        .sortedWith(
-            compareBy<MindustryUnit> { unitTeamPriority(it, playerTeams) }
-                .thenBy { unitRolePriority(it, it.team() in playerTeams && it.team() != state.rules.waveTeam) }
-                .thenBy { unitTier(it.type()) }
-                .thenBy { it.health }
-        )
-        .take(maxRemove)
-    return enqueueUnitKills(selected)
+private fun enqueuePressureUnitsWhere(maxRemove: Int, predicate: (MindustryUnit, Int) -> Boolean): Int {
+    val remaining = (MAX_PENDING_KILLS - pendingKillQueue.size).coerceAtMost(maxRemove)
+    return enqueueUnitKills(rankPressureUnits(remaining, PressureRanking.TRAFFIC, playerTeams(), predicate))
 }
+
 
 private fun trafficOverRatio(trafficMbps: Double, budgetMbps: Double, ratio: Double): Boolean =
     budgetMbps > 0.0 && trafficMbps >= budgetMbps * ratio
@@ -425,10 +448,10 @@ private fun cleanupPpsOverload(now: Long, trafficMbps: Double, budgetMbps: Doubl
     continuousLeaveCount = 0
 
     // 不再拆毁玩家已建造的 scathe 炮台，仅对高发包导弹单位与非辅助 T1-T3 单位执行有上限分帧清理。
-    val units = enqueuePressureUnitsWhere(ppsMaxRemovePerPass.coerceAtLeast(1)) { unit ->
+    val units = enqueuePressureUnitsWhere(ppsMaxRemovePerPass.coerceAtLeast(1)) { unit, tier ->
         val type = unit.type()
         val name = type.name
-        (unitTier(type) <= 3 && name !in protectedSupportUnitNames) || name in missileLauncherUnitNames
+        (tier <= 3 && name !in protectedSupportUnitNames) || name in missileLauncherUnitNames
     }
     if (units <= 0) return
 
@@ -451,8 +474,8 @@ private fun cleanupSevereTrafficIfNeeded(trafficMbps: Double, budgetMbps: Double
     if (now - lastSevereTrafficCleanupAt < severeTrafficCleanupCooldownMillis.coerceAtLeast(1_000L)) return
 
     lastSevereTrafficCleanupAt = now
-    val units = enqueuePressureUnitsWhere(severeTrafficMaxRemovePerPass.coerceAtLeast(1)) { unit ->
-        unitTier(unit.type()) <= 4 && unit.type().name !in protectedSupportUnitNames
+    val units = enqueuePressureUnitsWhere(severeTrafficMaxRemovePerPass.coerceAtLeast(1)) { unit, tier ->
+        tier <= 4 && unit.type().name !in protectedSupportUnitNames
     }
     if (units <= 0) return
     if (!severeTrafficCleanupAnnounced) {
@@ -470,29 +493,26 @@ private fun cleanupTopUnitTypesIfNeeded(level: Int) {
     if (now - lastLevel4TopUnitCleanupAt < level4TopUnitCleanupCooldownMillis.coerceAtLeast(1_000L)) return
 
     val playerTeams = playerTeams()
-    val candidates = ArrayList<MindustryUnit>()
+    val counts = LinkedHashMap<UnitType, Int>()
     Groups.unit.each { unit ->
         if (isPressureUnitCandidate(unit) && unit.type().name !in protectedSupportUnitNames) {
-            candidates.add(unit)
+            val type = unit.type()
+            counts[type] = (counts[type] ?: 0) + 1
         }
     }
-    val topTypes = candidates
-        .groupBy { it.type() }
-        .entries
-        .sortedByDescending { it.value.size }
-        .take(3)
+    val topTypes = counts.entries.sortedByDescending { it.value }.take(3)
     if (topTypes.isEmpty()) return
 
     lastLevel4TopUnitCleanupAt = now
     val topSet = topTypes.map { it.key }.toSet()
-    val toRemove = candidates
-        .filter { it.type() in topSet }
-        .sortedWith(compareBy<MindustryUnit> { unitTeamPriority(it, playerTeams) }.thenBy { it.health })
-        .take(level4TopUnitMaxRemovePerPass.coerceAtLeast(1))
-    val removed = enqueueUnitKills(toRemove)
+    val remaining = (MAX_PENDING_KILLS - pendingKillQueue.size).coerceAtMost(level4TopUnitMaxRemovePerPass.coerceAtLeast(1))
+    val selected = rankPressureUnits(remaining, PressureRanking.TOP_TYPES, playerTeams) { unit, _ ->
+        unit.type() in topSet
+    }
+    val removed = enqueueUnitKills(selected)
     if (removed <= 0) return
 
-    val summary = topTypes.joinToString("、") { "${it.key.localizedName}(${it.value.size})" }
+    val summary = topTypes.joinToString("、") { "${it.key.localizedName}(${it.value})" }
     if (!level4TopCleanupAnnounced) {
         val announced = safePressureBroadcast("等级4前三单位清理") {
             broadcast("[yellow]已分批清理数量排名前三的战斗单位；如卡顿持续，请减少单位数量。".with())

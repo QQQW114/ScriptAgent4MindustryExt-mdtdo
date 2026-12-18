@@ -247,6 +247,7 @@ private suspend fun executeTitlePurchase(
     item: MdtStorage.TitleShopItemRecord,
     customTitleContent: String? = null,
 ): Boolean {
+    val uid = PlayerData[player].id
     val requirementError = db {
         with(shopCore) {
             checkShopRequirements(player, item.price, item.requiredLevelCode, item.requiredRecognitions)
@@ -257,8 +258,6 @@ private suspend fun executeTitlePurchase(
         player.sendMessage("[red]无法购买：$requirementError")
         return false
     }
-
-    val uid = PlayerData[player].id
     val itemName = titleShopDisplayName(item)
     val limit = customLimit(item.titleContent)
     val titleCode: String
@@ -278,21 +277,19 @@ private suspend fun executeTitlePurchase(
         }
     }
 
-    val purchased = db {
-        if (!with(shopCore) { completeShopPurchase(player, TitleShopConfig.TITLE_SHOP_CODE, item.id, itemName, item.price) }) {
-            return@db null
+    val source = "称号商店：${item.id}"
+    val purchased = with(shopCore) {
+        completeShopPurchase(player, uid, TitleShopConfig.TITLE_SHOP_CODE, item.id, itemName, item.price) { accountUid ->
+            with(playerTitle) {
+                storePurchasedTitleInTransaction(accountUid, titleCode, titleContent, source, replaceExisting = limit != null)
+            }
         }
-        with(playerTitle) {
-            grantTitle(uid, titleCode, titleContent, "称号商店：${item.id}")
-        }
-    } ?: return false
-    if (purchased) {
-        MenuV4Toast.info(player, "[green]已获得称号：${titleContent}[]")
-        player.sendMessage("[green]已获得称号：[white]${titleContent}[]，可在 [gold]/title[] 中佩戴")
-    } else {
-        player.sendMessage("[yellow]购买已完成，但称号发放结果异常或你已拥有该称号；如有疑问请联系管理员")
     }
-    return purchased
+    if (!purchased) return false
+    with(playerTitle) { onTitlePurchaseCommitted(uid, titleCode, titleContent, source) }
+    MenuV4Toast.info(player, "[green]已获得称号：${titleContent}[]")
+    player.sendMessage("[green]已获得称号：[white]${titleContent}[]，可在 [gold]/title[] 中佩戴")
+    return true
 }
 
 private suspend fun handleTitleItemClick(ctx: ShopTabContext, view: TitleShopItemView) {

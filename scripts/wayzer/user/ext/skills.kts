@@ -110,7 +110,7 @@ fun godMenuAllowed(player: Player): Boolean = with(trustLevel) { isSeniorAdminOr
 fun levelError(player: Player, required: String): String? =
     if (levelOrder(player) >= requiredOrder(required)) null else "需要至少资历 ${required} 级才能使用该技能"
 
-fun spendSkillCost(player: Player, cost: Int, code: String): Boolean {
+suspend fun spendSkillCost(player: Player, cost: Int, code: String): Boolean {
     if (cost <= 0) return true
     SkillCostManager.freeCostSponsor()?.let { sponsor ->
         player.sendMessage("[yellow]本局技能消费由 [white]$sponsor[yellow] 买单，本次免除 [white]$cost MDC")

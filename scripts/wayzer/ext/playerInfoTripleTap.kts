@@ -186,7 +186,7 @@ private data class PlayerSnapshot(
 )
 
 private val recentPlayersLock = Any()
-private var recentPlayersCache: MutableList<RecentPlayerRecord>? = null
+private var recentPlayersCache: List<RecentPlayerRecord>? = null
 private var recentSaveJob: kotlinx.coroutines.Job? = null
 private val recentPlayersGeneration = AtomicLong(0L)
 
@@ -375,7 +375,7 @@ private fun encodeRecentField(text: String): String =
 private fun decodeRecentField(text: String): String =
     String(Base64.getUrlDecoder().decode(text), Charsets.UTF_8)
 
-private fun loadRecentPlayers(): MutableList<RecentPlayerRecord> =
+private fun loadRecentPlayers(): List<RecentPlayerRecord> =
     MdtStorage.getSetting(RECENT_PLAYERS_KEY)
         .orEmpty()
         .lineSequence()
@@ -395,10 +395,11 @@ private fun loadRecentPlayers(): MutableList<RecentPlayerRecord> =
         .sortedByDescending { it.lastSeen }
         .distinctBy { it.uid.ifBlank { it.uuid } }
         .take(RECENT_PLAYERS_LIMIT)
-        .toMutableList()
+        .toList()
 
+// Cache is newest-first and never modified after publication.
 private fun recentPlayersSnapshot(): List<RecentPlayerRecord>? =
-    synchronized(recentPlayersLock) { recentPlayersCache?.toList() }
+    synchronized(recentPlayersLock) { recentPlayersCache }
 
 private suspend fun loadRecentPlayersCached(): List<RecentPlayerRecord> {
     if (!recentPlayerRecordingEnabled()) return emptyList()
@@ -406,27 +407,24 @@ private suspend fun loadRecentPlayersCached(): List<RecentPlayerRecord> {
     recentPlayersSnapshot()?.let { return it }
     val loaded = withContext(Dispatchers.IO) { loadRecentPlayers() }
     if (!recentPlayerRecordingEnabled() || recentPlayersGeneration.get() != generation) return emptyList()
-    synchronized(recentPlayersLock) {
-        if (recentPlayersCache == null) recentPlayersCache = loaded.toMutableList()
-        return recentPlayersCache!!.toList()
+    return synchronized(recentPlayersLock) {
+        if (!recentPlayerRecordingEnabled() || recentPlayersGeneration.get() != generation) return@synchronized emptyList()
+        recentPlayersCache ?: loaded.also { recentPlayersCache = it }
     }
 }
 
 private fun saveRecentPlayers(records: List<RecentPlayerRecord>) {
     if (!recentPlayerRecordingEnabled()) return
-    val text = records
-        .sortedByDescending { it.lastSeen }
-        .take(RECENT_PLAYERS_LIMIT)
-        .joinToString("\n") { record ->
-            listOf(
-                encodeRecentField(record.uid),
-                encodeRecentField(record.uuid),
-                encodeRecentField(record.shortId),
-                encodeRecentField(record.name),
-                encodeRecentField(record.ip),
-                record.lastSeen.toString(),
-            ).joinToString("\t")
-        }
+    val text = records.joinToString("\n") { record ->
+        listOf(
+            encodeRecentField(record.uid),
+            encodeRecentField(record.uuid),
+            encodeRecentField(record.shortId),
+            encodeRecentField(record.name),
+            encodeRecentField(record.ip),
+            record.lastSeen.toString(),
+        ).joinToString("\t")
+    }
     MdtStorage.setSetting(RECENT_PLAYERS_KEY, text.takeIf { it.isNotBlank() })
 }
 
@@ -438,10 +436,32 @@ private fun scheduleRecentPlayersSave() {
         recentSaveJob = launch(Dispatchers.IO) {
             delay(2_000L)
             if (!recentPlayerRecordingEnabled() || recentPlayersGeneration.get() != generation) return@launch
-            val snapshot = synchronized(recentPlayersLock) { recentPlayersCache?.toList().orEmpty() }
-            saveRecentPlayers(snapshot)
+            recentPlayersSnapshot()?.let { saveRecentPlayers(it) }
         }
     }
+}
+
+private fun insertRecentPlayer(
+    records: List<RecentPlayerRecord>,
+    record: RecentPlayerRecord,
+): List<RecentPlayerRecord> {
+    val updated = ArrayList<RecentPlayerRecord>(minOf(records.size + 1, RECENT_PLAYERS_LIMIT))
+    var inserted = false
+    for (previous in records) {
+        if (previous.uid == record.uid || previous.uuid == record.uuid) {
+            if (previous.lastSeen > record.lastSeen) return records
+            continue
+        }
+        if (!inserted && record.lastSeen >= previous.lastSeen) {
+            updated.add(record)
+            inserted = true
+            if (updated.size == RECENT_PLAYERS_LIMIT) break
+        }
+        updated.add(previous)
+        if (updated.size == RECENT_PLAYERS_LIMIT) break
+    }
+    if (!inserted && updated.size < RECENT_PLAYERS_LIMIT) updated.add(record)
+    return updated
 }
 
 private fun recordRecentPlayerAsync(snapshot: PlayerSnapshot) {
@@ -457,24 +477,11 @@ private fun recordRecentPlayerAsync(snapshot: PlayerSnapshot) {
     )
     launch(Dispatchers.IO) {
         if (!recentPlayerRecordingEnabled() || recentPlayersGeneration.get() != generation) return@launch
-        val records = synchronized(recentPlayersLock) {
-            recentPlayersCache?.toMutableList()
-        } ?: run {
-            val loaded = loadRecentPlayers()
-            if (!recentPlayerRecordingEnabled() || recentPlayersGeneration.get() != generation) return@launch
-            synchronized(recentPlayersLock) {
-                if (recentPlayersCache == null) recentPlayersCache = loaded.toMutableList()
-                recentPlayersCache!!.toMutableList()
-            }
-        }
-        if (!recentPlayerRecordingEnabled() || recentPlayersGeneration.get() != generation) return@launch
+        val loaded = if (recentPlayersSnapshot() == null) loadRecentPlayers() else null
         synchronized(recentPlayersLock) {
-            val base = recentPlayersCache ?: records
-            val updated = base
-                .filterNot { it.uid == record.uid || it.uuid == record.uuid }
-                .toMutableList()
-            updated.add(0, record)
-            recentPlayersCache = updated.sortedByDescending { it.lastSeen }.take(RECENT_PLAYERS_LIMIT).toMutableList()
+            if (!recentPlayerRecordingEnabled() || recentPlayersGeneration.get() != generation) return@launch
+            val base = recentPlayersCache ?: loaded.orEmpty()
+            recentPlayersCache = insertRecentPlayer(base, record)
         }
         if (recentPlayerRecordingEnabled() && recentPlayersGeneration.get() == generation) scheduleRecentPlayersSave()
     }
@@ -1228,7 +1235,7 @@ private suspend fun banIpFlow(viewer: Player, targetName: String, ip: String, da
     }
     val bannedIp = with(securityGuard) { manualBanIp(ip, minutes.toLong(), reason, viewer, targetUuid, targetName) }
     if (bannedIp == null) {
-        viewer.sendMessage("[red]无法封禁目标IP（可能是本地/内网IP，或安全风控已关闭）。")
+        viewer.sendMessage("[red]无法封禁目标IP：该地址可能不可封禁，或仍有你无权处理的在线玩家。")
         return false
     }
     viewer.sendMessage("[green]已封禁 [white]$targetName[green] 的IP：[white]$bannedIp [yellow]${minutes}分钟[green]。")
@@ -1413,9 +1420,9 @@ private suspend fun showPlayerInfo(viewer: Player, target: Player) {
                     PlayerPanelAction("self_signin", "每日签到", "ok", trailing = "已关闭", disabled = true)
                 },
                 if (stockEnabled) {
-                    PlayerPanelAction("self_stock", "[#e4e9f2]股票市场", "up", iconColor = MenuV4Theme.SUCCESS, trailing = MenuV4Theme.tint(MenuV4Theme.SUCCESS, "交易"), action = subAction("act_self_stock", "/stock"))
+                    PlayerPanelAction("self_stock", "[#e4e9f2]社区模拟盘", "up", iconColor = MenuV4Theme.SUCCESS, trailing = MenuV4Theme.tint(MenuV4Theme.SUCCESS, "交易"), action = subAction("act_self_stock", "/stock"))
                 } else {
-                    PlayerPanelAction("self_stock", "股票市场", "up", trailing = "已关闭", disabled = true)
+                    PlayerPanelAction("self_stock", "社区模拟盘", "up", trailing = "已关闭", disabled = true)
                 },
                 PlayerPanelAction("self_seniority", "[#e4e9f2]资历与信任", "info", iconColor = MenuV4Theme.INFO, trailing = MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, "进度"), action = subAction("act_self_seniority", "/seniority")),
                 PlayerPanelAction("self_title", "[#e4e9f2]称号面板", "players", iconColor = MenuV4Theme.ACCENT, trailing = if (hasEquippedTitle) null else MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, "换装"), action = subAction("act_self_title", "/title")),
@@ -2195,13 +2202,13 @@ private fun resolveRecentIpTargetFromAccount(keyword: String): OfflinePlayerIpTa
     if (subjectUid == "account:") return null
     val account = MdtStorage.getAccountForSubjectUid(subjectUid)
     val normalizedUid = account?.let { MdtStorage.accountSubjectUid(it.id) } ?: subjectUid
-    // 账号主体与游戏主体都查一次：账号主体行通常存在，查不到时退回输入主体。
-    val sameSubject = normalizedUid == subjectUid
-    val fallbackName = if (sameSubject) null else MdtStorage.getSubjectName(subjectUid)
-    val name = MdtStorage.getSubjectName(normalizedUid) ?: fallbackName
-    val fallbackIp = if (sameSubject) null else MdtStorage.getSubjectLastIp(subjectUid)
-    val ip = MdtStorage.getSubjectLastIp(normalizedUid) ?: fallbackIp
-    if (ip == null || !hasUsableRecentIp(ip)) return null
+    // 优先账号记录，仅在缺字段时回退到游戏主体；没有可用 IP 时不读取名字。
+    val ip = MdtStorage.getSubjectLastIp(normalizedUid)
+        ?: subjectUid.takeIf { it != normalizedUid }?.let { MdtStorage.getSubjectLastIp(it) }
+        ?: return null
+    if (!hasUsableRecentIp(ip)) return null
+    val name = MdtStorage.getSubjectName(normalizedUid)
+        ?: subjectUid.takeIf { it != normalizedUid }?.let { MdtStorage.getSubjectName(it) }
     return OfflinePlayerIpTarget(
         uid = normalizedUid,
         uuid = if (subjectUid.startsWith("account:")) "" else subjectUid,
@@ -2214,31 +2221,28 @@ private fun resolveRecentIpTargetFromAccount(keyword: String): OfflinePlayerIpTa
 
 /**
  * 按 3位ID/UUID/账号UID（account:<id>）/玩家名 解析玩家最近一次 IP。
- * 只读最近玩家缓存（最多 1000 条）+ 必要时单次账号表查询，不做全库扫描，找不到返回 null。
+ * 优先按最近玩家缓存顺序命中；仅识别为主体 UID 的关键字才走账号记录回退。
  */
 suspend fun resolveOfflinePlayerIpTarget(input: String): OfflinePlayerIpTarget? {
     val keyword = input.trim()
     if (keyword.isEmpty()) return null
     val plainKeyword = keyword.replace(" ", "")
     val records = loadRecentPlayersCached()
-    val hit = records
-        .filter { hasUsableRecentIp(it.ip) && it.matchesOfflineKeyword(keyword, plainKeyword) }
-        .maxByOrNull { it.lastSeen }
-    if (hit == null && !looksLikeRecentSubjectUid(keyword)) return null
+    val hit = records.firstOrNull { hasUsableRecentIp(it.ip) && it.matchesOfflineKeyword(keyword, plainKeyword) }
+    if (hit != null) {
+        // 保留本次最近记录的实际主体 uid：未登录游客不按 UUID 反查绑定账号，防止冒充者借原主人等级逃避管理或串号。
+        return OfflinePlayerIpTarget(
+            uid = hit.uid,
+            uuid = hit.uuid,
+            name = hit.name,
+            ip = hit.ip,
+            lastSeen = hit.lastSeen,
+            source = "recent",
+        )
+    }
+    if (!looksLikeRecentSubjectUid(keyword)) return null
     return withContext(Dispatchers.IO) {
-        if (hit != null) {
-            // 保留本次最近记录的实际主体 uid：未登录游客不按 UUID 反查绑定账号，防止冒充者借原主人等级逃避管理或串号。
-            OfflinePlayerIpTarget(
-                uid = hit.uid,
-                uuid = hit.uuid,
-                name = hit.name,
-                ip = hit.ip,
-                lastSeen = hit.lastSeen,
-                source = "recent",
-            )
-        } else {
-            runCatching { resolveRecentIpTargetFromAccount(keyword) }.getOrNull()
-        }
+        runCatching { resolveRecentIpTargetFromAccount(keyword) }.getOrNull()
     }
 }
 
@@ -2264,9 +2268,7 @@ suspend fun resolvePlayerTargetByIp(ip: String): OfflinePlayerIpTarget? {
         )
     }
     val records = loadRecentPlayersCached()
-    val hit = records
-        .filter { hasUsableRecentIp(it.ip) && normalizeRecentIp(it.ip) == targetIp }
-        .maxByOrNull { it.lastSeen }
+    val hit = records.firstOrNull { hasUsableRecentIp(it.ip) && normalizeRecentIp(it.ip) == targetIp }
         ?: return null
     val normalizedUid = withContext(Dispatchers.IO) {
         runCatching { normalizeRecentPlayerUid(hit.uid) }.getOrDefault(hit.uid)
@@ -2343,12 +2345,12 @@ onEnable {
             val loaded = loadRecentPlayers()
             if (!recentPlayerRecordingEnabled() || recentPlayersGeneration.get() != generation) return@launch
             synchronized(recentPlayersLock) {
+                if (!recentPlayerRecordingEnabled() || recentPlayersGeneration.get() != generation) return@launch
                 val current = recentPlayersCache.orEmpty()
                 recentPlayersCache = (current + loaded)
                     .distinctBy { it.uid.ifBlank { it.uuid } }
                     .sortedByDescending { it.lastSeen }
                     .take(RECENT_PLAYERS_LIMIT)
-                    .toMutableList()
             }
         }
     }

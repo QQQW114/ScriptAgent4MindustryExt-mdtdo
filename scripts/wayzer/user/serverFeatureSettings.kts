@@ -302,7 +302,7 @@ private fun databaseFeatureDescription(feature: DatabaseFeature): String = when 
     DatabaseFeature.PlayerProfileStats -> "玩家信息面板中的数据库战绩与统计展示"
     DatabaseFeature.Mail -> "游戏内邮件发送、领取与登录补发功能"
     DatabaseFeature.SignIn -> "每日签到（稳妥/赌狗/久留美）与3++/4级每周工资"
-    DatabaseFeature.StockMarket -> "社区生态模拟盘（非盈利纯虚构娱乐积分，需 18+ 授权协议）、保级银证划转与系统基准价现货撮合"
+    DatabaseFeature.StockMarket -> "社区模拟盘（非盈利纯虚构娱乐积分，已登录即可，需 18+ 授权协议；4页签原生看盘、AI五档订阅、现货与双向倍率单，停用进入退场态）"
 }
 
 private suspend fun confirmDefaultLevelChange(player: Player, levelCode: String): Boolean {
@@ -1447,7 +1447,7 @@ command("signintoggle", "管理指令：开关每日/每周签到系统") {
     }
 }
 
-command("stocktoggle", "管理指令：开关社区生态模拟盘") {
+command("stocktoggle", "管理指令：开关社区模拟盘（停用后进入退场态，仅允许卖出/平仓/转出）") {
     aliases = listOf("股市开关", "股票开关", "stockmarkettoggle")
     usage = "[on|off]"
     permission = "wayzer.admin.serverFeatures"

@@ -286,6 +286,30 @@ fun grantTitle(uid: String, code: String, displayName: String = code, descriptio
     return changed
 }
 
+// For shop purchases: persist the entitlement and metadata in the caller's transaction.
+fun storePurchasedTitleInTransaction(
+    uid: String,
+    code: String,
+    displayName: String,
+    description: String,
+    replaceExisting: Boolean,
+): Boolean {
+    val normalized = normalizeTitleCode(code) ?: return false
+    if (normalized == GUEST_TITLE_CODE) return false
+    val added = MdtStorage.grantTitle(uid, normalized, description)
+    if (!added && !replaceExisting) return false
+    val updated = MdtStorage.upsertTitleDefinition(normalized, normalizeTitleDisplay(displayName), description.trim())
+    return added || updated
+}
+
+fun onTitlePurchaseCommitted(uid: String, code: String, displayName: String, description: String) {
+    registerTitleDefinition(code, displayName, description)
+    invalidateTitleCache(uid)
+    emitTitleChanged(setOf(uid))
+    refreshOnlineNames(uid)
+    refreshOnlineNamesByEquippedTitle(code)
+}
+
 fun revokeTitle(uid: String, code: String): Boolean {
     val normalized = normalizeTitleCode(code) ?: return false
     if (normalized == GUEST_TITLE_CODE) return false
