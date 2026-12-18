@@ -352,7 +352,8 @@ fun onStockMdcSettled(
     desc: String,
 ) {
     if (!isMdcAccountUid(uid)) return
-    setCachedTrustPoints(uid, newCurrentPoints)
+    bumpCacheEpoch(uid)
+    preloadTrustPointCacheAsync(uid)
     if (delta != 0) {
         notifyMdcChanged(uid, delta, desc, newCurrentPoints)
         emitTrustPointChanged(uid)

@@ -5094,6 +5094,17 @@ object MdtStorage {
         if (minBalanceRequired > 0 && balanceBefore < minBalanceRequired) {
             return@transaction abortInsufficient(balanceBefore)
         }
+        // 防零费仓位套利：久留美模式若主钱包低于最大可能赔付额(100x基准)且模拟盘持有资金/持仓，阻止利用模拟盘藏钱规避扣款
+        if (mode.equals("KURUMI", ignoreCase = true) && baseMdc > 0 && balanceBefore < baseMdc * 100 && hasActiveStockV2CommitmentsInTx(uid)) {
+            SignInDailyRecords.deleteWhere {
+                (SignInDailyRecords.signDate eq signDate) and (SignInDailyRecords.uid eq uid)
+            }
+            return@transaction SignInDailyAttemptResult(
+                status = "stock_vault_blocked",
+                balanceBefore = balanceBefore,
+                balanceAfter = balanceBefore,
+            )
+        }
 
         var actualDelta = 0
         var wasClamped = false
@@ -7059,6 +7070,16 @@ object MdtStorage {
         val recentSettled: List<StockV2PositionRecord>,
     )
 
+    data class StockV2TierPolicy(
+        val transferCap5h: Long,
+        val tradeCap5h: Long,
+        val maxLeverage: Int,
+        val maxMarginMdc: Long,
+        val maxConcurrentOpen: Int,
+        val supportsRegret: Boolean = false,
+        val paidRegretLimit: Int = 0,
+    )
+
     data class StockV2CashOpResult(
         val ok: Boolean,
         val message: String,
@@ -7163,9 +7184,25 @@ object MdtStorage {
         val planTier: String = "FREE",
     )
 
+    data class StockV2TradeRankEntry(
+        val positionId: Int,
+        val uid: String,
+        val name: String,
+        val symbol: String,
+        val kind: String,
+        val side: String,
+        val leverage: Int,
+        val status: String,
+        val marginMdc: Long,
+        val realizedPnlMdc: Long,
+        val settledAt: Instant,
+    )
+
     data class StockV2InternalBoards(
         val todayProfitTop: List<StockV2BoardEntry>,
         val topSubscribers: List<StockV2BoardEntry>,
+        val singleLossTop: List<StockV2TradeRankEntry> = emptyList(),
+        val singleTradeTop: List<StockV2TradeRankEntry> = emptyList(),
     )
 
     private fun stockV2TierOrder(tier: String?): Int = when (tier?.trim()?.uppercase()) {
@@ -7182,6 +7219,22 @@ object MdtStorage {
         return BigDecimal.valueOf(shares)
             .multiply(BigDecimal.valueOf(priceMilli))
             .divide(BigDecimal.valueOf(1000L), 0, RoundingMode.HALF_UP)
+            .toLong()
+    }
+
+    private fun roundCeilSharesValueMdc(shares: Long, priceMilli: Long): Long {
+        if (shares <= 0L || priceMilli <= 0L) return 0L
+        return BigDecimal.valueOf(shares)
+            .multiply(BigDecimal.valueOf(priceMilli))
+            .divide(BigDecimal.valueOf(1000L), 0, RoundingMode.CEILING)
+            .toLong()
+    }
+
+    private fun roundFloorSharesValueMdc(shares: Long, priceMilli: Long): Long {
+        if (shares <= 0L || priceMilli <= 0L) return 0L
+        return BigDecimal.valueOf(shares)
+            .multiply(BigDecimal.valueOf(priceMilli))
+            .divide(BigDecimal.valueOf(1000L), 0, RoundingMode.FLOOR)
             .toLong()
     }
 
@@ -7706,26 +7759,49 @@ object MdtStorage {
     private fun computePlayerNetWorthMdcInTx(uid: String, walletCurrentMdc: Int, cashMdc: Long): Long {
         val priceBySymbol = StockV2Symbols.select(StockV2Symbols.id, StockV2Symbols.lastPriceMilli)
             .associate { it[StockV2Symbols.id].value to it[StockV2Symbols.lastPriceMilli] }
+        val poolCap = StockV2State.select(StockV2State.payoutPoolMdc)
+            .where { StockV2State.id eq STOCK_V2_GLOBAL_KEY }
+            .firstOrNull()
+            ?.get(StockV2State.payoutPoolMdc)
+            ?.coerceAtLeast(0L)
+            ?: 0L
         var holdingValue = 0L
         StockV2Holdings.select(StockV2Holdings.symbol, StockV2Holdings.shares)
             .where { (StockV2Holdings.uid eq uid) and (StockV2Holdings.shares greater 0L) }
             .forEach { row ->
                 val price = priceBySymbol[row[StockV2Holdings.symbol]] ?: 0L
-                holdingValue += roundHalfUpSharesValueMdc(row[StockV2Holdings.shares], price)
+                holdingValue += roundFloorSharesValueMdc(row[StockV2Holdings.shares], price)
             }
-        val marginSumExpr = StockV2Positions.marginMdc.sum()
-        val openMargin = StockV2Positions.select(marginSumExpr)
+        var openMargin = 0L
+        var openUnrealizedGain = 0L
+        StockV2Positions.select(
+            StockV2Positions.symbol,
+            StockV2Positions.side,
+            StockV2Positions.leverage,
+            StockV2Positions.marginMdc,
+            StockV2Positions.entryPriceMilli,
+        )
             .where {
                 (StockV2Positions.uid eq uid) and
                     (StockV2Positions.kind eq "LEVERAGE") and
                     (StockV2Positions.status eq "OPEN")
             }
-            .firstOrNull()
-            ?.get(marginSumExpr)
-            ?.coerceAtLeast(0L)
-            ?: 0L
+            .forEach { row ->
+                val margin = row[StockV2Positions.marginMdc].coerceAtLeast(0L)
+                openMargin += margin
+                val curPrice = priceBySymbol[row[StockV2Positions.symbol]] ?: row[StockV2Positions.entryPriceMilli]
+                val rawPnl = computeStockV2RawPnlMdc(
+                    marginMdc = margin,
+                    leverage = row[StockV2Positions.leverage],
+                    side = row[StockV2Positions.side],
+                    entryPriceMilli = row[StockV2Positions.entryPriceMilli],
+                    closePriceMilli = curPrice,
+                )
+                if (rawPnl > 0L) openUnrealizedGain += rawPnl
+            }
+        val cappedGain = openUnrealizedGain.coerceAtMost(poolCap)
         val redPacket = getPlayerActiveSentRedPacketRemainingMdcInTx(uid)
-        return walletCurrentMdc.toLong().coerceAtLeast(0L) + cashMdc.coerceAtLeast(0L) + holdingValue + openMargin + redPacket
+        return walletCurrentMdc.toLong().coerceAtLeast(0L) + cashMdc.coerceAtLeast(0L) + holdingValue + openMargin + cappedGain + redPacket
     }
 
     /** 1. 确保全局状态行与 8 只标的种子已初始化，并返回完整行情快照。 */
@@ -7831,13 +7907,13 @@ object MdtStorage {
         getPlayerActiveSentRedPacketRemainingMdcInTx(uid)
     }
 
-    /** 5. 从主钱包转入模拟盘（校验 5h 划转配额与保级底仓，不锁全局表）。 */
+    /** 5. 从主钱包转入模拟盘（锁内按实时档位校验 5h 划转配额与保级底仓，不锁全局表）。 */
     fun transferStockV2CashIn(
         uid: String,
         amountMdc: Int,
         isNativeAdmin: Boolean,
         effectiveLevelCode: String?,
-        transferQuotaCap: Long,
+        transferQuotaCapForTier: (String) -> Long,
         nowEpochSec: Long,
         ip: String,
     ): StockV2CashOpResult = transactionWithDeadlockRetry {
@@ -7848,7 +7924,7 @@ object MdtStorage {
         lockTrustProfileForStockInTx(uid, ts)
         val account = normalizeStockV2AccountInTx(lockStockV2AccountInTx(uid), null, nowEpochSec, ts)
         val used = sumStockV2AllEvents(account.quotaTransferEvents, nowEpochSec)
-        val cap = transferQuotaCap.coerceAtLeast(0L)
+        val cap = transferQuotaCapForTier(account.planTier).coerceAtLeast(0L)
         if (used + amountMdc.toLong() > cap) {
             return@transactionWithDeadlockRetry StockV2CashOpResult(
                 ok = false,
@@ -7890,11 +7966,11 @@ object MdtStorage {
         )
     }
 
-    /** 6. 从模拟盘转出回主钱包（只增 current_points，绝不增 total_points，校验 5h 划转配额；停用退场态可跳过配额）。 */
+    /** 6. 从模拟盘转出回主钱包（只增 current_points，绝不增 total_points，锁内按实时档位校验 5h 划转配额；停用退场态可跳过配额）。 */
     fun transferStockV2CashOut(
         uid: String,
         amountMdc: Int,
-        transferQuotaCap: Long,
+        transferQuotaCapForTier: (String) -> Long,
         nowEpochSec: Long,
         ip: String,
         bypassQuota: Boolean = false,
@@ -7914,7 +7990,7 @@ object MdtStorage {
             )
         }
         val used = sumStockV2AllEvents(account.quotaTransferEvents, nowEpochSec)
-        val cap = transferQuotaCap.coerceAtLeast(0L)
+        val cap = transferQuotaCapForTier(account.planTier).coerceAtLeast(0L)
         if (!bypassQuota && used + amountMdc.toLong() > cap) {
             return@transactionWithDeadlockRetry StockV2CashOpResult(
                 ok = false,
@@ -7943,7 +8019,7 @@ object MdtStorage {
         )
     }
 
-    /** 7. 购买/升档/续费 AI 五档订阅（单事务跨钱包原子扣款 + 锁内实时计价校验 + 水池 40%/60% 拆分）。 */
+    /** 7. 购买/升档/转月卡/续费 AI 五档订阅（单事务跨钱包原子扣款 + 锁内状态机与实时计价校验 + 水池 40%/60% 拆分）。 */
     fun purchaseStockV2Subscription(
         uid: String,
         targetTier: String,
@@ -7953,8 +8029,6 @@ object MdtStorage {
         minNetWorthMdc: Long,
         isNativeAdmin: Boolean,
         effectiveLevelCode: String?,
-        isUpgrade: Boolean,
-        isMonthRenewal: Boolean,
         grantFreeRegret: Boolean,
         refillRatioPct: Int,
         poolFloorMdc: Long,
@@ -7966,7 +8040,7 @@ object MdtStorage {
         if (!isPersistentAccountUid(uid)) return@transactionWithDeadlockRetry StockV2SubResult(false, "请先登录正式账号")
         val normTier = targetTier.trim().uppercase()
         val normCycle = targetCycle.trim().uppercase()
-        if (stockV2TierOrder(normTier) <= 0 || durationSeconds <= 0L) {
+        if (stockV2TierOrder(normTier) <= 0 || normCycle !in setOf("DAY", "WEEK", "MONTH") || durationSeconds <= 0L) {
             return@transactionWithDeadlockRetry StockV2SubResult(false, "无效的订阅套餐参数")
         }
         val ts = now()
@@ -8015,10 +8089,22 @@ object MdtStorage {
                 netWorthMdc = netWorth,
             )
         }
+        val isSameTierActive = curOrder == targetOrder && curOrder > 0
+        val isCycleUpgradeToMonth = isSameTierActive && account.planCycle != "MONTH" && normCycle == "MONTH"
+        val isMonthRenewal = isSameTierActive && account.planCycle == "MONTH" && normCycle == "MONTH"
+        if (isSameTierActive && !isCycleUpgradeToMonth && !isMonthRenewal) {
+            return@transactionWithDeadlockRetry StockV2SubResult(
+                ok = false,
+                message = "当前已是 ${account.planTier} 有效套餐，到期前不支持同档叠加日卡/周卡；如需长期使用请直接升级月卡",
+                cashAfter = account.cashMdc,
+                walletAfter = walletBefore,
+                netWorthMdc = netWorth,
+            )
+        }
         if (isMonthRenewal) {
             val expSec = account.planExpiresAt?.epochSecond ?: 0L
             val remainingSec = expSec - nowEpochSec
-            if (account.planTier != normTier || account.planCycle != "MONTH" || remainingSec > 7L * 86_400L) {
+            if (remainingSec > 7L * 86_400L) {
                 return@transactionWithDeadlockRetry StockV2SubResult(
                     ok = false,
                     message = "同档月卡仅剩不足或等于 7 天时才可续费",
@@ -8050,18 +8136,16 @@ object MdtStorage {
             }
         }
         val newCash = account.cashMdc - fromCash
-        val baseExpireSec = if (!isUpgrade && account.planTier == normTier && account.planExpiresAt != null && account.planExpiresAt.epochSecond > nowEpochSec) {
+        val baseExpireSec = if (isMonthRenewal && account.planExpiresAt != null && account.planExpiresAt.epochSecond > nowEpochSec) {
             account.planExpiresAt.epochSecond
         } else {
             nowEpochSec
         }
         val newExpiresAt = Instant.ofEpochSecond(baseExpireSec + durationSeconds)
-        val newFreeRegret = when {
-            isUpgrade || account.planTier != normTier -> if (grantFreeRegret) 1 else 0
-            grantFreeRegret -> (account.freeRegretLeft + 1).coerceAtMost(1)
-            else -> account.freeRegretLeft
-        }
-        val newPaidRegret = if (isUpgrade || account.planTier != normTier) 0 else account.paidRegretUsed
+        val newFreeRegret = if (grantFreeRegret) 1 else 0
+        // 仅月卡（开通/升档/续费）或过期后重订才重置加购计数；同有效期内日/周卡切档不可反复刷加购上限
+        val wasExpiredOrFree = account.planTier == "FREE" || account.planExpiresAt == null || !account.planExpiresAt.isAfter(Instant.ofEpochSecond(nowEpochSec))
+        val newPaidRegret = if (normCycle == "MONTH" || wasExpiredOrFree) 0 else account.paidRegretUsed
         val newTotalSpentSub = account.totalSpentSubMdc + actualPriceMdc
         StockV2Accounts.update({ StockV2Accounts.id eq uid }) {
             it[cashMdc] = newCash
@@ -8077,7 +8161,11 @@ object MdtStorage {
         recycleToPoolInTx(actualPriceMdc, refillRatioPct, todayKey, poolFloorMdc, ts)
         StockV2SubResult(
             ok = true,
-            message = "订阅 $normTier 成功",
+            message = when {
+                isMonthRenewal -> "续费 $normTier 月卡成功"
+                isCycleUpgradeToMonth -> "升级 $normTier 月卡成功"
+                else -> "订阅 $normTier 成功"
+            },
             planTier = normTier,
             planCycle = normCycle,
             planExpiresAt = newExpiresAt,
@@ -8091,14 +8179,14 @@ object MdtStorage {
         )
     }
 
-    /** 8. 现货买入（校验档位、持仓上限、5h 成交额、现金余额；写入 1 脉冲防秒刷锁）。 */
+    /** 8. 现货买入（锁内按实时档位校验准入、持仓上限、5h 成交额、现金余额；写入 1 脉冲防秒刷锁）。 */
     fun executeStockV2SpotBuy(
         uid: String,
         symbol: String,
         shares: Long,
         maxHoldingShares: Long,
         requiredTierOrder: Int,
-        tradeQuotaCap: Long,
+        policyForTier: (String) -> StockV2TierPolicy,
         nowEpochSec: Long,
         ip: String,
     ): StockV2TradeResult = transactionWithDeadlockRetry {
@@ -8108,13 +8196,14 @@ object MdtStorage {
         val ts = now()
         if (!lockAccountLifecycleInTx(uid)) return@transactionWithDeadlockRetry StockV2TradeResult(false, "账号不存在或已注销", symbol = sym)
         val account = normalizeStockV2AccountInTx(lockStockV2AccountInTx(uid), null, nowEpochSec, ts)
-        if (stockV2TierOrder(account.planTier) < requiredTierOrder) {
-            return@transactionWithDeadlockRetry StockV2TradeResult(false, "当前套餐档位不足，请先升级订阅", symbol = sym, cashAfter = account.cashMdc)
-        }
-        val symRow = StockV2Symbols.select(StockV2Symbols.lastPriceMilli)
+        val symRow = StockV2Symbols.select(StockV2Symbols.lastPriceMilli, StockV2Symbols.tierRequired)
             .where { StockV2Symbols.id eq sym }
             .firstOrNull()
             ?: return@transactionWithDeadlockRetry StockV2TradeResult(false, "标的不存在：$sym", symbol = sym, cashAfter = account.cashMdc)
+        val effRequiredOrder = maxOf(requiredTierOrder, stockV2TierOrder(symRow[StockV2Symbols.tierRequired]))
+        if (stockV2TierOrder(account.planTier) < effRequiredOrder) {
+            return@transactionWithDeadlockRetry StockV2TradeResult(false, "当前套餐档位不足，请先升级订阅", symbol = sym, cashAfter = account.cashMdc)
+        }
         val priceMilli = symRow[StockV2Symbols.lastPriceMilli].coerceAtLeast(1L)
         val currentPulse = readStockV2PulseSeqInTx()
         val holdingRow = StockV2Holdings.selectAll()
@@ -8122,8 +8211,7 @@ object MdtStorage {
             .firstOrNull()
         val existingShares = holdingRow?.get(StockV2Holdings.shares) ?: 0L
         val existingAvg = holdingRow?.get(StockV2Holdings.avgCostMilli) ?: 0L
-        val newShares = existingShares + shares
-        if (newShares > maxHoldingShares) {
+        if (shares > (maxHoldingShares - existingShares).coerceAtLeast(0L)) {
             return@transactionWithDeadlockRetry StockV2TradeResult(
                 ok = false,
                 message = "超出单股持仓上限（当前 $existingShares / 上限 $maxHoldingShares 股）",
@@ -8131,9 +8219,11 @@ object MdtStorage {
                 cashAfter = account.cashMdc,
             )
         }
-        val cost = roundHalfUpSharesValueMdc(shares, priceMilli).coerceAtLeast(1L)
+        val newShares = existingShares + shares
+        // 买入向上取整、卖出向下取整，杜绝单股拆单舍入套利
+        val cost = roundCeilSharesValueMdc(shares, priceMilli).coerceAtLeast(1L)
         val used = sumStockV2AllEvents(account.quotaTradeEvents, nowEpochSec)
-        val cap = tradeQuotaCap.coerceAtLeast(0L)
+        val cap = policyForTier(account.planTier).tradeCap5h.coerceAtLeast(0L)
         if (used + cost > cap) {
             return@transactionWithDeadlockRetry StockV2TradeResult(
                 ok = false,
@@ -8192,12 +8282,12 @@ object MdtStorage {
         )
     }
 
-    /** 9. 现货卖出（不消耗 5h 成交额、不受降级限制；校验 1 脉冲解锁；停用退场态可跳过解锁；税费 40%/60% 拆分）。 */
+    /** 9. 现货卖出（不消耗 5h 成交额、不受降级限制；按整仓市值阶梯计税防拆单 + 净盈利受全服水池封顶）。 */
     fun executeStockV2SpotSell(
         uid: String,
         symbol: String,
         shares: Long,
-        feeCalc: (Long) -> Long,
+        feeCalc: (grossMdc: Long, bracketBasisMdc: Long) -> Long,
         refillRatioPct: Int,
         poolFloorMdc: Long,
         todayKey: String,
@@ -8232,10 +8322,21 @@ object MdtStorage {
         if (!bypassUnlockPulse && currentPulse < unlockPulse) {
             return@transactionWithDeadlockRetry StockV2TradeResult(false, "新买入持仓需等待 1 根脉冲解锁后才可卖出", symbol = sym, cashAfter = account.cashMdc)
         }
-        val gross = roundHalfUpSharesValueMdc(shares, priceMilli)
-        val fee = feeCalc(gross).coerceIn(0L, gross)
-        val net = gross - fee
-        val costBasis = roundHalfUpSharesValueMdc(shares, avgCostMilli)
+        val gross = roundFloorSharesValueMdc(shares, priceMilli)
+        val fullHoldingGross = roundFloorSharesValueMdc(curShares, priceMilli)
+        val fee = feeCalc(gross, maxOf(gross, fullHoldingGross)).coerceIn(0L, gross)
+        val prePoolNet = (gross - fee).coerceAtLeast(0L)
+        val costBasis = roundCeilSharesValueMdc(shares, avgCostMilli)
+        var poolCapped = false
+        val net: Long
+        if (prePoolNet > costBasis) {
+            val rawProfit = prePoolNet - costBasis
+            val paidProfit = withdrawFromPoolAtomicInTx(rawProfit, todayKey, poolFloorMdc, ts)
+            poolCapped = paidProfit < rawProfit
+            net = costBasis + paidProfit
+        } else {
+            net = prePoolNet
+        }
         val realizedPnl = net - costBasis
         val newCash = account.cashMdc + net
         val newPnlEvents = appendStockV2WindowEvent(account.pnlEvents5h, nowEpochSec, realizedPnl)
@@ -8256,6 +8357,7 @@ object MdtStorage {
             it[lastIp] = ip.take(64)
             it[updatedAt] = ts
         }
+        val capSuffix = if (poolCapped) "（受全服水池封顶）" else ""
         val logId = StockV2Positions.insertAndGetId {
             it[StockV2Positions.uid] = uid
             it[StockV2Positions.symbol] = sym
@@ -8269,15 +8371,16 @@ object MdtStorage {
             it[realizedPnlMdc] = realizedPnl
             it[payoutMdc] = net
             it[feeMdc] = fee
-            it[note] = noteBuilder(shares, gross, realizedPnl).take(128)
+            it[note] = (noteBuilder(shares, gross, realizedPnl) + capSuffix).take(128)
             it[createdAt] = ts
             it[settledAt] = ts
         }.value
         pruneStockV2SettledPositionsInTx(uid)
-        recycleToPoolInTx(fee, refillRatioPct, todayKey, poolFloorMdc, ts)
+        val spotRecycle = fee + (costBasis - net).coerceAtLeast(0L)
+        recycleToPoolInTx(spotRecycle, refillRatioPct, todayKey, poolFloorMdc, ts)
         StockV2TradeResult(
             ok = true,
-            message = "卖出 $sym $shares 股，实得 $net MDC（税 $fee）",
+            message = "卖出 $sym $shares 股，实得 $net MDC（税 $fee）$capSuffix",
             symbol = sym,
             priceMilli = priceMilli,
             shares = shares,
@@ -8288,10 +8391,11 @@ object MdtStorage {
             cashAfter = newCash,
             positionId = logId,
             status = "CLOSED",
+            poolCapped = poolCapped,
         )
     }
 
-    /** 10. 开立双向倍率单（校验同时仓位、防同股对冲、5h 成交额、保证金余额）。 */
+    /** 10. 开立双向倍率单（锁内按实时档位校验准入/倍率/保证金/同时仓位、防同股对冲、5h 成交额与现金余额）。 */
     fun openStockV2LeveragePosition(
         uid: String,
         symbol: String,
@@ -8302,9 +8406,9 @@ object MdtStorage {
         takeProfitPct: Int,
         stopLossPct: Int,
         maxPulses: Long,
-        maxConcurrentOpen: Int,
+        requiredTierOrder: Int,
         singlePerSymbol: Boolean,
-        tradeQuotaCap: Long,
+        policyForTier: (String) -> StockV2TierPolicy,
         nowEpochSec: Long,
         ip: String,
     ): StockV2TradeResult = transactionWithDeadlockRetry {
@@ -8320,8 +8424,33 @@ object MdtStorage {
         val ts = now()
         if (!lockAccountLifecycleInTx(uid)) return@transactionWithDeadlockRetry StockV2TradeResult(false, "账号不存在或已注销", symbol = sym)
         val account = normalizeStockV2AccountInTx(lockStockV2AccountInTx(uid), null, nowEpochSec, ts)
-        if (maxConcurrentOpen <= 0) {
-            return@transactionWithDeadlockRetry StockV2TradeResult(false, "当前套餐不支持双向倍率单", symbol = sym, cashAfter = account.cashMdc)
+        val symRow = StockV2Symbols.select(StockV2Symbols.lastPriceMilli, StockV2Symbols.tierRequired)
+            .where { StockV2Symbols.id eq sym }
+            .firstOrNull()
+            ?: return@transactionWithDeadlockRetry StockV2TradeResult(false, "标的不存在：$sym", symbol = sym, cashAfter = account.cashMdc)
+        val effRequiredOrder = maxOf(requiredTierOrder, stockV2TierOrder(symRow[StockV2Symbols.tierRequired]))
+        if (stockV2TierOrder(account.planTier) < effRequiredOrder) {
+            return@transactionWithDeadlockRetry StockV2TradeResult(false, "当前套餐档位不足，请先升级订阅", symbol = sym, cashAfter = account.cashMdc)
+        }
+        val policy = policyForTier(account.planTier)
+        if (policy.maxConcurrentOpen <= 0 || policy.maxLeverage < 2) {
+            return@transactionWithDeadlockRetry StockV2TradeResult(false, "当前套餐（${account.planTier}）不支持双向倍率单", symbol = sym, cashAfter = account.cashMdc)
+        }
+        if (leverage > policy.maxLeverage) {
+            return@transactionWithDeadlockRetry StockV2TradeResult(
+                ok = false,
+                message = "当前套餐最高仅支持 ${policy.maxLeverage}x 倍率",
+                symbol = sym,
+                cashAfter = account.cashMdc,
+            )
+        }
+        if (marginMdc > policy.maxMarginMdc) {
+            return@transactionWithDeadlockRetry StockV2TradeResult(
+                ok = false,
+                message = "当前套餐单笔保证金上限为 ${policy.maxMarginMdc} MDC",
+                symbol = sym,
+                cashAfter = account.cashMdc,
+            )
         }
         val openRows = StockV2Positions.select(StockV2Positions.symbol, StockV2Positions.side)
             .where {
@@ -8330,10 +8459,10 @@ object MdtStorage {
                     (StockV2Positions.status eq "OPEN")
             }
             .toList()
-        if (openRows.size >= maxConcurrentOpen) {
+        if (openRows.size >= policy.maxConcurrentOpen) {
             return@transactionWithDeadlockRetry StockV2TradeResult(
                 ok = false,
-                message = "已达同时持仓上限（${openRows.size} / $maxConcurrentOpen 笔）",
+                message = "已达同时持仓上限（${openRows.size} / ${policy.maxConcurrentOpen} 笔）",
                 symbol = sym,
                 cashAfter = account.cashMdc,
             )
@@ -8345,8 +8474,35 @@ object MdtStorage {
         if (sameSymbolRows.any { it[StockV2Positions.side] != normSide }) {
             return@transactionWithDeadlockRetry StockV2TradeResult(false, "禁止同一标的多空双开对冲", symbol = sym, cashAfter = account.cashMdc)
         }
+        // 同 IP 跨账号反向对冲拦截（防止双号多空互敲刷水池/后悔卡）
+        val normIp = ip.trim().take(64)
+        if (normIp.isNotEmpty() && normIp != "127.0.0.1" && normIp != "0:0:0:0:0:0:0:1") {
+            val sameIpUids = StockV2Accounts.select(StockV2Accounts.id)
+                .where { (StockV2Accounts.lastIp eq normIp) and (StockV2Accounts.id neq uid) }
+                .map { it[StockV2Accounts.id].value }
+            if (sameIpUids.isNotEmpty()) {
+                val hasOppositeOnSameIp = StockV2Positions.select(StockV2Positions.id)
+                    .where {
+                        (StockV2Positions.uid inList sameIpUids) and
+                            (StockV2Positions.symbol eq sym) and
+                            (StockV2Positions.kind eq "LEVERAGE") and
+                            (StockV2Positions.status eq "OPEN") and
+                            (StockV2Positions.side neq normSide)
+                    }
+                    .limit(1)
+                    .any()
+                if (hasOppositeOnSameIp) {
+                    return@transactionWithDeadlockRetry StockV2TradeResult(
+                        ok = false,
+                        message = "检测到同网络环境存在该标的反向杠杆仓位，禁止多空对冲套利",
+                        symbol = sym,
+                        cashAfter = account.cashMdc,
+                    )
+                }
+            }
+        }
         val used = sumStockV2AllEvents(account.quotaTradeEvents, nowEpochSec)
-        val cap = tradeQuotaCap.coerceAtLeast(0L)
+        val cap = policy.tradeCap5h.coerceAtLeast(0L)
         if (used + marginMdc > cap) {
             return@transactionWithDeadlockRetry StockV2TradeResult(
                 ok = false,
@@ -8363,10 +8519,6 @@ object MdtStorage {
                 cashAfter = account.cashMdc,
             )
         }
-        val symRow = StockV2Symbols.select(StockV2Symbols.lastPriceMilli)
-            .where { StockV2Symbols.id eq sym }
-            .firstOrNull()
-            ?: return@transactionWithDeadlockRetry StockV2TradeResult(false, "标的不存在：$sym", symbol = sym, cashAfter = account.cashMdc)
         val entryPriceMilli = symRow[StockV2Symbols.lastPriceMilli].coerceAtLeast(1L)
         val currentPulse = readStockV2PulseSeqInTx()
         val liqPriceMilli = computeStockV2LiqPriceMilli(entryPriceMilli, normSide, leverage, cushion)
@@ -8479,13 +8631,14 @@ object MdtStorage {
             it[lastIp] = ip.take(64)
             it[updatedAt] = ts
         }
+        val capSuffix = if (poolCapped) "（受全服水池封顶）" else ""
         val updated = StockV2Positions.update({ (StockV2Positions.id eq positionId) and (StockV2Positions.status eq "OPEN") }) {
             it[status] = "CLOSED"
             it[closePriceMilli] = closeMilli
             it[realizedPnlMdc] = realizedPnl
             it[payoutMdc] = payout
             it[feeMdc] = fee
-            it[note] = noteBuilder(sym, closeMilli, realizedPnl, payout).take(128)
+            it[note] = (noteBuilder(sym, closeMilli, realizedPnl, payout) + capSuffix).take(128)
             it[settledAt] = ts
         }
         if (updated != 1) {
@@ -8496,7 +8649,7 @@ object MdtStorage {
         recycleToPoolInTx(recycleAmount, refillRatioPct, todayKey, poolFloorMdc, ts)
         StockV2TradeResult(
             ok = true,
-            message = "平仓成功，退回 $payout MDC",
+            message = "平仓成功，退回 $payout MDC$capSuffix",
             symbol = sym,
             priceMilli = closeMilli,
             amountMdc = margin,
@@ -8510,15 +8663,15 @@ object MdtStorage {
         )
     }
 
-    /** 12. 使用免费后悔卡或临时加购后悔卡（recentPositiveGain5h 取近 5h 所有 > 0 项之和）。 */
+    /** 12. 使用免费后悔卡或临时加购后悔卡（锁内重核档位/周期上限/未平仓浮盈扣减 + 水池硬封顶全额扣池 + 加购费 100% 销毁）。 */
     fun applyStockV2RegretCard(
         uid: String,
         positionId: Int,
         usePaidCard: Boolean,
-        paidCardPriceMdc: Long,
-        maxPaidPerCycle: Int,
+        policyForTier: (String) -> StockV2TierPolicy,
         windowSeconds: Long,
-        refundCalc: (Long) -> Long,
+        refundCalc: (tierCode: String, eligibleLoss: Long, orderLoss: Long) -> Long,
+        paidPriceCalc: (tierCode: String, netWorthMdc: Long, orderLoss: Long) -> Long,
         isNativeAdmin: Boolean,
         effectiveLevelCode: String?,
         refillRatioPct: Int,
@@ -8526,18 +8679,29 @@ object MdtStorage {
         todayKey: String,
         nowEpochSec: Long,
         ip: String,
+        expectedCardPriceMdc: Long? = null,
+        paidLimitForCycle: (tierCode: String, cycleCode: String) -> Int = { t, _ -> policyForTier(t).paidRegretLimit },
     ): StockV2RegretResult = transactionWithDeadlockRetry {
         if (!isPersistentAccountUid(uid)) return@transactionWithDeadlockRetry StockV2RegretResult(false, "请先登录正式账号")
         val ts = now()
-        if (usePaidCard) {
-            lockStockV2StateInTx(poolFloorMdc, todayKey, ts)
-        }
+        // 严格遵守全模块锁序：StockV2State -> Accounts -> TrustProfiles -> StockV2Accounts -> StockV2Positions
+        val stateRow = lockStockV2StateInTx(poolFloorMdc, todayKey, ts)
         if (!lockAccountLifecycleInTx(uid)) return@transactionWithDeadlockRetry StockV2RegretResult(false, "账号不存在或已注销")
         if (usePaidCard) {
             lockTrustProfileForStockInTx(uid, ts)
         }
         val account = normalizeStockV2AccountInTx(lockStockV2AccountInTx(uid), todayKey, nowEpochSec, ts)
         val walletBefore = readWalletCurrentMdcInTx(uid)
+        val policy = policyForTier(account.planTier)
+        if (!policy.supportsRegret) {
+            return@transactionWithDeadlockRetry StockV2RegretResult(
+                ok = false,
+                message = "当前套餐（${account.planTier}）不支持后悔卡或已到期",
+                positionId = positionId,
+                cashAfter = account.cashMdc,
+                walletAfter = walletBefore,
+            )
+        }
         val posRow = StockV2Positions.selectAll()
             .where { StockV2Positions.id eq positionId }
             .forUpdate()
@@ -8563,26 +8727,57 @@ object MdtStorage {
         }
         val orderLoss = abs(realizedPnl)
         val recentPositiveGain5h = sumStockV2PositiveEvents(account.pnlEvents5h, nowEpochSec)
-        val eligibleLoss = (orderLoss - recentPositiveGain5h).coerceAtLeast(0L)
+        // 同时扣减当前持仓中的未平仓浮盈，防止先用亏损腿领后悔卡再秒平盈利腿
+        val priceBySymbol = StockV2Symbols.select(StockV2Symbols.id, StockV2Symbols.lastPriceMilli)
+            .associate { it[StockV2Symbols.id].value to it[StockV2Symbols.lastPriceMilli] }
+        var openUnrealizedGain = 0L
+        StockV2Positions.select(
+            StockV2Positions.symbol,
+            StockV2Positions.side,
+            StockV2Positions.leverage,
+            StockV2Positions.marginMdc,
+            StockV2Positions.entryPriceMilli,
+        )
+            .where {
+                (StockV2Positions.uid eq uid) and
+                    (StockV2Positions.kind eq "LEVERAGE") and
+                    (StockV2Positions.status eq "OPEN")
+            }
+            .forEach { r ->
+                val curP = priceBySymbol[r[StockV2Positions.symbol]] ?: r[StockV2Positions.entryPriceMilli]
+                val uPnl = computeStockV2RawPnlMdc(
+                    marginMdc = r[StockV2Positions.marginMdc],
+                    leverage = r[StockV2Positions.leverage],
+                    side = r[StockV2Positions.side],
+                    entryPriceMilli = r[StockV2Positions.entryPriceMilli],
+                    closePriceMilli = curP,
+                )
+                if (uPnl > 0L) openUnrealizedGain += uPnl
+            }
+        val totalGainOffset = recentPositiveGain5h + openUnrealizedGain
+        val eligibleLoss = (orderLoss - totalGainOffset).coerceAtLeast(0L)
         if (eligibleLoss <= 0L) {
             return@transactionWithDeadlockRetry StockV2RegretResult(
                 ok = false,
-                message = "近 5 小时模拟盘正盈利（$recentPositiveGain5h MDC）已覆盖本笔亏损，无法触发后悔返还",
+                message = "近 5 小时正盈利与当前持仓浮盈（共 $totalGainOffset MDC）已覆盖本笔亏损，无法触发后悔返还",
                 positionId = positionId,
                 eligibleLossMdc = 0L,
-                recentPositiveGain5h = recentPositiveGain5h,
+                recentPositiveGain5h = totalGainOffset,
                 cashAfter = account.cashMdc,
                 walletAfter = walletBefore,
             )
         }
-        val refund = refundCalc(eligibleLoss).coerceIn(0L, orderLoss)
+        val curPool = stateRow[StockV2State.payoutPoolMdc].coerceAtLeast(0L)
+        val rawRefund = refundCalc(account.planTier, eligibleLoss, orderLoss).coerceIn(0L, orderLoss)
+        val refund = rawRefund.coerceAtMost(curPool)
         if (refund <= 0L) {
+            val emptyPoolMsg = if (rawRefund > 0L && curPool <= 0L) "全服赔付水池余额不足，暂无法通过后悔卡返还" else "当前可返还金额为 0 MDC，未消耗卡片"
             return@transactionWithDeadlockRetry StockV2RegretResult(
                 ok = false,
-                message = "当前可返还金额为 0 MDC，未消耗卡片",
+                message = emptyPoolMsg,
                 positionId = positionId,
                 eligibleLossMdc = eligibleLoss,
-                recentPositiveGain5h = recentPositiveGain5h,
+                recentPositiveGain5h = totalGainOffset,
                 cashAfter = account.cashMdc,
                 walletAfter = walletBefore,
             )
@@ -8605,7 +8800,17 @@ object MdtStorage {
             }
             newFreeRegret = account.freeRegretLeft - 1
         } else {
-            if (maxPaidPerCycle > 0 && account.paidRegretUsed >= maxPaidPerCycle) {
+            val maxPaidPerCycle = paidLimitForCycle(account.planTier, account.planCycle)
+            if (maxPaidPerCycle <= 0) {
+                return@transactionWithDeadlockRetry StockV2RegretResult(
+                    ok = false,
+                    message = "当前套餐周期（${account.planTier}/${account.planCycle}）不支持临时加购后悔卡，请升级周卡或月卡",
+                    positionId = positionId,
+                    cashAfter = account.cashMdc,
+                    walletAfter = walletBefore,
+                )
+            }
+            if (account.paidRegretUsed >= maxPaidPerCycle) {
                 return@transactionWithDeadlockRetry StockV2RegretResult(
                     ok = false,
                     message = "本周期临时加购后悔卡已达上限（$maxPaidPerCycle 张）",
@@ -8614,7 +8819,22 @@ object MdtStorage {
                     walletAfter = walletBefore,
                 )
             }
-            cardPrice = paidCardPriceMdc.coerceAtLeast(1L)
+            val netWorth = computePlayerNetWorthMdcInTx(uid, walletBefore, account.cashMdc)
+            cardPrice = paidPriceCalc(account.planTier, netWorth, orderLoss).coerceAtLeast(1L)
+            if (expectedCardPriceMdc != null && cardPrice != expectedCardPriceMdc) {
+                return@transactionWithDeadlockRetry StockV2RegretResult(
+                    ok = false,
+                    message = "加购后悔卡价格已变动（$expectedCardPriceMdc → $cardPrice MDC），请重新确认",
+                    positionId = positionId,
+                    refundMdc = refund,
+                    eligibleLossMdc = eligibleLoss,
+                    recentPositiveGain5h = totalGainOffset,
+                    usedPaidCard = true,
+                    cardPriceMdc = cardPrice,
+                    cashAfter = account.cashMdc,
+                    walletAfter = walletBefore,
+                )
+            }
             if (cardPrice >= refund) {
                 return@transactionWithDeadlockRetry StockV2RegretResult(
                     ok = false,
@@ -8622,7 +8842,7 @@ object MdtStorage {
                     positionId = positionId,
                     refundMdc = refund,
                     eligibleLossMdc = eligibleLoss,
-                    recentPositiveGain5h = recentPositiveGain5h,
+                    recentPositiveGain5h = totalGainOffset,
                     usedPaidCard = true,
                     cardPriceMdc = cardPrice,
                     cashAfter = account.cashMdc,
@@ -8651,7 +8871,7 @@ object MdtStorage {
             }
             newPaidRegret = account.paidRegretUsed + 1
         }
-        // 返还额直接入模拟盘现金，不计入盈利也不增加 total_points
+        // 返还额严格由全服赔付水池全额支出（绝不凭空印钞），加购卡费 100% 永久销毁防刷水池
         val newCash = account.cashMdc - fromCash + refund
         StockV2Accounts.update({ StockV2Accounts.id eq uid }) {
             it[cashMdc] = newCash
@@ -8664,16 +8884,28 @@ object MdtStorage {
             it[regretUsed] = true
             it[regretRefundMdc] = refund
         }
-        if (cardPrice > 0L) {
-            recycleToPoolInTx(cardPrice, refillRatioPct, todayKey, poolFloorMdc, ts)
+        if (refund > 0L || cardPrice > 0L) {
+            StockV2State.update({ StockV2State.id eq STOCK_V2_GLOBAL_KEY }) {
+                if (refund > 0L) {
+                    it[payoutPoolMdc] = (curPool - refund).coerceAtLeast(0L)
+                }
+                if (cardPrice > 0L) {
+                    with(SqlExpressionBuilder) {
+                        it.update(totalBurnedMdc, totalBurnedMdc + cardPrice)
+                        it.update(totalRecycledMdc, totalRecycledMdc + cardPrice)
+                    }
+                }
+                it[updatedAt] = ts
+            }
         }
+        val capHint = if (refund < rawRefund) "（受全服水池封顶）" else ""
         StockV2RegretResult(
             ok = true,
-            message = "后悔卡生效，已挽回 $refund MDC",
+            message = "后悔卡生效，已挽回 $refund MDC$capHint",
             positionId = positionId,
             refundMdc = refund,
             eligibleLossMdc = eligibleLoss,
-            recentPositiveGain5h = recentPositiveGain5h,
+            recentPositiveGain5h = totalGainOffset,
             usedPaidCard = usePaidCard,
             cardPriceMdc = cardPrice,
             cashAfter = newCash,
@@ -8779,7 +9011,15 @@ object MdtStorage {
         val extraEventJsonItems = mutableListOf<String>()
         val accountCashDelta = mutableMapOf<String, Long>()
         val accountPnlList = mutableMapOf<String, MutableList<Long>>()
-        lockedOpenPositions.forEach { pos ->
+        val orderedToSettle = lockedOpenPositions.sortedBy { pos ->
+            val trig = candidateTriggerById[pos.id]
+            when {
+                trig == null -> 2
+                trig.first == "LIQUIDATED" || trig.third <= 0L -> 0 // 同脉冲内先结亏损与爆仓，再结盈利
+                else -> 1
+            }
+        }
+        orderedToSettle.forEach { pos ->
             if (pos.status != "OPEN" || pos.uid !in lockedAccounts) return@forEach
             val (triggerStatus, closeMilli, rawPnlAtClose) = candidateTriggerById[pos.id] ?: return@forEach
             var nextPoolBalance = poolBalance
@@ -8979,9 +9219,89 @@ object MdtStorage {
             }
             .sortedWith(compareByDescending<StockV2BoardEntry> { stockV2TierOrder(it.planTier) }.thenByDescending { it.valueMdc })
             .take(safeLimit)
+        val singleLossTop = StockV2Positions.join(
+            PlayerSubjects,
+            JoinType.LEFT,
+            onColumn = StockV2Positions.uid,
+            otherColumn = PlayerSubjects.id,
+        )
+            .select(
+                StockV2Positions.id,
+                StockV2Positions.uid,
+                PlayerSubjects.lastName,
+                StockV2Positions.symbol,
+                StockV2Positions.kind,
+                StockV2Positions.side,
+                StockV2Positions.leverage,
+                StockV2Positions.status,
+                StockV2Positions.marginMdc,
+                StockV2Positions.realizedPnlMdc,
+                StockV2Positions.settledAt,
+                StockV2Positions.createdAt,
+            )
+            .where { (StockV2Positions.status neq "OPEN") and (StockV2Positions.realizedPnlMdc less 0L) }
+            .orderBy(StockV2Positions.realizedPnlMdc to SortOrder.ASC, StockV2Positions.id to SortOrder.DESC)
+            .limit(safeLimit.coerceAtLeast(12))
+            .map { row ->
+                val uid = row[StockV2Positions.uid]
+                StockV2TradeRankEntry(
+                    positionId = row[StockV2Positions.id].value,
+                    uid = uid,
+                    name = row.getOrNull(PlayerSubjects.lastName)?.ifBlank { uid } ?: uid,
+                    symbol = row[StockV2Positions.symbol],
+                    kind = row[StockV2Positions.kind],
+                    side = row[StockV2Positions.side],
+                    leverage = row[StockV2Positions.leverage],
+                    status = row[StockV2Positions.status],
+                    marginMdc = row[StockV2Positions.marginMdc],
+                    realizedPnlMdc = row[StockV2Positions.realizedPnlMdc],
+                    settledAt = row[StockV2Positions.settledAt] ?: row[StockV2Positions.createdAt],
+                )
+            }
+        val singleTradeTop = StockV2Positions.join(
+            PlayerSubjects,
+            JoinType.LEFT,
+            onColumn = StockV2Positions.uid,
+            otherColumn = PlayerSubjects.id,
+        )
+            .select(
+                StockV2Positions.id,
+                StockV2Positions.uid,
+                PlayerSubjects.lastName,
+                StockV2Positions.symbol,
+                StockV2Positions.kind,
+                StockV2Positions.side,
+                StockV2Positions.leverage,
+                StockV2Positions.status,
+                StockV2Positions.marginMdc,
+                StockV2Positions.realizedPnlMdc,
+                StockV2Positions.settledAt,
+                StockV2Positions.createdAt,
+            )
+            .where { (StockV2Positions.status neq "OPEN") and (StockV2Positions.realizedPnlMdc neq 0L) }
+            .orderBy(StockV2Positions.settledAt to SortOrder.DESC, StockV2Positions.id to SortOrder.DESC)
+            .limit(safeLimit.coerceAtLeast(12))
+            .map { row ->
+                val uid = row[StockV2Positions.uid]
+                StockV2TradeRankEntry(
+                    positionId = row[StockV2Positions.id].value,
+                    uid = uid,
+                    name = row.getOrNull(PlayerSubjects.lastName)?.ifBlank { uid } ?: uid,
+                    symbol = row[StockV2Positions.symbol],
+                    kind = row[StockV2Positions.kind],
+                    side = row[StockV2Positions.side],
+                    leverage = row[StockV2Positions.leverage],
+                    status = row[StockV2Positions.status],
+                    marginMdc = row[StockV2Positions.marginMdc],
+                    realizedPnlMdc = row[StockV2Positions.realizedPnlMdc],
+                    settledAt = row[StockV2Positions.settledAt] ?: row[StockV2Positions.createdAt],
+                )
+            }
         StockV2InternalBoards(
             todayProfitTop = profitTop,
             topSubscribers = subRows,
+            singleLossTop = singleLossTop,
+            singleTradeTop = singleTradeTop,
         )
     }
 
