@@ -24,7 +24,7 @@
 | `/trustpoint` 查询与修改 | 无 | **允许只读查他人；仅可修改自己的 MDC**，硬禁修改他人 | 全局可读写 |
 | `/setpassword`、`/accountqq` | 无 | **可操作非 4 级账号**，硬禁修改任何 4 级管理员账号 | 全局可用 |
 | `/deleteaccount`、锁定/解锁/修改锁定 Wiki | 硬禁用 | **硬禁用** | 仅核心 4 级与控制台 |
-| `/js`、`/setlevel`、`/locklevel`、`/setadmin`、`scriptAgent.*`、`/mail admin` 发奖、`serverFeatureSettings` | 硬禁用 | **硬禁用** | 仅核心 4 级与控制台 |
+| `/js`、`/profiler`、`/setlevel`、`/locklevel`、`/setadmin`、`scriptAgent.*`、`/mail admin` 发奖、`serverFeatureSettings` | 硬禁用 | **硬禁用** | 仅核心 4 级与控制台 |
 
 > 注意：`trustLevel.kts` 中原生 `player.admin == true` 会将在线会话视为 `4` 级；通过 `/setlevel <目标> 4-` 降级在线原生 admin 时，脚本会自动同步清除其原生 admin 标记以免生效被覆写。
 
