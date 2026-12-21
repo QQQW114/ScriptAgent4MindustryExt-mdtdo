@@ -7738,16 +7738,19 @@ object MdtStorage {
     }
 
     /** 锁定单用户主钱包 TrustProfiles 行（不修改业务数值）。 */
-    private fun lockTrustProfileForStockInTx(uid: String, ts: Instant = now()) {
+    private fun lockTrustProfileForStockInTx(uid: String, ts: Instant = now()): String? {
         ensureTrustProfile(uid)
-        TrustProfiles.select(TrustProfiles.id)
+        val role = TrustProfiles.select(TrustProfiles.manualLevelCode)
             .where { TrustProfiles.id eq uid }
             .forUpdate()
-            .first()
+            .first()[TrustProfiles.manualLevelCode]
         TrustProfiles.update({ TrustProfiles.id eq uid }) {
             it[updatedAt] = ts
         }
+        return role
     }
+
+    private const val STOCK_POOL_ROLE_CHANGED = "身份等级已变化，请重新打开菜单确认；未扣款或创建订单"
 
     /** 纯内存计算账户套餐到期状态与上海自然日累计收益投影（绝不写库）。 */
     private fun projectNormalizedStockV2Account(
@@ -8149,6 +8152,7 @@ object MdtStorage {
         ip: String,
         expectedPriceMdc: Long? = null,
         pool: StockPool = StockPool.NORMAL,
+        poolMatchesRole: ((String?) -> Boolean)? = null,
     ): StockV2SubResult = transactionWithDeadlockRetry {
         if (!isPersistentAccountUid(uid)) return@transactionWithDeadlockRetry StockV2SubResult(false, "请先登录正式账号")
         val normTier = targetTier.trim().uppercase()
@@ -8157,9 +8161,13 @@ object MdtStorage {
             return@transactionWithDeadlockRetry StockV2SubResult(false, "无效的订阅套餐参数")
         }
         val ts = now()
-        lockStockV2StateInTx(poolFloorMdc, todayKey, ts, pool)
+        lockStockV2StateInTx(ts = ts, pool = pool)
         if (!lockAccountLifecycleInTx(uid)) return@transactionWithDeadlockRetry StockV2SubResult(false, "账号不存在或已注销")
-        lockTrustProfileForStockInTx(uid, ts)
+        val lockedRole = lockTrustProfileForStockInTx(uid, ts)
+        if (poolMatchesRole != null && !poolMatchesRole(lockedRole)) {
+            return@transactionWithDeadlockRetry StockV2SubResult(false, STOCK_POOL_ROLE_CHANGED)
+        }
+        lockStockV2StateInTx(poolFloorMdc, todayKey, ts, pool)
         val account = normalizeStockV2AccountInTx(lockStockV2AccountInTx(uid), todayKey, nowEpochSec, ts)
         val walletBefore = readWalletCurrentMdcInTx(uid)
         val netWorth = computePlayerNetWorthMdcInTx(uid, walletBefore, account.cashMdc)
@@ -8303,6 +8311,7 @@ object MdtStorage {
         nowEpochSec: Long,
         ip: String,
         pool: StockPool = StockPool.NORMAL,
+        poolMatchesRole: ((String?) -> Boolean)? = null,
     ): StockV2TradeResult = transactionWithDeadlockRetry {
         if (!isPersistentAccountUid(uid)) return@transactionWithDeadlockRetry StockV2TradeResult(false, "请先登录正式账号")
         if (shares <= 0L) return@transactionWithDeadlockRetry StockV2TradeResult(false, "买入股数必须大于 0")
@@ -8310,6 +8319,9 @@ object MdtStorage {
         val ts = now()
         lockStockV2StateInTx(ts = ts, pool = pool)
         if (!lockAccountLifecycleInTx(uid)) return@transactionWithDeadlockRetry StockV2TradeResult(false, "账号不存在或已注销", symbol = sym)
+        if (poolMatchesRole != null && !poolMatchesRole(lockTrustProfileForStockInTx(uid, ts))) {
+            return@transactionWithDeadlockRetry StockV2TradeResult(false, STOCK_POOL_ROLE_CHANGED, symbol = sym)
+        }
         val account = normalizeStockV2AccountInTx(lockStockV2AccountInTx(uid), null, nowEpochSec, ts)
         val symRow = StockV2Symbols.select(StockV2Symbols.lastPriceMilli, StockV2Symbols.tierRequired)
             .where { StockV2Symbols.id eq sym }
@@ -8528,6 +8540,8 @@ object MdtStorage {
         profitSurchargeBps: Int = 50,
         debtPolicy: StockV2DebtRisk.Policy = StockV2DebtRisk.Policy(),
         pool: StockPool = StockPool.NORMAL,
+        todayKey: String = "",
+        poolMatchesRole: ((String?) -> Boolean)? = null,
     ): StockV2TradeResult = transactionWithDeadlockRetry {
         if (!isPersistentAccountUid(uid)) return@transactionWithDeadlockRetry StockV2TradeResult(false, "请先登录正式账号")
         val sym = symbol.trim().uppercase()
@@ -8541,12 +8555,16 @@ object MdtStorage {
         if (profitSurchargeBps !in 0..100) return@transactionWithDeadlockRetry StockV2TradeResult(false, "开仓盈利附加税设置无效", symbol = sym)
         val ts = now()
         // Same order as every settlement: pool -> account -> positions. Serializes different players too.
-        val state = lockStockV2StateInTx(ts = ts, pool = pool)
+        lockStockV2StateInTx(ts = ts, pool = pool)
+        if (!lockAccountLifecycleInTx(uid)) return@transactionWithDeadlockRetry StockV2TradeResult(false, "账号不存在或已注销", symbol = sym)
+        if (poolMatchesRole != null && !poolMatchesRole(lockTrustProfileForStockInTx(uid, ts))) {
+            return@transactionWithDeadlockRetry StockV2TradeResult(false, STOCK_POOL_ROLE_CHANGED, symbol = sym)
+        }
+        val state = lockStockV2StateInTx(todayKey = todayKey, ts = ts, pool = pool)
         val indebted = state[StockV2State.payoutPoolMdc] < 0L
         if (indebted && leverage > debtPolicy.maxLeverage) {
             return@transactionWithDeadlockRetry StockV2TradeResult(false, "负池风控：新开仓最高 ${debtPolicy.maxLeverage}x；已有仓位仍可平仓", symbol = sym)
         }
-        if (!lockAccountLifecycleInTx(uid)) return@transactionWithDeadlockRetry StockV2TradeResult(false, "账号不存在或已注销", symbol = sym)
         val accountRow = lockStockV2AccountInTx(uid)
         val account = normalizeStockV2AccountInTx(accountRow, null, nowEpochSec, ts)
         val symRow = StockV2Symbols.select(StockV2Symbols.lastPriceMilli, StockV2Symbols.tierRequired)
