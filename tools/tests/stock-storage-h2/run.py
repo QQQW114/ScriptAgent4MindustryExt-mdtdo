@@ -39,6 +39,9 @@ with tempfile.TemporaryDirectory() as t:
     tmp=Path(t); main=tmp/"Run.kt"
     body=(HERE/"StockStorageCheck.kt").read_text(encoding='utf-8').replace("fun main(){","fun main(){\n checkMigration()\n")
     body+="\n"+(HERE/"Phase2Checks.kt.inc").read_text(encoding='utf-8')+"\n"
+    assert body.count(" phase2Checks()\n")==1, "partition test entry point missing"
+    body=body.replace(" phase2Checks()\n"," phase2Checks()\n partitionChecks()\n")
+    body+="\n"+(HERE/"PartitionChecks.kt.inc").read_text(encoding='utf-8')+"\n"
     main.write_text(body+"\n"+"\n".join(fun(n) for n in ("calcLeverageProfitTax","calcSpotSellFee","ceilPercent")),encoding="utf-8")
     files=[HERE/(n+".kt") for n in ("DB","Get","Json","Map","Player","MigrationCheck")]
     files.extend(core/(n+".kt") for n in ("MdtStorage","StockV2Restitution","StockV2PoolMath","StockV2DebtRisk"))
