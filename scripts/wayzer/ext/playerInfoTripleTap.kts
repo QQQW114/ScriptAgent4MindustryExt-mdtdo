@@ -866,7 +866,7 @@ private fun UiContainerScope.renderProfileSummaryCard(
             if (reportStatus != null) {
                 row()
                 if (reportStatus.isAlert) {
-                    table(background = MenuV4Theme.SURFACE_ALERT_BG, margin = 4f, cell = { growX(); padTop(4f) }) {
+                    table(background = MenuV4Theme.SURFACE_INSET, margin = 4f, cell = { growX(); padTop(4f) }) {
                         label(reportStatus.markup, align = "center", wrap = true, cell = { growX() })
                     }
                 } else {

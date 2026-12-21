@@ -608,7 +608,7 @@ private suspend fun askPassword(
                     )
                     if (formError != null) {
                         row()
-                        table(background = MenuV4Theme.SURFACE_ALERT_BG, margin = 8f, cell = { growX(); padTop(4f) }) {
+                        table(background = MenuV4Theme.SURFACE_INSET, margin = 8f, cell = { growX(); padTop(4f) }) {
                             label(
                                 text = MenuV4Theme.tint(MenuV4Theme.DANGER, formError!!),
                                 align = "left",
@@ -738,7 +738,7 @@ private suspend fun askNewPasswordTwice(player: Player, title: String): String? 
                     )
                     if (formError != null) {
                         row()
-                        table(background = MenuV4Theme.SURFACE_ALERT_BG, margin = 8f, cell = { growX(); padTop(4f) }) {
+                        table(background = MenuV4Theme.SURFACE_INSET, margin = 8f, cell = { growX(); padTop(4f) }) {
                             label(
                                 text = MenuV4Theme.tint(MenuV4Theme.DANGER, formError!!),
                                 align = "left",
@@ -1256,7 +1256,7 @@ suspend fun loginFlow(player: Player) {
                         )
                         if (formError != null) {
                             row()
-                            table(background = MenuV4Theme.SURFACE_ALERT_BG, margin = 8f, cell = { growX(); padTop(4f) }) {
+                            table(background = MenuV4Theme.SURFACE_INSET, margin = 8f, cell = { growX(); padTop(4f) }) {
                                 label(
                                     text = MenuV4Theme.tint(MenuV4Theme.DANGER, formError!!),
                                     align = "left",
@@ -1464,7 +1464,7 @@ suspend fun changePasswordFlow(player: Player) {
                     )
                     if (formError != null) {
                         row()
-                        table(background = MenuV4Theme.SURFACE_ALERT_BG, margin = 8f, cell = { growX(); padTop(4f) }) {
+                        table(background = MenuV4Theme.SURFACE_INSET, margin = 8f, cell = { growX(); padTop(4f) }) {
                             label(
                                 text = MenuV4Theme.tint(MenuV4Theme.DANGER, formError!!),
                                 align = "left",

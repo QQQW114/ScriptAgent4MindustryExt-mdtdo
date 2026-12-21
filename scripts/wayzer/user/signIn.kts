@@ -907,7 +907,7 @@ private suspend fun openSignInMenu(player: Player) {
 
                         // 3. 当前状态提示横幅（游客 / 开奖中 / 今日已签）
                         if (!cur.isAuthedAccount) {
-                            table(background = MenuV4Theme.SURFACE_ALERT_BG, margin = 0f, cell = { growX(); padBottom(8f) }) {
+                            table(background = MenuV4Theme.SURFACE_TOOLBAR, margin = 0f, cell = { growX(); padBottom(8f) }) {
                                 image("whiteui", width = 4f, scaling = Scaling.stretch, color = MenuV4Theme.WARNING, cell = { fillY() })
                                 label(
                                     "[yellow]未登录游客无法持有或领取 MDC；请先使用 [gold]/login[] 登录或 [gold]/register[] 注册后再参与签到。",
@@ -918,7 +918,7 @@ private suspend fun openSignInMenu(player: Player) {
                             }
                             row()
                         } else if (pending != null) {
-                            table(background = MenuV4Theme.PILL_ACCENT_BG, margin = 0f, cell = { growX(); padBottom(8f) }) {
+                            table(background = MenuV4Theme.SURFACE_TOOLBAR, margin = 0f, cell = { growX(); padBottom(8f) }) {
                                 image("whiteui", width = 4f, scaling = Scaling.stretch, color = pending.mode.accentColor, cell = { fillY() })
                                 table(align = "left", margin = 8f, cell = { growX() }) {
                                     label(
