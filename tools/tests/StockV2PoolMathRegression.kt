@@ -38,8 +38,10 @@ fun main() {
     check(P.split(Long.MIN_VALUE,Long.MAX_VALUE,0)==P.Split(Long.MAX_VALUE,0))
     check(P.split(Long.MAX_VALUE,Long.MAX_VALUE,100)==P.Split(Long.MAX_VALUE,0))
     check(P.dailyGrant(-5000,1000,1000)==1000L)
-    check(P.dailyGrant(800,1000,1000)==200L)
-    check(P.dailyGrant(1200,1000,1000)==0L)
+    check(P.dailyGrant(800,1000,1000)==1000L)
+    check(P.dailyGrant(1200,1000,1000)==1000L)
+    check(P.dailyGrant(1200,1000,0)==0L)
+    check(P.dailyGrant(Long.MAX_VALUE-10,1000,1000)==10L)
     check(P.dailyGrant(Long.MIN_VALUE,Long.MAX_VALUE,Long.MAX_VALUE)==Long.MAX_VALUE)
     check(runCatching { P.split(0,1,101) }.isFailure)
     var checks=0L

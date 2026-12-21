@@ -84,6 +84,7 @@ fun main(){
  test("three concurrent daily refreshes +1000 once, debt intact",state().payoutPoolMdc== -2000L,M.inTransaction{M.StockV2PoolDailyGrants.selectAll().count()}==2L,state().totalDailyInjectedMdc==2000L)
  pulse(null,day);test("backdated packet does not reopen old day",state().payoutPoolMdc== -2000L)
  M.ensureStockV2Initialized(emptyList(),1000,"2025-11-15");test("no backlog after skipped days",state().payoutPoolMdc== -1000L,state().totalDailyInjectedMdc==3000L)
+ setpool(1400);M.ensureStockV2Initialized(emptyList(),1000,"2025-11-16");test("positive pool also receives fixed +1000 daily grant",state().payoutPoolMdc==2400L,state().totalDailyInjectedMdc==4000L)
  val at=Instant.now().epochSecond;val past=Instant.ofEpochSecond(at-1000).toString();val end=Instant.ofEpochSecond(at-3).toString();val win=listOf(past,end,R.SOURCE);val shortW=listOf((at-1000).toString(),(at-3).toString(),R.SOURCE.take(7))
  val id=log("LEVERAGE","LONG",2,3000,100000,110000,288,3288,3,"（受全服水池封顶）")
  val ident=id.toString();val pv=R.command(listOf("preview",ident)+win,"console");val code=Regex("[a-f0-9]{32,64}$").find(pv)?.value ?: error(pv)

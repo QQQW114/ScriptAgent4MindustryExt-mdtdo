@@ -101,8 +101,8 @@ private val TIME_FMT_SHORT: DateTimeFormatter =
 // ==================== 可调配置项（适配 main / mdc-do 差异化调参） ====================
 private val pulseIntervalSeconds by config.key(180, "行情脉冲推进间隔(秒，默认180=3分钟)")
 private val effectiveRoundMinutes by config.key(15, "触发一次战局大事件所需的累计有效对局时长(分钟)")
-private val dailyPoolFloorMdc by config.key(1000L, "全服共享水池每日补给目标(MDC；保留已有显式配置)")
-private val dailyPoolTopUpLimitMdc by config.key(1000L, "上海自然日单日最多补给(MDC)；不补发错过的天数")
+private val dailyPoolFloorMdc by config.key(1000L, "全服共享水池历史兼容配置项(MDC；每日补给已改为按 dailyPoolTopUpLimitMdc 固定注入)")
+private val dailyPoolTopUpLimitMdc by config.key(1000L, "每个上海自然日固定补入公共水池的金额(MDC，0为停补)；不补发错过的天数")
 private val poolRefillRatioPct by config.key(60, "正常水位回水比例(%；4级覆盖优先；负池先按100%还债)")
 private val poolLowThresholdMdc by config.key(1000L, "全服水池状态提示阈值(MDC)，不影响影线")
 private val crowdBrakeBps by config.key(300, "普通标的自然波幅最大缩减，基点(0..500；0=关闭)")

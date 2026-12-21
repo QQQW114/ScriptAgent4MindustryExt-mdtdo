@@ -17,11 +17,11 @@ object StockV2PoolMath {
         return Split(debtPart + normalPart, surplus - normalPart)
     }
 
-    /** min(dailyLimit, target - balance), with a saturated intermediate deficit. */
+    /** Fixed daily grant capped only by Long.MAX_VALUE overflow protection (target kept for signature compatibility). */
     fun dailyGrant(balance: Long, target: Long, dailyLimit: Long): Long {
         require(target >= 0L && dailyLimit >= 0L)
-        if (balance >= target || dailyLimit == 0L) return 0L
-        return if (balance <= target - dailyLimit) dailyLimit else target - balance
+        if (dailyLimit == 0L) return 0L
+        return if (balance > 0L && balance > Long.MAX_VALUE - dailyLimit) Long.MAX_VALUE - balance else dailyLimit
     }
 
     fun leverageRaw(margin: Long, leverage: Int, side: String, entryMilli: Long, closeMilli: Long): Long {
