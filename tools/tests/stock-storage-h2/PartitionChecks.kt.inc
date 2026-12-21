@@ -15,6 +15,16 @@ private fun placeIn(i:Int,p:M.StockPool,lev:Int=2,margin:Long=500,ttl:Long=50)=M
 private fun purchaseIn(p:M.StockPool,shares:Long=1)=M.executeStockV2SpotBuy(uid,"A",shares,1000,0,pol,tm,"192.0.2.1",pool=p)
 private fun regretIn(id:Int)=M.applyStockV2RegretCard(uid,id,false,pol,86400,{_,_,_->600},{_,_,_->20},false,null,60,1000,day,tm,"192.0.2.1")
 
+// Record only financial state, not incidental lock/refresh timestamps.
+private fun financialFingerprint():List<Any> = M.inTransaction {
+ val account=A.selectAll().where{A.id eq uid}.single()
+ val trust=M.TrustProfiles.selectAll().where{M.TrustProfiles.id eq uid}.single()
+ val pools=S.selectAll().orderBy(S.id to SortOrder.ASC).map{listOf(it[S.id].value,it[S.payoutPoolMdc],it[S.totalBurnedMdc],it[S.totalRecycledMdc],it[S.totalDailyInjectedMdc])}
+ val h=M.StockV2Holdings;val holdings=h.selectAll().orderBy(h.id to SortOrder.ASC).map{listOf(it[h.id].value,it[h.shares],it[h.avgCostMilli],it[h.poolKey])}
+ val positions=P.selectAll().orderBy(P.id to SortOrder.ASC).map{listOf(it[P.id].value,it[P.status],it[P.marginMdc],it[P.poolKey])}
+ listOf(account[A.cashMdc],trust[M.TrustProfiles.currentPoints],account[A.planTier],account[A.planCycle],account[A.quotaTradeEvents],account[A.debtOpenEvents5h],holdings,positions,pools)
+}
+
 private fun partitionChecks(){
  fixture("expiry",-4000,-9000)
  rankOf(2,"3++")
@@ -102,6 +112,36 @@ private fun partitionChecks(){
  }
  test("Shanghai midnight grant + actual close + manual set serialize; reconnect/stale packet never duplicate either receipt",seen in setOf(-9000L,-9585L),
    fundOf(staff)==finalStaff,fundOf(ordinary)==-4000L,auditOk,cash2(2)==100585L)
+ // Simulate a confirmation that was valid before a real DB role update. Run all
+ // three entry routes with the SAME stale group. An already-bound exit stays legal.
+ for((stale,fresh) in listOf(ordinary to staff,staff to ordinary)){
+   fixture("stale_"+stale.key,4000,4000)
+   rankOf(1,if(stale==ordinary)"3+" else "3++")
+   val oldLever=placeIn(1,stale)
+   check(oldLever.ok && purchaseIn(stale).ok)
+   rankOf(1,if(fresh==ordinary)"3+" else "3++")
+   fun matches(raw:String?)= when(raw){"3++","4-","4"->stale==staff;"1","2","3","3+"->stale==ordinary;else->false}
+   val before=financialFingerprint()
+   val rejectedBuy=M.executeStockV2SpotBuy(uid,"B",1,1000,0,pol,tm,"192.0.2.1",pool=stale,poolMatchesRole=::matches)
+   val buyClean=financialFingerprint()==before
+   val rejectedLev=M.openStockV2LeveragePosition(uid,"B","LONG",2,100,0.85,0,0,50,0,true,{gatePolicy},tm,"192.0.2.1",pool=stale,poolMatchesRole=::matches)
+   val leverageClean=financialFingerprint()==before
+   val rejectedSub=M.purchaseStockV2Subscription(uid,"GO","DAY",86400,{100L},0,false,null,true,60,1000,day,tm,"192.0.2.1",100L,pool=stale,poolMatchesRole=::matches)
+   val subClean=financialFingerprint()==before
+   test("stale "+stale.key+" confirmation: updated trust rank blocks spot, leverage and plan before any value moves",
+       !rejectedBuy.ok,!rejectedLev.ok,!rejectedSub.ok,buyClean,leverageClean,subClean,listOf(rejectedBuy.message,rejectedLev.message,rejectedSub.message).all{it.contains("身份等级已变化")})
+   pulse(110000)
+   check(sell().ok && exit2(1,oldLever.positionId).ok)
+   val accepted=M.executeStockV2SpotBuy(uid,"B",1,1000,0,pol,tm+2,"192.0.2.1",pool=fresh,poolMatchesRole={raw->if(fresh==staff)raw=="3++" else raw=="3+"})
+   test("freshly recomputed role can trade after old "+stale.key+" exposure is closed",accepted.ok)
+ }
+ fixture("first_margin",-500,-2200);rankOf(2,"3++");val nextDay="2025-11-11"
+ fun firstLev(i:Int,p:M.StockPool)=M.openStockV2LeveragePosition("account:"+i,"A","LONG",11,10,0.85,0,0,50,0,true,{gatePolicy},tm,"192.0.2."+i,pool=p,todayKey=nextDay)
+ val rescued=firstLev(1,ordinary);val debtLeft=firstLev(2,staff)
+ test("new-day first margin order evaluates its own post-grant balance",rescued.ok,!debtLeft.ok,
+    fundOf(ordinary)==500L,fundOf(staff)==-1200L,cash2(1)==99990L,cash2(2)==100000L)
+ M.ensureStockV2Initialized(emptyList(),1000,nextDay)
+ test("normal init after first margin day rollover cannot double grant",fundOf(ordinary)==500L,fundOf(staff)==-1200L)
  fixture("legacyComp",2050,500);rankOf(1,"4-")
  val id=log("LEVERAGE","LONG",2,3000,100000,110000,288,3288,3,"（受全服水池封顶）")
  val t=Instant.now().epochSecond
