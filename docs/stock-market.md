@@ -13,7 +13,7 @@
 
 1. **18+ 扩展玩法授权**：依赖 `wayzer/user/riskAgreement`，首次进入前须完成 18 周岁确认并同意 `/agreement`；拒绝或撤销仅停用本玩法，不影响常规联机对局。
 2. **准入与只读态**：未登录游客仅可只读看盘；已登录正式账号满足 `资历等级 >= requiredSeniorityLevel`（默认 `0`）且签署 18+ 协议即可交易。
-3. **精度与舍入口径**：行情价格内部以整数毫 MDC 存储（`1 MDC = 1000 mMDC`）；玩家资金、税费与盈亏均为整数 MDC。全口径持仓市值按 `HALF_UP` 四舍五入；**现货买入按 `CEILING` 向上取整、现货卖出按 `FLOOR` 向下取整**（杜绝 1 股拆单舍入套利）；订阅价、后悔卡价、后悔返还、印花税与亏损手续费按 `ceil` 向上取整。
+3. **精度与舍入口径**：行情价格内部以整数毫 MDC 存储（`1 MDC = 1000 mMDC`）；玩家资金、税费与盈亏均为整数 MDC。套餐净资产中的现货市值按可卖出毛额 `FLOOR` 向下取整，盘面浮盈展示可按 `HALF_UP` 四舍五入；**现货买入按 `CEILING` 向上取整、现货卖出按 `FLOOR` 向下取整**（杜绝 1 股拆单舍入套利）；订阅价、后悔卡价、后悔返还、印花税与亏损手续费按 `ceil` 向上取整。
 4. **红涨绿跌**：全插件统一使用高对比珊瑚红涨（`#ff6b72`）、翡翠绿跌（`#3ee382`）、灰蓝平（`#8896ad`），采用原生 OHLC 脉冲 K 线展示（桌面 20 根、手机 12 根）。
 5. **休市与退场态**：
    - **自动休市**：PvP、沙盒、编辑器、玩家默认队伍开启无限资源/作弊（含 `/vote infinitefirepromax`，不因敌方 AI 队伍 `Team.crux` 默认作弊而误判）或地图描述含 `@unlimited`（忽略大小写）均自动休市，脉冲与倍率单到期计数均冻结；禁止买入、开仓、转入与订阅，仍可只读看盘、按冻结价卖出/平仓与转出现金。空服或对局结束期间同样暂停脉冲。
@@ -64,7 +64,9 @@
 - **15 分钟大事件**：开市有人时累计 `activeRoundMillis`，满 `effectiveRoundMinutes`（默认 `15` 分钟）或正常对局结束累计满时，从内置 ≥20 条社区梗剧本库中抽取 1 只标的施加 `±3%~±12%` 冲击，写入快讯与该股 `lastEventText`，并归零计时。
 - **手绘队列优先**：若标的 `drawQueueCompact` 非空，优先弹出队头执行：`pct:<bps>` 按相对涨跌幅计算 `close`，`abs:<milli>` 直接设目标 `close`（插针型自动拉长影线）。
 - **柔边界弱回归与负期望赔率**：价格边界为 `[max(1_000 mMDC, round(base * 0.45)), round(base * 2.20)]`；回归拉力收敛在 `[-0.6%, +0.6%]`（绝不超过交易成本，杜绝极值抄底/摸顶印钞），且各档标的内置温和偏空漂移，高档与 Ultra 妖股长期赔本概率高于盈利。
-- **影线、插针洗盘与水池控水**：常规脉冲仅在收涨/收跌同侧生成自然影线（`0 .. max(0.15*sigma, 0.65*wickFactor*sigma)`），反向影线默认归零以避免猜对方向仍被随机巨针误杀；仅按标的档位以低概率（`FREE/GO 3%`、`PLUS 5%`、`PRO 8%`、`ULTRA 12%`）触发显式「盘中双向插针洗盘」并写入事件提示，强平通知同步展示本轮开/收与盘中极值。当赔付水池 `payoutPoolMdc < poolLowThresholdMdc`（默认 `1,000`）时，高价/妖股小幅收紧正幅并略微提高 Pro/Ultra 洗盘概率。
+- **全服持仓只对称缩减自然波幅**：按标的聚合。多边 = 全服现货股数 × 固定基准股价 + 杠杆多头名义；空边 = 空头名义。取两边之和 T、较大边 M、固定参照 K=10,000 MDC，拥挤度 C=0.65×T/(T+K)+0.35×M/(M+K)。两边互换结果不变；两个方向同开不会相互抵消。负池仅连续放大已有拥挤度至最多 1.25 倍（系数 1 + 0.25×欠款/(欠款+K)），拥挤度仍封顶 1，无持仓则不起效。
+- 在每根脉冲开始前读取全服快照，**成功结算后才用于再下一根**。按上轮值向目标走 25%，每根最多调 0.5 个百分点。默认普通股自然涨跌幅最多缩 3%，Pro/Ultra 最多缩 5%（例如原涨 10%，缩 5% 后仍涨 9.5%，不是减到 5%）。不移动现价、不指定涨跌方向；手绘行情和显式事件独立，不经过这项调节。重启后首根不采用旧快照。
+- **自然影线与插针**：常规脉冲仅在收涨/收跌同侧生成自然影线（`0 .. max(0.15*sigma, 0.65*wickFactor*sigma)`），反向影线默认归零以避免猜对方向仍被随机巨针误杀；仅按标的档位以低概率（`FREE/GO 3%`、`PLUS 5%`、`PRO 8%`、`ULTRA 12%`）触发显式「盘中双向插针洗盘」并写入事件提示，强平通知同步展示本轮开/收与盘中极值。全服水位和持仓不会改变影线公式、额外触发洗盘或改动强平价。
 
 ---
 
@@ -75,12 +77,12 @@
 `Pro` / `Ultra` 门槛与动态价格按**全口径总资产**实时计算（防并发藏钱）：
 
 ```text
-netWorth = walletCurrentMdc + stockCashMdc + sum(roundHalfUp(shares * lastPriceMilli / 1000))
-         + sum(openLev.marginMdc) + min(payoutPoolMdc, sum(max(0, openLevUnrealizedPnl)))
+netWorth = walletCurrentMdc + stockCashMdc + sum(floor(shares * lastPriceMilli / 1000))
+         + sum(openLev.marginMdc) + sum(max(0, openLevUnrealizedPnl))
          + activeSentRedPacketRemainingMdc
 ```
 
-其中 `activeSentRedPacketRemainingMdc` 汇总本人 `status = "active"` 的未领完发出红包总额，未平仓杠杆正浮盈同步计入（受水池封顶），防止开仓浮盈藏资产压低订阅价。周期系数统一按 `ceil` 向上取整：`MONTH(30d) = 1.0`、`WEEK(7d) = 14/30`、`DAY(1d) = 4/30`。
+其中 `activeSentRedPacketRemainingMdc` 汇总本人 `status = "active"` 的未领完发出红包总额，未平仓杠杆正浮盈按单笔风控后的税前值计入，不按水池余额打折（这项用于估值，非税后到手金额），防止开仓浮盈藏资产压低订阅价。周期系数统一按 `ceil` 向上取整：`MONTH(30d) = 1.0`、`WEEK(7d) = 14/30`、`DAY(1d) = 4/30`。
 
 ### 5.2 五档权益与价格表
 
@@ -104,7 +106,7 @@ netWorth = walletCurrentMdc + stockCashMdc + sum(roundHalfUp(shares * lastPriceM
 
 ### 6.1 现货交易
 
-- **锁仓与舍入**：买入按 `CEILING` 向上取整并写入 `unlockPulse = currentPulse + 1`（下一脉冲解锁可卖）；卖出按 `FLOOR` 向下取整，**净盈利受全服赔付水池余额封顶**（杜绝现货无池印钞），亏损与印花税按 `40% 进池 / 60% 销毁` 回收。
+- **锁仓与舍入**：买入按 `CEILING` 向上取整并写入 `unlockPulse = currentPulse + 1`（下一脉冲解锁可卖）；卖出按 `FLOOR` 向下取整，净盈利不受全服水池余额封顶。用成交毛额计算价差，再单独收一次印花税。例如成本 100、成交 89、税 1 时实收 88，可回收 12（价差 11 + 税 1），而非 13。
 - **整仓阶梯印花税**（按 `max(本次卖出额, 整仓市值)` 确定税档并 `ceil` 向上取整，杜绝拆单避税；最低 `1 MDC` 且不超过成交额）：
   - `≤ 300`：`1.0%` | `301..2,000`：`2.0%` | `2,001..10,000`：`3.5%` | `> 10,000`：`5.0%`。
 
@@ -122,15 +124,17 @@ netWorth = walletCurrentMdc + stockCashMdc + sum(roundHalfUp(shares * lastPriceM
 
 - **脉冲结算优先级**：同脉冲结算按「爆仓与亏损单优先回流进池 → 盈利单后兑付」排序；单笔判定顺序为 ① 爆仓（`low`/`high` 击穿）→ ② 自动止盈/止损（按 `close`）→ ③ 到期平仓（`currentPulse >= expirePulse`）。
 - **盈利封顶、抽成与亏损费用**：
-  - 单笔毛利上限：`2x–20x` 封顶保证金 `+150%`，`21x–100x` 封顶保证金 `+100%`（防止超高倍单轮暴击抽干全服赔付水池）；
-  - 盈利按超额累进阶梯抽成：`0..500` 为 `1%`（保底 `1 MDC`）、`501..2,000` 为 `10%`、`2,001..10,000` 为 `25%`、`> 10,000` 为 `45%`；最终兑付净盈利受全服水池余额封顶，封顶时在结算消息与备注中明确提示。
+  - 单笔毛利上限：`2x–20x` 封顶保证金 `+150%`，`21x–100x` 封顶保证金 `+100%`（独立于水池余额）；
+  - 盈利按超额累进阶梯抽成：`0..500` 为 `1%`（保底 `1 MDC`）、`501..2,000` 为 `10%`、`2,001..10,000` 为 `25%`、`> 10,000` 为 `45%`；按整笔风控后毛利计税并全额支付税后净利，不因全服水池余额不足截断；手动、止盈、到期适用同一口径。平仓估值展示预计税费后盈亏，实际以成交价为准。
+  - 新开杠杆可收取**正毛利附加税**，默认 50 基点 = 0.5%。开仓前展示并锁定该仓税率，到期、手动或自动平仓使用同一口径。未舍入的原累进税 + 毛利 × 该仓附加率只向上取整一次，最低 1 且不超过毛利；亏损不征附加税，现货印花税不变。例：盈利 1,500，旧税 105，新仓合计 113，分别实得 1,395 / 1,387。升级前的未平仓按附加率 0 结算，旧成交与历史补差不重算新税。
+  - **负池新仓分级**：公共池为负才启用。默认新仓最高 10 倍；2–5 倍保留原准入规则。申请 6–10 倍时，按全账户已开仓的毛名义+拟开名义计算，包括其他标的和原低倍仓；上限为 max(2,500 MDC，套餐单笔保证金上限 × 5)。同股全服高倍多空毛名义合计最多 100,000 MDC；同账户最近 5 小时成功获准的负池高倍新仓累计不得超过账户额度的两倍。反向仓不能抵消额度，平完立刻重开也不会清空 5h 记录。拒单不会扣款或占额，原有同 IP 限制仍生效；旧仓不因规则上线强平，平仓、卖出、提现不新增门槛。不同账号/设备的协作不承诺被完全识别。
   - 亏损平仓手续费 `max(1, ceil(margin * 0.01))`，绝不穿仓。
 
 ### 6.3 三档后悔卡
 
 - **使用条件**：仅限本人已结算的亏损倍率单（`LEVERAGE`）、未使用过、且在结算后 `regretWindowSeconds`（默认 `600s`）内。
 - **真实净亏口径**：`eligibleLoss = max(0, orderLoss - recentPositiveGain5h - openUnrealizedGain)`，同时扣除近 5 小时正盈利与当前未平仓杠杆正浮盈（防止先赚后亏或同号双向对敲套利）。
-- **三段返还比例与严格池上限**（按 `0..5,000` / `5,001..10,000` / `> 10,000` 分段，`ceil` 向上取整，受档位封顶、`orderLoss` 与**当前全服赔付水池余额**三重上限，返还全额从水池扣除，零无池凭空增发）：
+- **三段返还比例与严格池上限**（按 `0..5,000` / `5,001..10,000` / `> 10,000` 分段，`ceil` 向上取整，受档位封顶、`orderLoss` 与**当前全服赔付水池的正余额**三重上限，返还全额从水池扣除；余额为零或负数不返还、不消耗卡次）：
   - `PLUS`：`30% / 10% / 1%`，封顶 `5,000 MDC`；
   - `PRO`：`60.6% / 18% / 2%`，封顶 `10,000 MDC`；
   - `ULTRA`：`91% / 25% / 3%`，封顶 `15,000 MDC`（`ultraRegretMaxRefundMdc`）。
@@ -140,8 +144,10 @@ netWorth = walletCurrentMdc + stockCashMdc + sum(roundHalfUp(shares * lastPriceM
 
 ## 7. 全服赔付水池
 
-- **40% 进池 / 60% 销毁**：订阅费、现货卖出亏损与印花税、倍率单盈利抽成、亏损手续费与爆仓保证金按 `poolRefillRatioPct` 拆分——默认 **`40%`（向下取整）注入 `payoutPoolMdc`，`60%` 永久销毁并计入 `totalBurnedMdc`**；后悔卡加购费全额计入永久销毁；**现货净盈利、杠杆净盈利与后悔卡返还均严格从 `payoutPoolMdc` 扣除并受水池余额封顶**，保证系统长期净通缩。
-- **每日保底**：跨上海自然日时，若 `payoutPoolMdc < dailyPoolFloorMdc`（默认 `300 MDC`），自动抬升至保底值。
+- **交易可透支，保险不可透支**：玩家现货、杠杆按交易规则足额结算；不足记为全服公共池欠款，不转成玩家债务，不追加扣款。后悔卡仍仅从正余额兑付，加购卡费仍全额销毁。
+- **正常回水 60%，负池优先还债 100%**：订阅费、现货毛价差亏损及印花税、杠杆税费与爆仓等实际回收，以同一笔资金先填平负余额，剩余部分按正常回水比例向下取整进池，余数销毁。例如池为 −30、本次回收 100，先还 30，再把余下 70 中的 42 入池、28 销毁，最终余额为 42，累计回收计 100。
+- **每日固定补给 1,000 MDC**：每个上海自然日的首笔相关操作触发一次，直接向公共赔付水池固定补入 `dailyPoolTopUpLimitMdc`（默认 `1,000 MDC`，设 `0` 停补），**不按余额封顶截断**。不追补停服期间错过的天数，同日重复触发不重复补发。例如余额为 −3,000 补至 −2,000；800 补至 1,800；1,400 补至 2,400。单笔交易收益没有每日 1,000 的限制。
+- **调参**：仅核心 4 级或控制台可用 `/stockadmin poolratio <0..100>` 设置正常回水比例。覆盖值在数据库持久化，并审计操作者、前后值和时间；不允许通过这条命令更改负债部分的 100%。旧配置中显式写入的 `poolRefillRatioPct` 继续生效；没有配置的节点使用新默认值 60%。管理员要从显式 40% 切到 60%，可执行 `/stockadmin poolratio 60`；调整每日固定补给可直接用 `/sa config wayzer.user.stockMarket.dailyPoolTopUpLimitMdc <值>` 实时生效。
 
 ---
 
@@ -163,9 +169,17 @@ netWorth = walletCurrentMdc + stockCashMdc + sum(roundHalfUp(shares * lastPriceM
 | `/stock [alert on\|off]` | `/股市`、`/股票`、`/stockmarket` | 打开模拟盘菜单（游客只读），或开关个人私发提醒 |
 | `/stocktoggle` | `/股市开关` | 启用/停用 `DatabaseFeature.StockMarket`（停用进入退场态） |
 | `/stockadmin status` | `/股市管理`、`/股票管理` | 查看市场状态、水池、销毁总量与活跃手绘队列摘要 |
+| `/stockadmin poolratio <0..100>` | 同上 | 核心 4 级/控制台持久化修改正常水位回水比例；负池部分固定 100% |
+| `/stockadmin comp show <订单ID>` | 同上 | 核对历史补差凭证，仅核心 4 级/控制台可用 |
 | `/stockadmin step [1..5]` | 同上 | 立即手动步进 1–5 根脉冲 |
 | `/stockadmin draw <代码> <序列\|clear>` | 同上 | 向手绘队列追加 `pct:<bps>` / `abs:<milli>` 或清空本股；`draw clearall` 清空全部 |
 | `/stockadmin event [代码]` | 同上 | 触发一次大事件脉冲冲击 |
+
+**历史补差（核心 4 级或控制台，默认不发款）**：
+
+1. 先核实旧版部署、事故时间窗口和原单依据。游戏内用 UTC Unix 秒，指定已验证的版本别名 `820f9ea`：`/stockadmin comp scan <起秒> <止秒> 820f9ea [afterID]` 分页只读列出，`/stockadmin comp preview <订单ID> <起秒> <止秒> 820f9ea` 核对税后净差。控制台也接受 ISO UTC 时间和对应完整 SHA `820f9ea84840a961d393aa7163952652d42e13b0`。
+2. 核实该订单未人工补过，再输入 `/stockadmin comp apply <订单ID> <起秒> <止秒> 820f9ea <64位核对码> NO-PRIOR-CREDIT`。不要截断核对码；用两段 10 位 Unix 秒和短写版本，最长 10 位单号的整条指令为 144 字符。
+3. 补发从公共池转入模拟盘现金，同单只入账一次。每人只保留最近 30 条结算；缺记录须核备份，不按投入额估算。误发时先 `/stockadmin comp undo-preview <订单ID>` 再 `/stockadmin comp undo <订单ID> <冲正核对码> CONFIRM-REVERSAL`；只允许模拟盘现金足额退回公共池，不倒扣主钱包。
 
 - **核心 4 级隔离**：`/stockadmin`（节点 `wayzer.admin.stockMarket`）写操作与顶栏「4级操盘台」**仅限核心 `4` 级或控制台**（复用全服 `isTrustAdmin(player)`），未登录原生 `player.admin`、`4-` 常务管理与 `3++` 协管均被拦截（已登录原生 `admin` 按全服 `trustLevel` 口径视同 `4` 级）。
 - **4 级操盘台**：集中展示后台运营指标（全服水池余额、累计销毁/回收、本局有效时长累计），并支持切换标的、预览历史/待走 K 线柱、快捷追加涨跌与插针（`+2%` / `+6%` / `+12%` / `-2%` / `-6%` / `-12%`）、触发本股事件、立即步进、撤销末根、清空本股与清空全部。
@@ -178,9 +192,15 @@ netWorth = walletCurrentMdc + stockCashMdc + sum(roundHalfUp(shares * lastPriceM
 |---|---:|---|
 | `pulseIntervalSeconds` | `180` | 脉冲推进间隔（秒） |
 | `effectiveRoundMinutes` | `15` | 触发大事件的累计有效对局时长（分钟） |
-| `dailyPoolFloorMdc` | `300` | 全服赔付水池每日保底（MDC） |
-| `poolRefillRatioPct` | `40` | 回收资金注入水池比例（%），其余销毁 |
-| `poolLowThresholdMdc` | `1000` | 触发高价/妖股控水的水池低位阈值（MDC） |
+| `dailyPoolFloorMdc` | `1000` | 历史兼容配置项（每日补给已改为固定注入，不再封顶截断） |
+| `dailyPoolTopUpLimitMdc` | `1000` | 每个上海自然日固定补入公共水池的 MDC（0 停补），非交易兑付上限 |
+| `poolRefillRatioPct` | `60` | 正常回水默认比例；4 级持久化覆盖优先，负池部分固定 100% |
+| `poolLowThresholdMdc` | `1000` | 水位提示阈值（MDC），不单边压价或增加影线 |
+| `crowdBrakeBps` / `crowdBrakeHighBps` | `300 / 500` | 普通 / Pro 与 Ultra 自然波幅缩减上限，0–500 基点；0 关闭相应档位 |
+| `newLeverageProfitSurchargeBps` | `50` | 新开杠杆正毛利附加税，0–100 基点；0 关闭新仓附加税，不修改已有仓位 |
+| `debtMaxLeverage` / `debtOrdinaryMaxLeverage` | `10 / 5` | 负池新仓最高倍率 / 不受高倍附加限制的普通倍率上界 |
+| `debtAccountFloorMdc` / `debtAccountMarginFactor` | `2500 / 5` | 高倍新仓账户毛名义上限的保底 / 单笔保证金额度倍数 |
+| `debtSymbolGrossCapMdc` / `debtTurnoverFactor` | `100000 / 2` | 单标的全服高倍毛名义上限 / 5h 累计额度相对账户限额的倍数 |
 | `requiredSeniorityLevel` | `0` | 交易最低资历等级 |
 | `pvpMarketHalted` | `true` | PvP 地图是否自动休市 |
 | `enableGlobalBroadcast` | `false` | 是否开启通用快讯全服公屏广播（默认关闭） |
@@ -197,15 +217,18 @@ netWorth = walletCurrentMdc + stockCashMdc + sum(roundHalfUp(shares * lastPriceM
 
 ## 10. 数据库持久化（PostgreSQL / H2）
 
-共注册 5 张 `MdtStockV2*` 轻量表，全部禁用级联删除外键，由 `MdtStorage` 统一管理（升级时不执行破坏性 `DROP TABLE`，旧表自然隔离不冲突）。涉及 `MdtStorage.kt` 变更须停服清缓存冷启动。
+通过 `MdtStockV2*` 轻量表分别保存交易、池状态和审计，全部禁用级联删除外键，由 `MdtStorage` 统一管理（升级时不执行破坏性 `DROP TABLE`，旧表自然隔离不冲突）。涉及 `MdtStorage.kt` 变更须停服清缓存冷启动。
 
 | 表名 | 主键 | 核心用途 |
 |---|---|---|
-| `MdtStockV2State` | `key`（`"global"`） | 全局 `pulse_seq`、有效局累计毫秒、水池余额、保底日期、累计销毁/回收、最近 20 条快讯与警示 JSON |
+| `MdtStockV2State` | `key`（`"global"`） | 全局 `pulse_seq`、有效局累计毫秒、有符号水池余额、补给日期、累计日补/销毁/回收、正常回水比例覆盖值、最近 20 条快讯与警示 JSON |
+| `MdtStockV2PoolDailyGrants` | 上海日期 | 每日注入前余额、实际拨入额、余额、时间 |
+| `MdtStockV2Restitution` | 原单 ID、操作 | 历史补差/冲正凭证；保留来源与前后余额 |
+| `MdtStockV2PoolRatioAudit` | 自增 ID | 核心 4 级/控制台变更正常回水比例记录 |
 | `MdtStockV2Symbols` | `symbol` | 8 只标的基准/最新/前收/日开毫 MDC 价、紧凑 K 线串（最多 24 根）、手绘队列串（最多 24 项）与最新事件 |
 | `MdtStockV2Accounts` | `uid` | 模拟盘现金、订阅档位/周期/到期、后悔卡余次与已购次、5h 划转/成交/盈亏事件串、日净收益与 `last_ip` |
 | `MdtStockV2Holdings` | 自增 ID | 现货持仓股数、加权均价（毫 MDC）与解锁脉冲（`uniqueIndex(uid, symbol)`、`index(symbol)`） |
-| `MdtStockV2Positions` | 自增 ID | 双向倍率单（`LEVERAGE`）与现货简记（`SPOT_LOG`）、状态、强平/止盈止损、后悔卡标记与中文白话备注 |
+| `MdtStockV2Positions` | 自增 ID | 双向倍率单（`LEVERAGE`）与现货简记（`SPOT_LOG`）、状态、锁定的新仓盈利附加率、强平/止盈止损、后悔卡标记与中文白话备注 |
 
 - **锁序约束**：全模块统一无环锁序 `MdtStockV2State("global")` → `Accounts(id)` → `TrustProfiles(uid 升序)` → `MdtStockV2Accounts(uid 升序)` → `MdtStockV2Positions(id 升序)`；涉及读写 `MdtStockV2State` 的写事务均在最外层先锁全局状态行，删号事务不锁 `MdtStockV2State`。
 - **自动裁剪**：每次新增已结算记录后，按 `uid` 仅保留最新 30 条 `status != "OPEN"` 记录。

@@ -1,0 +1,107 @@
+import wayzer.lib.MdtStorage as M
+import wayzer.lib.MdtStorage.StockV2State as S
+import wayzer.lib.MdtStorage.StockV2Accounts as A
+import wayzer.lib.MdtStorage.StockV2Positions as P
+import wayzer.lib.MdtStorage.StockV2Symbols as Y
+import wayzer.lib.StockV2Restitution as R
+import java.time.Instant
+import org.jetbrains.exposed.sql.*
+import coreLib.db.DBApi
+import java.util.concurrent.Callable
+import java.util.concurrent.Executors
+import kotlin.math.max
+import kotlin.math.min
+import java.math.BigDecimal
+import java.math.RoundingMode
+var n=0
+fun test(t:String,vararg c:Boolean){check(c.all{it}){t+" "+c.toList()};n+=1;println("PASS $t")}
+val uid="account:1"; val day="2025-11-10";val tm=Instant.now().epochSecond
+val seed=M.StockV2SymbolSeed("A","A","FREE",100000)
+val pol:(String)->M.StockV2TierPolicy = { M.StockV2TierPolicy(10000000,10000000,100,1000000,10,true,4) }
+fun state()=M.loadStockV2MarketSnapshot().state
+fun setpool(x:Long){M.inTransaction {S.update({S.id eq "global"}){it[payoutPoolMdc]=x}}}
+fun price(m:Long){M.inTransaction{Y.update({Y.id eq "A"}){it[lastPriceMilli]=m}}}
+fun cash()=M.inTransaction{A.selectAll().where{A.id eq uid}.first()[A.cashMdc]}
+fun wallet()=M.inTransaction {M.TrustProfiles.selectAll().first()[M.TrustProfiles.currentPoints]}
+fun pulse(p:Long?,d:String=day)=M.commitStockV2Pulse(if(p==null) emptyList() else listOf(M.StockV2PulseSymbolUpdate("A",p,p,p,p,p,p,p,d,"","","")),0,false,null,::calcLeverageProfitTax,60,1000,d,tm,{""})
+fun buy()=M.executeStockV2SpotBuy(uid,"A",1,1000,0,pol,tm,"127.0.0.1")
+fun sell()=M.executeStockV2SpotSell(uid,"A",1,::calcSpotSellFee,60,1000,day,tm,"127.0.0.1",{_,_,_->""})
+fun open(side:String="LONG",lev:Int=2,margin:Long=3000,maxP:Long=99,tp:Int=0,sl:Int=0)=M.openStockV2LeveragePosition(uid,"A",side,lev,margin,0.85,tp,sl,maxP,0,true,pol,tm,"127.0.0.1",profitSurchargeBps=0).also{check(it.ok){it.message}}
+fun close(id:Int)=M.closeStockV2LeveragePosition(uid,id,::calcLeverageProfitTax,60,1000,day,tm,"127.0.0.1",{_,_,_,_->""})
+fun log(t:String,side:String,lev:Int,m:Long,entry:Long,close:Long,real:Long,out:Long,fee:Long,msg:String):Int=M.inTransaction{P.insertAndGetId{it[P.uid]="account:1";it[symbol]="A";it[kind]=t;it[P.side]=side;it[leverage]=lev;it[marginMdc]=m;it[entryPriceMilli]=entry;it[closePriceMilli]=close;it[status]="CLOSED";it[realizedPnlMdc]=real;it[payoutMdc]=out;it[feeMdc]=fee;it[note]=msg;it[settledAt]=Instant.now().minusSeconds(100)}}.value
+fun together(size:Int,f:()->Any):List<Any>{val ex=Executors.newFixedThreadPool(size);return try{ex.invokeAll((1..size).map{Callable(f)}).map{it.get()}}finally{ex.shutdown()}}
+fun main(){
+ DBApi.db.value=Database.connect("jdbc:h2:mem:stock_endtoend;MODE=MySQL;DB_CLOSE_DELAY=-1;LOCK_TIMEOUT=8000",driver="org.h2.Driver",user="sa",password="")
+ M.inTransaction {SchemaUtils.create(*M.tables()); M.Accounts.insert{it[username]="synthetic";it[passwordHash]="unusable"}; M.TrustProfiles.insert{it[id]=uid;it[currentPoints]=60000}}
+ val funding=M.transferStockV2CashIn(uid,50000,false,null,{100000},tm,"127.0.0.1")
+ test("fund account from fixture wallet",funding.ok,cash()==50000L,wallet()==10000)
+ M.stockPoolPolicy(1000)
+ test("seed day top up",M.ensureStockV2Initialized(listOf(seed),1000,day).state.payoutPoolMdc==1000L)
+ setpool(291)
+ val oldCash=cash()
+ val pos=open();test("same pulse early close rejected",!close(pos.positionId).ok);pulse(110000)
+ val closed=close(pos.positionId)
+ test("3000 margin @2x long100→110, pool291, manual full 585",closed.ok,closed.realizedPnlMdc==585L,closed.feeMdc==15L,cash()==oldCash+585,state().payoutPoolMdc== -294L)
+ test("second close cannot pay twice",!close(pos.positionId).ok,cash()==oldCash+585)
+ val b=state();pulse(null);test("empty pulse preserves negative balance",state().payoutPoolMdc==b.payoutPoolMdc)
+ price(100000);setpool(291);val op=open("SHORT",2,3000,1)
+ val ar=pulse(90000).settlements.single()
+ test("short auto expires full positive settlement, no pool cap",ar.positionId==op.positionId,ar.status=="EXPIRED",ar.realizedPnlMdc==585L,state().payoutPoolMdc== -294L,wallet()==10000)
+ price(100000);setpool(291);val hi=open("LONG",21,3000);price(130000);pulse(null);val c=close(hi.positionId)
+ test("independent >20x cap retained even with debt",c.realizedPnlMdc==3000L-calcLeverageProfitTax(3000),c.feeMdc==calcLeverageProfitTax(3000))
+ price(100000);val l=open("LONG",2,3000,1);setpool(-1000);val before=cash()
+ val lo=pulse(1000).settlements.single()
+ test("liquidation cannot debit more than margin",lo.positionId==l.positionId,lo.status=="LIQUIDATED",lo.payoutMdc==0L,cash()==before,wallet()==10000)
+ price(100000);setpool(5);test("spot buy succeeds",buy().ok)
+ test("spot unlock gate",!sell().ok);pulse(89000);val sb=state();val loss=sell()
+ test("100 cost, 89 gross, tax1, actual88; recycle12 not13",loss.ok,loss.payoutMdc==88L,loss.feeMdc==1L,state().payoutPoolMdc==12L,state().totalBurnedMdc-sb.totalBurnedMdc==5L)
+ price(100000);setpool(-3);check(buy().ok);pulse(89000);val pre=state();sell()
+ test("debt crosses zero and remainder split",state().payoutPoolMdc==5L,state().totalRecycledMdc-pre.totalRecycledMdc==12L,state().totalBurnedMdc-pre.totalBurnedMdc==4L)
+ price(100000);setpool(0);check(buy().ok);pulse(110000);val w=sell()
+ test("spot pays full gross gain and recycles tax once",w.payoutMdc==108L,w.feeMdc==2L,state().payoutPoolMdc== -8L)
+ M.setStockPoolRefillOverride("console",25);price(100000);setpool(2);check(buy().ok);pulse(89000);sell()
+ test("4级 adjustable normal pct persisted and audited",state().refillRatioOverridePct==25,state().payoutPoolMdc==5L,M.inTransaction{M.StockV2PoolRatioAudit.selectAll().count()}==1L)
+ test("bad pct rejected unchanged",runCatching{M.setStockPoolRefillOverride("console",101)}.isFailure,state().refillRatioOverridePct==25)
+ price(100000);setpool(-100);check(buy().ok);pulse(89000);sell();test("override does not replace debt priority",state().payoutPoolMdc== -88L)
+
+ price(100000);setpool(-88);val t1=open(tp=10);val tpEvt=pulse(110000).settlements.single()
+ test("real pulse AUTO_TP pays full net when pool is negative",tpEvt.status=="AUTO_TP",tpEvt.positionId==t1.positionId,tpEvt.realizedPnlMdc==585L,state().payoutPoolMdc== -673L)
+ price(100000);setpool(-88);val t2=open(sl=10);val slEvt=pulse(90000).settlements.single()
+ test("real pulse AUTO_SL collects only net loss from margin",slEvt.status=="AUTO_SL",slEvt.positionId==t2.positionId,slEvt.realizedPnlMdc== -630L,slEvt.payoutMdc==2370L,state().payoutPoolMdc==135L)
+ price(100000);setpool(291);val t3=open();pulse(110000);val beforeR=cash()
+ val race=together(2){close(t3.positionId)}.map{it as M.StockV2TradeResult}
+ test("two real manual closes: one cash grant, one denial",race.count{it.ok}==1,cash()==beforeR+3585L,state().payoutPoolMdc== -294L)
+ price(100000);setpool(Long.MIN_VALUE+50);check(buy().ok);pulse(200000);val beforeOverflow=cash()
+ test("unrepresentable pool debit aborts transaction, leaves holdings and cash untouched",runCatching{sell()}.isFailure,state().payoutPoolMdc==Long.MIN_VALUE+50,cash()==beforeOverflow,M.inTransaction{M.StockV2Holdings.selectAll().count()}==1L)
+ setpool(0);check(sell().ok)
+ setpool(-88)
+ val loser=log("LEVERAGE","LONG",2,3000,100000,80000,-1200,1800,0,"loss fixture")
+ M.inTransaction{A.update({A.id eq uid}){it[pnlEvents5h]="";it[freeRegretLeft]=1}}
+ val no=M.applyStockV2RegretCard(uid,loser,false,pol,86400,{_,_,_->600},{_,_,_->20},false,null,60,1000,day,tm,"127.0.0.1")
+ test("regret refund denied on negative without erasing debt",!no.ok,no.message.contains("水池"),state().payoutPoolMdc== -88L,M.inTransaction{A.selectAll().first()[A.freeRegretLeft]}==1)
+ setpool(-3000)
+ together(3){M.ensureStockV2Initialized(emptyList(),1000,"2025-11-11").state.payoutPoolMdc}
+ test("three concurrent daily refreshes +1000 once, debt intact",state().payoutPoolMdc== -2000L,M.inTransaction{M.StockV2PoolDailyGrants.selectAll().count()}==2L,state().totalDailyInjectedMdc==2000L)
+ pulse(null,day);test("backdated packet does not reopen old day",state().payoutPoolMdc== -2000L)
+ M.ensureStockV2Initialized(emptyList(),1000,"2025-11-15");test("no backlog after skipped days",state().payoutPoolMdc== -1000L,state().totalDailyInjectedMdc==3000L)
+ setpool(1400);M.ensureStockV2Initialized(emptyList(),1000,"2025-11-16");test("positive pool also receives fixed +1000 daily grant",state().payoutPoolMdc==2400L,state().totalDailyInjectedMdc==4000L)
+ val at=Instant.now().epochSecond;val past=Instant.ofEpochSecond(at-1000).toString();val end=Instant.ofEpochSecond(at-3).toString();val win=listOf(past,end,R.SOURCE);val shortW=listOf((at-1000).toString(),(at-3).toString(),R.SOURCE.take(7))
+ val id=log("LEVERAGE","LONG",2,3000,100000,110000,288,3288,3,"（受全服水池封顶）")
+ val ident=id.toString();val pv=R.command(listOf("preview",ident)+win,"console");val code=Regex("[a-f0-9]{32,64}$").find(pv)?.value ?: error(pv)
+ val bef=cash();val p0=state().payoutPoolMdc; val apply=listOf("apply",ident)+shortW+listOf(code,"NO-PRIOR-CREDIT")
+ val longest=(listOf("/stockadmin","comp","apply",Int.MAX_VALUE.toString())+shortW+listOf(code,"NO-PRIOR-CREDIT")).joinToString(" ");test("game client 150 char ceiling, long/compact bind same timestamp/window",longest.length<=150,pv==R.command(listOf("preview",ident)+shortW,"console"),code.length==64)
+ test("preview 297 shortfall is read-only",pv.contains("待补 297"),cash()==bef)
+ val inv=R.command(listOf("apply",ident)+win+listOf("000","NO-PRIOR-CREDIT"),"console")
+ test("invalid compensation token rejected",inv.contains("未执行"),cash()==bef)
+ together(3){R.command(apply,"console")}; val jour=R.Journal
+ test("three concurrent compensations credit once",cash()==bef+297L,state().payoutPoolMdc==p0-297L,M.inTransaction{jour.selectAll().count()}==1L,wallet()==10000)
+ val rkey=Regex("[a-f0-9]{32,64}$").find(R.command(listOf("undo-preview",ident),"console"))!!.value
+ val undo=listOf("undo",ident,rkey,"CONFIRM-REVERSAL");together(2){R.command(undo,"console")};val repeat=R.command(apply,"console")
+ test("reversal once and reapply is impossible",cash()==bef,state().payoutPoolMdc==p0,M.inTransaction{jour.selectAll().count()}==2L,repeat.contains("已冲正"))
+ val ns=log("LEVERAGE","LONG",2,3000,100000,104850,288,3288,3,"（受全服水池封顶）")
+ test("same 3000 and legitimate 288 is not reimbursed",R.command(listOf("preview",ns.toString())+win,"console").contains("足额"))
+ val lost=log("LEVERAGE","LONG",2,3000,100000,110000,288,3288,3,"no evidence")
+ test("no cap evidence and pruned orders go to manual review",R.command(listOf("preview",lost.toString())+win,"console").contains("人工核查"),R.command(listOf("preview","200000")+win,"console").contains("未找到"))
+ phase2Checks()
+ println("ALL $n groups PASS")
+}
