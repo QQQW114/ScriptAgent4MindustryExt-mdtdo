@@ -49,6 +49,8 @@ import wayzer.lib.DatabaseFeatureChangedEvent
 import wayzer.lib.ForumPostCreatedEvent
 import wayzer.lib.LotteryDrawnEvent
 import wayzer.lib.MdtStorage
+import wayzer.lib.StockV2PoolMath
+import wayzer.lib.StockV2Restitution
 import wayzer.lib.PlayerData
 import wayzer.lib.PlayerLikedEvent
 import wayzer.lib.PlayerRecognizedEvent
@@ -97,8 +99,9 @@ private val TIME_FMT_SHORT: DateTimeFormatter =
 // ==================== 可调配置项（适配 main / mdc-do 差异化调参） ====================
 private val pulseIntervalSeconds by config.key(180, "行情脉冲推进间隔(秒，默认180=3分钟)")
 private val effectiveRoundMinutes by config.key(15, "触发一次战局大事件所需的累计有效对局时长(分钟)")
-private val dailyPoolFloorMdc by config.key(300L, "全服共享水池每日00:00保底余额(MDC)")
-private val poolRefillRatioPct by config.key(40, "股市回收资金注入全服水池比例(百分比，其余永久销毁)")
+private val dailyPoolFloorMdc by config.key(1000L, "全服共享水池每日补给目标(MDC；保留已有显式配置)")
+private val dailyPoolTopUpLimitMdc by config.key(1000L, "上海自然日单日最多补给(MDC)；不补发错过的天数")
+private val poolRefillRatioPct by config.key(60, "正常水位回水比例(%；4级覆盖优先；负池先按100%还债)")
 private val poolLowThresholdMdc by config.key(1000L, "全服水池低水位控水阈值(MDC)")
 private val requiredSeniorityLevel by config.key(0, "模拟盘交易最低资历等级(默认0即已登录即可)")
 private val pvpMarketHalted by config.key(true, "PvP模式是否自动休市停盘")
@@ -651,7 +654,7 @@ private fun buildEmptyMarketSnapshot(): MdtStorage.StockV2MarketSnapshot {
         state = MdtStorage.StockV2StateRecord(
             pulseSeq = 0L,
             activeRoundMillis = 0L,
-            payoutPoolMdc = 300L,
+            payoutPoolMdc = 0L, // 数据库快照加载前不虚报可用保险池
             poolFloorDayKey = today,
             totalBurnedMdc = 0L,
             totalRecycledMdc = 0L,
@@ -765,6 +768,7 @@ private fun effectiveRoundProgressMillis(): Long =
 private fun poolWaterLevelLabel(poolMdc: Long): Pair<String, String> {
     val low = poolLowThresholdMdc.coerceAtLeast(100L)
     return when {
+        poolMdc < 0L -> "欠款" to MenuV4Theme.DANGER
         poolMdc < low / 2L -> "紧缺" to MenuV4Theme.DANGER
         poolMdc < low -> "偏低" to MenuV4Theme.WARNING
         poolMdc < low * 3L -> "平稳" to MenuV4Theme.INFO
@@ -1155,30 +1159,12 @@ private fun leverageMaxPulses(leverage: Int): Long = when {
     else -> 40L
 }
 
-private fun leverageMaxRawGainMdc(marginMdc: Long, leverage: Int): Long =
-    if (leverage > 20) marginMdc.coerceAtLeast(0L) else (marginMdc.coerceAtLeast(0L) * 3L) / 2L
-
 private fun computeEstLeverageRawPnl(
-    marginMdc: Long,
-    leverage: Int,
-    side: String,
-    entryPriceMilli: Long,
-    curPriceMilli: Long,
-): Long {
-    if (marginMdc <= 0L || entryPriceMilli <= 0L) return 0L
-    val signedMove = if (side.equals("SHORT", ignoreCase = true)) {
-        entryPriceMilli - curPriceMilli
-    } else {
-        curPriceMilli - entryPriceMilli
-    }
-    val maxGain = leverageMaxRawGainMdc(marginMdc, leverage)
-    return BigDecimal.valueOf(marginMdc)
-        .multiply(BigDecimal.valueOf(leverage.coerceAtLeast(1).toLong()))
-        .multiply(BigDecimal.valueOf(signedMove))
-        .divide(BigDecimal.valueOf(entryPriceMilli), 0, RoundingMode.HALF_UP)
-        .toLong()
-        .coerceIn(-marginMdc, maxGain)
-}
+    marginMdc: Long, leverage: Int, side: String, entryPriceMilli: Long, curPriceMilli: Long,
+): Long = StockV2PoolMath.leverageRaw(marginMdc, leverage, side, entryPriceMilli, curPriceMilli)
+
+private fun estimateLeverageNetPnl(marginMdc: Long, leverage: Int, side: String, entryPriceMilli: Long, curPriceMilli: Long): Long =
+    StockV2PoolMath.leverageNet(computeEstLeverageRawPnl(marginMdc, leverage, side, entryPriceMilli, curPriceMilli), marginMdc, ::calcLeverageProfitTax)
 
 private fun calcLeverageProfitTax(rawPnlMdc: Long): Long {
     if (rawPnlMdc <= 0L) return 0L
@@ -1224,15 +1210,23 @@ private fun computeNetWorthBreakdown(
 ): Triple<Long, Long, Long> {
     var holdingsVal = 0L
     snap.holdings.forEach { h ->
-        val p = symbolPriceMap[h.symbol] ?: h.avgCostMilli
-        holdingsVal += roundHalfUpMilliToMdc(h.shares, p)
+        val price = symbolPriceMap[h.symbol] ?: 0L
+        holdingsVal += roundFloorMilliToMdc(h.shares, price)
     }
     var openMargin = 0L
-    snap.openPositions.forEach { pos -> openMargin += pos.marginMdc.coerceAtLeast(0L) }
+    var openGrossGain = 0L
+    snap.openPositions.forEach { pos ->
+        if (pos.kind == "LEVERAGE" && pos.status == "OPEN") {
+            val margin = pos.marginMdc.coerceAtLeast(0L)
+            openMargin += margin
+            val price = symbolPriceMap[pos.symbol] ?: pos.entryPriceMilli
+            openGrossGain += StockV2PoolMath.leverageRaw(margin, pos.leverage, pos.side, pos.entryPriceMilli, price)
+                .coerceAtLeast(0L)
+        }
+    }
+    // Subscription/regret-card pricing uses gross positive exposure, not the withdrawable after-tax P&L.
     val total = snap.walletCurrentMdc.toLong().coerceAtLeast(0L) +
-        snap.account.cashMdc.coerceAtLeast(0L) +
-        holdingsVal +
-        openMargin +
+        snap.account.cashMdc.coerceAtLeast(0L) + holdingsVal + openMargin + openGrossGain +
         snap.activeSentRedPacketMdc.coerceAtLeast(0L)
     return Triple(total, holdingsVal, openMargin)
 }
@@ -2506,9 +2500,9 @@ command("stock", "打开社区模拟盘或开关个人快讯私发") {
     }
 }
 
-command("stockadmin", "社区模拟盘管理：状态/步进/手绘K线/触发事件") {
+command("stockadmin", "社区模拟盘管理：状态/步进/手绘/事件/回水比例/历史补差") {
     aliases = listOf("股市管理", "股票管理")
-    usage = "<status|step [1..5]|draw <代码> <序列|clear>|draw clearall|event [代码]>"
+    usage = "<status|poolratio <0..100>|comp <scan|preview|apply|show|undo-preview|undo> ...|step [1..5]|draw <代码> <序列|clear>|draw clearall|event [代码]>"
     requirePermission("wayzer.admin.stockMarket")
     body {
         val sub = arg.getOrNull(0)?.lowercase(Locale.ROOT) ?: "status"
@@ -2529,11 +2523,41 @@ command("stockadmin", "社区模拟盘管理：状态/步进/手绘K线/触发�
                 val queueSummary = if (activeQueues.isEmpty()) "无" else activeQueues.joinToString(" | ")
                 reply(
                     ("[cyan]状态=[white]${st.code} [cyan]脉冲=[white]#${snap.state.pulseSeq} [cyan]下次=[white]$nextText " +
-                        "[cyan]水池=[white]${snap.state.payoutPoolMdc}($waterLbl) [cyan]销毁=[white]${snap.state.totalBurnedMdc} " +
+                        "[cyan]水池=[white]${snap.state.payoutPoolMdc}($waterLbl) [cyan]正常回水=[white]${snap.state.refillRatioOverridePct ?: poolRefillRatioPct.coerceIn(0, 100)}% [cyan]负池还债=[white]100% [cyan]累计日补=[white]${snap.state.totalDailyInjectedMdc} [cyan]销毁=[white]${snap.state.totalBurnedMdc} " +
                         "[cyan]回收=[white]${snap.state.totalRecycledMdc} [cyan]活跃倍率单=[white]${snap.openLeverageCount} " +
                         "[cyan]本局=[white]${effectiveRoundProgressMillis() / 60_000L}/${effectiveRoundMinutes}m " +
                         "[cyan]手绘队列=[yellow]$queueSummary").with()
                 )
+            }
+            "poolratio" -> {
+                val pct = arg.getOrNull(1)?.toIntOrNull()
+                if (arg.size != 2 || pct == null || pct !in 0..100) {
+                    returnReply("[red]用法：/stockadmin poolratio <0..100>；只调整正常比例，负池先按 100% 还债。".with())
+                }
+                launch(Dispatchers.game) {
+                    if (!isCoreStockAdmin(player)) return@launch
+                    val actor = player?.let { PlayerData[it].id } ?: "console"
+                    val outcome = runCatching { withContext(Dispatchers.IO) { MdtStorage.setStockPoolRefillOverride(actor, pct) } }
+                    if (outcome.isSuccess) {
+                        val old = outcome.getOrNull() ?: poolRefillRatioPct.coerceIn(0, 100)
+                        reply("[green]正常回水 $old% → $pct%，负池部分仍为 100%。".with())
+                        refreshMarketSnapshot()
+                    } else {
+                        reply("[red]回水比例更新失败；请检查服务器日志与数据库状态。".with())
+                        logger.warning("[StockMarket] poolratio update failed: ${outcome.exceptionOrNull()?.javaClass?.simpleName}")
+                    }
+                }
+            }
+            "comp" -> {
+                val params = arg.drop(1)
+                launch(Dispatchers.game) {
+                    if (!isCoreStockAdmin(player)) return@launch
+                    val actor = player?.let { PlayerData[it].id } ?: "console"
+                    val result = runCatching { withContext(Dispatchers.IO) { StockV2Restitution.command(params, actor) } }
+                    result.onFailure { logger.warning("[StockMarket] compensation request failed: ${it.javaClass.simpleName}") }
+                    reply((result.getOrNull() ?: "[red]补差请求失败；请按原订单编号核对后再操作。").with())
+                    if (result.isSuccess && params.firstOrNull() in setOf("apply", "undo")) refreshMarketSnapshot()
+                }
             }
             "step" -> {
                 val cnt = arg.getOrNull(1)?.toIntOrNull() ?: 1
@@ -2575,7 +2599,7 @@ command("stockadmin", "社区模拟盘管理：状态/步进/手绘K线/触发�
                     reply((if (res.ok) "[green]${res.message}" else "[red]${res.message}").with())
                 }
             }
-            else -> reply("[red]用法：/stockadmin <status|step|draw|event>".with())
+            else -> reply("[red]用法：/stockadmin <status|poolratio|comp|step|draw|event>".with())
         }
     }
 }
@@ -2799,6 +2823,7 @@ private fun cooldownDenyMessage(uid: String): String? {
 
 // ==================== 生命周期与定时脉冲循环 ====================
 onEnable {
+    MdtStorage.stockPoolPolicy(dailyPoolTopUpLimitMdc.coerceAtLeast(0L))
     loadLeverageTutorialSeen()
     loadCooldownLocks()
     nextPulseJitterFactor = ThreadLocalRandom.current().nextDouble(0.85, 1.15)
@@ -3601,7 +3626,7 @@ private fun UiContainerScope.renderSymbolTradePanel(
                 val isLong = openLevForSym.side.equals("LONG", ignoreCase = true)
                 val sideText = if (isLong) "做多" else "做空"
                 val sideColor = if (isLong) COLOR_UP else COLOR_DOWN
-                val estPnl = computeEstLeverageRawPnl(
+                val estPnl = estimateLeverageNetPnl(
                     marginMdc = openLevForSym.marginMdc,
                     leverage = openLevForSym.leverage,
                     side = openLevForSym.side,
@@ -3614,7 +3639,7 @@ private fun UiContainerScope.renderSymbolTradePanel(
                         player,
                         "确认平仓结算",
                         "按最新价平仓 ${MenuV4Theme.tint(MenuV4Theme.ACCENT, "${rec.name} ${openLevForSym.leverage}x $sideText")}？\n" +
-                            "保证金 ${formatMdc(openLevForSym.marginMdc)} MDC · 预估盈亏 ${signedMdcMarkup(estPnl)} MDC。",
+                            "保证金 ${formatMdc(openLevForSym.marginMdc)} MDC · 预计税费后盈亏 ${signedMdcMarkup(estPnl)} MDC。",
                     )
                     if (ok) {
                         val res = doCloseLeverage(player, openLevForSym.id)
@@ -3626,7 +3651,7 @@ private fun UiContainerScope.renderSymbolTradePanel(
                     label(
                         "${MenuV4Theme.tint(sideColor, "杠杆 ${openLevForSym.leverage}x $sideText")}  ·  " +
                             "${MenuV4Theme.tint(STOCK_TEXT_HINT, "保证金")} ${formatMdc(openLevForSym.marginMdc)}  ·  " +
-                            "${MenuV4Theme.tint(STOCK_TEXT_HINT, "浮盈")} ${signedMdcMarkup(estPnl)} MDC  ·  " +
+                            "${MenuV4Theme.tint(STOCK_TEXT_HINT, "税费后浮盈亏")} ${signedMdcMarkup(estPnl)} MDC  ·  " +
                             "${MenuV4Theme.tint(COLOR_UP, "爆仓 ${formatPrice(openLevForSym.liqPriceMilli)}")}",
                         align = "left",
                         wrap = true,
@@ -3907,7 +3932,7 @@ private fun UiContainerScope.renderSymbolTradePanel(
                     } else if (dock.spotSide == "SELL" && isLowPool) {
                         row()
                         label(
-                            MenuV4Theme.tint(MenuV4Theme.WARNING, "提示：全服赔付水池当前${poolWaterLbl}，卖出净盈利将受水池余量封顶。"),
+                            MenuV4Theme.tint(MenuV4Theme.WARNING, "提示：全服赔付水池当前${poolWaterLbl}，卖出所得仍按成交价扣税结算，不受余额影响。"),
                             align = "left",
                             wrap = true,
                             cell = { growX(); minWidth(0f); padTop(3f) },
@@ -4143,7 +4168,7 @@ private fun UiContainerScope.renderSymbolTradePanel(
                             label(
                                 MenuV4Theme.tint(
                                     MenuV4Theme.WARNING,
-                                    "当前全服赔付水池${poolWaterLbl}，大额盈利将受水池余量封顶。",
+                                    "当前全服赔付水池${poolWaterLbl}；盈利仍按单笔规则扣税结算，不受水池余额影响。",
                                 ),
                                 align = "left",
                                 wrap = true,
@@ -4295,7 +4320,7 @@ private suspend fun openLeverageTutorialModal(player: Player, isFirstTime: Boole
                             label(
                                 MenuV4Theme.tint(
                                     STOCK_TEXT_BODY,
-                                    "例：投 100 MDC 开 10 倍做多 = 撬动 1,000 仓位。涨 5% 赚 50（+50%）；反向跌约 8.4% 即爆仓归零！倍率越高爆仓价越近，且单笔毛利封顶（2x–20x 封顶 +150%，21x–100x 封顶 +100%，并收阶梯盈利税与水池封顶）。",
+                                    "例：投 100 MDC 开 10 倍做多 = 撬动 1,000 仓位。涨 5% 毛赚 50（税前 +50%）；反向跌约 8.4% 即爆仓归零！倍率越高爆仓价越近，且单笔毛利封顶（2x–20x 封顶 +150%，21x–100x 封顶 +100%，税后足额兑付）。",
                                 ),
                                 align = "left",
                                 wrap = true,
@@ -4385,7 +4410,7 @@ private suspend fun openStockGuideModal(player: Player, focusSection: String = "
                                             "  Plus：30% / 10% / 1%（顶 5,000） · 加购 max(350, 本笔亏损 20%)\n" +
                                             "  Pro：60.6% / 18% / 2%（顶 10,000） · 加购 max(1,200, 本笔亏损 45%)\n" +
                                             "  Ultra：91% / 25% / 3%（顶 15,000） · 加购 max(总资产含损 15%, 本笔亏损 75%, 800)\n" +
-                                            "· 现货防拆单税：卖出按整仓市值阶梯计税（1% / 2% / 3.5% / 5%），买入向上取整、卖出向下取整，现货净盈利同样受全服赔付水池封顶。",
+                                            "· 现货防拆单税：卖出按整仓市值阶梯计税（1% / 2% / 3.5% / 5%），买入向上取整、卖出向下取整，现货按实收印花税及价差结算，不受水池余额限制。",
                                     ),
                                     align = "left",
                                     wrap = true,
@@ -5054,6 +5079,7 @@ private suspend fun openAdminDebugModal(player: Player) {
                 tintedPlate(bgColor = STOCK_BG_SURFACE_ALT, accentBarColor = waterCol, padV = 5f, padH = 9f, cell = { growX(); padBottom(5f) }) {
                     label(
                         "${MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, "水池")} ${MenuV4Theme.tint(waterCol, "${formatMdc(market.state.payoutPoolMdc)} ($waterLbl)")}  ·  " +
+                            "正常回水 ${market.state.refillRatioOverridePct ?: poolRefillRatioPct.coerceIn(0, 100)}%（/stockadmin poolratio），负池还债 100%  ·  " +
                             "${MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, "销毁")} ${formatMdc(market.state.totalBurnedMdc)}  ·  " +
                             "${MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, "活跃倍率单")} ${market.openLeverageCount}  ·  " +
                             "${MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, "有效局")} $roundMin/${targetRoundMin}m",
@@ -5877,7 +5903,7 @@ suspend fun openStockMarketMenu(player: Player) {
                                     val sideText = if (isLong) "做多" else "做空"
                                     val sideColor = if (isLong) COLOR_UP else COLOR_DOWN
                                     val entryD = pos.entryPriceMilli.coerceAtLeast(1L).toDouble()
-                                    val estPnl = computeEstLeverageRawPnl(pos.marginMdc, pos.leverage, pos.side, pos.entryPriceMilli, curPrice)
+                                    val estPnl = estimateLeverageNetPnl(pos.marginMdc, pos.leverage, pos.side, pos.entryPriceMilli, curPrice)
                                     val distToLiqPct = if (isLong) {
                                         ((curPrice - pos.liqPriceMilli) / curPrice.coerceAtLeast(1L).toDouble()) * 100.0
                                     } else {
@@ -5899,7 +5925,7 @@ suspend fun openStockMarketMenu(player: Player) {
                                             player,
                                             "确认平仓",
                                             "按最新价平仓 ${MenuV4Theme.tint(MenuV4Theme.ACCENT, "${spec?.name ?: pos.symbol} ${pos.leverage}x $sideText")}？\n" +
-                                                "保证金 ${formatMdc(pos.marginMdc)} MDC · 预估盈亏 ${signedMdcMarkup(estPnl)} MDC。",
+                                                "保证金 ${formatMdc(pos.marginMdc)} MDC · 预计税费后盈亏 ${signedMdcMarkup(estPnl)} MDC。",
                                         )
                                         if (ok) {
                                             val res = doCloseLeverage(player, pos.id)
@@ -5914,7 +5940,7 @@ suspend fun openStockMarketMenu(player: Player) {
                                                 "${MenuV4Theme.tint(MenuV4Theme.TEXT_PRIMARY, "${spec?.name ?: pos.symbol} (${pos.symbol})")}  " +
                                                     "${MenuV4Theme.tint(sideColor, "${pos.leverage}x $sideText")}  ·  " +
                                                     "${MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, "保证金")} ${formatMdc(pos.marginMdc)}  ·  " +
-                                                    "${MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, "实时浮盈")} ${signedMdcMarkup(estPnl)} MDC",
+                                                    "${MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, "税费后浮盈亏")} ${signedMdcMarkup(estPnl)} MDC",
                                                 align = "left",
                                                 wrap = true,
                                                 cell = { growX(); minWidth(0f) },
