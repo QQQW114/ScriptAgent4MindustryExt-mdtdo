@@ -26,7 +26,7 @@ fun wallet()=M.inTransaction {M.TrustProfiles.selectAll().first()[M.TrustProfile
 fun pulse(p:Long?,d:String=day)=M.commitStockV2Pulse(if(p==null) emptyList() else listOf(M.StockV2PulseSymbolUpdate("A",p,p,p,p,p,p,p,d,"","","")),0,false,null,::calcLeverageProfitTax,60,1000,d,tm,{""})
 fun buy()=M.executeStockV2SpotBuy(uid,"A",1,1000,0,pol,tm,"127.0.0.1")
 fun sell()=M.executeStockV2SpotSell(uid,"A",1,::calcSpotSellFee,60,1000,day,tm,"127.0.0.1",{_,_,_->""})
-fun open(side:String="LONG",lev:Int=2,margin:Long=3000,maxP:Long=99,tp:Int=0,sl:Int=0)=M.openStockV2LeveragePosition(uid,"A",side,lev,margin,0.85,tp,sl,maxP,0,true,pol,tm,"127.0.0.1").also{check(it.ok){it.message}}
+fun open(side:String="LONG",lev:Int=2,margin:Long=3000,maxP:Long=99,tp:Int=0,sl:Int=0)=M.openStockV2LeveragePosition(uid,"A",side,lev,margin,0.85,tp,sl,maxP,0,true,pol,tm,"127.0.0.1",profitSurchargeBps=0).also{check(it.ok){it.message}}
 fun close(id:Int)=M.closeStockV2LeveragePosition(uid,id,::calcLeverageProfitTax,60,1000,day,tm,"127.0.0.1",{_,_,_,_->""})
 fun log(t:String,side:String,lev:Int,m:Long,entry:Long,close:Long,real:Long,out:Long,fee:Long,msg:String):Int=M.inTransaction{P.insertAndGetId{it[P.uid]="account:1";it[symbol]="A";it[kind]=t;it[P.side]=side;it[leverage]=lev;it[marginMdc]=m;it[entryPriceMilli]=entry;it[closePriceMilli]=close;it[status]="CLOSED";it[realizedPnlMdc]=real;it[payoutMdc]=out;it[feeMdc]=fee;it[note]=msg;it[settledAt]=Instant.now().minusSeconds(100)}}.value
 fun together(size:Int,f:()->Any):List<Any>{val ex=Executors.newFixedThreadPool(size);return try{ex.invokeAll((1..size).map{Callable(f)}).map{it.get()}}finally{ex.shutdown()}}
@@ -101,5 +101,6 @@ fun main(){
  test("same 3000 and legitimate 288 is not reimbursed",R.command(listOf("preview",ns.toString())+win,"console").contains("足额"))
  val lost=log("LEVERAGE","LONG",2,3000,100000,110000,288,3288,3,"no evidence")
  test("no cap evidence and pruned orders go to manual review",R.command(listOf("preview",lost.toString())+win,"console").contains("人工核查"),R.command(listOf("preview","200000")+win,"console").contains("未找到"))
+ phase2Checks()
  println("ALL $n groups PASS")
 }

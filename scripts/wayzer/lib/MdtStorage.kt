@@ -9,6 +9,8 @@ import org.jetbrains.exposed.dao.id.EntityID
 import org.jetbrains.exposed.dao.id.IdTable
 import org.jetbrains.exposed.dao.id.IntIdTable
 import org.jetbrains.exposed.sql.Column
+import org.jetbrains.exposed.sql.CustomFunction
+import org.jetbrains.exposed.sql.DecimalColumnType
 import org.jetbrains.exposed.sql.JoinType
 import org.jetbrains.exposed.sql.ResultRow
 import org.jetbrains.exposed.sql.SchemaUtils
@@ -973,7 +975,9 @@ object MdtStorage {
     }
 
     /** 社区模拟盘 v2 玩家账户表（资金、AI 订阅、5h 滑动配额与后悔卡状态）。 */
-    object StockV2Accounts : IdTable<String>("MdtStockV2Accounts") {
+    object StockV2Accounts : IdTable<String>("MdtStockV2Accounts"), WithUpgrade {
+        override val version: Int = 2
+        val debtOpenEvents5h = text("debt_open_events_5h").default("")
         override val id: Column<EntityID<String>> = varchar("uid", UID_LENGTH).entityId()
         override val primaryKey: PrimaryKey = PrimaryKey(id)
         val cashMdc = long("cash_mdc").default(0L)
@@ -1005,7 +1009,10 @@ object MdtStorage {
     }
 
     /** 社区模拟盘 v2 双向倍率单与近期已结算白话简记表（禁用级联外键，按 uid 仅留最新 30 条已结算记录）。 */
-    object StockV2Positions : IntIdTable("MdtStockV2Positions") {
+    object StockV2Positions : IntIdTable("MdtStockV2Positions"), WithUpgrade {
+        override val version: Int = 2
+        // Database default deliberately differs from new-contract default: unmigrated positions keep the old tax.
+        val profitSurchargeBps = integer("profit_surcharge_bps").default(0)
         val uid = varchar("uid", UID_LENGTH).index()
         val symbol = varchar("symbol", 16).index()
         val kind = varchar("kind", 16).default("LEVERAGE")
@@ -7074,6 +7081,7 @@ object MdtStorage {
         val note: String,
         val createdAt: Instant,
         val settledAt: Instant?,
+        val profitSurchargeBps: Int = 0,
     )
 
     data class StockV2MarketSnapshot(
@@ -7081,6 +7089,9 @@ object MdtStorage {
         val symbols: List<StockV2SymbolRecord>,
         val netLongBySymbol: Map<String, Long>,
         val openLeverageCount: Int,
+        val spotSharesBySymbol: Map<String, Long> = emptyMap(),
+        val grossLongBySymbol: Map<String, Long> = emptyMap(),
+        val grossShortBySymbol: Map<String, Long> = emptyMap(),
     )
 
     data class StockV2PlayerSnapshot(
@@ -7483,6 +7494,7 @@ object MdtStorage {
         note = this[StockV2Positions.note],
         createdAt = this[StockV2Positions.createdAt],
         settledAt = this[StockV2Positions.settledAt],
+        profitSurchargeBps = this[StockV2Positions.profitSurchargeBps],
     )
 
     /**
@@ -7738,6 +7750,9 @@ object MdtStorage {
             ?: 0
     }
 
+    private fun clampMarketMetric(value: BigDecimal): Long = value
+        .coerceIn(BigDecimal.valueOf(Long.MIN_VALUE), BigDecimal.valueOf(Long.MAX_VALUE)).longValueExact()
+
     private fun loadStockV2MarketSnapshotInTx(): StockV2MarketSnapshot {
         ensureStockV2StateRowInTx()
         val state = StockV2State.selectAll()
@@ -7747,22 +7762,36 @@ object MdtStorage {
         val symbols = StockV2Symbols.selectAll()
             .orderBy(StockV2Symbols.basePriceMilli to SortOrder.ASC, StockV2Symbols.id to SortOrder.ASC)
             .map { it.toStockV2SymbolRecord() }
-        val netLong = mutableMapOf<String, Long>()
-        var openLevCount = 0
-        StockV2Positions.select(StockV2Positions.symbol, StockV2Positions.side, StockV2Positions.marginMdc, StockV2Positions.leverage)
-            .where { (StockV2Positions.kind eq "LEVERAGE") and (StockV2Positions.status eq "OPEN") }
+        val p = StockV2Positions
+        // PostgreSQL and H2 return a wider numeric for SUM(BIGINT); never first narrow it to Long.
+        val marginSum = CustomFunction("SUM", DecimalColumnType(38, 0), p.marginMdc)
+        val countExpr = p.id.count()
+        val longBy = mutableMapOf<String, BigDecimal>()
+        val shortBy = mutableMapOf<String, BigDecimal>()
+        var openLevCount = 0L
+        p.select(p.symbol, p.side, p.leverage, marginSum, countExpr)
+            .where { (p.kind eq "LEVERAGE") and (p.status eq "OPEN") }
+            .groupBy(p.symbol, p.side, p.leverage)
             .forEach { row ->
-                openLevCount++
-                val sym = row[StockV2Positions.symbol]
-                val notional = row[StockV2Positions.marginMdc] * row[StockV2Positions.leverage].coerceAtLeast(1).toLong()
-                val signed = if (row[StockV2Positions.side] == "SHORT") -notional else notional
-                netLong[sym] = (netLong[sym] ?: 0L) + signed
+                openLevCount = StockV2DebtRisk.plusGross(openLevCount, row[countExpr])
+                val sym = row[p.symbol]
+                val amount = row[marginSum].multiply(BigDecimal.valueOf(row[p.leverage].toLong()))
+                val by = if (row[p.side] == "SHORT") shortBy else longBy
+                by[sym] = (by[sym] ?: BigDecimal.ZERO).add(amount)
             }
+        val h = StockV2Holdings
+        val sharesSum = CustomFunction("SUM", DecimalColumnType(38, 0), h.shares)
+        val spotShares = h.select(h.symbol, sharesSum).where { h.shares greater 0L }.groupBy(h.symbol)
+            .associate { it[h.symbol] to clampMarketMetric(it[sharesSum]) }
         return StockV2MarketSnapshot(
-            state = state,
-            symbols = symbols,
-            netLongBySymbol = netLong,
-            openLeverageCount = openLevCount,
+            state = state, symbols = symbols,
+            netLongBySymbol = (longBy.keys + shortBy.keys).associateWith {
+                clampMarketMetric((longBy[it] ?: BigDecimal.ZERO).subtract(shortBy[it] ?: BigDecimal.ZERO))
+            },
+            openLeverageCount = openLevCount.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
+            spotSharesBySymbol = spotShares,
+            grossLongBySymbol = longBy.mapValues { clampMarketMetric(it.value) },
+            grossShortBySymbol = shortBy.mapValues { clampMarketMetric(it.value) },
         )
     }
 
@@ -8404,6 +8433,8 @@ object MdtStorage {
         policyForTier: (String) -> StockV2TierPolicy,
         nowEpochSec: Long,
         ip: String,
+        profitSurchargeBps: Int = 50,
+        debtPolicy: StockV2DebtRisk.Policy = StockV2DebtRisk.Policy(),
     ): StockV2TradeResult = transactionWithDeadlockRetry {
         if (!isPersistentAccountUid(uid)) return@transactionWithDeadlockRetry StockV2TradeResult(false, "请先登录正式账号")
         val sym = symbol.trim().uppercase()
@@ -8414,9 +8445,17 @@ object MdtStorage {
         if (leverage < 2 || marginMdc <= 0L) {
             return@transactionWithDeadlockRetry StockV2TradeResult(false, "倍率或保证金参数无效", symbol = sym)
         }
+        if (profitSurchargeBps !in 0..100) return@transactionWithDeadlockRetry StockV2TradeResult(false, "开仓盈利附加税设置无效", symbol = sym)
         val ts = now()
+        // Same order as every settlement: pool -> account -> positions. Serializes different players too.
+        val state = lockStockV2StateInTx(ts = ts)
+        val indebted = state[StockV2State.payoutPoolMdc] < 0L
+        if (indebted && leverage > debtPolicy.maxLeverage) {
+            return@transactionWithDeadlockRetry StockV2TradeResult(false, "负池风控：新开仓最高 ${debtPolicy.maxLeverage}x；已有仓位仍可平仓", symbol = sym)
+        }
         if (!lockAccountLifecycleInTx(uid)) return@transactionWithDeadlockRetry StockV2TradeResult(false, "账号不存在或已注销", symbol = sym)
-        val account = normalizeStockV2AccountInTx(lockStockV2AccountInTx(uid), null, nowEpochSec, ts)
+        val accountRow = lockStockV2AccountInTx(uid)
+        val account = normalizeStockV2AccountInTx(accountRow, null, nowEpochSec, ts)
         val symRow = StockV2Symbols.select(StockV2Symbols.lastPriceMilli, StockV2Symbols.tierRequired)
             .where { StockV2Symbols.id eq sym }
             .firstOrNull()
@@ -8445,7 +8484,7 @@ object MdtStorage {
                 cashAfter = account.cashMdc,
             )
         }
-        val openRows = StockV2Positions.select(StockV2Positions.symbol, StockV2Positions.side)
+        val openRows = StockV2Positions.select(StockV2Positions.symbol, StockV2Positions.side, StockV2Positions.marginMdc, StockV2Positions.leverage)
             .where {
                 (StockV2Positions.uid eq uid) and
                     (StockV2Positions.kind eq "LEVERAGE") and
@@ -8496,7 +8535,7 @@ object MdtStorage {
         }
         val used = sumStockV2AllEvents(account.quotaTradeEvents, nowEpochSec)
         val cap = policy.tradeCap5h.coerceAtLeast(0L)
-        if (used + marginMdc > cap) {
+        if (used > cap || marginMdc > cap - used) {
             return@transactionWithDeadlockRetry StockV2TradeResult(
                 ok = false,
                 message = "超出 5 小时成交额度（已用 $used / 上限 $cap MDC）",
@@ -8512,8 +8551,31 @@ object MdtStorage {
                 cashAfter = account.cashMdc,
             )
         }
+        var updatedDebtEvents: String? = null
+        if (indebted && leverage > debtPolicy.ordinaryMax) {
+            val requested = StockV2DebtRisk.notional(marginMdc, leverage)
+            val p = StockV2Positions
+            val userGross = openRows.fold(0L) { acc, pos ->
+                StockV2DebtRisk.plusGross(acc, StockV2DebtRisk.notional(pos[p.marginMdc], pos[p.leverage]))
+            }
+            val sumMargin = CustomFunction("SUM", DecimalColumnType(38, 0), p.marginMdc)
+            val symbolGross = p.select(p.leverage, sumMargin).where {
+                (p.symbol eq sym) and (p.kind eq "LEVERAGE") and (p.status eq "OPEN") and (p.leverage greater debtPolicy.ordinaryMax)
+            }.groupBy(p.leverage).fold(0L) { acc, row ->
+                val amount = row[sumMargin].multiply(BigDecimal.valueOf(row[p.leverage].toLong()))
+                StockV2DebtRisk.plusGross(acc, clampMarketMetric(amount))
+            }
+            val events = accountRow[StockV2Accounts.debtOpenEvents5h]
+            val recent = parseStockV2WindowEvents(events, nowEpochSec).fold(0L) { acc, event ->
+                StockV2DebtRisk.plusGross(acc, event.second)
+            }
+            StockV2DebtRisk.rejectExposure(debtPolicy, policy.maxMarginMdc, requested, userGross, symbolGross, recent)?.let {
+                return@transactionWithDeadlockRetry StockV2TradeResult(false, it, symbol = sym, cashAfter = account.cashMdc)
+            }
+            updatedDebtEvents = appendStockV2WindowEvent(events, nowEpochSec, requested)
+        }
         val entryPriceMilli = symRow[StockV2Symbols.lastPriceMilli].coerceAtLeast(1L)
-        val currentPulse = readStockV2PulseSeqInTx()
+        val currentPulse = state[StockV2State.pulseSeq]
         val liqPriceMilli = computeStockV2LiqPriceMilli(entryPriceMilli, normSide, leverage, cushion)
         val expirePulse = currentPulse + maxPulses.coerceAtLeast(1L)
         val newCash = account.cashMdc - marginMdc
@@ -8521,6 +8583,7 @@ object MdtStorage {
         StockV2Accounts.update({ StockV2Accounts.id eq uid }) {
             it[cashMdc] = newCash
             it[quotaTradeEvents] = newTradeEvents
+            updatedDebtEvents?.let { window -> it[debtOpenEvents5h] = window }
             it[lastIp] = ip.take(64)
             it[updatedAt] = ts
         }
@@ -8530,6 +8593,7 @@ object MdtStorage {
             it[kind] = "LEVERAGE"
             it[StockV2Positions.side] = normSide
             it[StockV2Positions.leverage] = leverage
+            it[StockV2Positions.profitSurchargeBps] = profitSurchargeBps
             it[StockV2Positions.marginMdc] = marginMdc
             it[StockV2Positions.entryPriceMilli] = entryPriceMilli
             it[StockV2Positions.liqPriceMilli] = liqPriceMilli
@@ -8597,7 +8661,10 @@ object MdtStorage {
             .firstOrNull()?.get(StockV2Symbols.lastPriceMilli)?.coerceAtLeast(1L)
             ?: entryMilli
         val rawPnl = computeStockV2RawPnlMdc(margin, leverage, side, entryMilli, closeMilli)
-        val quote = StockV2PoolMath.leverageQuote(rawPnl, margin, taxCalc)
+        val surcharge = posRow[StockV2Positions.profitSurchargeBps]
+        val quote = StockV2PoolMath.leverageQuote(rawPnl, margin) { gross ->
+            if (surcharge == 0) taxCalc(gross) else StockV2DebtRisk.profitTax(gross, surcharge)
+        }
         val realizedPnl = quote.net
         val fee = quote.fee
         val payout = Math.addExact(margin, realizedPnl)
@@ -9018,7 +9085,9 @@ object MdtStorage {
                 realizedPnl = -pos.marginMdc
                 recycleAmount = pos.marginMdc
             } else {
-                val quote = StockV2PoolMath.leverageQuote(rawPnlAtClose, pos.marginMdc, taxCalc)
+                val quote = StockV2PoolMath.leverageQuote(rawPnlAtClose, pos.marginMdc) { gross ->
+                    if (pos.profitSurchargeBps == 0) taxCalc(gross) else StockV2DebtRisk.profitTax(gross, pos.profitSurchargeBps)
+                }
                 fee = quote.fee
                 realizedPnl = quote.net
                 payout = Math.addExact(pos.marginMdc, realizedPnl)

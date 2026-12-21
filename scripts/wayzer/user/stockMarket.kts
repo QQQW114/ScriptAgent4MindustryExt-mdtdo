@@ -49,6 +49,8 @@ import wayzer.lib.DatabaseFeatureChangedEvent
 import wayzer.lib.ForumPostCreatedEvent
 import wayzer.lib.LotteryDrawnEvent
 import wayzer.lib.MdtStorage
+import wayzer.lib.StockV2Crowding
+import wayzer.lib.StockV2DebtRisk
 import wayzer.lib.StockV2PoolMath
 import wayzer.lib.StockV2Restitution
 import wayzer.lib.PlayerData
@@ -102,7 +104,25 @@ private val effectiveRoundMinutes by config.key(15, "触发一次战局大事件
 private val dailyPoolFloorMdc by config.key(1000L, "全服共享水池每日补给目标(MDC；保留已有显式配置)")
 private val dailyPoolTopUpLimitMdc by config.key(1000L, "上海自然日单日最多补给(MDC)；不补发错过的天数")
 private val poolRefillRatioPct by config.key(60, "正常水位回水比例(%；4级覆盖优先；负池先按100%还债)")
-private val poolLowThresholdMdc by config.key(1000L, "全服水池低水位控水阈值(MDC)")
+private val poolLowThresholdMdc by config.key(1000L, "全服水池状态提示阈值(MDC)，不影响影线")
+private val crowdBrakeBps by config.key(300, "普通标的自然波幅最大缩减，基点(0..500；0=关闭)")
+private val crowdBrakeHighBps by config.key(500, "Pro/Ultra 标的自然波幅最大缩减，基点(0..500；0=关闭)")
+private val newLeverageProfitSurchargeBps by config.key(50, "新开杠杆正毛利附加税率，基点(0..100；0=关闭，开仓锁定)")
+private val debtMaxLeverage by config.key(10, "公共池负数时新开仓最高倍率(5..100)")
+private val debtOrdinaryMaxLeverage by config.key(5, "负池不受高倍敞口附加限制的最大倍率")
+private val debtAccountFloorMdc by config.key(2_500L, "负池高倍新仓账户名义额度的最低值")
+private val debtAccountMarginFactor by config.key(5, "负池高倍新仓账户名义额度的套餐保证金倍数")
+private val debtSymbolGrossCapMdc by config.key(100_000L, "负池高倍新仓同标的全服多空毛名义上限")
+private val debtTurnoverFactor by config.key(2, "负池高倍新仓5小时累计额度/账户额度")
+private fun currentDebtPolicy(): StockV2DebtRisk.Policy {
+    val maximum = debtMaxLeverage.coerceIn(5, 100)
+    return StockV2DebtRisk.Policy(maxLeverage = maximum, ordinaryMax = debtOrdinaryMaxLeverage.coerceIn(2, maximum),
+        accountFloorMdc = debtAccountFloorMdc.coerceIn(1L, 1_000_000_000_000L), accountMarginFactor = debtAccountMarginFactor.coerceIn(1,100),
+        symbolGrossCapMdc = debtSymbolGrossCapMdc.coerceIn(1L, 1_000_000_000_000L), turnoverFactor = debtTurnoverFactor.coerceIn(1,100))
+}
+private fun activeSurchargeBps() = newLeverageProfitSurchargeBps.coerceIn(0,100)
+private fun crowdCeiling(symbol: String): Int =
+    (if ((SYMBOL_SPEC_MAP[symbol]?.tierRequired?.order ?: 0) >= StockPlanTier.PRO.order) crowdBrakeHighBps else crowdBrakeBps).coerceIn(0,500)
 private val requiredSeniorityLevel by config.key(0, "模拟盘交易最低资历等级(默认0即已登录即可)")
 private val pvpMarketHalted by config.key(true, "PvP模式是否自动休市停盘")
 private val enableGlobalBroadcast by config.key(false, "是否允许向全服公屏广播模拟盘大事件(默认关闭)")
@@ -595,6 +615,9 @@ private val EVENT_SCRIPTS: List<StockV2EventScript> = listOf(
 
 // ==================== 运行时状态与 O(1) 计数器 ====================
 private val marketMutex = Mutex()
+// Only a successful pulse may stage discounts for the following pulse. UI refresh/individual orders never write this.
+private var crowdForSeq = -1L
+private var stagedCrowd = emptyMap<String, Double>()
 @Volatile private var cachedMarketSnapshot: MdtStorage.StockV2MarketSnapshot = buildEmptyMarketSnapshot()
 @Volatile private var lastPulseCheckMillis: Long = System.currentTimeMillis()
 @Volatile private var openAccumulatedPulseMillis: Long = 0L
@@ -1163,8 +1186,11 @@ private fun computeEstLeverageRawPnl(
     marginMdc: Long, leverage: Int, side: String, entryPriceMilli: Long, curPriceMilli: Long,
 ): Long = StockV2PoolMath.leverageRaw(marginMdc, leverage, side, entryPriceMilli, curPriceMilli)
 
-private fun estimateLeverageNetPnl(marginMdc: Long, leverage: Int, side: String, entryPriceMilli: Long, curPriceMilli: Long): Long =
-    StockV2PoolMath.leverageNet(computeEstLeverageRawPnl(marginMdc, leverage, side, entryPriceMilli, curPriceMilli), marginMdc, ::calcLeverageProfitTax)
+private fun estimateLeverageNetPnl(marginMdc: Long, leverage: Int, side: String, entryPriceMilli: Long,
+                                    curPriceMilli: Long, surchargeBps: Int): Long =
+    StockV2PoolMath.leverageNet(computeEstLeverageRawPnl(marginMdc, leverage, side, entryPriceMilli, curPriceMilli), marginMdc) {
+        StockV2DebtRisk.profitTax(it, surchargeBps)
+    }
 
 private fun calcLeverageProfitTax(rawPnlMdc: Long): Long {
     if (rawPnlMdc <= 0L) return 0L
@@ -1416,8 +1442,7 @@ private fun computeNextSymbolUpdate(
     rec: MdtStorage.StockV2SymbolRecord,
     nextPulseSeq: Long,
     todayKey: String,
-    poolMdc: Long,
-    netLongMdc: Long,
+    crowdBrake: Double,
     eventScript: StockV2EventScript?,
     eventBps: Int,
 ): MdtStorage.StockV2PulseSymbolUpdate {
@@ -1465,8 +1490,6 @@ private fun computeNextSymbolUpdate(
         val ratio = (open - base).toDouble() / base.toDouble()
         val reversion = (-ratio * 0.008).coerceIn(-0.006, 0.006)
 
-        val lowPool = poolMdc < poolLowThresholdMdc.coerceAtLeast(100L)
-        var effectiveWickFactor = wickFactor
         val avgOnline = if (ctrOnlineSamples.get() > 0L) {
             (ctrOnlineSum.get() / ctrOnlineSamples.get()).toInt().coerceAtLeast(0)
         } else {
@@ -1529,16 +1552,10 @@ private fun computeNextSymbolUpdate(
             null -> rng.nextDouble(-sigma, sigma) - 0.0008
         }
 
-        // 水池控水：偏低时对高价/妖股小幅收紧正幅并略微提高插针洗盘概率（避免失真单边下跌）
-        val isHighOrUltra = spec?.tierRequired?.order?.let { it >= StockPlanTier.PLUS.order } == true
-        if (lowPool && isHighOrUltra) {
-            if (delta > 0.0 && (netLongMdc > 0L || spec.tierRequired == StockPlanTier.ULTRA)) {
-                delta *= 0.85
-            }
-            effectiveWickFactor *= 1.15
-        }
-
         delta += reversion
+        val baseDelta = delta
+        // Positive and negative *final natural* moves shrink by the same factor. No forced move from a position change.
+        if (eventScript == null) delta *= 1.0 - crowdBrake
 
         if (eventScript != null) {
             delta += eventBps / 10_000.0
@@ -1546,7 +1563,11 @@ private fun computeNextSymbolUpdate(
         }
 
         var candidate = (open * (1.0 + delta)).roundToLong().coerceIn(minP, maxP)
-        if (candidate == open) {
+        val naturalDirection = (open * (1.0 + baseDelta)).roundToLong().coerceIn(minP, maxP).compareTo(open)
+        if (candidate == open && crowdBrake > 0.0 && eventScript == null && naturalDirection != 0) {
+            // Reducing an existing move must never flip its sign through the legacy random flat-price fallback.
+            candidate = (open + naturalDirection.toLong()).coerceIn(minP, maxP)
+        } else if (candidate == open) {
             val step = rng.nextLong(100L, 400L)
             candidate = if (rng.nextBoolean()) (open + step).coerceAtMost(maxP) else (open - step).coerceAtLeast(minP)
             if (candidate == open) candidate = (open + 100L).coerceAtMost(maxP)
@@ -1554,19 +1575,14 @@ private fun computeNextSymbolUpdate(
         close = candidate
         // 常规 K 线仅在收涨/收跌同侧生成自然影线，反向影线默认归零（彻底杜绝猜对方向仍被随机巨针误杀）；
         // 仅按档位以低概率触发显式「盘中双向插针洗盘」并写入事件提示，确保高倍杠杆依然维持严格负期望且体感透明。
-        val sameSideWick = (open * rng.nextDouble(0.0, max(0.15 * sigma, effectiveWickFactor * 0.65 * sigma))).roundToLong()
+        val sameSideWick = (open * rng.nextDouble(0.0, max(0.15 * sigma, wickFactor * 0.65 * sigma))).roundToLong()
         val baseWashoutProb = when (spec?.tierRequired) {
             StockPlanTier.ULTRA -> 0.12
             StockPlanTier.PRO -> 0.08
             StockPlanTier.PLUS -> 0.05
             else -> 0.03
         }
-        val washoutProb = if (lowPool && spec?.tierRequired?.order?.let { it >= StockPlanTier.PRO.order } == true) {
-            baseWashoutProb + 0.03
-        } else {
-            baseWashoutProb
-        }
-        val hasWashout = rng.nextDouble() < washoutProb
+        val hasWashout = rng.nextDouble() < baseWashoutProb
         val oppositeWick = if (hasWashout) {
             if (eventScript == null) {
                 newEventText = "${spec?.name ?: rec.symbol} 突发盘中双向插针洗盘".take(128)
@@ -1661,14 +1677,23 @@ private suspend fun executeSinglePulseLocked(
         chosenBps = if (lo == hi) lo else ThreadLocalRandom.current().nextInt(lo, hi + 1)
     }
 
+    val priorCrowd = if (crowdForSeq == nextSeq) stagedCrowd else emptyMap()
+    val nextCrowd = snap.symbols.associate { rec ->
+        val cap = crowdCeiling(rec.symbol)
+        val target = StockV2Crowding.brake(
+            snap.spotSharesBySymbol[rec.symbol] ?: 0L, rec.basePriceMilli,
+            snap.grossLongBySymbol[rec.symbol] ?: 0L, snap.grossShortBySymbol[rec.symbol] ?: 0L,
+            snap.state.payoutPoolMdc, cap,
+        )
+        rec.symbol to StockV2Crowding.smooth(priorCrowd[rec.symbol] ?: 0.0, target, cap)
+    }
     val updates = snap.symbols.map { rec ->
         val isTarget = chosenScript != null && rec.symbol == chosenScript.symbol
         computeNextSymbolUpdate(
             rec = rec,
             nextPulseSeq = nextSeq,
             todayKey = todayKey,
-            poolMdc = snap.state.payoutPoolMdc,
-            netLongMdc = snap.netLongBySymbol[rec.symbol] ?: 0L,
+            crowdBrake = (priorCrowd[rec.symbol] ?: 0.0).coerceIn(0.0, crowdCeiling(rec.symbol) / 10_000.0),
             eventScript = if (isTarget) chosenScript else null,
             eventBps = if (isTarget) chosenBps else 0,
         )
@@ -1692,6 +1717,8 @@ private suspend fun executeSinglePulseLocked(
     )
 
     val avgOnline = if (ctrOnlineSamples.get() > 0L) (ctrOnlineSum.get() / ctrOnlineSamples.get()).toInt().coerceAtLeast(0) else 0
+    stagedCrowd = nextCrowd
+    crowdForSeq = commitRes.pulseSeq + 1L
     snapshotPrevPulseDrivers(avgOnline, lastSignInDelta)
     resetCycleCounters()
     nextPulseJitterFactor = ThreadLocalRandom.current().nextDouble(0.82, 1.18)
@@ -2166,11 +2193,13 @@ private suspend fun doOpenLeverage(
     marginMdc: Long,
     tpPct: Int,
     slPct: Int,
+    quotedSurchargeBps: Int,
 ): StockV2ActionResult {
     val st = currentMarketStatus()
     if (st != MarketStatus.OPEN) return StockV2ActionResult(false, marketStatusDeniedMessage(st))
     val (okElig, msgElig) = checkAccountEligibility(player)
     if (!okElig) return StockV2ActionResult(false, msgElig)
+    if (activeSurchargeBps() != quotedSurchargeBps) return StockV2ActionResult(false, "新仓税率已调整，请重新确认开仓。")
     val uid = PlayerData[player].id
     cooldownDenyMessage(uid)?.let { return StockV2ActionResult(false, it) }
     if (!ensureStockRiskAgreement(player)) return StockV2ActionResult(false, "需先同意 18+ 扩展玩法授权协议（/agreement）。")
@@ -2201,6 +2230,8 @@ private suspend fun doOpenLeverage(
             side = normSide,
             leverage = leverage,
             marginMdc = marginMdc,
+            profitSurchargeBps = quotedSurchargeBps,
+            debtPolicy = currentDebtPolicy(),
             cushion = leverageCushion(leverage),
             takeProfitPct = tpPct.coerceIn(0, 500),
             stopLossPct = slPct.coerceIn(0, 95),
@@ -2823,6 +2854,8 @@ private fun cooldownDenyMessage(uid: String): String? {
 
 // ==================== 生命周期与定时脉冲循环 ====================
 onEnable {
+    stagedCrowd = emptyMap()
+    crowdForSeq = -1L
     MdtStorage.stockPoolPolicy(dailyPoolTopUpLimitMdc.coerceAtLeast(0L))
     loadLeverageTutorialSeen()
     loadCooldownLocks()
@@ -3334,7 +3367,8 @@ private fun UiContainerScope.renderSymbolTradePanel(
     val bars = parseBarsCompact(rec.barsCompact)
     val maxLevAllowed = ctx.effectiveTier.maxLeverage
     val maxMarginAllowed = ctx.effectiveTier.maxMarginMdc
-    val effMaxLev = if (ctx.authed) maxLevAllowed.coerceAtLeast(2) else 5
+    val planMaxLev = if (ctx.authed) maxLevAllowed.coerceAtLeast(2) else 5
+    val effMaxLev = if (market.state.payoutPoolMdc < 0L) minOf(planMaxLev, currentDebtPolicy().maxLeverage) else planMaxLev
 
     dock.levMultiplier = dock.levMultiplier.coerceIn(2, effMaxLev)
     if (maxMarginAllowed >= MIN_LEVERAGE_MARGIN_MDC) {
@@ -3632,6 +3666,7 @@ private fun UiContainerScope.renderSymbolTradePanel(
                     side = openLevForSym.side,
                     entryPriceMilli = openLevForSym.entryPriceMilli,
                     curPriceMilli = rec.lastPriceMilli,
+                    surchargeBps = openLevForSym.profitSurchargeBps,
                 )
                 val canClose = isExitOnly || pulseSeq >= openLevForSym.openedPulse + 1L
                 val closeInlineAct = action("stock_inline_close_${openLevForSym.id}") {
@@ -4051,7 +4086,7 @@ private fun UiContainerScope.renderSymbolTradePanel(
                 table(align = "left", cell = { growX(); padBottom(2f) }) {
                     label(MenuV4Theme.tint(STOCK_TEXT_BODY, "杠杆倍率"), align = "left", cell = { padRight(6f) })
                     label(
-                        MenuV4Theme.tint(STOCK_TEXT_HINT, "收益与风险同倍放大 · 上限 ${effMaxLev}x"),
+                        MenuV4Theme.tint(STOCK_TEXT_HINT, "新仓盈利附加 ${activeSurchargeBps() / 100.0}% · 当前上限 ${effMaxLev}x"),
                         align = "right",
                         cell = { growX(); minWidth(0f) },
                     )
@@ -4168,7 +4203,7 @@ private fun UiContainerScope.renderSymbolTradePanel(
                             label(
                                 MenuV4Theme.tint(
                                     MenuV4Theme.WARNING,
-                                    "当前全服赔付水池${poolWaterLbl}；盈利仍按单笔规则扣税结算，不受水池余额影响。",
+                                    "当前全服赔付水池${poolWaterLbl}；交易盈利足额结算。负池只限制新开杠杆的倍率与敞口，不妨碍平仓或提现。",
                                 ),
                                 align = "left",
                                 wrap = true,
@@ -4218,11 +4253,13 @@ private fun UiContainerScope.renderSymbolTradePanel(
                     dock.useSl = slOn
                     val p = previewLeverageOrder(rec.symbol, dock.levSide, chosenLev, chosenMargin.toLong(), if (tpOn) 30 else 0, if (slOn) 20 else 0)
                     val sideStr = if (dock.levSide == "LONG") "做多" else "做空"
+                    val quotedSurcharge = activeSurchargeBps()
                     val confirmMsg = buildString {
                         append("开仓 ").append(MenuV4Theme.tint(MenuV4Theme.ACCENT, "${rec.name}(${rec.symbol})")).append(" ")
                         append(MenuV4Theme.tint(if (dock.levSide == "LONG") COLOR_UP else COLOR_DOWN, "${chosenLev}x $sideStr")).append('\n')
                         append("保证金：${formatMdc(chosenMargin.toLong())} MDC（撬动 ${formatMdc(chosenMargin.toLong() * chosenLev)} MDC）\n")
                         append("预估爆仓价：").append(MenuV4Theme.tint(COLOR_UP, formatPrice(p?.liqPriceMilli ?: 0L))).append('\n')
+                        append("税费：原阶梯盈利税＋本仓正毛利 ${quotedSurcharge / 100.0}%（锁定税率，合并后向上取整）。\n")
                         append("自动止盈：${if (tpOn) "+30%" else "关闭"}  |  自动止损：${if (slOn) "-20%" else "关闭"}\n")
                         append(MenuV4Theme.tint(MenuV4Theme.WARNING, "风险警醒：行情插针击穿爆仓价将强制归零（逐仓保护不扣主钱包），且系统赔本概率高于盈利，大额亏损/爆仓将全服播报警醒众人，切勿现实模仿！"))
                     }
@@ -4242,6 +4279,7 @@ private fun UiContainerScope.renderSymbolTradePanel(
                             marginMdc = chosenMargin.toLong(),
                             tpPct = if (tpOn) 30 else 0,
                             slPct = if (slOn) 20 else 0,
+                            quotedSurchargeBps = quotedSurcharge,
                         )
                         showStockActionToast(player, actRes, "杠杆开仓")
                         menu.send()
@@ -4425,7 +4463,7 @@ private suspend fun openStockGuideModal(player: Player, focusSection: String = "
                                     MenuV4Theme.tint(
                                         STOCK_TEXT_BODY,
                                         "1. 先在「套餐与资金」把主钱包里的 MDC 转入模拟盘账户（主钱包会自动保留信任等级保级底仓，不怕掉级）。\n" +
-                                            "2. 在「行情交易」挑一只标的，系统约每 3 分钟随机推进一次 K 线跳价（开启「实时刷新」可原地看盘）。\n" +
+                                            "2. 在「行情交易」挑一只标的查看 K 线。全服现货和多空名义敞口只会对下一轮自然涨跌对称缩幅（最多 5%）；不增添反向影线。\n" +
                                             "3. 现货买入免税，等 1 次跳价后即可随时卖出；升级 Go 以上套餐可体验做多/做空双向杠杆。",
                                     ),
                                     align = "left",
@@ -5903,7 +5941,7 @@ suspend fun openStockMarketMenu(player: Player) {
                                     val sideText = if (isLong) "做多" else "做空"
                                     val sideColor = if (isLong) COLOR_UP else COLOR_DOWN
                                     val entryD = pos.entryPriceMilli.coerceAtLeast(1L).toDouble()
-                                    val estPnl = estimateLeverageNetPnl(pos.marginMdc, pos.leverage, pos.side, pos.entryPriceMilli, curPrice)
+                                    val estPnl = estimateLeverageNetPnl(pos.marginMdc, pos.leverage, pos.side, pos.entryPriceMilli, curPrice, pos.profitSurchargeBps)
                                     val distToLiqPct = if (isLong) {
                                         ((curPrice - pos.liqPriceMilli) / curPrice.coerceAtLeast(1L).toDouble()) * 100.0
                                     } else {

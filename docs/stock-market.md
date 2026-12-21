@@ -64,7 +64,9 @@
 - **15 分钟大事件**：开市有人时累计 `activeRoundMillis`，满 `effectiveRoundMinutes`（默认 `15` 分钟）或正常对局结束累计满时，从内置 ≥20 条社区梗剧本库中抽取 1 只标的施加 `±3%~±12%` 冲击，写入快讯与该股 `lastEventText`，并归零计时。
 - **手绘队列优先**：若标的 `drawQueueCompact` 非空，优先弹出队头执行：`pct:<bps>` 按相对涨跌幅计算 `close`，`abs:<milli>` 直接设目标 `close`（插针型自动拉长影线）。
 - **柔边界弱回归与负期望赔率**：价格边界为 `[max(1_000 mMDC, round(base * 0.45)), round(base * 2.20)]`；回归拉力收敛在 `[-0.6%, +0.6%]`（绝不超过交易成本，杜绝极值抄底/摸顶印钞），且各档标的内置温和偏空漂移，高档与 Ultra 妖股长期赔本概率高于盈利。
-- **影线、插针洗盘与水池控水**：常规脉冲仅在收涨/收跌同侧生成自然影线（`0 .. max(0.15*sigma, 0.65*wickFactor*sigma)`），反向影线默认归零以避免猜对方向仍被随机巨针误杀；仅按标的档位以低概率（`FREE/GO 3%`、`PLUS 5%`、`PRO 8%`、`ULTRA 12%`）触发显式「盘中双向插针洗盘」并写入事件提示，强平通知同步展示本轮开/收与盘中极值。当赔付水池 `payoutPoolMdc < poolLowThresholdMdc`（默认 `1,000`）时，高价/妖股小幅收紧正幅并略微提高 Pro/Ultra 洗盘概率。
+- **全服持仓只对称缩减自然波幅**：按标的聚合。多边 = 全服现货股数 × 固定基准股价 + 杠杆多头名义；空边 = 空头名义。取两边之和 T、较大边 M、固定参照 K=10,000 MDC，拥挤度 C=0.65×T/(T+K)+0.35×M/(M+K)。两边互换结果不变；两个方向同开不会相互抵消。负池仅连续放大已有拥挤度至最多 1.25 倍（系数 1 + 0.25×欠款/(欠款+K)），拥挤度仍封顶 1，无持仓则不起效。
+- 在每根脉冲开始前读取全服快照，**成功结算后才用于再下一根**。按上轮值向目标走 25%，每根最多调 0.5 个百分点。默认普通股自然涨跌幅最多缩 3%，Pro/Ultra 最多缩 5%（例如原涨 10%，缩 5% 后仍涨 9.5%，不是减到 5%）。不移动现价、不指定涨跌方向；手绘行情和显式事件独立，不经过这项调节。重启后首根不采用旧快照。
+- **自然影线与插针**：常规脉冲仅在收涨/收跌同侧生成自然影线（`0 .. max(0.15*sigma, 0.65*wickFactor*sigma)`），反向影线默认归零以避免猜对方向仍被随机巨针误杀；仅按标的档位以低概率（`FREE/GO 3%`、`PLUS 5%`、`PRO 8%`、`ULTRA 12%`）触发显式「盘中双向插针洗盘」并写入事件提示，强平通知同步展示本轮开/收与盘中极值。全服水位和持仓不会改变影线公式、额外触发洗盘或改动强平价。
 
 ---
 
@@ -124,6 +126,8 @@ netWorth = walletCurrentMdc + stockCashMdc + sum(floor(shares * lastPriceMilli /
 - **盈利封顶、抽成与亏损费用**：
   - 单笔毛利上限：`2x–20x` 封顶保证金 `+150%`，`21x–100x` 封顶保证金 `+100%`（独立于水池余额）；
   - 盈利按超额累进阶梯抽成：`0..500` 为 `1%`（保底 `1 MDC`）、`501..2,000` 为 `10%`、`2,001..10,000` 为 `25%`、`> 10,000` 为 `45%`；按整笔风控后毛利计税并全额支付税后净利，不因全服水池余额不足截断；手动、止盈、到期适用同一口径。平仓估值展示预计税费后盈亏，实际以成交价为准。
+  - 新开杠杆可收取**正毛利附加税**，默认 50 基点 = 0.5%。开仓前展示并锁定该仓税率，到期、手动或自动平仓使用同一口径。未舍入的原累进税 + 毛利 × 该仓附加率只向上取整一次，最低 1 且不超过毛利；亏损不征附加税，现货印花税不变。例：盈利 1,500，旧税 105，新仓合计 113，分别实得 1,395 / 1,387。升级前的未平仓按附加率 0 结算，旧成交与历史补差不重算新税。
+  - **负池新仓分级**：公共池为负才启用。默认新仓最高 10 倍；2–5 倍保留原准入规则。申请 6–10 倍时，按全账户已开仓的毛名义+拟开名义计算，包括其他标的和原低倍仓；上限为 max(2,500 MDC，套餐单笔保证金上限 × 5)。同股全服高倍多空毛名义合计最多 100,000 MDC；同账户最近 5 小时成功获准的负池高倍新仓累计不得超过账户额度的两倍。反向仓不能抵消额度，平完立刻重开也不会清空 5h 记录。拒单不会扣款或占额，原有同 IP 限制仍生效；旧仓不因规则上线强平，平仓、卖出、提现不新增门槛。不同账号/设备的协作不承诺被完全识别。
   - 亏损平仓手续费 `max(1, ceil(margin * 0.01))`，绝不穿仓。
 
 ### 6.3 三档后悔卡
@@ -191,7 +195,12 @@ netWorth = walletCurrentMdc + stockCashMdc + sum(floor(shares * lastPriceMilli /
 | `dailyPoolFloorMdc` | `1000` | 每个上海自然日补给的目标余额（MDC） |
 | `dailyPoolTopUpLimitMdc` | `1000` | 当天最多补入的 MDC（0 停补），非交易兑付上限 |
 | `poolRefillRatioPct` | `60` | 正常回水默认比例；4 级持久化覆盖优先，负池部分固定 100% |
-| `poolLowThresholdMdc` | `1000` | 触发高价/妖股控水的水池低位阈值（MDC） |
+| `poolLowThresholdMdc` | `1000` | 水位提示阈值（MDC），不单边压价或增加影线 |
+| `crowdBrakeBps` / `crowdBrakeHighBps` | `300 / 500` | 普通 / Pro 与 Ultra 自然波幅缩减上限，0–500 基点；0 关闭相应档位 |
+| `newLeverageProfitSurchargeBps` | `50` | 新开杠杆正毛利附加税，0–100 基点；0 关闭新仓附加税，不修改已有仓位 |
+| `debtMaxLeverage` / `debtOrdinaryMaxLeverage` | `10 / 5` | 负池新仓最高倍率 / 不受高倍附加限制的普通倍率上界 |
+| `debtAccountFloorMdc` / `debtAccountMarginFactor` | `2500 / 5` | 高倍新仓账户毛名义上限的保底 / 单笔保证金额度倍数 |
+| `debtSymbolGrossCapMdc` / `debtTurnoverFactor` | `100000 / 2` | 单标的全服高倍毛名义上限 / 5h 累计额度相对账户限额的倍数 |
 | `requiredSeniorityLevel` | `0` | 交易最低资历等级 |
 | `pvpMarketHalted` | `true` | PvP 地图是否自动休市 |
 | `enableGlobalBroadcast` | `false` | 是否开启通用快讯全服公屏广播（默认关闭） |
@@ -219,7 +228,7 @@ netWorth = walletCurrentMdc + stockCashMdc + sum(floor(shares * lastPriceMilli /
 | `MdtStockV2Symbols` | `symbol` | 8 只标的基准/最新/前收/日开毫 MDC 价、紧凑 K 线串（最多 24 根）、手绘队列串（最多 24 项）与最新事件 |
 | `MdtStockV2Accounts` | `uid` | 模拟盘现金、订阅档位/周期/到期、后悔卡余次与已购次、5h 划转/成交/盈亏事件串、日净收益与 `last_ip` |
 | `MdtStockV2Holdings` | 自增 ID | 现货持仓股数、加权均价（毫 MDC）与解锁脉冲（`uniqueIndex(uid, symbol)`、`index(symbol)`） |
-| `MdtStockV2Positions` | 自增 ID | 双向倍率单（`LEVERAGE`）与现货简记（`SPOT_LOG`）、状态、强平/止盈止损、后悔卡标记与中文白话备注 |
+| `MdtStockV2Positions` | 自增 ID | 双向倍率单（`LEVERAGE`）与现货简记（`SPOT_LOG`）、状态、锁定的新仓盈利附加率、强平/止盈止损、后悔卡标记与中文白话备注 |
 
 - **锁序约束**：全模块统一无环锁序 `MdtStockV2State("global")` → `Accounts(id)` → `TrustProfiles(uid 升序)` → `MdtStockV2Accounts(uid 升序)` → `MdtStockV2Positions(id 升序)`；涉及读写 `MdtStockV2State` 的写事务均在最外层先锁全局状态行，删号事务不锁 `MdtStockV2State`。
 - **自动裁剪**：每次新增已结算记录后，按 `uid` 仅保留最新 30 条 `status != "OPEN"` 记录。
