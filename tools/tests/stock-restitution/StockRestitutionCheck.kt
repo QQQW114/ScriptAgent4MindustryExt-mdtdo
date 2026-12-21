@@ -17,7 +17,7 @@ fun main(){
     val t=StockV2Restitution
     fun cmd(vararg args:String)=t.command(args.toList(),"console")
     fun checkText(s:String,k:String){check(k in s){"missing [$k]: $s"}}
-    fun state()=transaction { Triple(S.selectAll().single()[S.payoutPoolMdc],A.selectAll().single()[A.cashMdc],StockV2Restitution.Journal.selectAll().count()) }
+    fun state()=transaction { Triple(S.selectAll().where { S.id eq "global" }.single()[S.payoutPoolMdc],A.selectAll().single()[A.cashMdc],StockV2Restitution.Journal.selectAll().count()) }
     fun preview(id:Int)=t.command(listOf("preview","$id")+w,"console")
     fun token(id:Int)=Regex("[0-9a-f]{64}").find(preview(id))!!.value
     fun apply(id:Int,key:String)=t.command(listOf("apply","$id")+w+listOf(key,"NO-PRIOR-CREDIT"),"console")
@@ -31,6 +31,16 @@ fun main(){
     transaction { SchemaUtils.create(A,S,P,StockV2Restitution.Journal);S.insert { it[id]="global";it[payoutPoolMdc]=300 }
         A.insert {it[id]=uid;it[cashMdc]=0} }
     val leveraged=source()
+    // This historic replay can never debit/credit the later staff pool, even with a lookalike source.
+    val lookalike=source()
+    transaction {
+        S.insert { it[id]="staff"; it[payoutPoolMdc]=777 }
+        P.update({P.id eq lookalike}) { it[poolKey]="staff" }
+    }
+    checkText(preview(lookalike),"未找到原单")
+    check("#$lookalike " !in t.command(listOf("scan")+w,"console"))
+    checkText(apply(lookalike,token(leveraged)),"未找到原单")
+
     checkText(preview(leveraged),"待补 1107 MDC")
     checkText(preview(leveraged),"应得 1395")
     checkText(t.command(listOf("scan")+w,"console"),"1107 MDC")
@@ -92,6 +102,7 @@ fun main(){
     checkText(cmd("undo","$leveraged",undoKey,"CONFIRM-REVERSAL"),"不会重复扣款")
     checkText(apply(leveraged,k),"已冲正，不可再补")
     check(state()==Triple(20L,280L,3L))
-    println("PASS: historic caps, progressive tax, spot/leveraged/short, no fabricated repayments, evidence/attestation, "+
+    check(transaction { S.selectAll().where { S.id eq "staff" }.single()[S.payoutPoolMdc] }==777L)
+    println("PASS: isolated historic ordinary-pool replay, historic caps, progressive tax, spot/leveraged/short, no fabricated repayments, evidence/attestation, "+
         "dry-run, 144-char client confirmation with full SHA-256 and canonical window, negative pool, concurrent idempotency, rollback, pruning and explicit safe reversal")
 }

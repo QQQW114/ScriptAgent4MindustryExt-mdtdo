@@ -81,7 +81,7 @@ fun main(){
  test("regret refund denied on negative without erasing debt",!no.ok,no.message.contains("水池"),state().payoutPoolMdc== -88L,M.inTransaction{A.selectAll().first()[A.freeRegretLeft]}==1)
  setpool(-3000)
  together(3){M.ensureStockV2Initialized(emptyList(),1000,"2025-11-11").state.payoutPoolMdc}
- test("three concurrent daily refreshes +1000 once, debt intact",state().payoutPoolMdc== -2000L,M.inTransaction{M.StockV2PoolDailyGrants.selectAll().count()}==2L,state().totalDailyInjectedMdc==2000L)
+ test("three concurrent daily refreshes +1000 once, debt intact",state().payoutPoolMdc== -2000L,M.inTransaction{M.StockV2PoolDailyGrants.selectAll().count()}==4L,state().totalDailyInjectedMdc==2000L)
  pulse(null,day);test("backdated packet does not reopen old day",state().payoutPoolMdc== -2000L)
  M.ensureStockV2Initialized(emptyList(),1000,"2025-11-15");test("no backlog after skipped days",state().payoutPoolMdc== -1000L,state().totalDailyInjectedMdc==3000L)
  setpool(1400);M.ensureStockV2Initialized(emptyList(),1000,"2025-11-16");test("positive pool also receives fixed +1000 daily grant",state().payoutPoolMdc==2400L,state().totalDailyInjectedMdc==4000L)
@@ -102,6 +102,55 @@ fun main(){
  test("same 3000 and legitimate 288 is not reimbursed",R.command(listOf("preview",ns.toString())+win,"console").contains("足额"))
  val lost=log("LEVERAGE","LONG",2,3000,100000,110000,288,3288,3,"no evidence")
  test("no cap evidence and pruned orders go to manual review",R.command(listOf("preview",lost.toString())+win,"console").contains("人工核查"),R.command(listOf("preview","200000")+win,"console").contains("未找到"))
+ manualPoolChecks()
  phase2Checks()
  println("ALL $n groups PASS")
+}
+
+// Exercise the production storage transaction against synthetic H2 data only.
+private fun manualPoolChecks() {
+ val log = M.StockV2PoolBalanceAudit
+ val grants = M.StockV2PoolDailyGrants
+ val t = Instant.parse("2098-08-07T15:59:59Z") // crosses Shanghai midnight one second later
+ fun set(value:Long, at:Instant=t, actor:String="console") = M.setStockPoolBalance(actor,value,1000,at)
+ fun audits() = M.inTransaction { log.selectAll().count() }
+ fun grantCount() = M.inTransaction { grants.selectAll().count { !it[grants.id].value.startsWith("staff:") }.toLong() }
+ val before=state(); val oldCash=cash(); val oldWallet=wallet(); val count=grantCount()
+ val previous=set(-5000)
+ val a=M.inTransaction { log.selectAll().single() }
+ test("absolute negative target: due day grant first, separate adjustment audit",previous==before.payoutPoolMdc+1000,
+    a[log.beforeMdc]==previous,a[log.afterMdc]== -5000L,a[log.actorUid]=="console",a[log.changedAt]==t,
+    state().payoutPoolMdc== -5000L,grantCount()==count+1,state().totalDailyInjectedMdc==before.totalDailyInjectedMdc+1000)
+ val after=state()
+ test("manual balance alone does not change player assets, normal ratio or burn/recycle",
+    oldCash==cash(),oldWallet==wallet(),after.refillRatioOverridePct==before.refillRatioOverridePct,
+    after.totalBurnedMdc==before.totalBurnedMdc,after.totalRecycledMdc==before.totalRecycledMdc)
+ val zero=set(0,actor=uid)
+ val positive=set(270)
+ M.ensureStockV2Initialized(emptyList(),1000,M.shanghaiDateString(t))
+ test("zero and positive are absolute, including same-day refresh",zero== -5000L,positive==0L,state().payoutPoolMdc==270L,
+    audits()==3L,grantCount()==count+1)
+ val limit=M.STOCK_POOL_MANUAL_LIMIT
+ val valid=set(limit)==270L && set(-limit)==limit
+ val next=t.plusSeconds(1)
+ val rejected=listOf(Long.MIN_VALUE,-limit-1,limit+1,Long.MAX_VALUE).all{runCatching{set(it,next)}.isFailure}
+ test("signed boundaries; invalid amount and actor do not consume today's grant",valid,rejected,
+    runCatching{set(4,next,"")}.isFailure,runCatching{set(4,next,"a".repeat(M.UID_LENGTH+1))}.isFailure,
+    state().payoutPoolMdc== -limit,audits()==5L,grantCount()==count+1)
+ val fresh=set(600,next)
+ test("Shanghai rollover applies only ordinary fixed grant before setting level",fresh== -limit+1000,state().payoutPoolMdc==600L,
+    grantCount()==count+2,state().totalDailyInjectedMdc==before.totalDailyInjectedMdc+2000)
+ val seq=java.util.concurrent.atomic.AtomicInteger()
+ val old=together(3){set((100+seq.incrementAndGet()).toLong(),next)}.map{it as Long}
+ val rows=M.inTransaction {log.selectAll().where { log.afterMdc inList listOf(101L,102L,103L) }.orderBy(log.id to SortOrder.ASC).toList()}
+ val final=state().payoutPoolMdc
+ test("concurrent settings form one serial audit chain without rewriting grant history",old.distinct().size==3,
+    rows.size==3 && rows.first()[log.beforeMdc]==600L && rows.zipWithNext().all{(l,r)->l[log.afterMdc]==r[log.beforeMdc]} &&
+      rows.last()[log.afterMdc]==final,grantCount()==count+2,audits()==9L)
+ // Force the journal INSERT to fail in the synthetic DB; both the balance and the pending day must roll back.
+ M.inTransaction { exec("ALTER TABLE MdtStockV2PoolBalanceAudit ADD CONSTRAINT test_reject_444 CHECK (balance_after <> 444)") }
+ val nextDay=next.plusSeconds(86400)
+ val err=runCatching{set(444,nextDay)}.isFailure
+ test("audit insertion failure rolls back both manual set and new-day grant",err,state().payoutPoolMdc==final,
+    grantCount()==count+2,audits()==9L,state().totalDailyInjectedMdc==before.totalDailyInjectedMdc+2000)
 }

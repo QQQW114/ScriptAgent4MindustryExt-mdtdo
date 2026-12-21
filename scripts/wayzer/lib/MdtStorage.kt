@@ -950,7 +950,18 @@ object MdtStorage {
         val grantedAt = timestamp("granted_at").defaultExpression(CurrentTimestamp)
     }
 
-    object StockV2PoolRatioAudit : IntIdTable("MdtStockV2PoolRatioAudit") {
+    /** 手动设定公共池绝对余额；与日补和交易回流分账。 */
+    object StockV2PoolBalanceAudit : IntIdTable("MdtStockV2PoolBalanceAudit") {
+        val poolKey = varchar("pool_key", 16).default(STOCK_V2_GLOBAL_KEY)
+        val actorUid = varchar("actor_uid", UID_LENGTH)
+        val beforeMdc = long("balance_before")
+        val afterMdc = long("balance_after")
+        val changedAt = timestamp("changed_at").defaultExpression(CurrentTimestamp)
+    }
+
+    object StockV2PoolRatioAudit : IntIdTable("MdtStockV2PoolRatioAudit"), WithUpgrade {
+        override val version = 2
+        val poolKey = varchar("pool_key", 16).default(STOCK_V2_GLOBAL_KEY)
         val actorUid = varchar("actor_uid", UID_LENGTH)
         val previousOverride = integer("previous_override").nullable()
         val newOverride = integer("new_override")
@@ -997,7 +1008,9 @@ object MdtStorage {
     }
 
     /** 社区模拟盘 v2 现货持仓表（禁用级联外键）。 */
-    object StockV2Holdings : IntIdTable("MdtStockV2Holdings") {
+    object StockV2Holdings : IntIdTable("MdtStockV2Holdings"), WithUpgrade {
+        override val version: Int = 2
+        val poolKey = varchar("pool_key", 16).default("global")
         val uid = varchar("uid", UID_LENGTH)
         val symbol = varchar("symbol", 16)
         val shares = long("shares").default(0L)
@@ -1010,7 +1023,8 @@ object MdtStorage {
 
     /** 社区模拟盘 v2 双向倍率单与近期已结算白话简记表（禁用级联外键，按 uid 仅留最新 30 条已结算记录）。 */
     object StockV2Positions : IntIdTable("MdtStockV2Positions"), WithUpgrade {
-        override val version: Int = 2
+        override val version: Int = 3
+        val poolKey = varchar("pool_key", 16).default("global")
         // Database default deliberately differs from new-contract default: unmigrated positions keep the old tax.
         val profitSurchargeBps = integer("profit_surcharge_bps").default(0)
         val uid = varchar("uid", UID_LENGTH).index()
@@ -1091,6 +1105,7 @@ object MdtStorage {
         StockV2Positions,
         StockV2PoolDailyGrants,
         StockV2PoolRatioAudit,
+        StockV2PoolBalanceAudit,
         StockV2Restitution.Journal,
     )
 
@@ -6990,6 +7005,18 @@ object MdtStorage {
     // ==================== 社区模拟盘 v2 存储与原子账务 ====================
 
     private const val STOCK_V2_GLOBAL_KEY = "global"
+    enum class StockPool(val key: String, val label: String) {
+        NORMAL("global","普通池"), STAFF("staff","管理池");
+        companion object {
+            fun fromKey(key: String): StockPool = values().first { it.key == key }
+            fun fromCommand(arg: String): StockPool? = when(arg.trim().lowercase()) {
+                "normal","global","普通","普通池" -> NORMAL
+                "staff","管理","管理池" -> STAFF
+                else -> null
+            }
+        }
+    }
+
     private const val STOCK_V2_WINDOW_SECONDS = 18_000L
     private const val STOCK_V2_MAX_SETTLED_KEEP = 30
     private const val STOCK_V2_MAX_RECENT_EVENTS = 20
@@ -7055,6 +7082,7 @@ object MdtStorage {
         val avgCostMilli: Long,
         val unlockPulse: Long,
         val updatedAt: Instant,
+        val pool: StockPool = StockPool.NORMAL,
     )
 
     data class StockV2PositionRecord(
@@ -7082,6 +7110,7 @@ object MdtStorage {
         val createdAt: Instant,
         val settledAt: Instant?,
         val profitSurchargeBps: Int = 0,
+        val pool: StockPool = StockPool.NORMAL,
     )
 
     data class StockV2MarketSnapshot(
@@ -7092,7 +7121,10 @@ object MdtStorage {
         val spotSharesBySymbol: Map<String, Long> = emptyMap(),
         val grossLongBySymbol: Map<String, Long> = emptyMap(),
         val grossShortBySymbol: Map<String, Long> = emptyMap(),
-    )
+        val staffState: StockV2StateRecord = StockV2StateRecord(0L, 0L, 0L, "", 0L, 0L, "[]", Instant.EPOCH),
+    ) {
+        fun poolState(pool: StockPool): StockV2StateRecord = if (pool == StockPool.NORMAL) state else staffState
+    }
 
     data class StockV2PlayerSnapshot(
         val uid: String,
@@ -7463,6 +7495,7 @@ object MdtStorage {
     private fun ResultRow.toStockV2HoldingRecord() = StockV2HoldingRecord(
         id = this[StockV2Holdings.id].value,
         uid = this[StockV2Holdings.uid],
+        pool = StockPool.fromKey(this[StockV2Holdings.poolKey]),
         symbol = this[StockV2Holdings.symbol],
         shares = this[StockV2Holdings.shares],
         avgCostMilli = this[StockV2Holdings.avgCostMilli],
@@ -7473,6 +7506,7 @@ object MdtStorage {
     private fun ResultRow.toStockV2PositionRecord() = StockV2PositionRecord(
         id = this[StockV2Positions.id].value,
         uid = this[StockV2Positions.uid],
+        pool = StockPool.fromKey(this[StockV2Positions.poolKey]),
         symbol = this[StockV2Positions.symbol],
         kind = this[StockV2Positions.kind],
         side = this[StockV2Positions.side],
@@ -7535,9 +7569,9 @@ object MdtStorage {
         stockV2DailyTopUpLimitMdc = dailyTopUpLimitMdc
     }
 
-    private fun ensureStockV2StateRowInTx() {
+    private fun ensureStockV2StateRowInTx(pool: StockPool = StockPool.NORMAL) {
         StockV2State.insertIgnore {
-            it[id] = STOCK_V2_GLOBAL_KEY
+            it[id] = pool.key
             it[payoutPoolMdc] = 0L
             it[poolFloorDayKey] = ""
         }
@@ -7548,43 +7582,72 @@ object MdtStorage {
         defaultFloorMdc: Long = 1_000L,
         todayKey: String = "",
         ts: Instant = now(),
+        pool: StockPool = StockPool.NORMAL,
     ): ResultRow {
         ensureStockV2StateRowInTx()
-        fun readLocked() = StockV2State.selectAll().where { StockV2State.id eq STOCK_V2_GLOBAL_KEY }.forUpdate().first()
-        val row = readLocked()
-        val day = todayKey.trim().take(16)
+        fun readLocked(which: StockPool) = StockV2State.selectAll().where { StockV2State.id eq which.key }.forUpdate().first()
+        val global = readLocked(StockPool.NORMAL) // serialize every writer before accounts/positions or the staff row
+        val row = if (pool == StockPool.NORMAL) global else {
+            ensureStockV2StateRowInTx(pool)
+            readLocked(pool)
+        }
+        val day = todayKey.trim()
+        require(day.isEmpty() || (day.length == 10 && java.time.LocalDate.parse(day).toString() == day))
         // Shanghai ISO dates order lexicographically. Ignore a stale pre-midnight request after rollover.
         if (day.isNotEmpty() && day > row[StockV2State.poolFloorDayKey]) {
             val balance = row[StockV2State.payoutPoolMdc]
             val grant = StockV2PoolMath.dailyGrant(balance, defaultFloorMdc.coerceAtLeast(0L), stockV2DailyTopUpLimitMdc)
             val fundedBalance = Math.addExact(balance, grant)
             StockV2PoolDailyGrants.insert {
-                it[id] = day
+                it[id] = if (pool == StockPool.NORMAL) day else "staff:$day"
                 it[beforeMdc] = balance
                 it[grantMdc] = grant
                 it[afterMdc] = fundedBalance
                 it[grantedAt] = ts
             }
-            StockV2State.update({ StockV2State.id eq STOCK_V2_GLOBAL_KEY }) {
+            StockV2State.update({ StockV2State.id eq pool.key }) {
                 it[payoutPoolMdc] = fundedBalance
                 it[totalDailyInjectedMdc] = Math.addExact(row[StockV2State.totalDailyInjectedMdc], grant)
                 it[poolFloorDayKey] = day
                 it[updatedAt] = ts
             }
-            return readLocked()
+            return readLocked(pool)
         }
         return row
     }
 
+    /** Only a core-4/console caller may set the absolute balance; leave plenty of headroom for subsequent arithmetic. */
+    const val STOCK_POOL_MANUAL_LIMIT = 1_000_000_000L
+
+    fun setStockPoolBalance(actor: String, target: Long, defaultFloorMdc: Long, ts: Instant = now(), pool: StockPool = StockPool.NORMAL): Long =
+        transactionWithDeadlockRetry {
+            require(actor.isNotBlank() && actor.length <= UID_LENGTH && target in -STOCK_POOL_MANUAL_LIMIT..STOCK_POOL_MANUAL_LIMIT)
+            // Settle any due grant first; a fresh-day status or pulse must not immediately overwrite the requested level.
+            val old = lockStockV2StateInTx(defaultFloorMdc, shanghaiDateString(ts), ts, pool)[StockV2State.payoutPoolMdc]
+            StockV2State.update({ StockV2State.id eq pool.key }) {
+                it[payoutPoolMdc] = target
+                it[updatedAt] = ts
+            }
+            StockV2PoolBalanceAudit.insert {
+                it[poolKey] = pool.key
+                it[actorUid] = actor
+                it[beforeMdc] = old
+                it[afterMdc] = target
+                it[changedAt] = ts
+            }
+            old
+        }
+
     /** Caller must pass the existing level-4/console permission gate before invoking. */
-    fun setStockPoolRefillOverride(actor: String, pct: Int): Int? = transactionWithDeadlockRetry {
+    fun setStockPoolRefillOverride(actor: String, pct: Int, pool: StockPool = StockPool.NORMAL): Int? = transactionWithDeadlockRetry {
         require(actor.isNotBlank() && actor.length <= UID_LENGTH && pct in 0..100)
-        val old = lockStockV2StateInTx()[StockV2State.refillRatioOverridePct]
-        StockV2State.update({ StockV2State.id eq STOCK_V2_GLOBAL_KEY }) {
+        val old = lockStockV2StateInTx(pool = pool)[StockV2State.refillRatioOverridePct]
+        StockV2State.update({ StockV2State.id eq pool.key }) {
             it[refillRatioOverridePct] = pct
             it[updatedAt] = now()
         }
         StockV2PoolRatioAudit.insert {
+            it[poolKey] = pool.key
             it[actorUid] = actor
             it[previousOverride] = old
             it[newOverride] = pct
@@ -7600,7 +7663,8 @@ object MdtStorage {
         defaultFloorMdc: Long,
         todayKey: String,
         ts: Instant = now(),
-    ): Long = lockStockV2StateInTx(defaultFloorMdc, todayKey, ts)[StockV2State.payoutPoolMdc]
+        pool: StockPool = StockPool.NORMAL,
+    ): Long = lockStockV2StateInTx(defaultFloorMdc, todayKey, ts, pool)[StockV2State.payoutPoolMdc]
 
     /** 供同包补偿模块使用：按无环锁序锁定正式账号生命周期行，防止与删号并发。 */
     fun lockStockAccountLifecycleInTx(uid: String): Boolean = lockAccountLifecycleInTx(uid)
@@ -7638,14 +7702,15 @@ object MdtStorage {
         todayKey: String,
         defaultFloorMdc: Long,
         ts: Instant = now(),
+        pool: StockPool = StockPool.NORMAL,
     ) {
         if (amountMdc <= 0L) return
-        val state = lockStockV2StateInTx(defaultFloorMdc, todayKey, ts)
-        val pool = state[StockV2State.payoutPoolMdc]
+        val state = lockStockV2StateInTx(defaultFloorMdc, todayKey, ts, pool)
+        val balance = state[StockV2State.payoutPoolMdc]
         val normalPct = state[StockV2State.refillRatioOverridePct] ?: refillRatioPct.coerceIn(0, 100)
-        val split = StockV2PoolMath.split(pool, amountMdc, normalPct)
-        StockV2State.update({ StockV2State.id eq STOCK_V2_GLOBAL_KEY }) {
-            it[payoutPoolMdc] = Math.addExact(pool, split.toPool)
+        val split = StockV2PoolMath.split(balance, amountMdc, normalPct)
+        StockV2State.update({ StockV2State.id eq pool.key }) {
+            it[payoutPoolMdc] = Math.addExact(balance, split.toPool)
             it[totalBurnedMdc] = Math.addExact(state[StockV2State.totalBurnedMdc], split.burned)
             it[totalRecycledMdc] = Math.addExact(state[StockV2State.totalRecycledMdc], amountMdc)
             it[updatedAt] = ts
@@ -7653,10 +7718,10 @@ object MdtStorage {
     }
 
     /** Deduct the full gross gain; the exchange, never the player's wallet, may be in debt. */
-    private fun payTradingProfitInTx(profit: Long, ts: Instant) {
+    private fun payTradingProfitInTx(profit: Long, ts: Instant, pool: StockPool = StockPool.NORMAL) {
         if (profit <= 0L) return
-        val state = lockStockV2StateInTx(ts = ts)
-        StockV2State.update({ StockV2State.id eq STOCK_V2_GLOBAL_KEY }) {
+        val state = lockStockV2StateInTx(ts = ts, pool = pool)
+        StockV2State.update({ StockV2State.id eq pool.key }) {
             it[payoutPoolMdc] = Math.subtractExact(state[StockV2State.payoutPoolMdc], profit)
             it[updatedAt] = ts
         }
@@ -7673,16 +7738,19 @@ object MdtStorage {
     }
 
     /** 锁定单用户主钱包 TrustProfiles 行（不修改业务数值）。 */
-    private fun lockTrustProfileForStockInTx(uid: String, ts: Instant = now()) {
+    private fun lockTrustProfileForStockInTx(uid: String, ts: Instant = now()): String? {
         ensureTrustProfile(uid)
-        TrustProfiles.select(TrustProfiles.id)
+        val role = TrustProfiles.select(TrustProfiles.manualLevelCode)
             .where { TrustProfiles.id eq uid }
             .forUpdate()
-            .first()
+            .first()[TrustProfiles.manualLevelCode]
         TrustProfiles.update({ TrustProfiles.id eq uid }) {
             it[updatedAt] = ts
         }
+        return role
     }
+
+    private const val STOCK_POOL_ROLE_CHANGED = "身份等级已变化，请重新打开菜单确认；未扣款或创建订单"
 
     /** 纯内存计算账户套餐到期状态与上海自然日累计收益投影（绝不写库）。 */
     private fun projectNormalizedStockV2Account(
@@ -7768,10 +7836,11 @@ object MdtStorage {
 
     private fun loadStockV2MarketSnapshotInTx(): StockV2MarketSnapshot {
         ensureStockV2StateRowInTx()
-        val state = StockV2State.selectAll()
-            .where { StockV2State.id eq STOCK_V2_GLOBAL_KEY }
-            .first()
-            .toStockV2StateRecord()
+        val states = StockV2State.selectAll()
+            .where { (StockV2State.id eq STOCK_V2_GLOBAL_KEY) or (StockV2State.id eq StockPool.STAFF.key) }
+            .associate { it[StockV2State.id].value to it.toStockV2StateRecord() }
+        val state = states.getValue(StockPool.NORMAL.key)
+        val staff = states[StockPool.STAFF.key] ?: StockV2StateRecord(0L, 0L, 0L, "", 0L, 0L, "[]", Instant.EPOCH)
         val symbols = StockV2Symbols.selectAll()
             .orderBy(StockV2Symbols.basePriceMilli to SortOrder.ASC, StockV2Symbols.id to SortOrder.ASC)
             .map { it.toStockV2SymbolRecord() }
@@ -7797,7 +7866,7 @@ object MdtStorage {
         val spotShares = h.select(h.symbol, sharesSum).where { h.shares greater 0L }.groupBy(h.symbol)
             .associate { it[h.symbol] to clampMarketMetric(it[sharesSum]) }
         return StockV2MarketSnapshot(
-            state = state, symbols = symbols,
+            state = state, staffState = staff, symbols = symbols,
             netLongBySymbol = (longBy.keys + shortBy.keys).associateWith {
                 clampMarketMetric((longBy[it] ?: BigDecimal.ZERO).subtract(shortBy[it] ?: BigDecimal.ZERO))
             },
@@ -7858,6 +7927,7 @@ object MdtStorage {
         val ts = now()
         val day = todayKey.trim().take(16)
         ensurePoolFloorInTx(day, defaultPoolFloorMdc, ts)
+        lockStockV2StateInTx(defaultPoolFloorMdc, day, ts, StockPool.STAFF)
         seeds.forEach { seed ->
             val sym = seed.symbol.trim().uppercase().take(16)
             val base = seed.basePriceMilli.coerceAtLeast(1_000L)
@@ -8081,6 +8151,8 @@ object MdtStorage {
         nowEpochSec: Long,
         ip: String,
         expectedPriceMdc: Long? = null,
+        pool: StockPool = StockPool.NORMAL,
+        poolMatchesRole: ((String?) -> Boolean)? = null,
     ): StockV2SubResult = transactionWithDeadlockRetry {
         if (!isPersistentAccountUid(uid)) return@transactionWithDeadlockRetry StockV2SubResult(false, "请先登录正式账号")
         val normTier = targetTier.trim().uppercase()
@@ -8089,9 +8161,13 @@ object MdtStorage {
             return@transactionWithDeadlockRetry StockV2SubResult(false, "无效的订阅套餐参数")
         }
         val ts = now()
-        lockStockV2StateInTx(poolFloorMdc, todayKey, ts)
+        lockStockV2StateInTx(ts = ts, pool = pool)
         if (!lockAccountLifecycleInTx(uid)) return@transactionWithDeadlockRetry StockV2SubResult(false, "账号不存在或已注销")
-        lockTrustProfileForStockInTx(uid, ts)
+        val lockedRole = lockTrustProfileForStockInTx(uid, ts)
+        if (poolMatchesRole != null && !poolMatchesRole(lockedRole)) {
+            return@transactionWithDeadlockRetry StockV2SubResult(false, STOCK_POOL_ROLE_CHANGED)
+        }
+        lockStockV2StateInTx(poolFloorMdc, todayKey, ts, pool)
         val account = normalizeStockV2AccountInTx(lockStockV2AccountInTx(uid), todayKey, nowEpochSec, ts)
         val walletBefore = readWalletCurrentMdcInTx(uid)
         val netWorth = computePlayerNetWorthMdcInTx(uid, walletBefore, account.cashMdc)
@@ -8203,7 +8279,7 @@ object MdtStorage {
             it[lastIp] = ip.take(64)
             it[updatedAt] = ts
         }
-        recycleToPoolInTx(actualPriceMdc, refillRatioPct, todayKey, poolFloorMdc, ts)
+        recycleToPoolInTx(actualPriceMdc, refillRatioPct, todayKey, poolFloorMdc, ts, pool)
         StockV2SubResult(
             ok = true,
             message = when {
@@ -8234,12 +8310,18 @@ object MdtStorage {
         policyForTier: (String) -> StockV2TierPolicy,
         nowEpochSec: Long,
         ip: String,
+        pool: StockPool = StockPool.NORMAL,
+        poolMatchesRole: ((String?) -> Boolean)? = null,
     ): StockV2TradeResult = transactionWithDeadlockRetry {
         if (!isPersistentAccountUid(uid)) return@transactionWithDeadlockRetry StockV2TradeResult(false, "请先登录正式账号")
         if (shares <= 0L) return@transactionWithDeadlockRetry StockV2TradeResult(false, "买入股数必须大于 0")
         val sym = symbol.trim().uppercase()
         val ts = now()
+        lockStockV2StateInTx(ts = ts, pool = pool)
         if (!lockAccountLifecycleInTx(uid)) return@transactionWithDeadlockRetry StockV2TradeResult(false, "账号不存在或已注销", symbol = sym)
+        if (poolMatchesRole != null && !poolMatchesRole(lockTrustProfileForStockInTx(uid, ts))) {
+            return@transactionWithDeadlockRetry StockV2TradeResult(false, STOCK_POOL_ROLE_CHANGED, symbol = sym)
+        }
         val account = normalizeStockV2AccountInTx(lockStockV2AccountInTx(uid), null, nowEpochSec, ts)
         val symRow = StockV2Symbols.select(StockV2Symbols.lastPriceMilli, StockV2Symbols.tierRequired)
             .where { StockV2Symbols.id eq sym }
@@ -8255,6 +8337,10 @@ object MdtStorage {
             .where { (StockV2Holdings.uid eq uid) and (StockV2Holdings.symbol eq sym) }
             .firstOrNull()
         val existingShares = holdingRow?.get(StockV2Holdings.shares) ?: 0L
+        // One weighted-average row per uid/symbol: never merge costs or payouts across pools.
+        if (holdingRow != null && existingShares > 0L && StockPool.fromKey(holdingRow[StockV2Holdings.poolKey]) != pool) {
+            return@transactionWithDeadlockRetry StockV2TradeResult(false, "该标的仍有原水池持仓；可卖出，全部卖完后才能在当前水池重新买入", symbol = sym, cashAfter = account.cashMdc)
+        }
         val existingAvg = holdingRow?.get(StockV2Holdings.avgCostMilli) ?: 0L
         if (shares > (maxHoldingShares - existingShares).coerceAtLeast(0L)) {
             return@transactionWithDeadlockRetry StockV2TradeResult(
@@ -8302,6 +8388,7 @@ object MdtStorage {
             StockV2Holdings.insert {
                 it[StockV2Holdings.uid] = uid
                 it[StockV2Holdings.symbol] = sym
+                it[StockV2Holdings.poolKey] = pool.key
                 it[StockV2Holdings.shares] = newShares
                 it[avgCostMilli] = newAvgMilli
                 it[StockV2Holdings.unlockPulse] = unlockPulse
@@ -8309,6 +8396,7 @@ object MdtStorage {
             }
         } else {
             StockV2Holdings.update({ StockV2Holdings.id eq holdingRow[StockV2Holdings.id] }) {
+                it[StockV2Holdings.poolKey] = pool.key
                 it[StockV2Holdings.shares] = newShares
                 it[avgCostMilli] = newAvgMilli
                 it[StockV2Holdings.unlockPulse] = unlockPulse
@@ -8345,7 +8433,7 @@ object MdtStorage {
         if (shares <= 0L) return@transactionWithDeadlockRetry StockV2TradeResult(false, "卖出股数必须大于 0")
         val sym = symbol.trim().uppercase()
         val ts = now()
-        lockStockV2StateInTx(poolFloorMdc, todayKey, ts)
+        lockStockV2StateInTx(ts = ts, pool = StockPool.STAFF) // global then staff, without a daily grant
         if (!lockAccountLifecycleInTx(uid)) return@transactionWithDeadlockRetry StockV2TradeResult(false, "账号不存在或已注销", symbol = sym)
         val account = normalizeStockV2AccountInTx(lockStockV2AccountInTx(uid), todayKey, nowEpochSec, ts)
         val symRow = StockV2Symbols.select(StockV2Symbols.lastPriceMilli)
@@ -8358,6 +8446,8 @@ object MdtStorage {
             .where { (StockV2Holdings.uid eq uid) and (StockV2Holdings.symbol eq sym) }
             .firstOrNull()
             ?: return@transactionWithDeadlockRetry StockV2TradeResult(false, "未持有 $sym", symbol = sym, cashAfter = account.cashMdc)
+        val pool = StockPool.fromKey(holdingRow[StockV2Holdings.poolKey])
+        lockStockV2StateInTx(poolFloorMdc, todayKey, ts, pool)
         val curShares = holdingRow[StockV2Holdings.shares]
         val avgCostMilli = holdingRow[StockV2Holdings.avgCostMilli]
         val unlockPulse = holdingRow[StockV2Holdings.unlockPulse]
@@ -8373,7 +8463,7 @@ object MdtStorage {
         val costBasis = roundCeilSharesValueMdc(shares, avgCostMilli)
         val settlement = StockV2PoolMath.spot(gross, costBasis, fee)
         val net = settlement.netProceeds
-        payTradingProfitInTx(settlement.grossProfit, ts)
+        payTradingProfitInTx(settlement.grossProfit, ts, pool)
         val realizedPnl = net - costBasis
         val newCash = Math.addExact(account.cashMdc, net)
         val newPnlEvents = appendStockV2WindowEvent(account.pnlEvents5h, nowEpochSec, realizedPnl)
@@ -8397,6 +8487,7 @@ object MdtStorage {
         val logId = StockV2Positions.insertAndGetId {
             it[StockV2Positions.uid] = uid
             it[StockV2Positions.symbol] = sym
+            it[StockV2Positions.poolKey] = pool.key
             it[kind] = "SPOT_LOG"
             it[side] = "SELL"
             it[leverage] = 1
@@ -8412,7 +8503,7 @@ object MdtStorage {
             it[settledAt] = ts
         }.value
         pruneStockV2SettledPositionsInTx(uid)
-        recycleToPoolInTx(settlement.recycle, refillRatioPct, todayKey, poolFloorMdc, ts)
+        recycleToPoolInTx(settlement.recycle, refillRatioPct, todayKey, poolFloorMdc, ts, pool)
         StockV2TradeResult(
             ok = true,
             message = "卖出 $sym $shares 股，实得 $net MDC（税 $fee）",
@@ -8448,6 +8539,9 @@ object MdtStorage {
         ip: String,
         profitSurchargeBps: Int = 50,
         debtPolicy: StockV2DebtRisk.Policy = StockV2DebtRisk.Policy(),
+        pool: StockPool = StockPool.NORMAL,
+        todayKey: String = "",
+        poolMatchesRole: ((String?) -> Boolean)? = null,
     ): StockV2TradeResult = transactionWithDeadlockRetry {
         if (!isPersistentAccountUid(uid)) return@transactionWithDeadlockRetry StockV2TradeResult(false, "请先登录正式账号")
         val sym = symbol.trim().uppercase()
@@ -8461,12 +8555,16 @@ object MdtStorage {
         if (profitSurchargeBps !in 0..100) return@transactionWithDeadlockRetry StockV2TradeResult(false, "开仓盈利附加税设置无效", symbol = sym)
         val ts = now()
         // Same order as every settlement: pool -> account -> positions. Serializes different players too.
-        val state = lockStockV2StateInTx(ts = ts)
+        lockStockV2StateInTx(ts = ts, pool = pool)
+        if (!lockAccountLifecycleInTx(uid)) return@transactionWithDeadlockRetry StockV2TradeResult(false, "账号不存在或已注销", symbol = sym)
+        if (poolMatchesRole != null && !poolMatchesRole(lockTrustProfileForStockInTx(uid, ts))) {
+            return@transactionWithDeadlockRetry StockV2TradeResult(false, STOCK_POOL_ROLE_CHANGED, symbol = sym)
+        }
+        val state = lockStockV2StateInTx(todayKey = todayKey, ts = ts, pool = pool)
         val indebted = state[StockV2State.payoutPoolMdc] < 0L
         if (indebted && leverage > debtPolicy.maxLeverage) {
             return@transactionWithDeadlockRetry StockV2TradeResult(false, "负池风控：新开仓最高 ${debtPolicy.maxLeverage}x；已有仓位仍可平仓", symbol = sym)
         }
-        if (!lockAccountLifecycleInTx(uid)) return@transactionWithDeadlockRetry StockV2TradeResult(false, "账号不存在或已注销", symbol = sym)
         val accountRow = lockStockV2AccountInTx(uid)
         val account = normalizeStockV2AccountInTx(accountRow, null, nowEpochSec, ts)
         val symRow = StockV2Symbols.select(StockV2Symbols.lastPriceMilli, StockV2Symbols.tierRequired)
@@ -8573,7 +8671,7 @@ object MdtStorage {
             }
             val sumMargin = CustomFunction("SUM", DecimalColumnType(38, 0), p.marginMdc)
             val symbolGross = p.select(p.leverage, sumMargin).where {
-                (p.symbol eq sym) and (p.kind eq "LEVERAGE") and (p.status eq "OPEN") and (p.leverage greater debtPolicy.ordinaryMax)
+                (p.poolKey eq pool.key) and (p.symbol eq sym) and (p.kind eq "LEVERAGE") and (p.status eq "OPEN") and (p.leverage greater debtPolicy.ordinaryMax)
             }.groupBy(p.leverage).fold(0L) { acc, row ->
                 val amount = row[sumMargin].multiply(BigDecimal.valueOf(row[p.leverage].toLong()))
                 StockV2DebtRisk.plusGross(acc, clampMarketMetric(amount))
@@ -8588,7 +8686,7 @@ object MdtStorage {
             updatedDebtEvents = appendStockV2WindowEvent(events, nowEpochSec, requested)
         }
         val entryPriceMilli = symRow[StockV2Symbols.lastPriceMilli].coerceAtLeast(1L)
-        val currentPulse = state[StockV2State.pulseSeq]
+        val currentPulse = readStockV2PulseSeqInTx()
         val liqPriceMilli = computeStockV2LiqPriceMilli(entryPriceMilli, normSide, leverage, cushion)
         val expirePulse = currentPulse + maxPulses.coerceAtLeast(1L)
         val newCash = account.cashMdc - marginMdc
@@ -8603,6 +8701,7 @@ object MdtStorage {
         val posId = StockV2Positions.insertAndGetId {
             it[StockV2Positions.uid] = uid
             it[StockV2Positions.symbol] = sym
+            it[StockV2Positions.poolKey] = pool.key
             it[kind] = "LEVERAGE"
             it[StockV2Positions.side] = normSide
             it[StockV2Positions.leverage] = leverage
@@ -8646,7 +8745,7 @@ object MdtStorage {
     ): StockV2TradeResult = transactionWithDeadlockRetry {
         if (!isPersistentAccountUid(uid)) return@transactionWithDeadlockRetry StockV2TradeResult(false, "请先登录正式账号")
         val ts = now()
-        lockStockV2StateInTx(poolFloorMdc, todayKey, ts)
+        lockStockV2StateInTx(ts = ts, pool = StockPool.STAFF) // global then staff, without a daily grant
         if (!lockAccountLifecycleInTx(uid)) return@transactionWithDeadlockRetry StockV2TradeResult(false, "账号不存在或已注销")
         val account = normalizeStockV2AccountInTx(lockStockV2AccountInTx(uid), todayKey, nowEpochSec, ts)
         val posRow = StockV2Positions.selectAll()
@@ -8660,6 +8759,8 @@ object MdtStorage {
         if (posRow[StockV2Positions.kind] != "LEVERAGE" || posRow[StockV2Positions.status] != "OPEN") {
             return@transactionWithDeadlockRetry StockV2TradeResult(false, "该仓位已结算", cashAfter = account.cashMdc)
         }
+        val pool = StockPool.fromKey(posRow[StockV2Positions.poolKey])
+        lockStockV2StateInTx(poolFloorMdc, todayKey, ts, pool)
         val currentPulse = readStockV2PulseSeqInTx()
         if (!bypassMinHoldPulse && currentPulse < posRow[StockV2Positions.openedPulse] + 1L) {
             return@transactionWithDeadlockRetry StockV2TradeResult(false, "开仓当根脉冲不可平仓，请等待下一次跳动", cashAfter = account.cashMdc)
@@ -8682,7 +8783,7 @@ object MdtStorage {
         val fee = quote.fee
         val payout = Math.addExact(margin, realizedPnl)
         val recycleAmount = if (rawPnl > 0L) fee else -realizedPnl
-        payTradingProfitInTx(rawPnl.coerceAtLeast(0L), ts)
+        payTradingProfitInTx(rawPnl.coerceAtLeast(0L), ts, pool)
         val newCash = Math.addExact(account.cashMdc, payout)
         val newPnlEvents = appendStockV2WindowEvent(account.pnlEvents5h, nowEpochSec, realizedPnl)
         val newDayProfit = account.dayNetProfitMdc + realizedPnl
@@ -8707,7 +8808,7 @@ object MdtStorage {
             return@transactionWithDeadlockRetry StockV2TradeResult(false, "该仓位已结算", cashAfter = account.cashMdc)
         }
         pruneStockV2SettledPositionsInTx(uid)
-        recycleToPoolInTx(recycleAmount, refillRatioPct, todayKey, poolFloorMdc, ts)
+        recycleToPoolInTx(recycleAmount, refillRatioPct, todayKey, poolFloorMdc, ts, pool)
         StockV2TradeResult(
             ok = true,
             message = "平仓成功，退回 $payout MDC",
@@ -8748,7 +8849,7 @@ object MdtStorage {
         if (!isPersistentAccountUid(uid)) return@transactionWithDeadlockRetry StockV2RegretResult(false, "请先登录正式账号")
         val ts = now()
         // 严格遵守全模块锁序：StockV2State -> Accounts -> TrustProfiles -> StockV2Accounts -> StockV2Positions
-        val stateRow = lockStockV2StateInTx(poolFloorMdc, todayKey, ts)
+        lockStockV2StateInTx(ts = ts, pool = StockPool.STAFF) // global then staff, without a daily grant
         if (!lockAccountLifecycleInTx(uid)) return@transactionWithDeadlockRetry StockV2RegretResult(false, "账号不存在或已注销")
         if (usePaidCard) {
             lockTrustProfileForStockInTx(uid, ts)
@@ -8830,11 +8931,13 @@ object MdtStorage {
                 walletAfter = walletBefore,
             )
         }
+        val pool = StockPool.fromKey(posRow[StockV2Positions.poolKey])
+        val stateRow = lockStockV2StateInTx(poolFloorMdc, todayKey, ts, pool)
         val curPool = stateRow[StockV2State.payoutPoolMdc].coerceAtLeast(0L)
         val rawRefund = refundCalc(account.planTier, eligibleLoss, orderLoss).coerceIn(0L, orderLoss)
         val refund = rawRefund.coerceAtMost(curPool)
         if (refund <= 0L) {
-            val emptyPoolMsg = if (rawRefund > 0L && curPool <= 0L) "全服赔付水池余额不足，暂无法通过后悔卡返还" else "当前可返还金额为 0 MDC，未消耗卡片"
+            val emptyPoolMsg = if (rawRefund > 0L && curPool <= 0L) "原单所属水池余额不足，暂无法通过后悔卡返还" else "当前可返还金额为 0 MDC，未消耗卡片"
             return@transactionWithDeadlockRetry StockV2RegretResult(
                 ok = false,
                 message = emptyPoolMsg,
@@ -8934,7 +9037,7 @@ object MdtStorage {
             }
             newPaidRegret = account.paidRegretUsed + 1
         }
-        // 返还额严格由全服赔付水池全额支出（绝不凭空印钞），加购卡费 100% 永久销毁防刷水池
+        // 返还额严格由原单所属水池全额支出（绝不凭空印钞），加购卡费 100% 永久销毁防刷水池
         val newCash = account.cashMdc - fromCash + refund
         StockV2Accounts.update({ StockV2Accounts.id eq uid }) {
             it[cashMdc] = newCash
@@ -8948,7 +9051,7 @@ object MdtStorage {
             it[regretRefundMdc] = refund
         }
         if (refund > 0L || cardPrice > 0L) {
-            StockV2State.update({ StockV2State.id eq STOCK_V2_GLOBAL_KEY }) {
+            StockV2State.update({ StockV2State.id eq pool.key }) {
                 if (refund > 0L) {
                     it[payoutPoolMdc] = Math.subtractExact(stateRow[StockV2State.payoutPoolMdc], refund)
                 }
@@ -8961,7 +9064,7 @@ object MdtStorage {
                 it[updatedAt] = ts
             }
         }
-        val capHint = if (refund < rawRefund) "（受全服水池封顶）" else ""
+        val capHint = if (refund < rawRefund) "（受原单所属水池封顶）" else ""
         StockV2RegretResult(
             ok = true,
             message = "后悔卡生效，已挽回 $refund MDC$capHint",
@@ -8998,10 +9101,16 @@ object MdtStorage {
         val stateRow = lockStockV2StateInTx(floor, day, ts)
         val newPulseSeq = stateRow[StockV2State.pulseSeq] + 1L
         val newRoundMillis = if (resetRoundMillis) 0L else (stateRow[StockV2State.activeRoundMillis] + activeRoundMillisDelta).coerceAtLeast(0L)
-        val effectiveDayKey = stateRow[StockV2State.poolFloorDayKey]
-        var poolBalance = stateRow[StockV2State.payoutPoolMdc]
-        var totalBurned = stateRow[StockV2State.totalBurnedMdc]
-        var totalRecycled = stateRow[StockV2State.totalRecycledMdc]
+        // Shared prices/sequence live on global; each source pool has its own signed balance and sink.
+        val staffRow = lockStockV2StateInTx(floor, day, ts, StockPool.STAFF)
+        class Ledger(row: ResultRow) {
+            val ratio = row[StockV2State.refillRatioOverridePct] ?: refillRatioPct.coerceIn(0, 100)
+            var balance = row[StockV2State.payoutPoolMdc]
+            var burned = row[StockV2State.totalBurnedMdc]
+            var recycled = row[StockV2State.totalRecycledMdc]
+        }
+        val normal = Ledger(stateRow)
+        val staff = Ledger(staffRow)
         val updateBySymbol = mutableMapOf<String, StockV2PulseSymbolUpdate>()
         symbolUpdates.forEach { upd ->
             val sym = upd.symbol.trim().uppercase()
@@ -9069,7 +9178,6 @@ object MdtStorage {
                 .forUpdate()
                 .map { it.toStockV2PositionRecord() }
         }
-        val ratio = stateRow[StockV2State.refillRatioOverridePct] ?: refillRatioPct.coerceIn(0, 100)
         val settlements = mutableListOf<StockV2SettlementNotice>()
         val extraEventJsonItems = mutableListOf<String>()
         val accountCashDelta = mutableMapOf<String, Long>()
@@ -9085,9 +9193,10 @@ object MdtStorage {
         orderedToSettle.forEach { pos ->
             if (pos.status != "OPEN" || pos.uid !in lockedAccounts) return@forEach
             val (triggerStatus, closeMilli, rawPnlAtClose) = candidateTriggerById[pos.id] ?: return@forEach
-            var nextPoolBalance = poolBalance
-            var nextTotalBurned = totalBurned
-            var nextTotalRecycled = totalRecycled
+            val ledger = when (pos.pool) { StockPool.NORMAL -> normal; StockPool.STAFF -> staff }
+            var nextPoolBalance = ledger.balance
+            var nextTotalBurned = ledger.burned
+            var nextTotalRecycled = ledger.recycled
             val fee: Long
             val payout: Long
             val realizedPnl: Long
@@ -9108,7 +9217,7 @@ object MdtStorage {
                 nextPoolBalance = Math.subtractExact(nextPoolBalance, rawPnlAtClose.coerceAtLeast(0L))
             }
             if (recycleAmount > 0L) {
-                val split = StockV2PoolMath.split(nextPoolBalance, recycleAmount, ratio)
+                val split = StockV2PoolMath.split(nextPoolBalance, recycleAmount, ledger.ratio)
                 nextPoolBalance = Math.addExact(nextPoolBalance, split.toPool)
                 nextTotalBurned = Math.addExact(nextTotalBurned, split.burned)
                 nextTotalRecycled = Math.addExact(nextTotalRecycled, recycleAmount)
@@ -9145,9 +9254,9 @@ object MdtStorage {
                 it[settledAt] = ts
             }
             if (updated != 1) return@forEach
-            poolBalance = nextPoolBalance
-            totalBurned = nextTotalBurned
-            totalRecycled = nextTotalRecycled
+            ledger.balance = nextPoolBalance
+            ledger.burned = nextTotalBurned
+            ledger.recycled = nextTotalRecycled
             settlements += notice
             accountCashDelta[pos.uid] = Math.addExact(accountCashDelta[pos.uid] ?: 0L, payout)
             accountPnlList.getOrPut(pos.uid) { mutableListOf() }.add(realizedPnl)
@@ -9186,19 +9295,26 @@ object MdtStorage {
         StockV2State.update({ StockV2State.id eq STOCK_V2_GLOBAL_KEY }) {
             it[pulseSeq] = newPulseSeq
             it[activeRoundMillis] = newRoundMillis
-            it[payoutPoolMdc] = poolBalance
-            it[poolFloorDayKey] = effectiveDayKey
-            it[totalBurnedMdc] = totalBurned
-            it[totalRecycledMdc] = totalRecycled
+            it[payoutPoolMdc] = normal.balance
+            it[totalBurnedMdc] = normal.burned
+            it[totalRecycledMdc] = normal.recycled
             it[recentEventsJson] = mergedEventsJson
             it[updatedAt] = ts
+        }
+        if (staff.balance != staffRow[StockV2State.payoutPoolMdc] || staff.recycled != staffRow[StockV2State.totalRecycledMdc] || staff.burned != staffRow[StockV2State.totalBurnedMdc]) {
+            StockV2State.update({ StockV2State.id eq StockPool.STAFF.key }) {
+                it[payoutPoolMdc] = staff.balance
+                it[totalBurnedMdc] = staff.burned
+                it[totalRecycledMdc] = staff.recycled
+                it[updatedAt] = ts
+            }
         }
         StockV2PulseCommitResult(
             pulseSeq = newPulseSeq,
             activeRoundMillis = newRoundMillis,
-            payoutPoolMdc = poolBalance,
-            totalBurnedMdc = totalBurned,
-            totalRecycledMdc = totalRecycled,
+            payoutPoolMdc = normal.balance,
+            totalBurnedMdc = normal.burned,
+            totalRecycledMdc = normal.recycled,
             recentEventsJson = mergedEventsJson,
             settlements = settlements,
         )

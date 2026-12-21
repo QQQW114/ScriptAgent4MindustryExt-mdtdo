@@ -64,7 +64,8 @@ object StockV2Restitution {
         r[P.marginMdc],r[P.entryPriceMilli],r[P.closePriceMilli],r[P.status],r[P.realizedPnlMdc],r[P.payoutMdc],
         r[P.feeMdc],r[P.regretUsed],r[P.regretRefundMdc],r[P.note],r[P.settledAt])
     private fun readOne(id:Int, lock:Boolean=false):Source {
-        val q=P.selectAll().where { P.id eq id }
+        // This frozen policy predates the staff pool. Existing journals always reverse to global, even after pruning.
+        val q=P.selectAll().where { (P.id eq id) and (P.poolKey eq "global") }
         return (if (lock) q.forUpdate() else q).firstOrNull()?.let(::read)
             ?: throw IllegalArgumentException("未找到原单（可能已裁剪）；只列待核，不补")
     }
@@ -166,7 +167,7 @@ object StockV2Restitution {
                     require(args.size in 4..5) { help }; val w=window(args,1)
                     val after=if(args.size==5) args[4].toInt() else 0; require(after>=0)
                     MdtStorage.inTransaction {
-                        val page=P.selectAll().where { P.id greater after }.orderBy(P.id to SortOrder.ASC).limit(PAGE+1).toList()
+                        val page=P.selectAll().where { (P.id greater after) and (P.poolKey eq "global") }.orderBy(P.id to SortOrder.ASC).limit(PAGE+1).toList()
                         val rows=page.take(PAGE).map(::read); val matched=rows.filter {
                             val t=it.settled; t!=null && t>=w.start && t<w.end
                         }
