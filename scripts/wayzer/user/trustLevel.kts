@@ -169,8 +169,13 @@ fun isPluginAdminOrHigher(player: Player): Boolean = isPluginAdminOrHigher(getTr
 fun readAuthenticatedTrustLevelCode(uid: String, authenticatedNativeAdmin: Boolean): String? {
     if (!MdtStorage.isPersistentAccountUid(uid)) return null
     if (authenticatedNativeAdmin) return "4"
-    val raw = MdtStorage.getManualLevelCode(uid) ?: return defaultBoundTrustLevelCode()
-    return normalizeLevelCode(raw)
+    return authenticatedTrustLevelFromStored(MdtStorage.getManualLevelCode(uid), false)
+}
+
+fun authenticatedTrustLevelFromStored(raw: String?, authenticatedNativeAdmin: Boolean): String? = when {
+    authenticatedNativeAdmin -> "4"
+    raw == null -> defaultBoundTrustLevelCode()
+    else -> normalizeLevelCode(raw)
 }
 
 data class MailActorIdentity(

@@ -783,26 +783,35 @@ private fun isCoreStockAdmin(player: Player?): Boolean =
 private val poolLookupFailure = "无法核实当前账号的结算水池，请重开菜单后重试；已有持仓仍可按原池退出。"
 
 /** Never use the optimistic trust cache or a client-supplied pool for new financial operations. */
-private suspend fun resolveStockPool(player: Player, uid: String): MdtStorage.StockPool? {
+private data class StockMembership(val pool: MdtStorage.StockPool, val nativeAdmin: Boolean)
+
+private fun stockPoolForLevel(code: String): MdtStorage.StockPool = with(trustLevel) {
+    if (isPluginAdminOrHigher(code)) MdtStorage.StockPool.STAFF else MdtStorage.StockPool.NORMAL
+}
+
+private suspend fun resolveStockMembership(player: Player, uid: String): StockMembership? {
     fun sameAuthenticatedSession() = player.con.isConnected && PlayerData[player].authed &&
         PlayerData[player].id == uid && MdtStorage.isPersistentAccountUid(uid)
     val native = withContext(Dispatchers.game) { if (sameAuthenticatedSession()) player.admin else null } ?: return null
-    val pool = withContext(Dispatchers.IO) {
+    val role = withContext(Dispatchers.IO) {
         try {
-            with(trustLevel) {
-                readAuthenticatedTrustLevelCode(uid, native)?.let {
-                    if (isPluginAdminOrHigher(it)) MdtStorage.StockPool.STAFF else MdtStorage.StockPool.NORMAL
-                }
-            }
+            with(trustLevel) { readAuthenticatedTrustLevelCode(uid, native) }
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
         } catch (e: Exception) {
             logger.warning("[StockMarket] stock pool identity lookup failed: ${e.javaClass.simpleName}")
             null
         }
+    } ?: return null
+    return withContext(Dispatchers.game) {
+        if (sameAuthenticatedSession() && player.admin == native) StockMembership(stockPoolForLevel(role), native) else null
     }
-    return withContext(Dispatchers.game) { pool.takeIf { sameAuthenticatedSession() && player.admin == native } }
 }
+
+private suspend fun resolveStockPool(player: Player, uid: String): MdtStorage.StockPool? = resolveStockMembership(player, uid)?.pool
+
+private fun StockMembership.matchesStoredRole(raw: String?): Boolean =
+    with(trustLevel) { authenticatedTrustLevelFromStored(raw, nativeAdmin) }?.let(::stockPoolForLevel) == pool
 
 private fun describeStockPool(market: MdtStorage.StockV2MarketSnapshot, pool: MdtStorage.StockPool): String {
     val state = market.poolState(pool)
@@ -2087,7 +2096,7 @@ private suspend fun doSubscribe(
     val todayKey = MdtStorage.shanghaiDateString(now)
     val nowSec = now.epochSecond
 
-    val pool = resolveStockPool(player, uid) ?: return StockV2ActionResult(false, poolLookupFailure)
+    val membership = resolveStockMembership(player, uid) ?: return StockV2ActionResult(false, poolLookupFailure)
     val res = withContext(Dispatchers.IO) {
         val snap = MdtStorage.loadPlayerStockV2Snapshot(uid, isNativeAdmin, levelCode, todayKey, nowSec)
         val curTier = resolveEffectiveTier(snap.account, nowSec)
@@ -2112,7 +2121,8 @@ private suspend fun doSubscribe(
         syncStockPoolPolicy()
         MdtStorage.purchaseStockV2Subscription(
             uid = uid,
-            pool = pool,
+            pool = membership.pool,
+            poolMatchesRole = { membership.matchesStoredRole(it) },
             targetTier = targetTier.code,
             targetCycle = targetCycle.code,
             durationSeconds = targetCycle.durationSeconds,
@@ -2158,11 +2168,12 @@ private suspend fun doSpotBuy(player: Player, symbol: String, shares: Long): Sto
     val todayKey = MdtStorage.shanghaiDateString(now)
     val nowSec = now.epochSecond
 
-    val pool = resolveStockPool(player, uid) ?: return StockV2ActionResult(false, poolLookupFailure)
+    val membership = resolveStockMembership(player, uid) ?: return StockV2ActionResult(false, poolLookupFailure)
     val res = withContext(Dispatchers.IO) {
         MdtStorage.executeStockV2SpotBuy(
             uid = uid,
-            pool = pool,
+            pool = membership.pool,
+            poolMatchesRole = { membership.matchesStoredRole(it) },
             symbol = spec.symbol,
             shares = shares,
             maxHoldingShares = spec.maxHoldingShares,
@@ -2267,15 +2278,17 @@ private suspend fun doOpenLeverage(
     val todayKey = MdtStorage.shanghaiDateString(now)
     val nowSec = now.epochSecond
 
-    val pool = resolveStockPool(player, uid) ?: return StockV2ActionResult(false, poolLookupFailure)
+    val membership = resolveStockMembership(player, uid) ?: return StockV2ActionResult(false, poolLookupFailure)
     val res = withContext(Dispatchers.IO) {
         MdtStorage.openStockV2LeveragePosition(
             uid = uid,
-            pool = pool,
+            pool = membership.pool,
+            poolMatchesRole = { membership.matchesStoredRole(it) },
             symbol = spec.symbol,
             side = normSide,
             leverage = leverage,
             marginMdc = marginMdc,
+            todayKey = todayKey,
             profitSurchargeBps = quotedSurchargeBps,
             debtPolicy = currentDebtPolicy(),
             cushion = leverageCushion(leverage),
@@ -2617,7 +2630,10 @@ command("stockadmin", "社区模拟盘管理：状态/步进/手绘/事件/设�
                 if (arg.size != 3 || pool == null || target == null || target !in -limit..limit)
                     returnReply("[red]用法：/stockadmin poolset <普通|管理> <目标余额>（-1000000000..1000000000 MDC；直接设置，不是增减量）。".with())
                 launch(Dispatchers.game) {
-                    if (!isCoreStockAdmin(player)) return@launch
+                    if (!isCoreStockAdmin(player)) {
+                        reply("[red]权限已变化，未修改水池。".with())
+                        return@launch
+                    }
                     val actor = player?.let { PlayerData[it].id } ?: "console"
                     val result = runCatching {
                         withContext(Dispatchers.IO) {
@@ -2645,7 +2661,10 @@ command("stockadmin", "社区模拟盘管理：状态/步进/手绘/事件/设�
                     returnReply("[red]用法：/stockadmin poolratio [普通|管理] <0..100>；省略分组仅改普通池，负池先按 100% 还债。".with())
                 }
                 launch(Dispatchers.game) {
-                    if (!isCoreStockAdmin(player)) return@launch
+                    if (!isCoreStockAdmin(player)) {
+                        reply("[red]权限已变化，未修改水池。".with())
+                        return@launch
+                    }
                     val actor = player?.let { PlayerData[it].id } ?: "console"
                     val outcome = runCatching {
                         withContext(Dispatchers.IO) {
