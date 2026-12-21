@@ -950,7 +950,18 @@ object MdtStorage {
         val grantedAt = timestamp("granted_at").defaultExpression(CurrentTimestamp)
     }
 
-    object StockV2PoolRatioAudit : IntIdTable("MdtStockV2PoolRatioAudit") {
+    /** 手动设定公共池绝对余额；与日补和交易回流分账。 */
+    object StockV2PoolBalanceAudit : IntIdTable("MdtStockV2PoolBalanceAudit") {
+        val poolKey = varchar("pool_key", 16).default(STOCK_V2_GLOBAL_KEY)
+        val actorUid = varchar("actor_uid", UID_LENGTH)
+        val beforeMdc = long("balance_before")
+        val afterMdc = long("balance_after")
+        val changedAt = timestamp("changed_at").defaultExpression(CurrentTimestamp)
+    }
+
+    object StockV2PoolRatioAudit : IntIdTable("MdtStockV2PoolRatioAudit"), WithUpgrade {
+        override val version = 2
+        val poolKey = varchar("pool_key", 16).default(STOCK_V2_GLOBAL_KEY)
         val actorUid = varchar("actor_uid", UID_LENGTH)
         val previousOverride = integer("previous_override").nullable()
         val newOverride = integer("new_override")
@@ -1091,6 +1102,7 @@ object MdtStorage {
         StockV2Positions,
         StockV2PoolDailyGrants,
         StockV2PoolRatioAudit,
+        StockV2PoolBalanceAudit,
         StockV2Restitution.Journal,
     )
 
@@ -6990,6 +7002,18 @@ object MdtStorage {
     // ==================== 社区模拟盘 v2 存储与原子账务 ====================
 
     private const val STOCK_V2_GLOBAL_KEY = "global"
+    enum class StockPool(val key: String, val label: String) {
+        NORMAL("global","普通池"), STAFF("staff","管理池");
+        companion object {
+            fun fromKey(key: String): StockPool = values().first { it.key == key }
+            fun fromCommand(arg: String): StockPool? = when(arg.trim().lowercase()) {
+                "normal","global","普通","普通池" -> NORMAL
+                "staff","管理","管理池" -> STAFF
+                else -> null
+            }
+        }
+    }
+
     private const val STOCK_V2_WINDOW_SECONDS = 18_000L
     private const val STOCK_V2_MAX_SETTLED_KEEP = 30
     private const val STOCK_V2_MAX_RECENT_EVENTS = 20
@@ -7092,7 +7116,10 @@ object MdtStorage {
         val spotSharesBySymbol: Map<String, Long> = emptyMap(),
         val grossLongBySymbol: Map<String, Long> = emptyMap(),
         val grossShortBySymbol: Map<String, Long> = emptyMap(),
-    )
+        val staffState: StockV2StateRecord = StockV2StateRecord(0L, 0L, 0L, "", 0L, 0L, "[]", Instant.EPOCH),
+    ) {
+        fun poolState(pool: StockPool): StockV2StateRecord = if (pool == StockPool.NORMAL) state else staffState
+    }
 
     data class StockV2PlayerSnapshot(
         val uid: String,
@@ -7535,9 +7562,9 @@ object MdtStorage {
         stockV2DailyTopUpLimitMdc = dailyTopUpLimitMdc
     }
 
-    private fun ensureStockV2StateRowInTx() {
+    private fun ensureStockV2StateRowInTx(pool: StockPool = StockPool.NORMAL) {
         StockV2State.insertIgnore {
-            it[id] = STOCK_V2_GLOBAL_KEY
+            it[id] = pool.key
             it[payoutPoolMdc] = 0L
             it[poolFloorDayKey] = ""
         }
@@ -7548,43 +7575,72 @@ object MdtStorage {
         defaultFloorMdc: Long = 1_000L,
         todayKey: String = "",
         ts: Instant = now(),
+        pool: StockPool = StockPool.NORMAL,
     ): ResultRow {
         ensureStockV2StateRowInTx()
-        fun readLocked() = StockV2State.selectAll().where { StockV2State.id eq STOCK_V2_GLOBAL_KEY }.forUpdate().first()
-        val row = readLocked()
-        val day = todayKey.trim().take(16)
+        fun readLocked(which: StockPool) = StockV2State.selectAll().where { StockV2State.id eq which.key }.forUpdate().first()
+        val global = readLocked(StockPool.NORMAL) // serialize every writer before accounts/positions or the staff row
+        val row = if (pool == StockPool.NORMAL) global else {
+            ensureStockV2StateRowInTx(pool)
+            readLocked(pool)
+        }
+        val day = todayKey.trim()
+        require(day.isEmpty() || (day.length == 10 && java.time.LocalDate.parse(day).toString() == day))
         // Shanghai ISO dates order lexicographically. Ignore a stale pre-midnight request after rollover.
         if (day.isNotEmpty() && day > row[StockV2State.poolFloorDayKey]) {
             val balance = row[StockV2State.payoutPoolMdc]
             val grant = StockV2PoolMath.dailyGrant(balance, defaultFloorMdc.coerceAtLeast(0L), stockV2DailyTopUpLimitMdc)
             val fundedBalance = Math.addExact(balance, grant)
             StockV2PoolDailyGrants.insert {
-                it[id] = day
+                it[id] = if (pool == StockPool.NORMAL) day else "staff:$day"
                 it[beforeMdc] = balance
                 it[grantMdc] = grant
                 it[afterMdc] = fundedBalance
                 it[grantedAt] = ts
             }
-            StockV2State.update({ StockV2State.id eq STOCK_V2_GLOBAL_KEY }) {
+            StockV2State.update({ StockV2State.id eq pool.key }) {
                 it[payoutPoolMdc] = fundedBalance
                 it[totalDailyInjectedMdc] = Math.addExact(row[StockV2State.totalDailyInjectedMdc], grant)
                 it[poolFloorDayKey] = day
                 it[updatedAt] = ts
             }
-            return readLocked()
+            return readLocked(pool)
         }
         return row
     }
 
+    /** Only a core-4/console caller may set the absolute balance; leave plenty of headroom for subsequent arithmetic. */
+    const val STOCK_POOL_MANUAL_LIMIT = 1_000_000_000L
+
+    fun setStockPoolBalance(actor: String, target: Long, defaultFloorMdc: Long, ts: Instant = now(), pool: StockPool = StockPool.NORMAL): Long =
+        transactionWithDeadlockRetry {
+            require(actor.isNotBlank() && actor.length <= UID_LENGTH && target in -STOCK_POOL_MANUAL_LIMIT..STOCK_POOL_MANUAL_LIMIT)
+            // Settle any due grant first; a fresh-day status or pulse must not immediately overwrite the requested level.
+            val old = lockStockV2StateInTx(defaultFloorMdc, shanghaiDateString(ts), ts, pool)[StockV2State.payoutPoolMdc]
+            StockV2State.update({ StockV2State.id eq pool.key }) {
+                it[payoutPoolMdc] = target
+                it[updatedAt] = ts
+            }
+            StockV2PoolBalanceAudit.insert {
+                it[poolKey] = pool.key
+                it[actorUid] = actor
+                it[beforeMdc] = old
+                it[afterMdc] = target
+                it[changedAt] = ts
+            }
+            old
+        }
+
     /** Caller must pass the existing level-4/console permission gate before invoking. */
-    fun setStockPoolRefillOverride(actor: String, pct: Int): Int? = transactionWithDeadlockRetry {
+    fun setStockPoolRefillOverride(actor: String, pct: Int, pool: StockPool = StockPool.NORMAL): Int? = transactionWithDeadlockRetry {
         require(actor.isNotBlank() && actor.length <= UID_LENGTH && pct in 0..100)
-        val old = lockStockV2StateInTx()[StockV2State.refillRatioOverridePct]
-        StockV2State.update({ StockV2State.id eq STOCK_V2_GLOBAL_KEY }) {
+        val old = lockStockV2StateInTx(pool = pool)[StockV2State.refillRatioOverridePct]
+        StockV2State.update({ StockV2State.id eq pool.key }) {
             it[refillRatioOverridePct] = pct
             it[updatedAt] = now()
         }
         StockV2PoolRatioAudit.insert {
+            it[poolKey] = pool.key
             it[actorUid] = actor
             it[previousOverride] = old
             it[newOverride] = pct
@@ -7600,7 +7656,8 @@ object MdtStorage {
         defaultFloorMdc: Long,
         todayKey: String,
         ts: Instant = now(),
-    ): Long = lockStockV2StateInTx(defaultFloorMdc, todayKey, ts)[StockV2State.payoutPoolMdc]
+        pool: StockPool = StockPool.NORMAL,
+    ): Long = lockStockV2StateInTx(defaultFloorMdc, todayKey, ts, pool)[StockV2State.payoutPoolMdc]
 
     /** 供同包补偿模块使用：按无环锁序锁定正式账号生命周期行，防止与删号并发。 */
     fun lockStockAccountLifecycleInTx(uid: String): Boolean = lockAccountLifecycleInTx(uid)
@@ -7638,14 +7695,15 @@ object MdtStorage {
         todayKey: String,
         defaultFloorMdc: Long,
         ts: Instant = now(),
+        pool: StockPool = StockPool.NORMAL,
     ) {
         if (amountMdc <= 0L) return
-        val state = lockStockV2StateInTx(defaultFloorMdc, todayKey, ts)
-        val pool = state[StockV2State.payoutPoolMdc]
+        val state = lockStockV2StateInTx(defaultFloorMdc, todayKey, ts, pool)
+        val balance = state[StockV2State.payoutPoolMdc]
         val normalPct = state[StockV2State.refillRatioOverridePct] ?: refillRatioPct.coerceIn(0, 100)
-        val split = StockV2PoolMath.split(pool, amountMdc, normalPct)
-        StockV2State.update({ StockV2State.id eq STOCK_V2_GLOBAL_KEY }) {
-            it[payoutPoolMdc] = Math.addExact(pool, split.toPool)
+        val split = StockV2PoolMath.split(balance, amountMdc, normalPct)
+        StockV2State.update({ StockV2State.id eq pool.key }) {
+            it[payoutPoolMdc] = Math.addExact(balance, split.toPool)
             it[totalBurnedMdc] = Math.addExact(state[StockV2State.totalBurnedMdc], split.burned)
             it[totalRecycledMdc] = Math.addExact(state[StockV2State.totalRecycledMdc], amountMdc)
             it[updatedAt] = ts
@@ -7653,10 +7711,10 @@ object MdtStorage {
     }
 
     /** Deduct the full gross gain; the exchange, never the player's wallet, may be in debt. */
-    private fun payTradingProfitInTx(profit: Long, ts: Instant) {
+    private fun payTradingProfitInTx(profit: Long, ts: Instant, pool: StockPool = StockPool.NORMAL) {
         if (profit <= 0L) return
-        val state = lockStockV2StateInTx(ts = ts)
-        StockV2State.update({ StockV2State.id eq STOCK_V2_GLOBAL_KEY }) {
+        val state = lockStockV2StateInTx(ts = ts, pool = pool)
+        StockV2State.update({ StockV2State.id eq pool.key }) {
             it[payoutPoolMdc] = Math.subtractExact(state[StockV2State.payoutPoolMdc], profit)
             it[updatedAt] = ts
         }
@@ -7768,10 +7826,11 @@ object MdtStorage {
 
     private fun loadStockV2MarketSnapshotInTx(): StockV2MarketSnapshot {
         ensureStockV2StateRowInTx()
-        val state = StockV2State.selectAll()
-            .where { StockV2State.id eq STOCK_V2_GLOBAL_KEY }
-            .first()
-            .toStockV2StateRecord()
+        val states = StockV2State.selectAll()
+            .where { (StockV2State.id eq STOCK_V2_GLOBAL_KEY) or (StockV2State.id eq StockPool.STAFF.key) }
+            .associate { it[StockV2State.id].value to it.toStockV2StateRecord() }
+        val state = states.getValue(StockPool.NORMAL.key)
+        val staff = states[StockPool.STAFF.key] ?: StockV2StateRecord(0L, 0L, 0L, "", 0L, 0L, "[]", Instant.EPOCH)
         val symbols = StockV2Symbols.selectAll()
             .orderBy(StockV2Symbols.basePriceMilli to SortOrder.ASC, StockV2Symbols.id to SortOrder.ASC)
             .map { it.toStockV2SymbolRecord() }
@@ -7797,7 +7856,7 @@ object MdtStorage {
         val spotShares = h.select(h.symbol, sharesSum).where { h.shares greater 0L }.groupBy(h.symbol)
             .associate { it[h.symbol] to clampMarketMetric(it[sharesSum]) }
         return StockV2MarketSnapshot(
-            state = state, symbols = symbols,
+            state = state, staffState = staff, symbols = symbols,
             netLongBySymbol = (longBy.keys + shortBy.keys).associateWith {
                 clampMarketMetric((longBy[it] ?: BigDecimal.ZERO).subtract(shortBy[it] ?: BigDecimal.ZERO))
             },
@@ -7858,6 +7917,7 @@ object MdtStorage {
         val ts = now()
         val day = todayKey.trim().take(16)
         ensurePoolFloorInTx(day, defaultPoolFloorMdc, ts)
+        lockStockV2StateInTx(defaultPoolFloorMdc, day, ts, StockPool.STAFF)
         seeds.forEach { seed ->
             val sym = seed.symbol.trim().uppercase().take(16)
             val base = seed.basePriceMilli.coerceAtLeast(1_000L)
