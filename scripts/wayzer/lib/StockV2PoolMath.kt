@@ -24,11 +24,15 @@ object StockV2PoolMath {
         return if (balance > 0L && balance > Long.MAX_VALUE - dailyLimit) Long.MAX_VALUE - balance else dailyLimit
     }
 
+    /** Maximum contractual gross profit, before tax. Used for both settlement and new-risk reservation. */
+    fun leverageCap(margin: Long, leverage: Int): Long =
+        if (leverage > 20) margin else margin + minOf(margin / 2L, Long.MAX_VALUE - margin)
+
     fun leverageRaw(margin: Long, leverage: Int, side: String, entryMilli: Long, closeMilli: Long): Long {
         if (margin <= 0L || entryMilli <= 0L) return 0L
         val move = BigDecimal.valueOf(closeMilli).subtract(BigDecimal.valueOf(entryMilli))
         val signed = if (side.equals("SHORT", ignoreCase = true)) move.negate() else move
-        val cap = if (leverage > 20) margin else margin + minOf(margin / 2L, Long.MAX_VALUE - margin)
+        val cap = leverageCap(margin, leverage)
         return BigDecimal.valueOf(margin).multiply(BigDecimal.valueOf(leverage.coerceAtLeast(1).toLong()))
             .multiply(signed).divide(BigDecimal.valueOf(entryMilli), 0, RoundingMode.HALF_UP)
             .coerceIn(BigDecimal.valueOf(-margin), BigDecimal.valueOf(cap)).longValueExact()
