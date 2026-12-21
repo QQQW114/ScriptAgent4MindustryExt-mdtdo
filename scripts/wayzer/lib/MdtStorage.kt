@@ -7592,6 +7592,19 @@ object MdtStorage {
         old
     }
 
+    /** 供同包补偿模块使用：带死锁重试的事务入口。 */
+    fun <T> inStockTransaction(block: Transaction.() -> T): T = transactionWithDeadlockRetry(block = block)
+
+    /** 供同包补偿模块使用：锁定全局水池并先按上海自然日结算当日补给，防止先补差再触发当日补给多拨。 */
+    fun lockStockV2StateForRestitutionInTx(
+        defaultFloorMdc: Long,
+        todayKey: String,
+        ts: Instant = now(),
+    ): Long = lockStockV2StateInTx(defaultFloorMdc, todayKey, ts)[StockV2State.payoutPoolMdc]
+
+    /** 供同包补偿模块使用：按无环锁序锁定正式账号生命周期行，防止与删号并发。 */
+    fun lockStockAccountLifecycleInTx(uid: String): Boolean = lockAccountLifecycleInTx(uid)
+
     /** 锁定正式账号生命周期行 Accounts(id)，防止与删号并发写出孤儿模拟盘行；账号不存在返回 false。 */
     private fun lockAccountLifecycleInTx(uid: String): Boolean {
         val accountId = accountIdFromSubjectUid(uid) ?: return false

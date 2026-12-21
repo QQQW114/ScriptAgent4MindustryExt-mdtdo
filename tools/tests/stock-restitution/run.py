@@ -34,6 +34,10 @@ interface WithUpgrade { val version: Int }
 object MdtStorage {
  const val UID_LENGTH=128
  fun <T> inTransaction(block:Transaction.()->T):T = transaction { block() }
+ fun <T> inStockTransaction(block:Transaction.()->T):T = transaction { block() }
+ fun lockStockV2StateForRestitutionInTx(defaultFloorMdc:Long,todayKey:String):Long =
+  StockV2State.selectAll().where { StockV2State.id eq "global" }.forUpdate().first()[StockV2State.payoutPoolMdc]
+ fun lockStockAccountLifecycleInTx(uid:String):Boolean = isPersistentAccountUid(uid)
 """+schema+"\n"+body("    fun isPersistentAccountUid(")+"\n}")
     jar=d/'check.jar'
     subprocess.run([str(K),str(adapter),str(ROOT/'scripts/wayzer/lib/StockV2Restitution.kt'),

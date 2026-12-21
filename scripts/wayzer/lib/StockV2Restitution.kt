@@ -131,10 +131,15 @@ object StockV2Restitution {
             "待补 ${q.due} MDC（${q.why}）" + if(q.due>0)
             "，按原规则应得 ${Math.addExact(srcNet,q.due)}，核对码 ${token(o,w,q)}" else ""
     }
-    private fun lockPool():Long = S.selectAll().where { S.id eq "global" }.forUpdate().firstOrNull()?.get(S.payoutPoolMdc)
-        ?: throw IllegalArgumentException("全服水池未初始化")
-    private fun lockCash(uid:String):Long = A.selectAll().where { A.id eq uid }.forUpdate().firstOrNull()?.get(A.cashMdc)
-        ?: throw IllegalArgumentException("模拟盘账户不存在；不自动建号")
+    private fun lockPool(poolFloorMdc:Long,todayKey:String):Long =
+        if (todayKey.isNotBlank()) MdtStorage.lockStockV2StateForRestitutionInTx(poolFloorMdc,todayKey)
+        else S.selectAll().where { S.id eq "global" }.forUpdate().firstOrNull()?.get(S.payoutPoolMdc)
+            ?: throw IllegalArgumentException("全服水池未初始化")
+    private fun lockCash(uid:String):Long {
+        require(MdtStorage.lockStockAccountLifecycleInTx(uid)) { "账号不存在或已注销" }
+        return A.selectAll().where { A.id eq uid }.forUpdate().firstOrNull()?.get(A.cashMdc)
+            ?: throw IllegalArgumentException("模拟盘账户不存在；不自动建号")
+    }
     private fun post(id:Int,uid:String,actor:String,op:String,reason:String,snapshot:String,
         delta:Long,cash:Long,pool:Long) {
         val nCash=Math.addExact(cash,delta); val nPool=Math.subtractExact(pool,delta)
@@ -152,7 +157,7 @@ object StockV2Restitution {
         "apply <单ID> <起UTC> <止UTC> <部署SHA> <原核对码> NO-PRIOR-CREDIT | show <单ID> | " +
         "undo-preview <单ID> | undo <单ID> <冲正核对码> CONFIRM-REVERSAL。游戏内请用 Unix 秒和 820f9ea，核对码保留64位。须先核实范围、版本及既往人工补发；默认不发放。"
     /** Caller must enforce stockMarket permission + core 4 / console for every mode, on the IO dispatcher. */
-    fun command(args:List<String>,actor:String):String {
+    fun command(args:List<String>,actor:String,poolFloorMdc:Long=1_000L,todayKey:String=""):String {
         val mode=args.firstOrNull() ?: return help
         return try {
             require(actor.isNotBlank() && actor.length<=MdtStorage.UID_LENGTH)
@@ -181,9 +186,9 @@ object StockV2Restitution {
                     val apply=mode=="apply"; require(args.size==(if(apply) 7 else 5)){help}
                     val id=args[1].toInt(); require(id>0); val w=window(args,2)
                     if(apply) require(args[6]=="NO-PRIOR-CREDIT"){"须核实部署与重复人工补偿后明确确认"}
-                    MdtStorage.inTransaction {
-                        if(!apply) return@inTransaction showQuote(readOne(id),w)
-                        val pool=lockPool(); status(id)?.let { return@inTransaction it }
+                    MdtStorage.inStockTransaction {
+                        if(!apply) return@inStockTransaction showQuote(readOne(id),w)
+                        val pool=lockPool(poolFloorMdc,todayKey); status(id)?.let { return@inStockTransaction it }
                         val first=readOne(id); val cash=lockCash(first.uid); val o=readOne(id,true)
                         require(o.uid==first.uid){"原单变化，请重做预览"}
                         val q=qSafe(o,w); require(q.due>0){q.why}; require(token(o,w,q)==args[5]){"预览不符，请重审"}
@@ -194,13 +199,13 @@ object StockV2Restitution {
                 "undo-preview","undo" -> {
                     val apply=mode=="undo"; require(args.size==(if(apply) 4 else 2)){help}
                     val id=args[1].toInt()
-                    MdtStorage.inTransaction {
-                        val pool=if(apply) lockPool() else 0L
-                        val r=journal(id,"CREDIT") ?: return@inTransaction "无补偿可冲正"
-                        if(journal(id,"REVERSAL")!=null) return@inTransaction "已冲正，不会重复扣款"
+                    MdtStorage.inStockTransaction {
+                        val pool=if(apply) lockPool(poolFloorMdc,todayKey) else 0L
+                        val r=journal(id,"CREDIT") ?: return@inStockTransaction "无补偿可冲正"
+                        if(journal(id,"REVERSAL")!=null) return@inStockTransaction "已冲正，不会重复扣款"
                         val uid=r[Journal.uid]; val amount=r[Journal.delta]
                         val key=digest(fields(POLICY,"reverse",id,uid,amount,r[Journal.provenance],r[Journal.snapshot]))
-                        if(!apply) return@inTransaction "#$id $uid 可申请冲正 $amount MDC（只从模拟盘退回公共池），核对码 $key"
+                        if(!apply) return@inStockTransaction "#$id $uid 可申请冲正 $amount MDC（只从模拟盘退回公共池），核对码 $key"
                         require(args[2]==key && args[3]=="CONFIRM-REVERSAL"){"冲正确认不匹配"}
                         post(id,uid,actor,"REVERSAL",fields("explicit reversal",key),r[Journal.snapshot],-amount,lockCash(uid),pool)
                         "#$id 已冲正 $amount MDC，原分录保留"

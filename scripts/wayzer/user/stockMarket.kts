@@ -670,6 +670,10 @@ private fun resetCycleCounters() {
     ctrOnlineSum.set(0L)
 }
 
+private fun syncStockPoolPolicy() {
+    MdtStorage.stockPoolPolicy(dailyPoolTopUpLimitMdc.coerceAtLeast(0L))
+}
+
 private fun buildEmptyMarketSnapshot(): MdtStorage.StockV2MarketSnapshot {
     val now = Instant.now()
     val today = MdtStorage.shanghaiDateString(now)
@@ -1236,7 +1240,7 @@ private fun computeNetWorthBreakdown(
 ): Triple<Long, Long, Long> {
     var holdingsVal = 0L
     snap.holdings.forEach { h ->
-        val price = symbolPriceMap[h.symbol] ?: 0L
+        val price = if (symbolPriceMap.isEmpty()) h.avgCostMilli else (symbolPriceMap[h.symbol] ?: 0L)
         holdingsVal += roundFloorMilliToMdc(h.shares, price)
     }
     var openMargin = 0L
@@ -1703,6 +1707,7 @@ private suspend fun executeSinglePulseLocked(
         """[{"type":"EVENT","pulse":$nextSeq,"symbol":"${escapeJson(ev.symbol)}","text":"${escapeJson(ev.headline)}"}]"""
     }
 
+    syncStockPoolPolicy()
     val commitRes = MdtStorage.commitStockV2Pulse(
         symbolUpdates = updates,
         activeRoundMillisDelta = roundMillisDelta,
@@ -2070,6 +2075,7 @@ private suspend fun doSubscribe(
             )
         }
         val grantFreeRegret = targetCycle == StockPlanCycle.MONTH && targetTier.regretRates != null
+        syncStockPoolPolicy()
         MdtStorage.purchaseStockV2Subscription(
             uid = uid,
             targetTier = targetTier.code,
@@ -2150,6 +2156,7 @@ private suspend fun doSpotSell(player: Player, symbol: String, shares: Long): St
     val nowSec = now.epochSecond
 
     val res = withContext(Dispatchers.IO) {
+        syncStockPoolPolicy()
         MdtStorage.executeStockV2SpotSell(
             uid = uid,
             symbol = spec.symbol,
@@ -2260,6 +2267,7 @@ private suspend fun doCloseLeverage(player: Player, positionId: Int): StockV2Act
     val nowSec = now.epochSecond
 
     val res = withContext(Dispatchers.IO) {
+        syncStockPoolPolicy()
         MdtStorage.closeStockV2LeveragePosition(
             uid = uid,
             positionId = positionId,
@@ -2339,6 +2347,7 @@ private suspend fun doApplyRegretCard(
     }
 
     val res = withContext(Dispatchers.IO) {
+        syncStockPoolPolicy()
         MdtStorage.applyStockV2RegretCard(
             uid = uid,
             positionId = positionId,
@@ -2568,7 +2577,12 @@ command("stockadmin", "社区模拟盘管理：状态/步进/手绘/事件/回�
                 launch(Dispatchers.game) {
                     if (!isCoreStockAdmin(player)) return@launch
                     val actor = player?.let { PlayerData[it].id } ?: "console"
-                    val outcome = runCatching { withContext(Dispatchers.IO) { MdtStorage.setStockPoolRefillOverride(actor, pct) } }
+                    val outcome = runCatching {
+                        withContext(Dispatchers.IO) {
+                            syncStockPoolPolicy()
+                            MdtStorage.setStockPoolRefillOverride(actor, pct)
+                        }
+                    }
                     if (outcome.isSuccess) {
                         val old = outcome.getOrNull() ?: poolRefillRatioPct.coerceIn(0, 100)
                         reply("[green]正常回水 $old% → $pct%，负池部分仍为 100%。".with())
@@ -2584,7 +2598,17 @@ command("stockadmin", "社区模拟盘管理：状态/步进/手绘/事件/回�
                 launch(Dispatchers.game) {
                     if (!isCoreStockAdmin(player)) return@launch
                     val actor = player?.let { PlayerData[it].id } ?: "console"
-                    val result = runCatching { withContext(Dispatchers.IO) { StockV2Restitution.command(params, actor) } }
+                    val result = runCatching {
+                        withContext(Dispatchers.IO) {
+                            syncStockPoolPolicy()
+                            StockV2Restitution.command(
+                                args = params,
+                                actor = actor,
+                                poolFloorMdc = dailyPoolFloorMdc.coerceAtLeast(0L),
+                                todayKey = MdtStorage.shanghaiDateString(Instant.now()),
+                            )
+                        }
+                    }
                     result.onFailure { logger.warning("[StockMarket] compensation request failed: ${it.javaClass.simpleName}") }
                     reply((result.getOrNull() ?: "[red]补差请求失败；请按原订单编号核对后再操作。").with())
                     if (result.isSuccess && params.firstOrNull() in setOf("apply", "undo")) refreshMarketSnapshot()
@@ -2856,7 +2880,7 @@ private fun cooldownDenyMessage(uid: String): String? {
 onEnable {
     stagedCrowd = emptyMap()
     crowdForSeq = -1L
-    MdtStorage.stockPoolPolicy(dailyPoolTopUpLimitMdc.coerceAtLeast(0L))
+    syncStockPoolPolicy()
     loadLeverageTutorialSeen()
     loadCooldownLocks()
     nextPulseJitterFactor = ThreadLocalRandom.current().nextDouble(0.85, 1.15)
