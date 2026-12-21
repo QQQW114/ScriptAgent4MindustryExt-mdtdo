@@ -274,7 +274,7 @@ private val adminHelpEntries = listOf(
     HelpEntryDef("signintoggle", "[yellow]签到系统开关", "开启或关闭每日/每周签到系统"),
     HelpEntryDef("signinadmin", "[yellow]签到管理", "查看今日签到统计或重置指定玩家当日/本周签到状态"),
     HelpEntryDef("stocktoggle", "[yellow]社区模拟盘开关", "开启或关闭社区模拟盘（停用后进入退场态：禁买/开仓/转入/订阅，仍可卖/平仓/转出）"),
-    HelpEntryDef("stockadmin", "[yellow]社区模拟盘管理", "查看状态、手动步进脉冲、触发事件或手绘 K 线（写操作仅限核心 4 级管理员/控制台）"),
+    HelpEntryDef("stockadmin", "[yellow]社区模拟盘管理", "查看状态、调回水比例、历史补差、手动步进脉冲、触发事件或手绘 K 线（写操作仅限核心 4 级管理员/控制台）"),
     HelpEntryDef("lotteryadmin", "[yellow]抽奖管理", "查看抽奖状态、开关系统或重载配置与笑话库"),
     HelpEntryDef("mdcmultiplier", "[yellow]结算MDC倍率", "查看/修改玩家结算MDC倍率"),
     HelpEntryDef("forumtoggle", "[pink]帖子系统开关", "开启或关闭/post帖子功能"),
