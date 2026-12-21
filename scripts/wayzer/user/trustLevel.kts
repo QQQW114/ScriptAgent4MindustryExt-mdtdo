@@ -161,7 +161,17 @@ fun isTrustAdmin(player: Player): Boolean = hasTrustLevel(player, "4")
 fun isSeniorAdmin(player: Player): Boolean = getTrustLevelCode(player) == "4-"
 fun isSeniorAdminOrHigher(player: Player): Boolean = hasTrustLevel(player, "4-")
 fun isPluginAdmin(player: Player): Boolean = getTrustLevelCode(player) == "3++"
-fun isPluginAdminOrHigher(player: Player): Boolean = hasTrustLevel(player, "3++")
+fun isPluginAdminOrHigher(levelCode: String): Boolean = trustLevelOrder(levelCode) >= trustLevelOrder("3++")
+fun isPluginAdminOrHigher(player: Player): Boolean = isPluginAdminOrHigher(getTrustLevelCode(player))
+
+/** For financial assignments: callers verify the live authenticated session and read on Dispatchers.IO.
+ * The game-thread cache may still be loading. A storage error or unknown stored code must not imply ordinary membership. */
+fun readAuthenticatedTrustLevelCode(uid: String, authenticatedNativeAdmin: Boolean): String? {
+    if (!MdtStorage.isPersistentAccountUid(uid)) return null
+    if (authenticatedNativeAdmin) return "4"
+    val raw = MdtStorage.getManualLevelCode(uid) ?: return defaultBoundTrustLevelCode()
+    return normalizeLevelCode(raw)
+}
 
 data class MailActorIdentity(
     val subjectUid: String,
