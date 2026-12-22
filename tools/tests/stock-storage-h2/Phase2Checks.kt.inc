@@ -4,7 +4,7 @@ private val gatePolicy = M.StockV2TierPolicy(5000000,5000000,100,500,20,true,3)
 private fun fresh2(tag:String,initPool:Long) {
  DBApi.db.value=Database.connect("jdbc:h2:mem:stage2_"+tag+";MODE=MySQL;DB_CLOSE_DELAY=-1;LOCK_TIMEOUT=10000",driver="org.h2.Driver",user="sa",password="")
  M.inTransaction {
-   SchemaUtils.create(M.Accounts,M.TrustProfiles,S,A,P,Y,M.StockV2Holdings,M.StockV2PoolDailyGrants,M.StockV2PoolRatioAudit)
+   SchemaUtils.create(M.Accounts,M.TrustProfiles,S,A,P,Y,M.StockV2Holdings,M.StockV2PoolDailyGrants,M.StockV2PoolRatioAudit,M.StockV2PersonalRiskAudit,M.StockV2OpeningPauseAudit)
    for(i in 1..4) {
     M.Accounts.insert{it[username]="fixture"+i;it[passwordHash]="not-a-password"}
     M.TrustProfiles.insert {it[id]="account:"+i;it[currentPoints]=500000}

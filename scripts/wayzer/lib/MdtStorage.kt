@@ -946,6 +946,14 @@ object MdtStorage {
         val updatedAt = timestamp("updated_at").defaultExpression(CurrentTimestamp)
     }
 
+    object StockV2PersonalRiskAudit : IntIdTable("MdtStockV2PersonalRiskAudit") {
+        val uid = varchar("uid", UID_LENGTH).index()
+        val beforeMdc = long("before_mdc").nullable()
+        val afterMdc = long("after_mdc")
+        val reason = varchar("reason", 24)
+        val changedAt = timestamp("changed_at").defaultExpression(CurrentTimestamp)
+    }
+
     object StockV2OpeningPauseAudit : IntIdTable("MdtStockV2OpeningPauseAudit") {
         val actorUid = varchar("actor_uid", UID_LENGTH)
         val previousPaused = bool("previous_paused")
@@ -1139,6 +1147,7 @@ object MdtStorage {
         StockV2PoolRatioAudit,
         StockV2PoolBalanceAudit,
         StockV2OpeningPauseAudit,
+        StockV2PersonalRiskAudit,
         StockV2Restitution.Journal,
     )
 
@@ -8581,6 +8590,16 @@ object MdtStorage {
     private fun riskSettingsInTx(): ResultRow = StockV2State.selectAll()
         .where { StockV2State.id eq STOCK_V2_GLOBAL_KEY }.first()
 
+    private fun auditPersonalRiskInTx(uid: String, before: Long?, after: Long, reason: String, ts: Instant) {
+        StockV2PersonalRiskAudit.insert {
+            it[StockV2PersonalRiskAudit.uid] = uid
+            it[beforeMdc] = before
+            it[afterMdc] = after
+            it[StockV2PersonalRiskAudit.reason] = reason
+            it[changedAt] = ts
+        }
+    }
+
     private fun personalRiskBalanceInTx(uid: String, row: ResultRow?, settings: ResultRow?, ts: Instant, persist: Boolean): Long {
         val limit = settings?.get(StockV2State.personalRiskLimit) ?: 10000L
         val today = shanghaiDateString(ts)
@@ -8590,21 +8609,30 @@ object MdtStorage {
         val grant = if (prior != null && priorDay.isNotEmpty() && today > priorDay) (settings?.get(StockV2State.personalRiskDailyRestore) ?: 1000L) else 0L
         val balance = BigInteger.valueOf(prior ?: limit).add(BigInteger.valueOf(grant))
             .min(BigInteger.valueOf(limit)).longValueExact()
-        if (persist) StockV2Accounts.update({ StockV2Accounts.id eq uid }) {
-            it[personalRiskBalance] = balance
-            it[personalRiskDay] = maxOf(priorDay, today)
+        if (persist && (prior != balance || priorDay < today)) {
+            StockV2Accounts.update({ StockV2Accounts.id eq uid }) {
+                it[personalRiskBalance] = balance
+                it[personalRiskDay] = maxOf(priorDay, today)
+            }
+            if (prior != balance || priorDay < today) {
+                val reason = if (prior == null) "INITIAL" else if (priorDay < today) "DAY_REFRESH" else "LIMIT_CLAMP"
+                auditPersonalRiskInTx(uid, prior, balance, reason, ts)
+            }
         }
         return balance
     }
 
-    private fun adjustPersonalRiskInTx(uid: String, pnl: Long, ts: Instant) {
+    private fun adjustPersonalRiskInTx(uid: String, pnl: Long, ts: Instant, reason: String = "SETTLEMENT") {
         val settings = riskSettingsInTx()
         val account = StockV2Accounts.selectAll().where { StockV2Accounts.id eq uid }.first()
         val existing = personalRiskBalanceInTx(uid, account, settings, ts, true)
         val balance = BigInteger.valueOf(existing).subtract(BigInteger.valueOf(pnl))
             .min(BigInteger.valueOf(settings[StockV2State.personalRiskLimit]))
             .max(BigInteger.valueOf(Long.MIN_VALUE)).longValueExact()
-        StockV2Accounts.update({ StockV2Accounts.id eq uid }) { it[personalRiskBalance] = balance }
+        if (balance != existing) {
+            StockV2Accounts.update({ StockV2Accounts.id eq uid }) { it[personalRiskBalance] = balance }
+            auditPersonalRiskInTx(uid, existing, balance, reason, ts)
+        }
     }
 
     private fun personalRiskRejectInTx(uid: String, addition: BigInteger, ts: Instant, replacementSymbol: String? = null): String? {
@@ -9456,7 +9484,7 @@ object MdtStorage {
             it[regretUsed] = true
             it[regretRefundMdc] = refund
         }
-        adjustPersonalRiskInTx(uid, refund, ts)
+        adjustPersonalRiskInTx(uid, refund, ts, "REGRET_REFUND")
         if (refund > 0L || cardPrice > 0L) {
             StockV2State.update({ StockV2State.id eq pool.key }) {
                 if (refund > 0L) {
@@ -9730,7 +9758,7 @@ object MdtStorage {
             val pnlEntries = accountPnlList[uid].orEmpty()
             // Apply the atomic pulse net P&L once, after every successful individual settlement.
             val pulseNet = pnlEntries.fold(0L) { sum, pnl -> Math.addExact(sum, pnl) }
-            adjustPersonalRiskInTx(uid, pulseNet, ts)
+            adjustPersonalRiskInTx(uid, pulseNet, ts, "PULSE_NET")
             val pnlEvents = parseStockV2WindowEvents(acc.pnlEvents5h, nowEpochSec)
             var dayProfit = acc.dayNetProfitMdc
             pnlEntries.forEach { pnl ->
@@ -9981,6 +10009,7 @@ object MdtStorage {
     fun deleteStockV2PlayerDataInTx(uid: String) {
         StockV2Positions.deleteWhere { StockV2Positions.uid eq uid }
         StockV2Holdings.deleteWhere { StockV2Holdings.uid eq uid }
+        StockV2PersonalRiskAudit.deleteWhere { StockV2PersonalRiskAudit.uid eq uid }
         StockV2Accounts.deleteWhere { StockV2Accounts.id eq uid }
     }
 }
