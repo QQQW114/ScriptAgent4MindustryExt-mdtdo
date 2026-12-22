@@ -62,7 +62,7 @@ onEnable {
                 fun update(c: BarCase) = M.StockV2PulseSymbolUpdate(c.symbol, c.open, c.high, c.low, c.close,
                     c.close, c.open, 10000, day, "", "", "")
                 fun pulse(bars: List<BarCase>) = M.commitStockV2Pulse(bars.map(::update), 0, false, null,
-                    { 0L }, 40, 50000, day, now, { it.status })
+                    { 0L }, 40, 50000, day, now, { it.status }, expectedPreviousPulse = M.loadStockV2MarketSnapshot().state.pulseSeq)
                 val first = pulse(cases)
                 val snap = M.loadPlayerStockV2Snapshot(uid, false, null, day, now)
                 val positions = (snap.openPositions + snap.recentSettled).associateBy { it.id }
