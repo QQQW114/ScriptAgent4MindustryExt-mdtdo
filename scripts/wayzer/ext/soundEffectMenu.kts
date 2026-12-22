@@ -690,7 +690,7 @@ private suspend fun openSoundSettingsModal(
                         cell = { growX(); padBottom(3f) },
                     )
                     row()
-                    table(background = MenuV4Theme.SURFACE_ALERT_BG, margin = 8f, cell = { growX(); padBottom(8f) }) {
+                    table(background = MenuV4Theme.SURFACE_INSET, margin = 8f, cell = { growX(); padBottom(8f) }) {
                         lastDiskSoundWarnings.take(4).forEachIndexed { idx, warn ->
                             if (idx > 0) row()
                             label(
