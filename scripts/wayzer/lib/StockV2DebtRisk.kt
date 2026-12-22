@@ -5,6 +5,50 @@ import java.math.BigInteger
 /** Public, symmetric admission limits; not a classification of individual players. */
 object StockV2DebtRisk {
     private const val POLICY_CEILING = 1_000_000_000_000L
+    const val DEFAULT_POOL_ALLOWANCE = 30_000L
+    const val MAX_POOL_ALLOWANCE = 1_000_000_000_000L
+
+    /** Ratios use exact integer HALF_UP; only the final unrepresentable upper price saturates. */
+    data class Bounds(val low: Long, val high: Long) {
+        private fun pct(x: Long, factor: Long) = BigInteger.valueOf(x).multiply(BigInteger.valueOf(factor))
+        // A decision uses the persisted last two closes, so restarting never clears the hold.
+        fun admits(side: String, previous: Long, current: Long): Boolean {
+            if (previous <= 0 || current <= 0) return false
+            return when (side) {
+                "LONG" -> minOf(previous,current) > 1_000L
+                "SHORT" -> pct(maxOf(previous,current),100L) < pct(high,95L)
+                else -> false
+            }
+        }
+    }
+
+    fun priceBounds(baseMilli: Long): Bounds {
+        val b = BigInteger.valueOf(baseMilli.coerceAtLeast(1_000L))
+        fun rounded(n: Long): Long = b.multiply(BigInteger.valueOf(n)).add(BigInteger.valueOf(50))
+            .divide(BigInteger.valueOf(100)).min(BigInteger.valueOf(Long.MAX_VALUE)).longValueExact()
+        return Bounds(0L, maxOf(2_000L, rounded(220)))
+    }
+
+    /** Mean-preserving tick rounding: a small negative move at one tick can reach zero. */
+    fun naturalClose(open: Long, delta: Double, draw01: Double, upper: Long): Long {
+        require(open >= 0L && upper > 0L && delta.isFinite() && draw01 >= 0.0 && draw01 < 1.0)
+        if (open == 0L) return 0L
+        val raw = (open * (1.0 + delta)).coerceIn(0.0,upper.toDouble())
+        val floor = raw.toLong().coerceIn(0L,upper)
+        return if (floor < upper && draw01 < raw - floor.toDouble()) floor + 1 else floor
+    }
+
+    /** For any split, proceeds sum <= floor(total shares * ceiling / 1000), and each
+     * sold share consumes at least floor(book average / 1000) of cost. Round conservatively
+     * on fractional legacy book prices; later and unrelated trades cannot spend the residual as cash. */
+    fun spotReserve(shares: Long, averageMilli: Long, upperMilli: Long): BigInteger {
+        require(shares >= 0L && averageMilli > 0L && upperMilli >= 0L)
+        if (averageMilli >= upperMilli) return BigInteger.ZERO
+        val quantity = BigInteger.valueOf(shares)
+        return quantity.multiply(BigInteger.valueOf(upperMilli)).divide(BigInteger.valueOf(1_000L))
+            .subtract(quantity.multiply(BigInteger.valueOf(averageMilli / 1_000L)))
+    }
+
     data class Policy(
         val maxLeverage: Int = 10,
         val ordinaryMax: Int = 5,

@@ -20,10 +20,10 @@ val seed=M.StockV2SymbolSeed("A","A","FREE",100000)
 val pol:(String)->M.StockV2TierPolicy = { M.StockV2TierPolicy(10000000,10000000,100,1000000,10,true,4) }
 fun state()=M.loadStockV2MarketSnapshot().state
 fun setpool(x:Long){M.inTransaction {S.update({S.id eq "global"}){it[payoutPoolMdc]=x}}}
-fun price(m:Long){M.inTransaction{Y.update({Y.id eq "A"}){it[lastPriceMilli]=m}}}
+fun price(m:Long){M.inTransaction{Y.update({Y.id eq "A"}){it[lastPriceMilli]=m;it[prevPriceMilli]=m}}}
 fun cash()=M.inTransaction{A.selectAll().where{A.id eq uid}.first()[A.cashMdc]}
 fun wallet()=M.inTransaction {M.TrustProfiles.selectAll().first()[M.TrustProfiles.currentPoints]}
-fun pulse(p:Long?,d:String=day)=M.commitStockV2Pulse(if(p==null) emptyList() else listOf(M.StockV2PulseSymbolUpdate("A",p,p,p,p,p,p,p,d,"","","")),0,false,null,::calcLeverageProfitTax,60,1000,d,tm,{""})
+fun pulse(p:Long?,d:String=day)=M.commitStockV2Pulse(if(p==null) emptyList() else listOf(M.StockV2PulseSymbolUpdate("A",p,p,p,p,p,p,p,d,"","","")),0,false,null,::calcLeverageProfitTax,60,1000,d,tm,{""},expectedPreviousPulse=state().pulseSeq)
 fun buy()=M.executeStockV2SpotBuy(uid,"A",1,1000,0,pol,tm,"127.0.0.1")
 fun sell()=M.executeStockV2SpotSell(uid,"A",1,::calcSpotSellFee,60,1000,day,tm,"127.0.0.1",{_,_,_->""})
 fun open(side:String="LONG",lev:Int=2,margin:Long=3000,maxP:Long=99,tp:Int=0,sl:Int=0)=M.openStockV2LeveragePosition(uid,"A",side,lev,margin,0.85,tp,sl,maxP,0,true,pol,tm,"127.0.0.1",profitSurchargeBps=0).also{check(it.ok){it.message}}
@@ -71,7 +71,7 @@ fun main(){
  price(100000);setpool(291);val t3=open();pulse(110000);val beforeR=cash()
  val race=together(2){close(t3.positionId)}.map{it as M.StockV2TradeResult}
  test("two real manual closes: one cash grant, one denial",race.count{it.ok}==1,cash()==beforeR+3585L,state().payoutPoolMdc== -294L)
- price(100000);setpool(Long.MIN_VALUE+50);check(buy().ok);pulse(200000);val beforeOverflow=cash()
+ price(100000);setpool(0);check(buy().ok);setpool(Long.MIN_VALUE+50);pulse(200000);val beforeOverflow=cash()
  test("unrepresentable pool debit aborts transaction, leaves holdings and cash untouched",runCatching{sell()}.isFailure,state().payoutPoolMdc==Long.MIN_VALUE+50,cash()==beforeOverflow,M.inTransaction{M.StockV2Holdings.selectAll().count()}==1L)
  setpool(0);check(sell().ok)
  setpool(-88)
@@ -103,6 +103,7 @@ fun main(){
  val lost=log("LEVERAGE","LONG",2,3000,100000,110000,288,3288,3,"no evidence")
  test("no cap evidence and pruned orders go to manual review",R.command(listOf("preview",lost.toString())+win,"console").contains("人工核查"),R.command(listOf("preview","200000")+win,"console").contains("未找到"))
  manualPoolChecks()
+ refundAndCostChecks()
  phase2Checks()
  println("ALL $n groups PASS")
 }
@@ -153,4 +154,30 @@ private fun manualPoolChecks() {
  val err=runCatching{set(444,nextDay)}.isFailure
  test("audit insertion failure rolls back both manual set and new-day grant",err,state().payoutPoolMdc==final,
     grantCount()==count+2,audits()==9L,state().totalDailyInjectedMdc==before.totalDailyInjectedMdc+2000)
+}
+
+private fun refundAndCostChecks() {
+ fixture("reserved_refunds",100,1000)
+ val loss=log("LEVERAGE","LONG",2,3000,100000,80000,-1200,1800,0,"synthetic normal-pool loss")
+ M.inTransaction { A.update({A.id eq uid}){it[freeRegretLeft]=1;it[pnlEvents5h]=""} }
+ check(placeIn(2,ordinary,lev=2,margin=100).ok)
+ fun refund(paid:Boolean)=M.applyStockV2RegretCard(uid,loss,paid,pol,86400,{_,_,_->600},{_,_,_->20},false,null,60,1000,day,tm,"192.0.2.1",allowanceForPool={50})
+ val stamp=financialFingerprint()
+ test("reserved pool balance cannot fund free or paid refunds; zero charge and no card consumed",
+      !refund(false).ok,!refund(true).ok,financialFingerprint()==stamp,
+      M.inTransaction{A.selectAll().where{A.id eq uid}.single()[A.freeRegretLeft]}==1)
+ writePool(ordinary,180)
+ val cashBefore=cash2(1);val paid=refund(true);val free=refund(false)
+ test("free card uses only uncommitted positive balance; a lower paid quote must not charge",
+      !paid.ok,free.ok,free.refundMdc==80L,cash2(1)==cashBefore+80L,fundOf(ordinary)==100L,fundOf(staff)==1000L)
+ fixture("fractional_cost",5000,5000)
+ price(10150L);check(purchaseIn(ordinary,3).ok);pulse(null);price(10000L)
+ fun part()=M.executeStockV2SpotSell(uid,"A",1,{_,_->0},60,1000,day,tm,"192.0.2.1",{_,_,_->""})
+ val a=part();val b=part()
+ val bar=M.StockV2PulseSymbolUpdate("A",10000,10000,0,0,0,10000,10000,day,"","","")
+ M.commitStockV2Pulse(listOf(bar),0,false,null,::calcLeverageProfitTax,60,1000,day,tm,{""},expectedPreviousPulse=state().pulseSeq)
+ val terminalLoss=M.inTransaction{P.selectAll().where{(P.uid eq uid) and (P.side eq "VOID")}.single()[P.realizedPnlMdc]}
+ test("fractional book cost is allocated once over partial sales then full delisting",
+      a.ok,b.ok,terminalLoss==-11L,a.realizedPnlMdc+b.realizedPnlMdc+terminalLoss==-11L,
+      cash2(1)==100000L-31L+20L)
 }
