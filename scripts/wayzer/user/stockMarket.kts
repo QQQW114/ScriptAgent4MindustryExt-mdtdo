@@ -7,6 +7,7 @@
 @file:Depends("wayzer/user/serverFeatureSettings", "服务器功能状态")
 @file:Depends("wayzer/maps", "对局结束与换图生命周期")
 @file:Depends("coreMindustry/menu", "MenuV4交易界面")
+@file:Depends("coreMindustry/utilTextInput", "操盘台新股录入文本输入")
 
 package wayzer.user
 
@@ -80,6 +81,7 @@ private val trustLevel = contextScript<TrustLevel>()
 private val seniorityLevel = contextScript<SeniorityLevel>()
 private val trustPoint = contextScript<TrustPoint>()
 private val riskAgreement = contextScript<RiskAgreement>()
+private val textInput = contextScript<coreMindustry.UtilTextInput>()
 
 // ==================== 配色常量（全服统一红涨绿跌 · 高对比调校） ====================
 private val COLOR_UP = "#ff6b72"       // 清爽珊瑚红（暗底高对比）
@@ -93,7 +95,7 @@ private val MONTH_SECONDS = 30L * 86_400L
 private val MAX_BARS_RETAINED = 24
 private val MAX_DRAW_QUEUE = 24
 private val MIN_LEVERAGE_MARGIN_MDC = 10L
-private val MIN_PRICE_MILLI = 1_000L
+private val MIN_PRICE_MILLI = 0L
 
 private val TIME_FMT_SHORT: DateTimeFormatter =
     DateTimeFormatter.ofPattern("MM-dd HH:mm").withZone(MdtStorage.SHANGHAI_ZONE)
@@ -114,6 +116,11 @@ private val debtAccountFloorMdc by config.key(2_500L, "负池高倍新仓账户�
 private val debtAccountMarginFactor by config.key(5, "负池高倍新仓账户名义额度的套餐保证金倍数")
 private val debtSymbolGrossCapMdc by config.key(100_000L, "负池高倍新仓同标的全服多空毛名义上限")
 private val debtTurnoverFactor by config.key(2, "负池高倍新仓5小时累计额度/账户额度")
+private val normalPoolDebtAllowanceMdc by config.key(30_000L, "普通池新增风险的负债容忍额(MDC)，不截断旧仓兑付")
+private val staffPoolDebtAllowanceMdc by config.key(30_000L, "管理池新增风险的负债容忍额(MDC)，与普通池独立")
+private fun poolDebtAllowance(pool: MdtStorage.StockPool): Long =
+    (if (pool == MdtStorage.StockPool.STAFF) staffPoolDebtAllowanceMdc else normalPoolDebtAllowanceMdc)
+        .coerceIn(0L, StockV2DebtRisk.MAX_POOL_ALLOWANCE)
 private fun currentDebtPolicy(): StockV2DebtRisk.Policy {
     val maximum = debtMaxLeverage.coerceIn(5, 100)
     return StockV2DebtRisk.Policy(maxLeverage = maximum, ordinaryMax = debtOrdinaryMaxLeverage.coerceIn(2, maximum),
@@ -122,7 +129,7 @@ private fun currentDebtPolicy(): StockV2DebtRisk.Policy {
 }
 private fun activeSurchargeBps() = newLeverageProfitSurchargeBps.coerceIn(0,100)
 private fun crowdCeiling(symbol: String): Int =
-    (if ((SYMBOL_SPEC_MAP[symbol]?.tierRequired?.order ?: 0) >= StockPlanTier.PRO.order) crowdBrakeHighBps else crowdBrakeBps).coerceIn(0,500)
+    (if ((resolveSymbolSpec(symbol)?.tierRequired?.order ?: 0) >= StockPlanTier.PRO.order) crowdBrakeHighBps else crowdBrakeBps).coerceIn(0,500)
 private val requiredSeniorityLevel by config.key(0, "模拟盘交易最低资历等级(默认0即已登录即可)")
 private val pvpMarketHalted by config.key(true, "PvP模式是否自动休市停盘")
 private val enableGlobalBroadcast by config.key(false, "是否允许向全服公屏广播模拟盘大事件(默认关闭)")
@@ -557,6 +564,126 @@ private val SYMBOL_SPECS: List<StockV2SymbolSpec> = listOf(
 
 private val SYMBOL_SPEC_MAP: Map<String, StockV2SymbolSpec> = SYMBOL_SPECS.associateBy { it.symbol }
 
+private fun dynamicSpecForRecord(rec: MdtStorage.StockV2SymbolRecord): StockV2SymbolSpec {
+    val tier = StockPlanTier.fromCode(rec.tierRequired)
+    return when (tier) {
+        StockPlanTier.FREE -> StockV2SymbolSpec(
+            symbol = rec.symbol,
+            name = rec.name,
+            tierRequired = tier,
+            basePriceMilli = rec.basePriceMilli,
+            maxHoldingShares = 400L,
+            sigmaMin = 0.015,
+            sigmaMax = 0.040,
+            wickFactor = 0.55,
+            style = SymbolStyle.ENTRY_GENTLE,
+            themeTag = "扩展新股",
+            driverDesc = "随在线人数与社区活动温和波动",
+            sprite = "star",
+            tagline = "管理员发行新股 · 入门稳健",
+        )
+        StockPlanTier.GO -> StockV2SymbolSpec(
+            symbol = rec.symbol,
+            name = rec.name,
+            tierRequired = tier,
+            basePriceMilli = rec.basePriceMilli,
+            maxHoldingShares = 250L,
+            sigmaMin = 0.025,
+            sigmaMax = 0.060,
+            wickFactor = 0.70,
+            style = SymbolStyle.MID_STEADY,
+            themeTag = "扩展新股",
+            driverDesc = "随签到与社区互动中幅波动",
+            sprite = "star",
+            tagline = "管理员发行新股 · Go 档活跃",
+        )
+        StockPlanTier.PLUS -> StockV2SymbolSpec(
+            symbol = rec.symbol,
+            name = rec.name,
+            tierRequired = tier,
+            basePriceMilli = rec.basePriceMilli,
+            maxHoldingShares = 160L,
+            sigmaMin = 0.035,
+            sigmaMax = 0.085,
+            wickFactor = 0.85,
+            style = SymbolStyle.HIGH_SLOW_UP,
+            themeTag = "扩展新股",
+            driverDesc = "随社区综合活跃度宽幅波动",
+            sprite = "star",
+            tagline = "管理员发行新股 · Plus 档趋势",
+        )
+        StockPlanTier.PRO -> StockV2SymbolSpec(
+            symbol = rec.symbol,
+            name = rec.name,
+            tierRequired = tier,
+            basePriceMilli = rec.basePriceMilli,
+            maxHoldingShares = 100L,
+            sigmaMin = 0.050,
+            sigmaMax = 0.115,
+            wickFactor = 1.00,
+            style = SymbolStyle.PRO_HARDCORE,
+            themeTag = "扩展新股",
+            driverDesc = "随高阶科技活跃度剧烈博弈",
+            sprite = "star",
+            tagline = "管理员发行新股 · Pro 档硬核",
+        )
+        StockPlanTier.ULTRA -> StockV2SymbolSpec(
+            symbol = rec.symbol,
+            name = rec.name,
+            tierRequired = tier,
+            basePriceMilli = rec.basePriceMilli,
+            maxHoldingShares = 60L,
+            sigmaMin = 0.070,
+            sigmaMax = 0.155,
+            wickFactor = 1.25,
+            style = SymbolStyle.ULTRA_ROLLER,
+            themeTag = "扩展新股",
+            driverDesc = "高波动妖股 · 高频上下插针",
+            sprite = "star",
+            tagline = "管理员发行新股 · Ultra 档极险",
+        )
+    }
+}
+
+private fun resolveSymbolSpec(
+    symbol: String,
+    snap: MdtStorage.StockV2MarketSnapshot = cachedMarketSnapshot,
+): StockV2SymbolSpec? {
+    val key = symbol.trim().uppercase(Locale.ROOT)
+    SYMBOL_SPEC_MAP[key]?.let { return it }
+    val rec = snap.symbols.firstOrNull { it.symbol.equals(key, ignoreCase = true) } ?: return null
+    return dynamicSpecForRecord(rec)
+}
+
+private fun orderedMarketSymbols(
+    snap: MdtStorage.StockV2MarketSnapshot,
+): List<MdtStorage.StockV2SymbolRecord> {
+    val byCode = snap.symbols.associateBy { it.symbol }
+    val builtIn = SYMBOL_SPECS.mapNotNull { byCode[it.symbol] }
+    val builtInCodes = SYMBOL_SPEC_MAP.keys
+    val custom = snap.symbols
+        .filter { it.symbol !in builtInCodes }
+        .sortedWith(
+            compareBy<MdtStorage.StockV2SymbolRecord>(
+                { StockPlanTier.fromCode(it.tierRequired).order },
+                { it.basePriceMilli },
+                { it.symbol },
+            )
+        )
+    return builtIn + custom
+}
+
+private fun parseBasePriceMilli(raw: String): Long? {
+    val text = raw.trim()
+    if (text.isEmpty() || text.startsWith("+") || text.startsWith("-")) return null
+    val bd = text.toBigDecimalOrNull() ?: return null
+    if (bd.signum() <= 0) return null
+    val milli = runCatching {
+        bd.multiply(BigDecimal(1_000L)).setScale(0, RoundingMode.HALF_UP).longValueExact()
+    }.getOrNull() ?: return null
+    return milli.takeIf { it in MdtStorage.STOCK_V2_MIN_BASE_PRICE_MILLI..MdtStorage.STOCK_V2_MAX_BASE_PRICE_MILLI }
+}
+
 private val DEFAULT_SYMBOL_SEEDS: List<MdtStorage.StockV2SymbolSeed> = SYMBOL_SPECS.map {
     MdtStorage.StockV2SymbolSeed(
         symbol = it.symbol,
@@ -619,6 +746,7 @@ private val marketMutex = Mutex()
 // Only a successful pulse may stage discounts for the following pulse. UI refresh/individual orders never write this.
 private var crowdForSeq = -1L
 private var stagedCrowd = emptyMap<String, Double>()
+private var crowdListingGeneration = emptyMap<String, Long>()
 @Volatile private var cachedMarketSnapshot: MdtStorage.StockV2MarketSnapshot = buildEmptyMarketSnapshot()
 @Volatile private var lastPulseCheckMillis: Long = System.currentTimeMillis()
 @Volatile private var openAccumulatedPulseMillis: Long = 0L
@@ -916,7 +1044,7 @@ private fun formatPrice(milli: Long): String =
 private fun formatMdc(value: Long): String = String.format(Locale.US, "%,d", value)
 
 private fun formatPct(currentMilli: Long, baseMilli: Long): String {
-    if (baseMilli <= 0L) return "0.00%"
+    if (baseMilli <= 0L) return "—"
     val pct = (currentMilli - baseMilli) * 100.0 / baseMilli.toDouble()
     val sign = if (pct > 0.0001) "+" else ""
     return String.format(Locale.ROOT, "%s%.2f%%", sign, pct)
@@ -926,6 +1054,14 @@ private fun changeColor(currentMilli: Long, baseMilli: Long): String = when {
     currentMilli > baseMilli -> COLOR_UP
     currentMilli < baseMilli -> COLOR_DOWN
     else -> COLOR_FLAT
+}
+
+private fun formatRelistCooldown(delistedAt: Instant?, now: Instant = Instant.now()): String {
+    if (delistedAt == null) return "退市冷却中 · 等待确认退市时间"
+    val wait = java.time.Duration.between(now, delistedAt.plusSeconds(MdtStorage.STOCK_V2_RELIST_SECONDS))
+    if (wait.isNegative || wait.isZero) return "冷却已满 · 待重新上市"
+    val seconds = (wait.seconds + if (wait.nano > 0) 1L else 0L).coerceAtMost(MdtStorage.STOCK_V2_RELIST_SECONDS)
+    return "退市冷却中 · 剩余 " + formatDurationShort(seconds)
 }
 
 private fun formatDurationShort(totalSec: Long): String {
@@ -1009,16 +1145,16 @@ private fun parseSingleDrawToken(rawToken: String): StockV2DrawToken? {
         }
         lower.startsWith("abs:") -> {
             val milli = lower.removePrefix("abs:").toLongOrNull() ?: return null
-            if (milli < MIN_PRICE_MILLI) return null
+            if (milli < 0L) return null
             StockV2DrawToken("abs:$milli", isAbs = true, value = milli, isSpike = false)
         }
         t.startsWith("@") -> {
             val bd = t.removePrefix("@").trim().toBigDecimalOrNull() ?: return null
-            if (bd <= BigDecimal.ZERO) return null
+            if (bd.signum() < 0) return null
             val milli = runCatching {
                 bd.movePointRight(3).setScale(0, RoundingMode.HALF_UP).longValueExact()
             }.getOrNull() ?: return null
-            if (milli < MIN_PRICE_MILLI) return null
+            if (milli == 0L && bd.signum() > 0) return null // Only explicit zero may delist.
             StockV2DrawToken("abs:$milli", isAbs = true, value = milli, isSpike = false)
         }
         else -> {
@@ -1310,30 +1446,31 @@ private fun resolveEffectiveTier(account: MdtStorage.StockV2AccountRecord, nowEp
 }
 
 private fun buildSpotSellNote(symbol: String, shares: Long, grossMdc: Long, realizedPnlMdc: Long): String {
-    val name = SYMBOL_SPEC_MAP[symbol]?.name ?: symbol
+    val name = resolveSymbolSpec(symbol)?.name ?: symbol
     val pnlText = if (realizedPnlMdc >= 0L) "盈利 +${realizedPnlMdc}" else "亏损 ${realizedPnlMdc}"
     return "卖出 $name ${shares}股，成交 ${grossMdc} MDC，$pnlText MDC".take(128)
 }
 
 private fun buildManualCloseNote(symbol: String, closePriceMilli: Long, realizedPnlMdc: Long, payoutMdc: Long): String {
-    val name = SYMBOL_SPEC_MAP[symbol]?.name ?: symbol
+    val name = resolveSymbolSpec(symbol)?.name ?: symbol
     val pnlText = if (realizedPnlMdc >= 0L) "盈利 +${realizedPnlMdc}" else "亏损 ${realizedPnlMdc}"
     return "手动平仓 $name，平仓价 ${formatPrice(closePriceMilli)}，$pnlText MDC，回款 ${payoutMdc} MDC".take(128)
 }
 
 private fun buildPulseSettlementNote(notice: MdtStorage.StockV2SettlementNotice): String {
-    val name = SYMBOL_SPEC_MAP[notice.symbol]?.name ?: notice.symbol
+    val name = resolveSymbolSpec(notice.symbol)?.name ?: notice.symbol
     val dir = if (notice.side == "SHORT") "买跌" else "买涨"
     val reason = when (notice.status) {
         "LIQUIDATED" -> "触发强平爆仓"
         "AUTO_TP" -> "触发自动止盈"
         "AUTO_SL" -> "触发自动止损"
         "EXPIRED" -> "达到最长持仓自动平仓"
+        "DELISTED" -> "归零退市结算"
         else -> "自动结算"
     }
     val pnlText = if (notice.realizedPnlMdc >= 0L) "+${notice.realizedPnlMdc}" else "${notice.realizedPnlMdc}"
     val capHint = if (notice.poolCapped) "（受水池封顶）" else ""
-    if (notice.status == "LIQUIDATED" && notice.candleCloseMilli > 0L) {
+    if (notice.status == "LIQUIDATED" && (notice.candleOpenMilli > 0L || notice.candleHighMilli > 0L)) {
         val isShort = notice.side == "SHORT"
         val extremeTxt = if (isShort) "冲高${formatPrice(notice.candleHighMilli)}" else "下探${formatPrice(notice.candleLowMilli)}"
         val washoutTag = if ((!isShort && notice.candleCloseMilli > notice.candleOpenMilli) ||
@@ -1381,7 +1518,7 @@ private fun buildSymbolDriverSummary(symbol: String): String {
         "ANUK" -> "上轮高阶科技建造/摧毁 ${prevPulseHighBlocks} · 双向宽幅博弈"
         "SING" -> "高爆发概念妖股 · 偶发急拉后急杀，长期赔率偏空"
         "THOR" -> "极端双面过山车 · 高频上下插针，高倍极易归零"
-        else -> SYMBOL_SPEC_MAP[symbol]?.driverDesc ?: "随市场随机震荡"
+        else -> resolveSymbolSpec(symbol)?.driverDesc ?: "随市场随机震荡"
     }
 }
 
@@ -1394,7 +1531,7 @@ private fun previewLeverageOrder(
     stopLossPct: Int,
 ): StockV2LeveragePreview? {
     val rec = cachedMarketSnapshot.symbols.firstOrNull { it.symbol.equals(symbol, ignoreCase = true) } ?: return null
-    val entry = rec.lastPriceMilli.coerceAtLeast(MIN_PRICE_MILLI)
+    val entry = rec.lastPriceMilli.takeIf { it > 0L } ?: return null
     val lev = leverage.coerceIn(2, 100)
     val normSide = if (side.equals("SHORT", ignoreCase = true)) "SHORT" else "LONG"
     val cushion = leverageCushion(lev)
@@ -1463,7 +1600,7 @@ private fun previewRegretCard(
     val usePaid = snap.account.freeRegretLeft <= 0
     if (!usePaid) {
         val capNote = if (refund < rawRefund) "（受水池封顶）" else ""
-        return StockV2RegretPreview(true, "消耗 1 次月卡免费后悔$capNote", orderLoss, totalOffset, eligLoss, refund, false, 0L, remSec, false)
+        return StockV2RegretPreview(true, "免费卡预估返还额$capNote；原池可用的未承诺余额不足时，返还可能减少或为零", orderLoss, totalOffset, eligLoss, refund, false, 0L, remSec, false)
     }
     val limit = ctx.effectiveTier.effectivePaidRegretLimit(snap.account.planCycle)
     if (limit <= 0) {
@@ -1479,7 +1616,7 @@ private fun previewRegretCard(
             gain5h = totalOffset, elig = eligLoss, refund = refund, paid = true, price = cardPrice, remSec = remSec, inv = true
         )
     }
-    return StockV2RegretPreview(true, "临时加购 ${cardPrice} MDC 挽回 ${refund} MDC", orderLoss, totalOffset, eligLoss, refund, true, cardPrice, remSec, false)
+    return StockV2RegretPreview(true, "卡价 ${cardPrice} MDC，预计返还 ${refund} MDC；原池未承诺余额不足时不扣费，待水池恢复再试", orderLoss, totalOffset, eligLoss, refund, true, cardPrice, remSec, false)
 }
 
 // ==================== 定价与脉冲引擎（§C3） ====================
@@ -1491,10 +1628,9 @@ private fun computeNextSymbolUpdate(
     eventScript: StockV2EventScript?,
     eventBps: Int,
 ): MdtStorage.StockV2PulseSymbolUpdate {
-    val spec = SYMBOL_SPEC_MAP[rec.symbol]
-    val base = (spec?.basePriceMilli ?: rec.basePriceMilli).coerceAtLeast(MIN_PRICE_MILLI)
-    val minP = max(MIN_PRICE_MILLI, (base * 0.45).roundToLong())
-    val maxP = max(minP + 1_000L, (base * 2.20).roundToLong())
+    val spec = SYMBOL_SPEC_MAP[rec.symbol] ?: dynamicSpecForRecord(rec)
+    val base = rec.basePriceMilli.coerceAtLeast(MIN_PRICE_MILLI)
+    val (minP, maxP) = StockV2DebtRisk.priceBounds(base)
     val open = rec.lastPriceMilli.coerceIn(minP, maxP)
     val sigmaMin = spec?.sigmaMin ?: 0.02
     val sigmaMax = spec?.sigmaMax ?: 0.06
@@ -1508,7 +1644,11 @@ private fun computeNextSymbolUpdate(
     val low: Long
     var newEventText = rec.lastEventText
 
-    if (drawQueue.isNotEmpty()) {
+    if (open == 0L) {
+        close = 0L; high = 0L; low = 0L
+        drawQueue.clear()
+        newEventText = "已归零退市"
+    } else if (drawQueue.isNotEmpty()) {
         val head = drawQueue.removeAt(0)
         close = if (head.isAbs) {
             head.value.coerceIn(minP, maxP)
@@ -1531,10 +1671,6 @@ private fun computeNextSymbolUpdate(
             low = (min(open, close) - if (close <= open) dirWick else 0L).coerceIn(minP, maxP)
         }
     } else {
-        // 极弱柔边界回归（绝不超过交易成本，彻底杜绝抄底/摸顶印钞）
-        val ratio = (open - base).toDouble() / base.toDouble()
-        val reversion = (-ratio * 0.008).coerceIn(-0.006, 0.006)
-
         val avgOnline = if (ctrOnlineSamples.get() > 0L) {
             (ctrOnlineSum.get() / ctrOnlineSamples.get()).toInt().coerceAtLeast(0)
         } else {
@@ -1597,8 +1733,6 @@ private fun computeNextSymbolUpdate(
             null -> rng.nextDouble(-sigma, sigma) - 0.0008
         }
 
-        delta += reversion
-        val baseDelta = delta
         // Positive and negative *final natural* moves shrink by the same factor. No forced move from a position change.
         if (eventScript == null) delta *= 1.0 - crowdBrake
 
@@ -1607,17 +1741,8 @@ private fun computeNextSymbolUpdate(
             newEventText = eventScript.headline.take(128)
         }
 
-        var candidate = (open * (1.0 + delta)).roundToLong().coerceIn(minP, maxP)
-        val naturalDirection = (open * (1.0 + baseDelta)).roundToLong().coerceIn(minP, maxP).compareTo(open)
-        if (candidate == open && crowdBrake > 0.0 && eventScript == null && naturalDirection != 0) {
-            // Reducing an existing move must never flip its sign through the legacy random flat-price fallback.
-            candidate = (open + naturalDirection.toLong()).coerceIn(minP, maxP)
-        } else if (candidate == open) {
-            val step = rng.nextLong(100L, 400L)
-            candidate = if (rng.nextBoolean()) (open + step).coerceAtMost(maxP) else (open - step).coerceAtLeast(minP)
-            if (candidate == open) candidate = (open + 100L).coerceAtMost(maxP)
-        }
-        close = candidate
+        // An outward or sub-tick move may produce an unchanged close. Never manufacture a reverse move.
+        close = StockV2DebtRisk.naturalClose(open,delta,rng.nextDouble(),maxP)
         // 常规 K 线仅在收涨/收跌同侧生成自然影线，反向影线默认归零（彻底杜绝猜对方向仍被随机巨针误杀）；
         // 仅按档位以低概率触发显式「盘中双向插针洗盘」并写入事件提示，确保高倍杠杆依然维持严格负期望且体感透明。
         val sameSideWick = (open * rng.nextDouble(0.0, max(0.15 * sigma, wickFactor * 0.65 * sigma))).roundToLong()
@@ -1643,14 +1768,16 @@ private fun computeNextSymbolUpdate(
     }
 
     val bars = parseBarsCompact(rec.barsCompact).toMutableList()
-    bars += StockV2Bar(nextPulseSeq, open, high, low, close)
+    val effectiveLow = if (close > 0L) low.coerceAtLeast(1L) else 0L
+    if (close == 0L) { drawQueue.clear(); newEventText = "收盘归零，标的已退市" }
+    bars += StockV2Bar(nextPulseSeq, open, high, effectiveLow, close)
     val dayOpen = if (rec.dayKey != todayKey) open else rec.dayOpenMilli.coerceIn(minP, maxP)
 
     return MdtStorage.StockV2PulseSymbolUpdate(
         symbol = rec.symbol,
         openMilli = open,
         highMilli = high,
-        lowMilli = low,
+        lowMilli = effectiveLow,
         closeMilli = close,
         lastPriceMilli = close,
         prevPriceMilli = open,
@@ -1659,6 +1786,7 @@ private fun computeNextSymbolUpdate(
         barsCompact = encodeBarsCompact(bars),
         drawQueueCompact = encodeDrawQueueCompact(drawQueue),
         lastEventText = newEventText,
+        listingGeneration = rec.listingGeneration,
     )
 }
 
@@ -1681,9 +1809,12 @@ private data class PulseRunOutcome(
     val payoutPoolMdc: Long,
 )
 
+private class ManualStockEventUnavailable : IllegalStateException()
+
 private suspend fun executeSinglePulseLocked(
     roundMillisDelta: Long,
     forceEventSymbol: String? = null,
+    expectedEventGeneration: Long? = null,
 ): PulseRunOutcome {
     val now = Instant.now()
     val todayKey = MdtStorage.shanghaiDateString(now)
@@ -1703,6 +1834,9 @@ private suspend fun executeSinglePulseLocked(
     }
 
     val snap = MdtStorage.loadStockV2MarketSnapshot()
+    if (forceEventSymbol != null && expectedEventGeneration != null &&
+        snap.symbols.none { it.symbol == forceEventSymbol && it.listingGeneration == expectedEventGeneration && it.lastPriceMilli > 0L })
+        throw ManualStockEventUnavailable()
     val nextSeq = snap.state.pulseSeq + 1L
     val thresholdMs = effectiveRoundMinutes.coerceAtLeast(1) * 60_000L
     val totalRoundMs = snap.state.activeRoundMillis + roundMillisDelta
@@ -1711,18 +1845,20 @@ private suspend fun executeSinglePulseLocked(
     var chosenScript: StockV2EventScript? = null
     var chosenBps = 0
     if (shouldTriggerEvent) {
-        val pool = if (!forceEventSymbol.isNullOrBlank()) {
-            EVENT_SCRIPTS.filter { it.symbol.equals(forceEventSymbol, ignoreCase = true) }.ifEmpty { EVENT_SCRIPTS }
-        } else {
-            EVENT_SCRIPTS
+        val live = snap.symbols.filter { it.lastPriceMilli > 0L }.mapTo(hashSetOf()) { it.symbol }
+        val pool = EVENT_SCRIPTS.filter { it.symbol in live && (forceEventSymbol == null || forceEventSymbol == "*" || it.symbol.equals(forceEventSymbol,true)) }
+        if (forceEventSymbol != null && pool.isEmpty()) throw ManualStockEventUnavailable()
+        if (pool.isNotEmpty()) {
+            val event = pool[ThreadLocalRandom.current().nextInt(pool.size)]
+            chosenScript = event
+            val lo = min(event.minBps,event.maxBps)
+            val hi = max(event.minBps,event.maxBps)
+            chosenBps = if (lo == hi) lo else ThreadLocalRandom.current().nextInt(lo,hi + 1)
         }
-        chosenScript = pool[ThreadLocalRandom.current().nextInt(pool.size)]
-        val lo = min(chosenScript.minBps, chosenScript.maxBps)
-        val hi = max(chosenScript.minBps, chosenScript.maxBps)
-        chosenBps = if (lo == hi) lo else ThreadLocalRandom.current().nextInt(lo, hi + 1)
     }
 
-    val priorCrowd = if (crowdForSeq == nextSeq) stagedCrowd else emptyMap()
+    val generations = snap.symbols.associate { it.symbol to it.listingGeneration }
+    val priorCrowd = if (crowdForSeq == nextSeq) stagedCrowd.filterKeys { crowdListingGeneration[it] == generations[it] } else emptyMap()
     val nextCrowd = snap.symbols.associate { rec ->
         val cap = crowdCeiling(rec.symbol)
         val target = StockV2Crowding.brake(
@@ -1750,6 +1886,7 @@ private suspend fun executeSinglePulseLocked(
 
     syncStockPoolPolicy()
     val commitRes = MdtStorage.commitStockV2Pulse(
+        expectedPreviousPulse = snap.state.pulseSeq,
         symbolUpdates = updates,
         activeRoundMillisDelta = roundMillisDelta,
         resetRoundMillis = totalRoundMs >= thresholdMs,
@@ -1763,6 +1900,7 @@ private suspend fun executeSinglePulseLocked(
     )
 
     val avgOnline = if (ctrOnlineSamples.get() > 0L) (ctrOnlineSum.get() / ctrOnlineSamples.get()).toInt().coerceAtLeast(0) else 0
+    crowdListingGeneration = generations
     stagedCrowd = nextCrowd
     crowdForSeq = commitRes.pulseSeq + 1L
     snapshotPrevPulseDrivers(avgOnline, lastSignInDelta)
@@ -1804,7 +1942,7 @@ private fun maybeBroadcastBigLossOnGameThread(
     lastLossBroadcastAtMs[uid] = nowMs
 
     val cleanName = MenuV4Theme.stripColorMarkup(playerName).ifBlank { "某玩家" }.take(24)
-    val symName = SYMBOL_SPEC_MAP[symbol]?.name ?: symbol
+    val symName = resolveSymbolSpec(symbol)?.name ?: symbol
     val dirText = if (side.equals("SHORT", ignoreCase = true)) "做空" else "做多"
     val msg = if (isLiq) {
         "[#ff6b72]【赛普罗防上头警报】[] 玩家 [accent]$cleanName[] 在 [white]「$symName」[] 开 [#ffd37f]${leverage}x $dirText[] 遭遇插针强平爆仓，单笔亏损 [#ff6b72]-${formatMdc(loss)} MDC[]！[lightgray]（本服仅播报亏损以警醒众人，高倍模拟赔率偏空，切勿现实模仿）"
@@ -1829,12 +1967,12 @@ private suspend fun dispatchPulseNotifications(outcome: PulseRunOutcome) {
             val uid = PlayerData[p].id
             val mine = settlementsByUid[uid].orEmpty()
             mine.forEach { notice ->
-                val name = SYMBOL_SPEC_MAP[notice.symbol]?.name ?: notice.symbol
+                val name = resolveSymbolSpec(notice.symbol)?.name ?: notice.symbol
                 val dir = if (notice.side == "SHORT") "买跌" else "买涨"
                 when (notice.status) {
                     "LIQUIDATED" -> {
                         pendingLiquidationAlerts[uid] = notice
-                        val candleDetail = if (notice.candleCloseMilli > 0L) {
+                        val candleDetail = if (notice.candleOpenMilli > 0L || notice.candleHighMilli > 0L) {
                             val isShort = notice.side == "SHORT"
                             val extremePart = if (isShort) {
                                 "盘中冲高至 ${formatPrice(notice.candleHighMilli)}"
@@ -1855,6 +1993,9 @@ private suspend fun dispatchPulseNotifications(outcome: PulseRunOutcome) {
                     )
                     "AUTO_SL" -> p.sendMessage(
                         "[yellow]【模拟盘自动止损】[] $name ${notice.leverage}x $dir 已在 ${formatPrice(notice.closePriceMilli)} 平仓，净盈亏 ${notice.realizedPnlMdc} MDC，回款 ${notice.payoutMdc} MDC。"
+                    )
+                    "DELISTED" -> p.sendMessage(
+                        "[gray]【模拟盘退市结算】[] $name 已归零，${notice.leverage}x $dir 已结清，回款 ${notice.payoutMdc} MDC。"
                     )
                     "EXPIRED" -> p.sendMessage(
                         "[cyan]【模拟盘到期平仓】[] $name ${notice.leverage}x $dir 达到最长持仓脉冲，净盈亏 ${if (notice.realizedPnlMdc >= 0L) "+${notice.realizedPnlMdc}" else "${notice.realizedPnlMdc}"} MDC，回款 ${notice.payoutMdc} MDC。"
@@ -2146,7 +2287,7 @@ private suspend fun doSubscribe(
     return StockV2ActionResult(res.ok, res.message)
 }
 
-private suspend fun doSpotBuy(player: Player, symbol: String, shares: Long): StockV2ActionResult {
+private suspend fun doSpotBuy(player: Player, symbol: String, shares: Long, expectedGeneration: Long): StockV2ActionResult {
     val st = currentMarketStatus()
     if (st != MarketStatus.OPEN) return StockV2ActionResult(false, marketStatusDeniedMessage(st))
     val (okElig, msgElig) = checkAccountEligibility(player)
@@ -2157,7 +2298,7 @@ private suspend fun doSpotBuy(player: Player, symbol: String, shares: Long): Sto
     val stAfter = withContext(Dispatchers.game) { currentMarketStatus() }
     if (stAfter != MarketStatus.OPEN) return StockV2ActionResult(false, marketStatusDeniedMessage(stAfter))
 
-    val spec = SYMBOL_SPEC_MAP[symbol.trim().uppercase(Locale.ROOT)]
+    val spec = resolveSymbolSpec(symbol)
         ?: return StockV2ActionResult(false, "未找到标的 $symbol。")
     if (shares <= 0L) return StockV2ActionResult(false, "买入股数必须大于 0。")
 
@@ -2171,6 +2312,9 @@ private suspend fun doSpotBuy(player: Player, symbol: String, shares: Long): Sto
     val membership = resolveStockMembership(player, uid) ?: return StockV2ActionResult(false, poolLookupFailure)
     val res = withContext(Dispatchers.IO) {
         MdtStorage.executeStockV2SpotBuy(
+            expectedGeneration = expectedGeneration,
+            poolDebtAllowanceMdc = poolDebtAllowance(membership.pool),
+            todayKey = todayKey,
             uid = uid,
             pool = membership.pool,
             poolMatchesRole = { membership.matchesStoredRole(it) },
@@ -2186,14 +2330,14 @@ private suspend fun doSpotBuy(player: Player, symbol: String, shares: Long): Sto
     return StockV2ActionResult(res.ok, res.message)
 }
 
-private suspend fun doSpotSell(player: Player, symbol: String, shares: Long): StockV2ActionResult {
+private suspend fun doSpotSell(player: Player, symbol: String, shares: Long, expectedGeneration: Long): StockV2ActionResult {
     val st = currentMarketStatus()
     // 休市与管理停用态均允许按当前冻结价卖出已有 unlocked 持仓，绝不困住玩家退场
     val isExitOnly = st == MarketStatus.CLOSED_ADMIN
     val (okElig, msgElig) = checkAccountEligibility(player, allowExitBypassSeniority = isExitOnly)
     if (!okElig) return StockV2ActionResult(false, msgElig)
 
-    val spec = SYMBOL_SPEC_MAP[symbol.trim().uppercase(Locale.ROOT)]
+    val spec = resolveSymbolSpec(symbol)
         ?: return StockV2ActionResult(false, "未找到标的 $symbol。")
     if (shares <= 0L) return StockV2ActionResult(false, "卖出股数必须大于 0。")
 
@@ -2206,6 +2350,7 @@ private suspend fun doSpotSell(player: Player, symbol: String, shares: Long): St
     val res = withContext(Dispatchers.IO) {
         syncStockPoolPolicy()
         MdtStorage.executeStockV2SpotSell(
+            expectedGeneration = expectedGeneration,
             uid = uid,
             symbol = spec.symbol,
             shares = shares,
@@ -2249,6 +2394,7 @@ private suspend fun doOpenLeverage(
     tpPct: Int,
     slPct: Int,
     quotedSurchargeBps: Int,
+    expectedGeneration: Long,
 ): StockV2ActionResult {
     val st = currentMarketStatus()
     if (st != MarketStatus.OPEN) return StockV2ActionResult(false, marketStatusDeniedMessage(st))
@@ -2261,7 +2407,7 @@ private suspend fun doOpenLeverage(
     val stAfter = withContext(Dispatchers.game) { currentMarketStatus() }
     if (stAfter != MarketStatus.OPEN) return StockV2ActionResult(false, marketStatusDeniedMessage(stAfter))
 
-    val spec = SYMBOL_SPEC_MAP[symbol.trim().uppercase(Locale.ROOT)]
+    val spec = resolveSymbolSpec(symbol)
         ?: return StockV2ActionResult(false, "未找到标的 $symbol。")
     val normSide = when (side.trim().uppercase(Locale.ROOT)) {
         "LONG", "BUY", "UP" -> "LONG"
@@ -2281,6 +2427,8 @@ private suspend fun doOpenLeverage(
     val membership = resolveStockMembership(player, uid) ?: return StockV2ActionResult(false, poolLookupFailure)
     val res = withContext(Dispatchers.IO) {
         MdtStorage.openStockV2LeveragePosition(
+            expectedGeneration = expectedGeneration,
+            poolDebtAllowanceMdc = poolDebtAllowance(membership.pool),
             uid = uid,
             pool = membership.pool,
             poolMatchesRole = { membership.matchesStoredRole(it) },
@@ -2415,6 +2563,7 @@ private suspend fun doApplyRegretCard(
             todayKey = todayKey,
             nowEpochSec = nowSec,
             ip = ip,
+            allowanceForPool = ::poolDebtAllowance,
             expectedCardPriceMdc = if (usePaid) expectedCardPriceMdc else null,
             paidLimitForCycle = { tierCode, cycleCode -> StockPlanTier.fromCode(tierCode).effectivePaidRegretLimit(cycleCode) },
         )
@@ -2429,10 +2578,9 @@ private suspend fun doApplyRegretCard(
 }
 
 // ==================== 核心 4 级手绘调试动作 ====================
-private suspend fun doAdminDrawAppend(player: Player?, symbol: String, tokenRaw: String): StockV2ActionResult {
+private suspend fun doAdminDrawAppend(player: Player?, symbol: String, tokenRaw: String, expectedGeneration: Long? = null): StockV2ActionResult {
     if (!isCoreStockAdmin(player)) return StockV2ActionResult(false, "权限受限：仅限核心 4 级管理员或控制台。")
     val sym = symbol.trim().uppercase(Locale.ROOT)
-    if (!SYMBOL_SPEC_MAP.containsKey(sym)) return StockV2ActionResult(false, "未知标的：$sym")
     val parsed = parseSingleDrawToken(tokenRaw) ?: return StockV2ActionResult(false, "无效手绘项：$tokenRaw")
 
     val sizeAfter = withContext(Dispatchers.IO) {
@@ -2440,15 +2588,21 @@ private suspend fun doAdminDrawAppend(player: Player?, symbol: String, tokenRaw:
             val snap = MdtStorage.loadStockV2MarketSnapshot()
             val cur = snap.symbols.firstOrNull { it.symbol == sym } ?: return@withLock -1
             val list = parseDrawQueueCompact(cur.drawQueueCompact).toMutableList()
+            if (expectedGeneration != null && cur.listingGeneration != expectedGeneration) return@withLock -5
+            if (cur.lastPriceMilli == 0L) return@withLock -3
+            if (list.any { it.isAbs && it.value == 0L }) return@withLock -4
             if (list.size >= MAX_DRAW_QUEUE) return@withLock -2
             list += parsed
-            MdtStorage.updateStockV2DrawQueue(sym, encodeDrawQueueCompact(list))
+            if (!MdtStorage.updateStockV2DrawQueue(sym, encodeDrawQueueCompact(list), expectedGeneration ?: cur.listingGeneration)) return@withLock -3
             refreshMarketSnapshotLocked()
             list.size
         }
     }
     return when (sizeAfter) {
         -1 -> StockV2ActionResult(false, "未找到标的：$sym")
+        -5 -> StockV2ActionResult(false, "$sym 已重新上市，旧操盘页面失效；请刷新后重试。")
+        -3 -> StockV2ActionResult(false, "$sym 正处于退市冷却或代际已变，未预设行情。")
+        -4 -> StockV2ActionResult(false, "$sym 队列已包含归零退市，不能在其后追加行情。")
         -2 -> StockV2ActionResult(false, "$sym 手绘队列已满（最多 $MAX_DRAW_QUEUE 根）。")
         else -> {
             logger.info("[StockMarket] 手绘追加 by=${player?.name ?: "CONSOLE"} sym=$sym token=${parsed.raw} len=$sizeAfter")
@@ -2457,27 +2611,33 @@ private suspend fun doAdminDrawAppend(player: Player?, symbol: String, tokenRaw:
     }
 }
 
-private suspend fun doAdminDrawSet(player: Player?, symbol: String, sequenceRaw: String): StockV2ActionResult {
+private suspend fun doAdminDrawSet(player: Player?, symbol: String, sequenceRaw: String, expectedGeneration: Long? = null): StockV2ActionResult {
     if (!isCoreStockAdmin(player)) return StockV2ActionResult(false, "权限受限：仅限核心 4 级管理员或控制台。")
     val sym = symbol.trim().uppercase(Locale.ROOT)
-    if (!SYMBOL_SPEC_MAP.containsKey(sym)) return StockV2ActionResult(false, "未知标的：$sym")
-    val tokens = sequenceRaw.split(',', ';', ' ').mapNotNull { it.trim().takeIf(String::isNotEmpty)?.let(::parseSingleDrawToken) }
+    if (resolveSymbolSpec(sym) == null) return StockV2ActionResult(false, "未知标的：$sym")
+    val tokens = sequenceRaw.split(',', ';', ' ').filter { it.isNotBlank() }.map { raw ->
+        parseSingleDrawToken(raw.trim()) ?: return StockV2ActionResult(false, "无效手绘项：$raw（未更改队列）。")
+    }
+    if (tokens.dropLast(1).any { it.isAbs && it.value == 0L }) return StockV2ActionResult(false, "归零退市必须是最后一根行情。")
     if (tokens.isEmpty()) return StockV2ActionResult(false, "未解析到有效序列，示例：+5,+12,-15 或 @700,@820")
-    val kept = tokens.take(MAX_DRAW_QUEUE)
-    withContext(Dispatchers.IO) {
+    if (tokens.size > MAX_DRAW_QUEUE) return StockV2ActionResult(false, "最多 $MAX_DRAW_QUEUE 根，未更改队列。")
+    val kept = tokens
+    val saved = withContext(Dispatchers.IO) {
         marketMutex.withLock {
-            MdtStorage.updateStockV2DrawQueue(sym, encodeDrawQueueCompact(kept))
+            val ok = MdtStorage.updateStockV2DrawQueue(sym, encodeDrawQueueCompact(kept), expectedGeneration)
             refreshMarketSnapshotLocked()
+            ok
         }
     }
+    if (!saved) return StockV2ActionResult(false, "$sym 正处于退市冷却或代际已变，未预设行情。")
     logger.info("[StockMarket] 手绘覆盖 by=${player?.name ?: "CONSOLE"} sym=$sym len=${kept.size} raw=${encodeDrawQueueCompact(kept)}")
     return StockV2ActionResult(true, "已设置 $sym 手绘队列（${kept.size} 根）：${kept.joinToString(" ") { it.displayLabel() }}")
 }
 
-private suspend fun doAdminDrawPopLast(player: Player?, symbol: String): StockV2ActionResult {
+private suspend fun doAdminDrawPopLast(player: Player?, symbol: String, expectedGeneration: Long? = null): StockV2ActionResult {
     if (!isCoreStockAdmin(player)) return StockV2ActionResult(false, "权限受限：仅限核心 4 级管理员或控制台。")
     val sym = symbol.trim().uppercase(Locale.ROOT)
-    if (!SYMBOL_SPEC_MAP.containsKey(sym)) return StockV2ActionResult(false, "未知标的：$sym")
+    if (resolveSymbolSpec(sym) == null) return StockV2ActionResult(false, "未知标的：$sym")
     val removed = withContext(Dispatchers.IO) {
         marketMutex.withLock {
             val snap = MdtStorage.loadStockV2MarketSnapshot()
@@ -2485,34 +2645,38 @@ private suspend fun doAdminDrawPopLast(player: Player?, symbol: String): StockV2
             val list = parseDrawQueueCompact(cur.drawQueueCompact).toMutableList()
             if (list.isEmpty()) return@withLock null
             val last = list.removeAt(list.lastIndex)
-            MdtStorage.updateStockV2DrawQueue(sym, encodeDrawQueueCompact(list))
+            if (!MdtStorage.updateStockV2DrawQueue(sym, encodeDrawQueueCompact(list), expectedGeneration ?: cur.listingGeneration)) return@withLock null
             refreshMarketSnapshotLocked()
             last
         }
-    } ?: return StockV2ActionResult(false, "$sym 手绘队列为空。")
+    } ?: return StockV2ActionResult(false, "$sym 队列为空或上市代际已变；请刷新后重试。")
     return StockV2ActionResult(true, "已撤销 $sym 末根 ${removed.displayLabel()}。")
 }
 
-private suspend fun doAdminDrawClear(player: Player?, symbol: String? = null): StockV2ActionResult {
+private suspend fun doAdminDrawClear(player: Player?, symbol: String? = null, expectedGeneration: Long? = null, expectedAllGenerations: Map<String, Long>? = null): StockV2ActionResult {
     if (!isCoreStockAdmin(player)) return StockV2ActionResult(false, "权限受限：仅限核心 4 级管理员或控制台。")
     return if (symbol.isNullOrBlank()) {
-        withContext(Dispatchers.IO) {
+        val saved = withContext(Dispatchers.IO) {
             marketMutex.withLock {
-                MdtStorage.clearAllStockV2DrawQueues()
+                val ok = MdtStorage.clearAllStockV2DrawQueues(expectedAllGenerations)
                 refreshMarketSnapshotLocked()
+                ok
             }
         }
+        if (!saved) return StockV2ActionResult(false, "有标的已换代，未清除任何队列；请刷新后重试。")
         logger.info("[StockMarket] 清空全部手绘队列 by=${player?.name ?: "CONSOLE"}")
-        StockV2ActionResult(true, "已清空全部 8 只标的的手绘队列。")
+        StockV2ActionResult(true, "已清空全部标的的手绘队列。")
     } else {
         val sym = symbol.trim().uppercase(Locale.ROOT)
-        if (!SYMBOL_SPEC_MAP.containsKey(sym)) return StockV2ActionResult(false, "未知标的：$sym")
-        withContext(Dispatchers.IO) {
+        if (resolveSymbolSpec(sym) == null) return StockV2ActionResult(false, "未知标的：$sym")
+        val saved = withContext(Dispatchers.IO) {
             marketMutex.withLock {
-                MdtStorage.updateStockV2DrawQueue(sym, "")
+                val ok = MdtStorage.updateStockV2DrawQueue(sym, "", expectedGeneration)
                 refreshMarketSnapshotLocked()
+                ok
             }
         }
+        if (!saved) return StockV2ActionResult(false, "$sym 上市代际已变，未清除队列；请刷新后重试。")
         logger.info("[StockMarket] 清空手绘队列 by=${player?.name ?: "CONSOLE"} sym=$sym")
         StockV2ActionResult(true, "已清空 $sym 的手绘队列。")
     }
@@ -2536,19 +2700,148 @@ private suspend fun doAdminStep(player: Player?, count: Int = 1): StockV2ActionR
     return StockV2ActionResult(true, "已手动推进 $n 根脉冲，当前 #${last.pulseSeq}，强平 $liqTotal 笔。")
 }
 
-private suspend fun doAdminTriggerEvent(player: Player?, symbol: String? = null): StockV2ActionResult {
+private suspend fun doAdminTriggerEvent(player: Player?, symbol: String? = null, expectedGeneration: Long? = null): StockV2ActionResult {
     if (!isCoreStockAdmin(player)) return StockV2ActionResult(false, "权限受限：仅限核心 4 级管理员或控制台。")
     val sym = symbol?.trim()?.uppercase(Locale.ROOT)?.takeIf { it.isNotEmpty() }
-    if (sym != null && !SYMBOL_SPEC_MAP.containsKey(sym)) return StockV2ActionResult(false, "未知标的：$sym")
+    if (sym != null && resolveSymbolSpec(sym) == null) return StockV2ActionResult(false, "未知标的：$sym")
     val outcome = withContext(Dispatchers.IO) {
         marketMutex.withLock {
-            executeSinglePulseLocked(roundMillisDelta = 0L, forceEventSymbol = sym ?: "*")
+            try {
+                executeSinglePulseLocked(roundMillisDelta = 0L, forceEventSymbol = sym ?: "*", expectedEventGeneration = expectedGeneration)
+            } catch (_: ManualStockEventUnavailable) { null }
         }
-    }
+    } ?: return StockV2ActionResult(false,"该标的退市或无可用事件，未推进行情")
     dispatchPulseNotifications(outcome)
-    val headline = outcome.triggeredEvent?.headline ?: "已触发"
+    val headline = outcome.triggeredEvent?.headline ?: return StockV2ActionResult(false, "没有可用的在市标的事件；未触发事件")
     logger.info("[StockMarket] 手动触发事件 by=${player?.name ?: "CONSOLE"} pulse=${outcome.pulseSeq} text=$headline")
     return StockV2ActionResult(true, "已推进脉冲 #${outcome.pulseSeq} 并触发事件：$headline")
+}
+
+private suspend fun doAdminDelist(player: Player?, symbol: String, expectedGeneration: Long? = null): StockV2ActionResult {
+    if (!isCoreStockAdmin(player)) return StockV2ActionResult(false, "权限受限：仅限核心 4 级管理员或控制台。")
+    val sym = symbol.trim().uppercase(Locale.ROOT)
+    var errorMsg: String? = null
+    var symName = sym
+    val outcome = withContext(Dispatchers.IO) {
+        marketMutex.withLock {
+            val now = Instant.now()
+            val todayKey = MdtStorage.shanghaiDateString(now)
+            val nowEpochSec = now.epochSecond
+            val snap = MdtStorage.loadStockV2MarketSnapshot()
+            val rec = snap.symbols.firstOrNull { it.symbol == sym }
+            if (rec == null) {
+                errorMsg = "未知标的：$sym"
+                return@withLock null
+            }
+            symName = rec.name
+            if (expectedGeneration != null && rec.listingGeneration != expectedGeneration) {
+                errorMsg = "$sym 上市代际已变，旧页面失效；请刷新后重试。"
+                return@withLock null
+            }
+            if (rec.lastPriceMilli == 0L) {
+                errorMsg = "$sym 当前已处于退市状态。"
+                return@withLock null
+            }
+            val nextSeq = snap.state.pulseSeq + 1L
+            val base = rec.basePriceMilli.coerceAtLeast(MIN_PRICE_MILLI)
+            val (_, maxP) = StockV2DebtRisk.priceBounds(base)
+            val upper = maxOf(rec.lastPriceMilli, maxP)
+            val open = rec.lastPriceMilli.coerceIn(1L, upper)
+            val dayOpen = if (rec.dayKey != todayKey) open else rec.dayOpenMilli.coerceIn(0L, upper)
+            val bars = parseBarsCompact(rec.barsCompact).toMutableList()
+            bars += StockV2Bar(nextSeq, open, open, 0L, 0L)
+            val update = MdtStorage.StockV2PulseSymbolUpdate(
+                symbol = sym,
+                openMilli = open,
+                highMilli = open,
+                lowMilli = 0L,
+                closeMilli = 0L,
+                lastPriceMilli = 0L,
+                prevPriceMilli = open,
+                dayOpenMilli = dayOpen,
+                dayKey = todayKey,
+                barsCompact = encodeBarsCompact(bars),
+                drawQueueCompact = "",
+                lastEventText = "收盘归零，标的已退市",
+                listingGeneration = rec.listingGeneration,
+            )
+            val eventText = "管理员已将 $symName ($sym) 直接归零退市"
+            val appendedJson = """[{"type":"EVENT","pulse":$nextSeq,"symbol":"${escapeJson(sym)}","text":"${escapeJson(eventText)}"}]"""
+            syncStockPoolPolicy()
+            val commitRes = MdtStorage.commitStockV2Pulse(
+                expectedPreviousPulse = snap.state.pulseSeq,
+                symbolUpdates = listOf(update),
+                activeRoundMillisDelta = 0L,
+                resetRoundMillis = false,
+                appendedEventsJson = appendedJson,
+                taxCalc = ::calcLeverageProfitTax,
+                refillRatioPct = poolRefillRatioPct.coerceIn(0, 100),
+                poolFloorMdc = dailyPoolFloorMdc.coerceAtLeast(0L),
+                todayKey = todayKey,
+                nowEpochSec = nowEpochSec,
+                noteBuilder = ::buildPulseSettlementNote,
+            )
+            refreshMarketSnapshotLocked()
+            PulseRunOutcome(
+                pulseSeq = commitRes.pulseSeq,
+                triggeredEvent = null,
+                settlements = commitRes.settlements,
+                payoutPoolMdc = commitRes.payoutPoolMdc,
+            )
+        }
+    }
+    if (outcome == null) return StockV2ActionResult(false, errorMsg ?: "退市操作失败。")
+    dispatchPulseNotifications(outcome)
+    logger.info("[StockMarket] 手动退市 by=${player?.name ?: "CONSOLE"} sym=$sym pulse=${outcome.pulseSeq} settlements=${outcome.settlements.size}")
+    return StockV2ActionResult(true, "已将 $symName ($sym) 立即归零退市（脉冲 #${outcome.pulseSeq}，杠杆结算 ${outcome.settlements.size} 笔，现货已作废）。")
+}
+
+private suspend fun doAdminRelist(player: Player?, symbol: String, expectedGeneration: Long? = null): StockV2ActionResult {
+    if (!isCoreStockAdmin(player)) return StockV2ActionResult(false, "权限受限：仅限核心 4 级管理员或控制台。")
+    val sym = symbol.trim().uppercase(Locale.ROOT)
+    val (res, symName) = withContext(Dispatchers.IO) {
+        marketMutex.withLock {
+            val snap = MdtStorage.loadStockV2MarketSnapshot()
+            val existing = snap.symbols.firstOrNull { it.symbol == sym }
+            val r = MdtStorage.forceRelistStockV2Symbol(sym, expectedGeneration)
+            if (r.ok) refreshMarketSnapshotLocked()
+            r to (existing?.name ?: sym)
+        }
+    }
+    if (!res.ok) return StockV2ActionResult(false, res.message)
+    logger.info("[StockMarket] 手动上市 by=${player?.name ?: "CONSOLE"} sym=$sym gen=${res.listingGeneration} base=${res.newBaseMilli}")
+    return StockV2ActionResult(true, "已将 $symName ($sym) 立即重新上市（第 ${res.listingGeneration} 期，发行价 ${formatPrice(res.newBaseMilli)}）。")
+}
+
+private suspend fun doAdminAddSymbol(
+    player: Player?,
+    symbolRaw: String,
+    nameRaw: String,
+    basePriceRaw: String,
+    tierRaw: String = "FREE",
+): StockV2ActionResult {
+    if (!isCoreStockAdmin(player)) return StockV2ActionResult(false, "权限受限：仅限核心 4 级管理员或控制台。")
+    val basePriceMilli = parseBasePriceMilli(basePriceRaw)
+        ?: return StockV2ActionResult(false, "发行价无效：$basePriceRaw（需为 1.00 ~ 10000.00 之间的正数 MDC，如 50 或 88.5）。")
+    val res = withContext(Dispatchers.IO) {
+        marketMutex.withLock {
+            val r = MdtStorage.createStockV2Symbol(
+                symbol = symbolRaw,
+                name = nameRaw,
+                basePriceMilli = basePriceMilli,
+                tierRequired = tierRaw,
+            )
+            if (r.ok) refreshMarketSnapshotLocked()
+            r
+        }
+    }
+    if (!res.ok) return StockV2ActionResult(false, res.message)
+    val tier = StockPlanTier.fromCode(res.tierRequired)
+    logger.info("[StockMarket] 新增标的 by=${player?.name ?: "CONSOLE"} sym=${res.symbol} name=${res.name} base=${res.basePriceMilli} tier=${tier.code}")
+    return StockV2ActionResult(
+        true,
+        "已新增并上市 ${res.name} (${res.symbol})，发行价 ${formatPrice(res.basePriceMilli)}，准入档位 ${tier.label}。",
+    )
 }
 
 // ==================== 指令注册（§C6） ====================
@@ -2592,9 +2885,9 @@ command("stock", "打开社区模拟盘或开关个人快讯私发") {
     }
 }
 
-command("stockadmin", "社区模拟盘管理：状态/步进/手绘/事件/设置水位/回水比例/历史补差") {
+command("stockadmin", "社区模拟盘管理：状态/步进/手绘/事件/新增股票/上市退市/设置水位/回水比例/历史补差") {
     aliases = listOf("股市管理", "股票管理")
-    usage = "<status|poolset <普通|管理> <余额>|poolratio [普通|管理] <0..100>|comp <scan|preview|apply|show|undo-preview|undo> ...|step [1..5]|draw <代码> <序列|clear>|draw clearall|event [代码]>"
+    usage = "<status|risk|poolset <普通|管理> <余额>|poolratio [普通|管理] <0..100>|comp <scan|preview|apply|show|undo-preview|undo> ...|step [1..5]|draw <代码> <序列|clear>|draw clearall|event [代码]|add <代码> <名称> <发行价> [档位]|delist <代码>|relist <代码>>"
     requirePermission("wayzer.admin.stockMarket")
     body {
         val sub = arg.getOrNull(0)?.lowercase(Locale.ROOT) ?: "status"
@@ -2609,7 +2902,7 @@ command("stockadmin", "社区模拟盘管理：状态/步进/手绘/事件/设�
                 val nextText = if (nextSec < 0L) "暂停" else formatDurationShort(nextSec)
                 val pools = MdtStorage.StockPool.values().joinToString("\n") { pool ->
                     val state = snap.poolState(pool)
-                    "[cyan]${describeStockPool(snap, pool)} [white]累计日补 ${state.totalDailyInjectedMdc} · 回收 ${state.totalRecycledMdc} · 销毁 ${state.totalBurnedMdc}"
+                    "[cyan]${describeStockPool(snap, pool)} [white]新增准入线 -${poolDebtAllowance(pool)} MDC · 累计日补 ${state.totalDailyInjectedMdc} · 回收 ${state.totalRecycledMdc} · 销毁 ${state.totalBurnedMdc}"
                 }
                 val activeQueues = snap.symbols.mapNotNull { rec ->
                     val q = parseDrawQueueCompact(rec.drawQueueCompact)
@@ -2622,6 +2915,14 @@ command("stockadmin", "社区模拟盘管理：状态/步进/手绘/事件/设�
                         "[cyan]本局=[white]${effectiveRoundProgressMillis() / 60_000L}/${effectiveRoundMinutes}m " +
                         "[cyan]手绘队列=[yellow]$queueSummary").with()
                 )
+            }
+            "risk" -> {
+                launch(Dispatchers.game) {
+                    val lines = withContext(Dispatchers.IO) { MdtStorage.StockPool.values().map { pool ->
+                        pool.label + "：" + MdtStorage.stockV2RiskStatus(pool, poolDebtAllowance(pool))
+                    } }
+                    reply(lines.joinToString("\n").with())
+                }
             }
             "poolset" -> {
                 val pool = arg.getOrNull(1)?.let { MdtStorage.StockPool.fromCommand(it) }
@@ -2743,7 +3044,40 @@ command("stockadmin", "社区模拟盘管理：状态/步进/手绘/事件/设�
                     reply((if (res.ok) "[green]${res.message}" else "[red]${res.message}").with())
                 }
             }
-            else -> reply("[red]用法：/stockadmin <status|poolset|poolratio|comp|step|draw|event>".with())
+            "add", "new", "create" -> {
+                val sym = arg.getOrNull(1)?.trim()
+                val name = arg.getOrNull(2)?.trim()
+                val priceRaw = arg.getOrNull(3)?.trim()
+                val tierRaw = arg.getOrNull(4)?.trim() ?: "FREE"
+                if (sym.isNullOrEmpty() || name.isNullOrEmpty() || priceRaw.isNullOrEmpty()) {
+                    returnReply("[red]用法：/stockadmin add <代码> <名称> <发行价MDC> [FREE|GO|PLUS|PRO|ULTRA]（示例：/stockadmin add SILC 硅晶科技 85 PLUS）".with())
+                }
+                launch(Dispatchers.game) {
+                    val res = doAdminAddSymbol(player, sym, name, priceRaw, tierRaw)
+                    reply((if (res.ok) "[green]${res.message}" else "[red]${res.message}").with())
+                }
+            }
+            "delist" -> {
+                val sym = arg.getOrNull(1)?.trim()
+                if (sym.isNullOrEmpty()) {
+                    returnReply("[red]用法：/stockadmin delist <股票代码>".with())
+                }
+                launch(Dispatchers.game) {
+                    val res = doAdminDelist(player, sym)
+                    reply((if (res.ok) "[green]${res.message}" else "[red]${res.message}").with())
+                }
+            }
+            "relist", "list" -> {
+                val sym = arg.getOrNull(1)?.trim()
+                if (sym.isNullOrEmpty()) {
+                    returnReply("[red]用法：/stockadmin relist <股票代码>".with())
+                }
+                launch(Dispatchers.game) {
+                    val res = doAdminRelist(player, sym)
+                    reply((if (res.ok) "[green]${res.message}" else "[red]${res.message}").with())
+                }
+            }
+            else -> reply("[red]用法：/stockadmin <status|risk|poolset|poolratio|comp|step|draw|event|add|delist|relist>".with())
         }
     }
 }
@@ -2968,6 +3302,7 @@ private fun cooldownDenyMessage(uid: String): String? {
 // ==================== 生命周期与定时脉冲循环 ====================
 onEnable {
     stagedCrowd = emptyMap()
+    crowdListingGeneration = emptyMap()
     crowdForSeq = -1L
     syncStockPoolPolicy()
     loadLeverageTutorialSeen()
@@ -2991,6 +3326,13 @@ onEnable {
                 lastSignInDelta = 0
             }
         }
+    }
+    // Real-time listing clock, independent of game activity, market pulses, and normal trading hours.
+    loop(Dispatchers.IO) {
+        delay(5_000L)
+        runCatching { marketMutex.withLock {
+            if (MdtStorage.relistDueStockV2Symbols() > 0) refreshMarketSnapshotLocked()
+        } }.onFailure { logger.warning("[StockMarket] 重新上市检查失败：${it.javaClass.simpleName}") }
     }
     loop(Dispatchers.game) {
         delay(5_000L)
@@ -3142,6 +3484,7 @@ private fun positionStatusLabel(status: String): Pair<String, String> = when (st
     "AUTO_TP" -> "自动止盈" to COLOR_UP
     "AUTO_SL" -> "自动止损" to MenuV4Theme.WARNING
     "EXPIRED" -> "到期结算" to MenuV4Theme.TEXT_MUTED
+    "DELISTED" -> "退市结算" to MenuV4Theme.WARNING
     else -> status to MenuV4Theme.TEXT_MUTED
 }
 
@@ -3416,19 +3759,25 @@ private fun simulatePendingBars(
     lastPriceMilli: Long,
     basePulseSeq: Long,
     queue: List<StockV2DrawToken>,
+    basePriceMilli: Long,
 ): List<StockV2Bar> {
     val out = mutableListOf<StockV2Bar>()
-    var open = lastPriceMilli.coerceAtLeast(MIN_PRICE_MILLI)
-    queue.forEachIndexed { i, tok ->
+    val highLimit = StockV2DebtRisk.priceBounds(basePriceMilli).high
+    var open = lastPriceMilli.coerceIn(0L, highLimit)
+    for ((i, tok) in queue.withIndex()) {
+        if (open == 0L) break
         val close = if (tok.isAbs) {
-            tok.value.coerceAtLeast(MIN_PRICE_MILLI)
+            tok.value.coerceIn(0L, highLimit)
         } else {
-            ((open * (10_000L + tok.value)) / 10_000.0).roundToLong().coerceAtLeast(MIN_PRICE_MILLI)
+            BigDecimal.valueOf(open).multiply(BigDecimal.valueOf(10_000L + tok.value))
+                .divide(BigDecimal.valueOf(10_000L), 0, RoundingMode.HALF_UP)
+                .coerceIn(BigDecimal.ZERO, BigDecimal.valueOf(highLimit)).longValueExact()
         }
         val spread = abs(close - open).coerceAtLeast((open * 0.015).roundToLong())
         val wick = if (tok.isSpike) (spread * 1.4).roundToLong() else (spread * 0.35).roundToLong()
-        val high = max(open, close) + wick
-        val low = (min(open, close) - wick).coerceAtLeast(MIN_PRICE_MILLI)
+        val maxBody = max(open, close)
+        val high = maxBody + minOf(wick, highLimit - maxBody)
+        val low = if (close == 0L) 0L else (min(open, close) - wick).coerceAtLeast(1L)
         out += StockV2Bar(basePulseSeq + i + 1L, open, high, low, close)
         open = close
     }
@@ -3469,12 +3818,12 @@ private fun UiContainerScope.renderSymbolTradePanel(
     val isHalted = status == MarketStatus.HALTED_PVP || status == MarketStatus.HALTED_SANDBOX
     val reqTier = StockPlanTier.fromCode(rec.tierRequired)
     val unlocked = ctx.authed && ctx.effectiveTier.order >= reqTier.order
-    val holding = ctx.snapshot?.holdings?.firstOrNull { it.symbol == rec.symbol }
+    val holding = ctx.snapshot?.holdings?.firstOrNull { it.symbol == rec.symbol && rec.lastPriceMilli > 0L }
     val heldShares = holding?.shares ?: 0L
     val unlockPulse = holding?.unlockPulse ?: 0L
     val pulseSeq = market.state.pulseSeq
     val spotLockedPulses = if (isExitOnly) 0L else (unlockPulse - pulseSeq).coerceAtLeast(0L)
-    val openLevForSym = ctx.snapshot?.openPositions?.firstOrNull { it.symbol == rec.symbol && it.status == "OPEN" }
+    val openLevForSym = ctx.snapshot?.openPositions?.firstOrNull { it.symbol == rec.symbol && it.status == "OPEN" && rec.lastPriceMilli > 0L }
     val cashMdc = ctx.snapshot?.account?.cashMdc ?: 0L
     val maxHolding = spec?.maxHoldingShares ?: 30L
     val bars = parseBarsCompact(rec.barsCompact)
@@ -3494,11 +3843,16 @@ private fun UiContainerScope.renderSymbolTradePanel(
     val pctPrev = formatPct(rec.lastPriceMilli, rec.prevPriceMilli)
     val sprite = spec?.sprite ?: MenuV4Theme.itemSprite("titanium")
     val fallbackSprite = spec?.fallbackSprite ?: "star"
-    val tagline = spec?.tagline ?: "赛普罗模拟标的"
+    val delisted = rec.lastPriceMilli == 0L
+    val tagline = if (delisted) formatRelistCooldown(rec.delistedAt) else spec?.tagline ?: "赛普罗模拟标的"
     val cooldownRemSec = if (ctx.authed) cooldownRemainingSeconds(ctx.uid) else 0L
     val isCalmLocked = cooldownRemSec > 0L
     val dayNetProfit = ctx.snapshot?.account?.dayNetProfitMdc ?: 0L
     val isLowPool = memberState != null && memberState.payoutPoolMdc < poolLowThresholdMdc.coerceAtLeast(100L)
+    val bounds = StockV2DebtRisk.priceBounds(rec.basePriceMilli)
+    val canAddLong = bounds.admits("LONG", rec.prevPriceMilli, rec.lastPriceMilli)
+    val canAddShort = bounds.admits("SHORT", rec.prevPriceMilli, rec.lastPriceMilli)
+    val canAddLeverage = if (dock.levSide == "SHORT") canAddShort else canAddLong
     val crossPoolHolding = holding != null && heldShares > 0L && ctx.pool != null && holding.pool != ctx.pool
 
     suspend fun executeQuickTopup(neededMdc: Long) {
@@ -3687,7 +4041,7 @@ private fun UiContainerScope.renderSymbolTradePanel(
     }
     renderOhlcChart(
         bars = bars,
-        fallbackPriceMilli = rec.basePriceMilli,
+        fallbackPriceMilli = rec.lastPriceMilli,
         currentPriceMilli = rec.lastPriceMilli,
         dayOpenMilli = if (isCompact) null else rec.dayOpenMilli,
         liqPriceMilli = null,
@@ -3881,6 +4235,7 @@ private fun UiContainerScope.renderSymbolTradePanel(
                 style = if (isBuySpot) "flatTogglet" else MenuV4Theme.SURFACE_CARD,
                 checked = isBuySpot,
                 id = "stock_mode_spot",
+                disabled = delisted,
                 action = modeSpotBuyAct,
             )
             button(
@@ -3888,6 +4243,7 @@ private fun UiContainerScope.renderSymbolTradePanel(
                 style = if (isSellSpot) "flatTogglet" else MenuV4Theme.SURFACE_CARD,
                 checked = isSellSpot,
                 id = "stock_spot_sell_tab",
+                disabled = delisted,
                 action = modeSpotSellAct,
             )
             button(
@@ -3895,11 +4251,22 @@ private fun UiContainerScope.renderSymbolTradePanel(
                 style = if (isLev) "flatTogglet" else MenuV4Theme.SURFACE_CARD,
                 checked = isLev,
                 id = "stock_mode_lev",
+                disabled = delisted,
                 action = modeLevAct,
             )
         }
         row()
 
+        if (!delisted && (!canAddLong || !canAddShort)) {
+            val restricted = when {
+                !canAddLong && !canAddShort -> "现货买入和两个方向的新杠杆仓"
+                !canAddLong -> "现货买入和新多仓"
+                else -> "新空仓"
+            }
+            label(MenuV4Theme.tint(MenuV4Theme.WARNING, "报价风控：暂停$restricted；连续两根收盘回到该方向可交易区后恢复。卖出、平仓不受影响。"),
+                align = "left", wrap = true, cell = { growX(); minWidth(0f); padBottom(5f) })
+            row()
+        }
         // 状态提醒（精简单行）
         if (!ctx.authed) {
             label(
@@ -3993,7 +4360,10 @@ private fun UiContainerScope.renderSymbolTradePanel(
             row()
         }
 
-        if (dock.mode == "SPOT") {
+        if (delisted) {
+            label(MenuV4Theme.tint(MenuV4Theme.WARNING, "${formatRelistCooldown(rec.delistedAt)}。退市满 30 分钟后按默认发行价重新上市。全服旧现货已作废，本金不退；旧合约已结算，重新上市不恢复旧持仓。已有现金仍可转出，其他标的不受影响。"),
+                align = "left", wrap = true, cell = { growX(); minWidth(0f) })
+        } else if (dock.mode == "SPOT") {
             if (dock.spotSide == "BUY" && ctx.authed && !unlocked) {
                 label(
                     MenuV4Theme.tint(STOCK_TEXT_BODY, "${rec.name} 属于 ${reqTier.label} 会员专属标的，升级套餐即可买入。"),
@@ -4099,7 +4469,7 @@ private fun UiContainerScope.renderSymbolTradePanel(
                         )
                     }
                 }
-                val needTopup = ctx.authed && dock.spotSide == "BUY" && ctx.pool != null && !crossPoolHolding && maxQty >= 1 && cashMdc < estCost && !isExitOnly && !isHalted && !isCalmLocked
+                val needTopup = canAddLong && ctx.authed && dock.spotSide == "BUY" && ctx.pool != null && !crossPoolHolding && maxQty >= 1 && cashMdc < estCost && !isExitOnly && !isHalted && !isCalmLocked
                 if (needTopup) {
                     row()
                     val spotTopupAct = action("stock_spot_topup") { res ->
@@ -4119,7 +4489,7 @@ private fun UiContainerScope.renderSymbolTradePanel(
                 }
                 row()
                 val submitDisabled = !ctx.authed || (!ctx.eligible && !(dock.spotSide == "SELL" && isExitOnly)) || maxQty < 1 ||
-                    (dock.spotSide == "BUY" && (ctx.pool == null || crossPoolHolding || isExitOnly || isHalted || isCalmLocked)) ||
+                    (dock.spotSide == "BUY" && (!canAddLong || ctx.pool == null || crossPoolHolding || isExitOnly || isHalted || isCalmLocked)) ||
                     (dock.spotSide == "SELL" && spotLockedPulses > 0L)
                 val submitAct = action("stock_spot_submit") { res ->
                     val chosen = if (maxQty >= 2) (res.int(sliderId) ?: dock.spotShares).coerceIn(1, maxQty) else 1
@@ -4141,7 +4511,7 @@ private fun UiContainerScope.renderSymbolTradePanel(
                     }
                     val ok = MenuV4.confirm(player, "确认$titleStr", msg, confirmText = MenuV4Theme.tint(if (dock.spotSide == "BUY") COLOR_UP else COLOR_DOWN, "确认$titleStr"))
                     if (ok) {
-                        val actRes = if (dock.spotSide == "BUY") doSpotBuy(player, rec.symbol, chosen.toLong()) else doSpotSell(player, rec.symbol, chosen.toLong())
+                        val actRes = if (dock.spotSide == "BUY") doSpotBuy(player, rec.symbol, chosen.toLong(), rec.listingGeneration) else doSpotSell(player, rec.symbol, chosen.toLong(), rec.listingGeneration)
                         showStockActionToast(player, actRes, titleStr)
                         menu.send()
                     }
@@ -4339,7 +4709,7 @@ private fun UiContainerScope.renderSymbolTradePanel(
                     row()
                 }
 
-                val needTopup = ctx.authed && cashMdc < dock.levMargin.toLong() && !isExitOnly && !isHalted && !isCalmLocked
+                val needTopup = canAddLeverage && ctx.authed && cashMdc < dock.levMargin.toLong() && !isExitOnly && !isHalted && !isCalmLocked
                 if (needTopup) {
                     val levTopupAct = action("stock_lev_topup") { res ->
                         val chosenMargin = (res.int(sliderId) ?: dock.levMargin).coerceIn(minM, capM)
@@ -4357,7 +4727,7 @@ private fun UiContainerScope.renderSymbolTradePanel(
                     row()
                 }
 
-                val openDisabled = !ctx.authed || !ctx.eligible || isExitOnly || isHalted || isCalmLocked || openLevForSym != null
+                val openDisabled = !canAddLeverage || !ctx.authed || !ctx.eligible || isExitOnly || isHalted || isCalmLocked || openLevForSym != null
                 if (openLevForSym != null) {
                     label(
                         MenuV4Theme.tint(MenuV4Theme.WARNING, "本股已持有 1 笔杠杆仓位（见上方蓝色持仓卡），平仓后方可新开。"),
@@ -4405,6 +4775,7 @@ private fun UiContainerScope.renderSymbolTradePanel(
                             tpPct = if (tpOn) 30 else 0,
                             slPct = if (slOn) 20 else 0,
                             quotedSurchargeBps = quotedSurcharge,
+                            expectedGeneration = rec.listingGeneration,
                         )
                         showStockActionToast(player, actRes, "杠杆开仓")
                         menu.send()
@@ -4822,7 +5193,7 @@ private suspend fun openRegretCenterModal(
                             row()
                         } else {
                             for (pos in lossOrders) {
-                                val spec = SYMBOL_SPEC_MAP[pos.symbol]
+                                val spec = resolveSymbolSpec(pos.symbol)
                                 val (stLabel, stColor) = positionStatusLabel(pos.status)
                                 val regret = previewRegretCard(ctx, pos)
                                 val sideStr = if (pos.side.equals("SHORT", ignoreCase = true)) "做空" else "做多"
@@ -4975,7 +5346,7 @@ private suspend fun openLiquidationAlertModal(
     notice: MdtStorage.StockV2SettlementNotice,
     ctx: StockV2PlayerUiContext,
 ) {
-    val spec = SYMBOL_SPEC_MAP[notice.symbol]
+    val spec = resolveSymbolSpec(notice.symbol)
     val displayName = spec?.name ?: notice.symbol
     val sideText = if (notice.side.equals("SHORT", ignoreCase = true)) "做空" else "做多"
     val posRecord = ctx.snapshot?.recentSettled?.firstOrNull { it.id == notice.positionId }
@@ -5028,7 +5399,7 @@ private suspend fun openLiquidationAlertModal(
                         cell = { growX(); minWidth(0f); padBottom(6f) },
                     )
                     row()
-                    val candleLine = if (notice.candleCloseMilli > 0L) {
+                    val candleLine = if (notice.candleOpenMilli > 0L || notice.candleHighMilli > 0L) {
                         val isShort = notice.side.equals("SHORT", ignoreCase = true)
                         val extremeLbl = if (isShort) "盘中冲高 ${formatPrice(notice.candleHighMilli)}" else "盘中下探 ${formatPrice(notice.candleLowMilli)}"
                         val washoutTag = if ((!isShort && notice.candleCloseMilli > notice.candleOpenMilli) ||
@@ -5124,7 +5495,7 @@ private suspend fun openSymbolDetailModal(
         this.rootAlign = "center"
         val market = getCachedMarketSnapshot()
         val rec = market.symbols.firstOrNull { it.symbol.equals(symbol, ignoreCase = true) }
-        val spec = SYMBOL_SPEC_MAP[symbol.uppercase()]
+        val spec = resolveSymbolSpec(symbol, market)
         if (rec == null) {
             this.title = "标的详情"
             ui {
@@ -5178,20 +5549,216 @@ private suspend fun openSymbolDetailModal(
     }
 }
 
-// ==================== 核心 4 级操盘台（运维指标 + 手绘行情调试） ====================
+// ==================== 核心 4 级操盘台（运维指标 + 手绘行情调试 + 上市退市 + 新增股票） ====================
+
+private suspend fun askAdminText(
+    player: Player,
+    title: String,
+    message: String,
+    default: String = "",
+    limit: Int = 24,
+): String? = with(textInput) {
+    textInput(player, title, message, default = default, lengthLimit = limit, timeoutMillis = 90_000)
+}?.trim()?.takeIf { it.isNotEmpty() }
+
+private suspend fun openAdminAddSymbolModal(
+    player: Player,
+    onCreated: (String) -> Unit,
+) {
+    if (!isCoreStockAdmin(player)) {
+        MenuV4Toast.info(player, MenuV4Theme.tint(MenuV4Theme.DANGER, "仅核心 4 级管理员可新增股票"), 3.5f)
+        return
+    }
+    var draftCode = ""
+    var draftName = ""
+    var draftPriceRaw = "50"
+    var draftTier = StockPlanTier.FREE
+
+    val modal = MenuV4(player, layer = MenuV4Layer.MODAL) {
+        this.title = "核心 4 级 · 发行新股票"
+        this.fillScreen = false
+        this.rootAlign = "center"
+        val market = getCachedMarketSnapshot()
+        val currentCount = market.symbols.size
+        val parsedPriceMilli = parseBasePriceMilli(draftPriceRaw)
+        val previewUpperMilli = parsedPriceMilli?.let { StockV2DebtRisk.priceBounds(it).high }
+
+        ui {
+            val editCodeAct = action("stock_add_code") {
+                val input = askAdminText(
+                    player,
+                    title = "输入股票代码",
+                    message = "2–8 位大写字母或数字，且以字母开头（如 SILC、COAL、NEW1）：",
+                    default = draftCode,
+                    limit = 8,
+                )
+                if (input != null) draftCode = input.uppercase(Locale.ROOT)
+                menu.send()
+            }
+            val editNameAct = action("stock_add_name") {
+                val input = askAdminText(
+                    player,
+                    title = "输入股票名称",
+                    message = "1–16 字中文或英文名称（不能含 [ ] 色标符号，如 硅晶科技）：",
+                    default = draftName,
+                    limit = 16,
+                )
+                if (input != null) draftName = input
+                menu.send()
+            }
+            val editPriceAct = action("stock_add_price") {
+                val input = askAdminText(
+                    player,
+                    title = "输入发行价 (MDC)",
+                    message = "范围 1.00 ~ 10000.00 MDC（支持小数，如 50 或 88.5）：",
+                    default = draftPriceRaw,
+                    limit = 12,
+                )
+                if (input != null) draftPriceRaw = input
+                menu.send()
+            }
+            val submitAct = action("stock_add_submit") {
+                val code = draftCode.trim().uppercase(Locale.ROOT)
+                val name = draftName.trim()
+                val priceMilli = parseBasePriceMilli(draftPriceRaw)
+                if (code.isEmpty() || name.isEmpty() || priceMilli == null) {
+                    MenuV4Toast.info(player, MenuV4Theme.tint(MenuV4Theme.WARNING, "请先填妥代码、名称与合法发行价"), 3.0f)
+                    menu.send()
+                    return@action
+                }
+                val ok = MenuV4.confirm(
+                    player = player,
+                    title = "确认发行新股上市",
+                    message = "代码：$code\n名称：$name\n发行价：${formatPrice(priceMilli)} MDC\n准入档位：${draftTier.label}\n确认后该股票将立即入库并开放全服交易。",
+                    confirmText = MenuV4Theme.tint(MenuV4Theme.SUCCESS, "确认发行上市"),
+                    confirmIcon = "ok",
+                )
+                if (ok) {
+                    val res = doAdminAddSymbol(player, code, name, draftPriceRaw, draftTier.code)
+                    showStockActionToast(player, res)
+                    if (res.ok) {
+                        onCreated(code)
+                        menu.close()
+                    } else {
+                        menu.send()
+                    }
+                }
+            }
+
+            stockResponsiveModal(isMobile = menu.isMobileLayoutActiveNow, desktopWidth = 540f, compactWidth = 396f, margin = 10f) { _, _, _ ->
+                tintedPlate(bgColor = STOCK_BG_SURFACE_ALT, accentBarColor = MenuV4Theme.INFO, padV = 6f, padH = 9f, cell = { growX(); padBottom(6f) }) {
+                    val priceDesc = if (parsedPriceMilli != null && previewUpperMilli != null) {
+                        "${formatPrice(parsedPriceMilli)} MDC（波幅上限 ${formatPrice(previewUpperMilli)}）"
+                    } else {
+                        MenuV4Theme.tint(MenuV4Theme.DANGER, "无效价格：$draftPriceRaw")
+                    }
+                    label(
+                        "${MenuV4Theme.tint(MenuV4Theme.ACCENT, "新股预览")}  ·  当前标的数 $currentCount/${MdtStorage.STOCK_V2_MAX_SYMBOLS}\n" +
+                            "代码：${if (draftCode.isBlank()) MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, "未填写") else MenuV4Theme.tint(MenuV4Theme.TEXT_PRIMARY, draftCode)}  ·  " +
+                            "名称：${if (draftName.isBlank()) MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, "未填写") else MenuV4Theme.tint(MenuV4Theme.TEXT_PRIMARY, draftName)}\n" +
+                            "发行价：$priceDesc  ·  档位：${MenuV4Theme.tint(draftTier.colorHex, draftTier.label)}",
+                        align = "left",
+                        wrap = true,
+                        cell = { growX(); minWidth(0f) },
+                    )
+                }
+                row()
+                table(cell = { growX(); padBottom(5f) }) {
+                    defaults { height(36f); pad(2f); growX(); uniformX(); minWidth(0f) }
+                    button(
+                        text = if (draftCode.isBlank()) "设置代码" else "代码: $draftCode",
+                        style = "flatBordert",
+                        id = "stock_add_code",
+                        action = editCodeAct,
+                    )
+                    button(
+                        text = if (draftName.isBlank()) "设置名称" else "名称: ${draftName.take(8)}",
+                        style = "flatBordert",
+                        id = "stock_add_name",
+                        action = editNameAct,
+                    )
+                    button(
+                        text = "发行价: $draftPriceRaw",
+                        style = "flatBordert",
+                        id = "stock_add_price",
+                        action = editPriceAct,
+                    )
+                }
+                row()
+                label(MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, "快捷发行价 (MDC)"), align = "left", cell = { growX(); padBottom(2f) })
+                row()
+                table(cell = { growX(); padBottom(5f) }) {
+                    defaults { height(30f); pad(2f); growX(); uniformX(); minWidth(0f) }
+                    for (preset in listOf("10", "50", "100", "250", "500")) {
+                        val sel = draftPriceRaw.trim() == preset
+                        button(
+                            text = if (sel) MenuV4Theme.tint(MenuV4Theme.ACCENT, preset) else preset,
+                            style = "flatTogglet",
+                            checked = sel,
+                            id = "stock_add_p_$preset",
+                            action = action("stock_add_p_$preset") {
+                                draftPriceRaw = preset
+                                menu.send()
+                            },
+                        )
+                    }
+                }
+                row()
+                label(MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, "准入会员档位（同时决定波动风格与持仓上限）"), align = "left", cell = { growX(); padBottom(2f) })
+                row()
+                table(cell = { growX(); padBottom(8f) }) {
+                    defaults { height(32f); pad(2f); growX(); uniformX(); minWidth(0f) }
+                    for (t in StockPlanTier.values()) {
+                        val sel = draftTier == t
+                        button(
+                            text = if (sel) MenuV4Theme.tint(t.colorHex, t.code) else t.code,
+                            style = "flatTogglet",
+                            checked = sel,
+                            id = "stock_add_tier_${t.code}",
+                            action = action("stock_add_tier_${t.code}") {
+                                draftTier = t
+                                menu.send()
+                            },
+                        )
+                    }
+                }
+                row()
+                table(cell = { growX() }) {
+                    defaults { height(38f); pad(2f); growX(); uniformX(); minWidth(0f) }
+                    iconTextButton(
+                        MenuV4Theme.tint(MenuV4Theme.SUCCESS, "确认发行上市"),
+                        icon = "ok",
+                        iconColor = MenuV4Theme.SUCCESS,
+                        style = "defaultt",
+                        disabled = draftCode.isBlank() || draftName.isBlank() || parsedPriceMilli == null || currentCount >= MdtStorage.STOCK_V2_MAX_SYMBOLS,
+                        id = "stock_add_submit",
+                        action = submitAct,
+                    )
+                }
+            }
+        }
+    }
+    trackStockMenu(modal)
+    try {
+        modal.send().awaitWithTimeout(10.minutes)
+    } finally {
+        untrackStockMenu(modal)
+    }
+}
 
 private suspend fun openAdminDebugModal(player: Player) {
     if (!isCoreStockAdmin(player)) {
         MenuV4Toast.info(player, MenuV4Theme.tint(MenuV4Theme.DANGER, "仅核心 4 级管理员可打开操盘台"), 3.5f)
         return
     }
-    var selectedSymbol = SYMBOL_SPECS.firstOrNull()?.symbol ?: "TI00"
+    var selectedSymbol = orderedMarketSymbols(getCachedMarketSnapshot()).firstOrNull()?.symbol ?: "TI00"
     val modal = MenuV4(player, layer = MenuV4Layer.MODAL) {
         this.title = "核心 4 级 · 交易所操盘台"
         this.fillScreen = false
         this.rootAlign = "center"
         val market = getCachedMarketSnapshot()
-        val rec = market.symbols.firstOrNull { it.symbol == selectedSymbol } ?: market.symbols.firstOrNull()
+        val orderedSymbols = orderedMarketSymbols(market)
+        val rec = orderedSymbols.firstOrNull { it.symbol == selectedSymbol } ?: orderedSymbols.firstOrNull()
         val status = currentMarketStatus()
         val poolSummary = MdtStorage.StockPool.values().joinToString("\n") { describeStockPool(market, it) }
         val roundMin = (effectiveRoundProgressMillis() / 60_000L).toInt().coerceAtLeast(0)
@@ -5201,7 +5768,7 @@ private suspend fun openAdminDebugModal(player: Player) {
             val appendAct: (String, String) -> MenuV4Action = { id, tok ->
                 action(id) {
                     val sym = rec?.symbol ?: return@action
-                    val res = doAdminDrawAppend(player, sym, tok)
+                    val res = doAdminDrawAppend(player, sym, tok, rec.listingGeneration)
                     showStockActionToast(player, res)
                     menu.send()
                 }
@@ -5213,29 +5780,66 @@ private suspend fun openAdminDebugModal(player: Player) {
             }
             val eventAct = action("stock_dbg_event") {
                 val sym = rec?.symbol ?: return@action
-                val res = doAdminTriggerEvent(player, sym)
+                val res = doAdminTriggerEvent(player, sym, rec.listingGeneration)
                 showStockActionToast(player, res)
                 menu.send()
             }
             val popAct = action("stock_dbg_pop") {
                 val sym = rec?.symbol ?: return@action
-                val res = doAdminDrawPopLast(player, sym)
+                val res = doAdminDrawPopLast(player, sym, rec.listingGeneration)
                 showStockActionToast(player, res)
                 menu.send()
             }
             val clearSymAct = action("stock_dbg_clear") {
                 val sym = rec?.symbol ?: return@action
-                val res = doAdminDrawClear(player, sym)
+                val res = doAdminDrawClear(player, sym, rec.listingGeneration)
                 showStockActionToast(player, res)
                 menu.send()
             }
             val clearAllAct = action("stock_dbg_clearall") {
-                val ok = MenuV4.confirm(player, "清空全部队列", "确认清空全部 8 只标的的手绘待走队列？")
+                val quoted = market.symbols.associate { it.symbol to it.listingGeneration }
+                val ok = MenuV4.confirm(player, "清空全部队列", "确认清空当前各标的的手绘待走队列？如有重新上市，本操作取消。")
                 if (ok) {
-                    val res = doAdminDrawClear(player, null)
+                    val res = doAdminDrawClear(player, null, expectedAllGenerations = quoted)
                     showStockActionToast(player, res)
                     menu.send()
                 }
+            }
+            val delistAct = action("stock_dbg_delist") {
+                val cur = rec ?: return@action
+                val ok = MenuV4.confirm(
+                    player = player,
+                    title = "确认立即退市",
+                    message = "确认将 ${cur.name} (${cur.symbol}) 立即归零退市？\n此操作会立刻作废该股全服现货（本金不退），并按归零结算全部未平杠杆单，其他标的不受影响。",
+                    confirmText = MenuV4Theme.tint(MenuV4Theme.DANGER, "立即归零退市"),
+                    confirmIcon = "warning",
+                )
+                if (ok) {
+                    val res = doAdminDelist(player, cur.symbol, cur.listingGeneration)
+                    showStockActionToast(player, res)
+                    menu.send()
+                }
+            }
+            val relistAct = action("stock_dbg_relist") {
+                val cur = rec ?: return@action
+                val ok = MenuV4.confirm(
+                    player = player,
+                    title = "确认立即上市",
+                    message = "确认跳过 30 分钟冷却，立即让 ${cur.name} (${cur.symbol}) 按发行价 ${formatPrice(cur.basePriceMilli)} 重新上市？",
+                    confirmText = MenuV4Theme.tint(MenuV4Theme.SUCCESS, "立即重新上市"),
+                    confirmIcon = "ok",
+                )
+                if (ok) {
+                    val res = doAdminRelist(player, cur.symbol, cur.listingGeneration)
+                    showStockActionToast(player, res)
+                    menu.send()
+                }
+            }
+            val addSymbolAct = action("stock_dbg_add_symbol") {
+                openAdminAddSymbolModal(player) { createdCode ->
+                    selectedSymbol = createdCode
+                }
+                if (!menu.isClosed) menu.send()
             }
 
             stockResponsiveModal(isMobile = menu.isMobileLayoutActiveNow, desktopWidth = 660f, compactWidth = 408f, margin = 10f) { isCompact, innerWidth, _ ->
@@ -5253,14 +5857,19 @@ private suspend fun openAdminDebugModal(player: Player) {
                 }
                 row()
                 val curSym = rec?.symbol ?: selectedSymbol
-                for (chunk in SYMBOL_SPECS.chunked(4)) {
+                for (chunk in orderedSymbols.chunked(4)) {
                     table(cell = { growX(); padBottom(3f) }) {
                         defaults { height(30f); pad(2f); growX(); uniformX(); minWidth(0f) }
                         for (sp in chunk) {
                             val sel = sp.symbol == curSym
+                            val labelText = when {
+                                sel -> MenuV4Theme.tint(MenuV4Theme.ACCENT, sp.symbol)
+                                sp.lastPriceMilli == 0L -> MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, "${sp.symbol}·退")
+                                else -> sp.symbol
+                            }
                             button(
                                 id = "stock_dbg_sym_${sp.symbol}",
-                                text = if (sel) MenuV4Theme.tint(MenuV4Theme.ACCENT, sp.symbol) else sp.symbol,
+                                text = labelText,
                                 style = "flatTogglet",
                                 checked = sel,
                                 action = action("stock_dbg_pick_${sp.symbol}") {
@@ -5277,7 +5886,7 @@ private suspend fun openAdminDebugModal(player: Player) {
                 } else {
                     val history = parseBarsCompact(rec.barsCompact)
                     val queue = parseDrawQueueCompact(rec.drawQueueCompact)
-                    val pendingBars = simulatePendingBars(rec.lastPriceMilli, market.state.pulseSeq, queue)
+                    val pendingBars = simulatePendingBars(rec.lastPriceMilli, market.state.pulseSeq, queue, rec.basePriceMilli)
                     val combined = history + pendingBars
                     val bodyBuilder: UiContainerScope.() -> Unit = {
                         label(
@@ -5292,14 +5901,14 @@ private suspend fun openAdminDebugModal(player: Player) {
                         renderOhlcChart(
                             bars = combined,
                             pendingCount = pendingBars.size,
-                            fallbackPriceMilli = rec.basePriceMilli,
+                            fallbackPriceMilli = rec.lastPriceMilli,
                             currentPriceMilli = pendingBars.lastOrNull()?.closeMilli ?: rec.lastPriceMilli,
                             maxBars = if (isCompact) 12 else 18,
                             chartHeight = if (isCompact) 94f else 124f,
                         )
                         row()
                         tintedPlate(bgColor = STOCK_BG_SURFACE, accentBarColor = MenuV4Theme.ACCENT, padV = 5f, padH = 8f, cell = { growX(); padTop(4f); padBottom(6f) }) {
-                            val queueText = if (queue.isEmpty()) "空（按自然随机引擎推进）" else queue.joinToString(" → ") { it.displayLabel() }
+                            val queueText = if (rec.lastPriceMilli == 0L) "${formatRelistCooldown(rec.delistedAt)}；冷却期间不能预设行情，可直接点击下方「立即上市」" else if (queue.isEmpty()) "空（按自然随机引擎推进）" else queue.joinToString(" → ") { it.displayLabel() }
                             label(
                                 "${MenuV4Theme.tint(MenuV4Theme.ACCENT, "待走队列 (${queue.size}/$MAX_DRAW_QUEUE)")}  ${MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, queueText)}",
                                 align = "left",
@@ -5310,29 +5919,36 @@ private suspend fun openAdminDebugModal(player: Player) {
                         row()
                         table(cell = { growX(); padBottom(4f) }) {
                             defaults { height(34f); pad(2f); growX(); uniformX(); minWidth(0f) }
-                            button(MenuV4Theme.tint(COLOR_UP, "小涨+2%"), style = "flatBordert", id = "stock_dbg_up2", action = appendAct("stock_dbg_up2", "pct:+200"))
-                            button(MenuV4Theme.tint(COLOR_UP, "大涨+6%"), style = "flatBordert", id = "stock_dbg_up6", action = appendAct("stock_dbg_up6", "pct:+600"))
-                            button(MenuV4Theme.tint(COLOR_UP, "暴拉+12%"), style = "flatBordert", id = "stock_dbg_up12", action = appendAct("stock_dbg_up12", "pct:+1200"))
+                            button(MenuV4Theme.tint(COLOR_UP, "小涨+2%"), style = "flatBordert", id = "stock_dbg_up2", disabled = rec.lastPriceMilli == 0L, action = appendAct("stock_dbg_up2", "pct:+200"))
+                            button(MenuV4Theme.tint(COLOR_UP, "大涨+6%"), style = "flatBordert", id = "stock_dbg_up6", disabled = rec.lastPriceMilli == 0L, action = appendAct("stock_dbg_up6", "pct:+600"))
+                            button(MenuV4Theme.tint(COLOR_UP, "暴拉+12%"), style = "flatBordert", id = "stock_dbg_up12", disabled = rec.lastPriceMilli == 0L, action = appendAct("stock_dbg_up12", "pct:+1200"))
                         }
                         row()
                         table(cell = { growX(); padBottom(6f) }) {
                             defaults { height(34f); pad(2f); growX(); uniformX(); minWidth(0f) }
-                            button(MenuV4Theme.tint(COLOR_DOWN, "小跌-2%"), style = "flatBordert", id = "stock_dbg_dn2", action = appendAct("stock_dbg_dn2", "pct:-200"))
-                            button(MenuV4Theme.tint(COLOR_DOWN, "跳水-6%"), style = "flatBordert", id = "stock_dbg_dn6", action = appendAct("stock_dbg_dn6", "pct:-600"))
-                            button(MenuV4Theme.tint(COLOR_DOWN, "插针-12%"), style = "flatBordert", id = "stock_dbg_spike12", action = appendAct("stock_dbg_spike12", "pct:-1200s"))
+                            button(MenuV4Theme.tint(COLOR_DOWN, "小跌-2%"), style = "flatBordert", id = "stock_dbg_dn2", disabled = rec.lastPriceMilli == 0L, action = appendAct("stock_dbg_dn2", "pct:-200"))
+                            button(MenuV4Theme.tint(COLOR_DOWN, "跳水-6%"), style = "flatBordert", id = "stock_dbg_dn6", disabled = rec.lastPriceMilli == 0L, action = appendAct("stock_dbg_dn6", "pct:-600"))
+                            button(MenuV4Theme.tint(COLOR_DOWN, "插针-12%"), style = "flatBordert", id = "stock_dbg_spike12", disabled = rec.lastPriceMilli == 0L, action = appendAct("stock_dbg_spike12", "pct:-1200s"))
                         }
                         row()
                         table(cell = { growX(); padBottom(3f) }) {
                             defaults { height(36f); pad(2f); growX(); uniformX(); minWidth(0f) }
                             iconTextButton(MenuV4Theme.tint(MenuV4Theme.SUCCESS, "立即步进"), icon = "play", iconColor = MenuV4Theme.SUCCESS, style = "defaultt", id = "stock_dbg_step", action = stepAct)
-                            iconTextButton(MenuV4Theme.tint(MenuV4Theme.INFO, "触发本股事件"), icon = "star", iconColor = MenuV4Theme.INFO, style = "flatBordert", id = "stock_dbg_event", action = eventAct)
-                            iconTextButton("撤销末根", icon = "undo", style = "flatBordert", disabled = queue.isEmpty(), id = "stock_dbg_pop", action = popAct)
+                            iconTextButton(MenuV4Theme.tint(MenuV4Theme.INFO, "触发本股事件"), icon = "star", iconColor = MenuV4Theme.INFO, style = "flatBordert", id = "stock_dbg_event", disabled = rec.lastPriceMilli == 0L, action = eventAct)
+                            iconTextButton("撤销末根", icon = "undo", style = "flatBordert", disabled = rec.lastPriceMilli == 0L || queue.isEmpty(), id = "stock_dbg_pop", action = popAct)
+                        }
+                        row()
+                        table(cell = { growX(); padBottom(3f) }) {
+                            defaults { height(34f); pad(2f); growX(); uniformX(); minWidth(0f) }
+                            iconTextButton("清空本股", icon = "trash", style = "flatBordert", disabled = queue.isEmpty(), id = "stock_dbg_clear", action = clearSymAct)
+                            iconTextButton(MenuV4Theme.tint(MenuV4Theme.DANGER, "清空全部"), icon = "trash", iconColor = MenuV4Theme.DANGER, style = "flatBordert", id = "stock_dbg_clearall", action = clearAllAct)
                         }
                         row()
                         table(cell = { growX() }) {
                             defaults { height(34f); pad(2f); growX(); uniformX(); minWidth(0f) }
-                            iconTextButton("清空本股", icon = "trash", style = "flatBordert", disabled = queue.isEmpty(), id = "stock_dbg_clear", action = clearSymAct)
-                            iconTextButton(MenuV4Theme.tint(MenuV4Theme.DANGER, "清空全部"), icon = "trash", iconColor = MenuV4Theme.DANGER, style = "flatBordert", id = "stock_dbg_clearall", action = clearAllAct)
+                            iconTextButton(MenuV4Theme.tint(MenuV4Theme.DANGER, "立即退市"), icon = "warning", iconColor = MenuV4Theme.DANGER, style = "flatBordert", disabled = rec.lastPriceMilli == 0L, id = "stock_dbg_delist", action = delistAct)
+                            iconTextButton(MenuV4Theme.tint(MenuV4Theme.SUCCESS, "立即上市"), icon = "ok", iconColor = MenuV4Theme.SUCCESS, style = "flatBordert", disabled = rec.lastPriceMilli > 0L, id = "stock_dbg_relist", action = relistAct)
+                            iconTextButton(MenuV4Theme.tint(MenuV4Theme.ACCENT, "新增股票"), icon = "add", iconColor = MenuV4Theme.ACCENT, style = "flatBordert", disabled = orderedSymbols.size >= MdtStorage.STOCK_V2_MAX_SYMBOLS, id = "stock_dbg_add_symbol", action = addSymbolAct)
                         }
                     }
 
@@ -5342,7 +5958,7 @@ private suspend fun openAdminDebugModal(player: Player) {
                             bodyBuilder()
                         }
                     } else {
-                        pane(id = "stock_dbg_pane", style = "smallPane", align = "top", cell = { growX(); maxHeight(460f) }) {
+                        pane(id = "stock_dbg_pane", style = "smallPane", align = "top", cell = { growX(); maxHeight(360f) }) {
                             table(align = "top", cell = { width(paneContentW) }) {
                                 defaults { minWidth(0f) }
                                 bodyBuilder()
@@ -5675,11 +6291,10 @@ suspend fun openStockMarketMenu(player: Player) {
                 when (activeTab) {
                     "market" -> {
                         val symbolByCode = market.symbols.associateBy { it.symbol }
-                        val ordered = SYMBOL_SPECS.mapNotNull { symbolByCode[it.symbol] }.let { list ->
+                        val ordered = orderedMarketSymbols(market).let { list ->
                             if (sortMode == "change") {
                                 list.sortedByDescending { rec ->
-                                    val base = rec.dayOpenMilli.coerceAtLeast(1L).toDouble()
-                                    (rec.lastPriceMilli - rec.dayOpenMilli) / base
+                                    if (rec.dayOpenMilli > 0L) (rec.lastPriceMilli - rec.dayOpenMilli).toDouble() / rec.dayOpenMilli else Double.NEGATIVE_INFINITY
                                 }
                             } else {
                                 list
@@ -5687,7 +6302,7 @@ suspend fun openStockMarketMenu(player: Player) {
                         }
                         val focusedRec = symbolByCode[selectedSymbol] ?: ordered.firstOrNull()
                         if (focusedRec != null) selectedSymbol = focusedRec.symbol
-                        val focusedSpec = focusedRec?.let { SYMBOL_SPEC_MAP[it.symbol] }
+                        val focusedSpec = focusedRec?.let { resolveSymbolSpec(it.symbol, market) }
 
                         val openActions = ordered.associate { rec ->
                             rec.symbol to action("stock_card_${rec.symbol}") {
@@ -5751,12 +6366,12 @@ suspend fun openStockMarketMenu(player: Player) {
                                     }
                                     row()
                                     for (rec in ordered) {
-                                        val spec = SYMBOL_SPEC_MAP[rec.symbol]
+                                        val spec = resolveSymbolSpec(rec.symbol, market)
                                         val reqTier = StockPlanTier.fromCode(rec.tierRequired)
                                         val isSelected = rec.symbol == selectedSymbol
                                         val locked = ctx.authed && ctx.effectiveTier.order < reqTier.order
                                         val chgColor = changeColor(rec.lastPriceMilli, rec.dayOpenMilli)
-                                        val pctText = formatPct(rec.lastPriceMilli, rec.dayOpenMilli)
+                                        val pctText = if (rec.lastPriceMilli == 0L) "退市冷却" else formatPct(rec.lastPriceMilli, rec.dayOpenMilli)
                                         val holdingShares = ctx.snapshot?.holdings?.firstOrNull { it.symbol == rec.symbol }?.shares ?: 0L
                                         val hasOpenLev = ctx.snapshot?.openPositions?.any { it.symbol == rec.symbol && it.status == "OPEN" } == true
                                         val hasAnyHold = holdingShares > 0L || hasOpenLev
@@ -5879,11 +6494,11 @@ suspend fun openStockMarketMenu(player: Player) {
                                 }
                                 row()
                                 for (rec in ordered) {
-                                    val spec = SYMBOL_SPEC_MAP[rec.symbol]
+                                    val spec = resolveSymbolSpec(rec.symbol, market)
                                     val reqTier = StockPlanTier.fromCode(rec.tierRequired)
                                     val locked = ctx.authed && ctx.effectiveTier.order < reqTier.order
                                     val chgColor = changeColor(rec.lastPriceMilli, rec.dayOpenMilli)
-                                    val pctText = formatPct(rec.lastPriceMilli, rec.dayOpenMilli)
+                                    val pctText = if (rec.lastPriceMilli == 0L) "退市冷却" else formatPct(rec.lastPriceMilli, rec.dayOpenMilli)
                                     val holdingShares = ctx.snapshot?.holdings?.firstOrNull { it.symbol == rec.symbol }?.shares ?: 0L
                                     val hasOpenLev = ctx.snapshot?.openPositions?.any { it.symbol == rec.symbol && it.status == "OPEN" } == true
 
@@ -6060,22 +6675,21 @@ suspend fun openStockMarketMenu(player: Player) {
                             } else {
                                 for (pos in snap.openPositions) {
                                     val rec = symbolMap[pos.symbol]
-                                    val spec = SYMBOL_SPEC_MAP[pos.symbol]
+                                    val spec = resolveSymbolSpec(pos.symbol, market)
                                     val curPrice = rec?.lastPriceMilli ?: pos.entryPriceMilli
                                     val isLong = pos.side.equals("LONG", ignoreCase = true)
                                     val sideText = if (isLong) "做多" else "做空"
                                     val sideColor = if (isLong) COLOR_UP else COLOR_DOWN
                                     val entryD = pos.entryPriceMilli.coerceAtLeast(1L).toDouble()
                                     val estPnl = estimateLeverageNetPnl(pos.marginMdc, pos.leverage, pos.side, pos.entryPriceMilli, curPrice, pos.profitSurchargeBps)
-                                    val distToLiqPct = if (isLong) {
-                                        ((curPrice - pos.liqPriceMilli) / curPrice.coerceAtLeast(1L).toDouble()) * 100.0
-                                    } else {
-                                        ((pos.liqPriceMilli - curPrice) / curPrice.coerceAtLeast(1L).toDouble()) * 100.0
-                                    }.coerceAtLeast(0.0)
+                                    val distToLiqPct = if (curPrice <= 0L) 0.0 else {
+                                        val diff = if (isLong) curPrice - pos.liqPriceMilli else pos.liqPriceMilli - curPrice
+                                        (100.0 * diff / curPrice).coerceAtLeast(0.0)
+                                    }
                                     val initDistPct = (abs(pos.entryPriceMilli - pos.liqPriceMilli) / entryD * 100.0).coerceAtLeast(0.1)
                                     val safetyRatio = (distToLiqPct / initDistPct).toFloat().coerceIn(0f, 1f)
                                     val safetyColor = if (distToLiqPct < 1.5) MenuV4Theme.DANGER else if (safetyRatio < 0.45f) MenuV4Theme.WARNING else MenuV4Theme.SUCCESS
-                                    val canClose = isExitOnly || pulseSeq >= pos.openedPulse + 1L
+                                    val canClose = curPrice > 0L && (isExitOnly || pulseSeq >= pos.openedPulse + 1L)
                                     val expireLeft = (pos.expirePulse - pulseSeq).coerceAtLeast(0L)
 
                                     val viewChartAct = action("p_view_${pos.id}") {
@@ -6122,7 +6736,7 @@ suspend fun openStockMarketMenu(player: Player) {
                                             table(align = "left", cell = { growX() }) {
                                                 progressBar(
                                                     ratio = safetyRatio,
-                                                    text = "距爆仓 ${String.format(Locale.US, "%.2f", distToLiqPct)}%",
+                                                    text = if (curPrice == 0L) "退市冷却中 · 刷新结算状态" else "距爆仓 ${String.format(Locale.US, "%.2f", distToLiqPct)}%",
                                                     barWidth = if (compact) 160f else 260f,
                                                     height = 22f,
                                                     barColor = safetyColor,
@@ -6156,7 +6770,7 @@ suspend fun openStockMarketMenu(player: Player) {
                             } else {
                                 for (h in snap.holdings) {
                                     val rec = symbolMap[h.symbol]
-                                    val spec = SYMBOL_SPEC_MAP[h.symbol]
+                                    val spec = resolveSymbolSpec(h.symbol, market)
                                     val curPrice = rec?.lastPriceMilli ?: h.avgCostMilli
                                     val mv = roundHalfUpMilliToMdc(h.shares, curPrice)
                                     val cost = roundHalfUpMilliToMdc(h.shares, h.avgCostMilli)
@@ -6173,6 +6787,7 @@ suspend fun openStockMarketMenu(player: Player) {
                                         if (!menu.isClosed) menu.send()
                                     }
                                     val sellAllAct = action("h_sell_${h.symbol}") {
+                                        val generation = rec?.listingGeneration ?: return@action
                                         val grossFloor = roundFloorMilliToMdc(h.shares, curPrice)
                                         val fee = calcSpotSellFee(grossFloor, grossFloor)
                                         val ok = MenuV4.confirm(
@@ -6181,7 +6796,7 @@ suspend fun openStockMarketMenu(player: Player) {
                                             "卖出全部 ${MenuV4Theme.tint(MenuV4Theme.ACCENT, "$specName(${h.symbol})")} × ${h.shares} 股？\n预计到账 ${formatMdc((grossFloor - fee).coerceAtLeast(0L))} MDC（按整仓阶梯扣印花税 ${formatMdc(fee)} MDC）。",
                                         )
                                         if (ok) {
-                                            val res = doSpotSell(player, h.symbol, h.shares)
+                                            val res = doSpotSell(player, h.symbol, h.shares, generation)
                                             showStockActionToast(player, res, "卖出现货")
                                             menu.send()
                                         }
@@ -6208,13 +6823,13 @@ suspend fun openStockMarketMenu(player: Player) {
                                         }
                                         if (!compact) {
                                             button("去交易", style = "flatBordert", action = goTradeAct, cell = { height(34f); padRight(4f); width(68f) })
-                                            button(MenuV4Theme.tint(COLOR_DOWN, "全卖"), style = "flatBordert", disabled = lockLeft > 0L, action = sellAllAct, cell = { height(34f); width(60f) })
+                                            button(MenuV4Theme.tint(COLOR_DOWN, "全卖"), style = "flatBordert", disabled = rec == null || curPrice <= 0L || lockLeft > 0L, action = sellAllAct, cell = { height(34f); width(60f) })
                                         } else {
                                             row()
                                             table(cell = { growX(); padTop(4f) }) {
                                                 defaults { height(30f); pad(2f); growX(); uniformX(); minWidth(0f) }
                                                 button("去交易", style = "flatBordert", action = goTradeAct)
-                                                button(MenuV4Theme.tint(COLOR_DOWN, if (lockLeft > 0L) "锁${lockLeft}轮" else "全卖"), style = "flatBordert", disabled = lockLeft > 0L, action = sellAllAct)
+                                                button(MenuV4Theme.tint(COLOR_DOWN, if (lockLeft > 0L) "锁${lockLeft}轮" else "全卖"), style = "flatBordert", disabled = rec == null || curPrice <= 0L || lockLeft > 0L, action = sellAllAct)
                                             }
                                         }
                                     }
@@ -6628,7 +7243,7 @@ suspend fun openStockMarketMenu(player: Player) {
                                 }
                             } else {
                                 for (ev in newsFeed) {
-                                    val evSpec = SYMBOL_SPEC_MAP[ev.symbol]
+                                    val evSpec = resolveSymbolSpec(ev.symbol, market)
                                     tintedPlate(bgColor = STOCK_BG_SURFACE_ALT, accentBarColor = MenuV4Theme.INFO, padV = 6f, padH = 9f, cell = { growX(); padBottom(4f) }) {
                                         if (evSpec != null) {
                                             stockSpriteSocket(evSpec.sprite, placeholder = evSpec.fallbackSprite, boxSize = 28f, iconSize = 18f, cell = { size(28f); padRight(8f); align("center") })
@@ -6684,7 +7299,7 @@ suspend fun openStockMarketMenu(player: Player) {
                                         }
                                     } else {
                                         singleLossTop.take(10).forEachIndexed { idx, entry ->
-                                            val sp = SYMBOL_SPEC_MAP[entry.symbol]
+                                            val sp = resolveSymbolSpec(entry.symbol, market)
                                             val rankColor = when (idx) {
                                                 0 -> "#ffd37f"
                                                 1 -> "#d6dde8"
@@ -6746,7 +7361,7 @@ suspend fun openStockMarketMenu(player: Player) {
                                         }
                                     } else {
                                         singleTradeTop.take(10).forEachIndexed { idx, entry ->
-                                            val sp = SYMBOL_SPEC_MAP[entry.symbol]
+                                            val sp = resolveSymbolSpec(entry.symbol, market)
                                             val (stLabel, stColor) = positionStatusLabel(entry.status)
                                             val modeTag = if (entry.kind == "LEVERAGE") {
                                                 val d = if (entry.side.equals("SHORT", ignoreCase = true)) "做空" else "做多"

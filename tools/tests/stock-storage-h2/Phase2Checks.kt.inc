@@ -44,7 +44,8 @@ private fun phase2Checks() {
  fresh2("healthy-exposure",1000);val h=place2(1,"A","LONG",10,150,tm,50,scoped);check(h.ok);setpool(-1)
  val opposite=place2(2,"A","SHORT",10,150,tm,50,scoped)
  test("existing healthy high risk counts against later negative-pool symbol gross, without punishing original",!opposite.ok,cash2(2)==100000L)
- fresh2("turnover",-100000);val p1=place2(at=tm);check(p1.ok);pulse(null);check(exit2(1,p1.positionId,tm+1).ok)
+ // Isolate the five-hour turnover contract: negative but above the separate debt admission line.
+ fresh2("turnover",-10000);val p1=place2(at=tm);check(p1.ok);pulse(null);check(exit2(1,p1.positionId,tm+1).ok)
  val p2=place2(at=tm+2);check(p2.ok);pulse(null);check(exit2(1,p2.positionId,tm+3).ok)
  val hpre=hist2(1);val cpre=cash2(1);val pr=place2(at=tm+17999);val precheck=!pr.ok && cash2(1)==cpre && hist2(1)==hpre
  val expires=place2(at=tm+18000)
