@@ -1,5 +1,37 @@
 // Benign synthetic state checks; no live data, external services, or market scenarios.
+private fun personalRiskDayAccessChecks() {
+    fixture("personal_day_access",10000L,10000L)
+    M.configureStockV2PersonalRisk(10000L,1000L)
+    M.inTransaction { A.update({ A.id eq uid }) {
+        it[personalRiskBalance]=2000L
+        it[personalRiskDay]="2025-11-09"
+    }}
+    val before = financialFingerprint()
+    val audit = M.StockV2PersonalRiskAudit
+    fun access(ts: Instant, expected: Long) {
+        check(M.observeStockV2PersonalRiskDay(uid, ts))
+        val snapshot = M.loadPlayerStockV2Snapshot(uid,false,null,M.shanghaiDateString(ts),ts.epochSecond)
+        check(snapshot.personalRiskBalanceMdc==expected)
+        check(M.inTransaction {
+            val row = A.selectAll().where { A.id eq uid }.single()
+            row[A.personalRiskBalance]==expected && row[A.personalRiskDay]==M.shanghaiDateString(ts)
+        })
+    }
+    val first = Instant.parse("2025-11-09T16:00:00Z")
+    access(first,3000L)
+    access(first.plusSeconds(60),3000L)
+    access(first.plusSeconds(86400),4000L)
+    access(first.plusSeconds(5L*86400L),5000L)
+    access(first.plusSeconds(5L*86400L+60L),5000L)
+    test("menu access persists exactly one day restore without historical backfill",
+        M.inTransaction {
+            audit.selectAll().where { (audit.uid eq uid) and (audit.reason eq "DAY_REFRESH") }
+                .orderBy(audit.id to SortOrder.ASC).map { it[audit.afterMdc] }==listOf(3000L,4000L,5000L)
+        }, financialFingerprint()==before)
+}
+
 private fun personalRiskChecks(){
+    personalRiskDayAccessChecks()
     fixture("personal_ledger",10000L,10000L)
     M.configureStockV2PersonalRisk(10000L,1000L)
     fun snapshot(i:Int)=M.loadPlayerStockV2Snapshot("account:"+i,false,null,day,tm)

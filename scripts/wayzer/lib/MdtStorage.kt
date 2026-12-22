@@ -8013,6 +8013,17 @@ object MdtStorage {
         loadStockV2MarketSnapshotInTx()
     }
 
+    /** Authenticated menu access is an independent calendar event, not a trading attempt. */
+    fun observeStockV2PersonalRiskDay(uid: String, ts: Instant = now()): Boolean = transactionWithDeadlockRetry {
+        if (!isPersistentAccountUid(uid)) return@transactionWithDeadlockRetry false
+        // Do not request a real-pool daily grant. Serialize with finance writers and account deletion.
+        lockStockV2StateInTx(ts = ts)
+        if (!lockAccountLifecycleInTx(uid)) return@transactionWithDeadlockRetry false
+        val account = lockStockV2AccountInTx(uid)
+        personalRiskBalanceInTx(uid, account, ts, true)
+        true
+    }
+
     /** 3. 读取单玩家完整快照（纯内存只读投影已到期订阅与跨日收益，不写库）。 */
     fun loadPlayerStockV2Snapshot(
         uid: String,
