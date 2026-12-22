@@ -118,6 +118,7 @@ private val debtSymbolGrossCapMdc by config.key(100_000L, "负池高倍新仓同
 private val debtTurnoverFactor by config.key(2, "负池高倍新仓5小时累计额度/账户额度")
 private val personalRiskLimitMdc by config.key(10_000L, "独立个人风险额度上限（非现金）")
 private val personalRiskDailyRestoreMdc by config.key(1_000L, "个人风险账本每日恢复上限（非现金）")
+private val personalRiskFloorMdc by config.key(-30_000L, "个人风险账本允许扣减的最低负余额下限（非现金；主服默认 -30000，分服可配 -100000）")
 private val normalPoolDebtAllowanceMdc by config.key(30_000L, "普通池新增风险的负债容忍额(MDC)，不截断旧仓兑付")
 private val staffPoolDebtAllowanceMdc by config.key(30_000L, "管理池新增风险的负债容忍额(MDC)，与普通池独立")
 private fun poolDebtAllowance(pool: MdtStorage.StockPool): Long =
@@ -803,6 +804,10 @@ private fun resetCycleCounters() {
 
 private fun syncStockPoolPolicy() {
     MdtStorage.stockPoolPolicy(dailyPoolTopUpLimitMdc.coerceAtLeast(0L))
+    val limit = personalRiskLimitMdc.coerceIn(0L, 1_000_000_000L)
+    val restore = personalRiskDailyRestoreMdc.coerceIn(0L, limit)
+    val floor = personalRiskFloorMdc.coerceIn(-1_000_000_000L, 0L)
+    MdtStorage.configureStockV2PersonalRisk(limit, restore, floor)
 }
 
 private fun buildEmptyMarketSnapshot(): MdtStorage.StockV2MarketSnapshot {
@@ -2097,6 +2102,7 @@ private suspend fun loadPlayerUiContext(player: Player): StockV2PlayerUiContext 
     val nowEpochSec = now.epochSecond
 
     val snap = withContext(Dispatchers.IO) {
+        syncStockPoolPolicy()
         MdtStorage.loadPlayerStockV2Snapshot(uid, isNativeAdmin, levelCode, todayKey, nowEpochSec)
     }
     val priceMap = cachedMarketSnapshot.symbols.associate { it.symbol to it.lastPriceMilli }
@@ -2911,8 +2917,11 @@ command("stockadmin", "社区模拟盘管理：状态/步进/手绘/事件/新�
                     if (q.isEmpty()) null else "${rec.symbol}(${q.size}):${q.take(3).joinToString(",") { it.displayLabel() }}"
                 }
                 val queueSummary = if (activeQueues.isEmpty()) "无" else activeQueues.joinToString(" | ")
+                val openSwitchText = if (snap.state.openingPaused) "[yellow]全服暂停" else "[green]正常"
                 reply(
                     ("[cyan]状态=[white]${st.code} [cyan]脉冲=[white]#${snap.state.pulseSeq} [cyan]下次=[white]$nextText " +
+                        "[cyan]新仓开关=$openSwitchText " +
+                        "[cyan]个人风险=[white]上限${personalRiskLimitMdc}/日恢${personalRiskDailyRestoreMdc}/下限${personalRiskFloorMdc}" +
                         "\n$pools\n[cyan]活跃倍率单=[white]${snap.openLeverageCount} " +
                         "[cyan]本局=[white]${effectiveRoundProgressMillis() / 60_000L}/${effectiveRoundMinutes}m " +
                         "[cyan]手绘队列=[yellow]$queueSummary").with()
@@ -2920,9 +2929,12 @@ command("stockadmin", "社区模拟盘管理：状态/步进/手绘/事件/新�
             }
             "risk" -> {
                 launch(Dispatchers.game) {
-                    val lines = withContext(Dispatchers.IO) { MdtStorage.StockPool.values().map { pool ->
-                        pool.label + "：" + MdtStorage.stockV2RiskStatus(pool, poolDebtAllowance(pool))
-                    } }
+                    val lines = withContext(Dispatchers.IO) {
+                        syncStockPoolPolicy()
+                        MdtStorage.StockPool.values().map { pool ->
+                            pool.label + "：" + MdtStorage.stockV2RiskStatus(pool, poolDebtAllowance(pool))
+                        } + MdtStorage.stockV2PersonalRiskStatus()
+                    }
                     reply(lines.joinToString("\n").with())
                 }
             }
@@ -2935,7 +2947,10 @@ command("stockadmin", "社区模拟盘管理：状态/步进/手绘/事件/新�
                     }
                     val actor = player?.let { PlayerData[it].id } ?: "console"
                     val paused = sub == "pauseopen"
-                    runCatching { withContext(Dispatchers.IO) { MdtStorage.setStockV2OpeningPaused(actor, paused) } }
+                    runCatching {
+                        withContext(Dispatchers.IO) { MdtStorage.setStockV2OpeningPaused(actor, paused) }
+                        refreshMarketSnapshot()
+                    }
                         .onSuccess { reply((if (paused) "[yellow]已暂停全服新增仓位，正常退出不受影响。" else "[green]已恢复新增仓位；其他风险守卫仍有效。").with()) }
                         .onFailure { reply("[red]暂停状态修改失败，请核对后再试。".with()) }
                 }
@@ -3334,7 +3349,6 @@ onEnable {
                 defaultPoolFloorMdc = dailyPoolFloorMdc.coerceAtLeast(0L),
                 todayKey = todayKey,
             )
-            MdtStorage.configureStockV2PersonalRisk(personalRiskLimitMdc.coerceIn(0L, 1_000_000_000L), personalRiskDailyRestoreMdc.coerceIn(0L, personalRiskLimitMdc.coerceIn(0L, 1_000_000_000L)))
             cachedMarketSnapshot = snap
             runCatching {
                 val stats = MdtStorage.getSignInTodayStats(todayKey)
@@ -4235,10 +4249,22 @@ private fun UiContainerScope.renderSymbolTradePanel(
             ctx.snapshot?.let { personal ->
                 val reserved = personal.personalRiskReservedMdc
                 val available = reserved?.let { java.math.BigInteger.valueOf(personal.personalRiskBalanceMdc).subtract(it).max(java.math.BigInteger.ZERO) }
-                label("个人风险账本（非现金）：余额 ${personal.personalRiskBalanceMdc} · 占用 ${reserved ?: "待核对"} · 可用 ${available ?: "待核对"} MDC" +
-                    if (personal.openingPaused) " · 全服暂停新增仓位" else "",
-                    align = "left", wrap = true, cell = { growX(); minWidth(0f); padBottom(4f) })
+                val riskTone = if (personal.personalRiskBalanceMdc < 0L) MenuV4Theme.WARNING else MenuV4Theme.TEXT_MUTED
+                label(
+                    MenuV4Theme.tint(
+                        riskTone,
+                        "个人风险账本（非现金）：余额 ${personal.personalRiskBalanceMdc} · 占用 ${reserved ?: "待核对"} · 可用 ${available ?: "待核对"} MDC",
+                    ),
+                    align = "left", wrap = true, cell = { growX(); minWidth(0f); padBottom(4f) },
+                )
                 row()
+                if (personal.openingPaused) {
+                    label(
+                        MenuV4Theme.tint(MenuV4Theme.WARNING, "全服已紧急暂停新增仓位：新买现货与新开杠杆已暂停，已有持仓仍可正常卖出或平仓。"),
+                        align = "left", wrap = true, cell = { growX(); minWidth(0f); padBottom(4f) },
+                    )
+                    row()
+                }
             }
             if (crossPoolHolding) {
                 label(MenuV4Theme.tint(MenuV4Theme.WARNING, "该股旧持仓属于${holding?.pool?.label}，卖清后才能在当前池重新买入。"),
