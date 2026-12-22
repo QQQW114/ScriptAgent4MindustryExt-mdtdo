@@ -45,6 +45,8 @@ with tempfile.TemporaryDirectory() as t:
     assert body.count(" partitionChecks()\n")==1
     body=body.replace(" partitionChecks()\n"," partitionChecks()\n admissionChecks()\n")
     body+="\n"+(HERE/"AdmissionChecks.kt.inc").read_text(encoding="utf-8")+"\n"
+    body=body.replace(" admissionChecks()\n"," admissionChecks()\n personalRiskChecks()\n")
+    body+="\n"+(HERE/"PersonalRiskChecks.kt.inc").read_text(encoding="utf-8")+"\n"
     main.write_text(body+"\n"+"\n".join(fun(n) for n in ("calcLeverageProfitTax","calcSpotSellFee","ceilPercent")),encoding="utf-8")
     files=[HERE/(n+".kt") for n in ("DB","Get","Json","Map","Player","MigrationCheck")]
     files.extend(core/(n+".kt") for n in ("MdtStorage","StockV2Restitution","StockV2PoolMath","StockV2DebtRisk"))

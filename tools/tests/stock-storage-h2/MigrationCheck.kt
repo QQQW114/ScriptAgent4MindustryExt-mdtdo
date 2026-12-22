@@ -143,11 +143,11 @@ fun checkMigration(){
  LegacyPool.insert { it[id]="global";it[payoutPoolMdc]=291;it[poolFloorDayKey]="2025-11-10";it[totalBurnedMdc]=19;it[totalRecycledMdc]=44 }
  TableVersion.update(LegacyPool,1)
  TableVersion.check(M.StockV2State)
- check(TableVersion.get(M.StockV2State)==2)
+ check(TableVersion.get(M.StockV2State)==3)
  val r=M.StockV2State.selectAll().single()
  val s=M.StockV2State
  check(r[s.payoutPoolMdc]==291L && r[s.poolFloorDayKey]=="2025-11-10" && r[s.totalBurnedMdc]==19L && r[s.totalRecycledMdc]==44L && r[s.refillRatioOverridePct]==null && r[s.totalDailyInjectedMdc]==0L)
- TableVersion.check(M.StockV2State);check(TableVersion.get(M.StockV2State)==2)
+ TableVersion.check(M.StockV2State);check(TableVersion.get(M.StockV2State)==3)
 
  SchemaUtils.create(LegacyStockV2Accounts,LegacyStockV2Positions)
  LegacyStockV2Accounts.insert{it[id]="account:1";it[cashMdc]=1234L;it[quotaTradeEvents]="10:200"}
@@ -155,8 +155,8 @@ fun checkMigration(){
  for (k in listOf(LegacyStockV2Accounts,LegacyStockV2Positions)) TableVersion.update(k,1)
  repeat(2) {TableVersion.check(M.StockV2Positions);TableVersion.check(M.StockV2Accounts)}
  val a=M.StockV2Accounts;val pos=M.StockV2Positions;val arow=a.selectAll().single();val prow=pos.selectAll().single()
- check(TableVersion.get(a)==2 && TableVersion.get(pos)==4 && prow[pos.poolKey]=="global" && prow[pos.listingGeneration]==1L)
- check(arow[a.cashMdc]==1234L && arow[a.quotaTradeEvents]=="10:200" && arow[a.debtOpenEvents5h].isEmpty())
+ check(TableVersion.get(a)==3 && TableVersion.get(pos)==4 && prow[pos.poolKey]=="global" && prow[pos.listingGeneration]==1L)
+ check(arow[a.cashMdc]==1234L && arow[a.quotaTradeEvents]=="10:200" && arow[a.debtOpenEvents5h].isEmpty() && arow[a.personalRiskBalance]==null && arow[a.personalRiskDay].isEmpty())
  check(prow[pos.status]=="OPEN" && prow[pos.side]=="SHORT" && prow[pos.leverage]==100 && prow[pos.liqPriceMilli]==100750L && prow[pos.profitSurchargeBps]==0)
  val h=M.StockV2Holdings;val audit=M.StockV2PoolRatioAudit;val grants=M.StockV2PoolDailyGrants
  SchemaUtils.create(LegacySpot,LegacyRatioAudit,grants)

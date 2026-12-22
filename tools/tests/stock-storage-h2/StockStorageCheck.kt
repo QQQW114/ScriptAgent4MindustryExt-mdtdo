@@ -37,6 +37,7 @@ fun main(){
  test("fund account from fixture wallet",funding.ok,cash()==50000L,wallet()==10000)
  M.stockPoolPolicy(1000)
  test("seed day top up",M.ensureStockV2Initialized(listOf(seed),1000,day).state.payoutPoolMdc==1000L)
+ M.configureStockV2PersonalRisk(1_000_000_000L, 0L)
  setpool(291)
  val oldCash=cash()
  val pos=open();test("same pulse early close rejected",!close(pos.positionId).ok);pulse(110000)
