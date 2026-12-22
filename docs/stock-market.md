@@ -191,6 +191,9 @@ netWorth = walletCurrentMdc + stockCashMdc + sum(floor(shares * lastPriceMilli /
 | `/stockadmin step [1..5]` | 同上 | 立即手动步进 1–5 根脉冲 |
 | `/stockadmin draw <代码> <序列\|clear>` | 同上 | 向手绘队列追加 `pct:<bps>` / `abs:<milli>` 或清空本股；`draw clearall` 清空全部 |
 | `/stockadmin event [代码]` | 同上 | 触发一次大事件脉冲冲击 |
+| `/stockadmin delist <代码>` | 同上 | 仅核心 4 级/控制台；立即将指定在市标的归零退市（现货作废、杠杆按退市规则结算，不影响其他标的） |
+| `/stockadmin relist <代码>` | 同上（别名 `list`） | 仅核心 4 级/控制台；跳过 30 分钟冷却，立即将已退市标的按发行价重新上市并开启新一期 |
+| `/stockadmin add <代码> <名称> <发行价MDC> [档位]` | 同上（别名 `new`、`create`） | 仅核心 4 级/控制台；动态发行并上市一只新股票（2–8 位代码、1–16 字名称、发行价 `1.00–10000.00 MDC`、档位 `FREE/GO/PLUS/PRO/ULTRA`，默认 `FREE`，总上限 24 只） |
 
 **历史补差（核心 4 级或控制台，默认不发款）**：
 
@@ -199,7 +202,7 @@ netWorth = walletCurrentMdc + stockCashMdc + sum(floor(shares * lastPriceMilli /
 3. 补发从原单所属池（历史单为普通池）转入模拟盘现金，同单只入账一次。每人只保留最近 30 条结算；缺记录须核备份，不按投入额估算。误发时先 `/stockadmin comp undo-preview <订单ID>` 再 `/stockadmin comp undo <订单ID> <冲正核对码> CONFIRM-REVERSAL`；只允许模拟盘现金足额退回原单所属池（历史单为普通池），不倒扣主钱包。
 
 - **核心 4 级隔离**：`/stockadmin`（节点 `wayzer.admin.stockMarket`）写操作与顶栏「4级操盘台」**仅限核心 `4` 级或控制台**（复用全服 `isTrustAdmin(player)`），未登录原生 `player.admin`、`4-` 常务管理与 `3++` 协管均被拦截（已登录原生 `admin` 按全服 `trustLevel` 口径视同 `4` 级）。
-- **4 级操盘台**：集中展示后台运营指标（全服水池余额、累计销毁/回收、本局有效时长累计），并支持切换标的、预览历史/待走 K 线柱、快捷追加涨跌与插针（`+2%` / `+6%` / `+12%` / `-2%` / `-6%` / `-12%`）、触发本股事件、立即步进、撤销末根、清空本股与清空全部。
+- **4 级操盘台**：集中展示后台运营指标（全服水池余额、累计销毁/回收、本局有效时长累计），并支持切换标的、预览历史/待走 K 线柱、快捷追加涨跌与插针（`+2%` / `+6%` / `+12%` / `-2%` / `-6%` / `-12%`）、触发本股事件、立即步进、撤销末根、清空本股、清空全部，以及直接执行单个标的的「立即退市」「立即上市」与「新增股票」（带表单输入、二次确认与代际校验）。
 
 ---
 

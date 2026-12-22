@@ -107,5 +107,40 @@ private fun admissionChecks() {
  val afterStale=liveQueues()
  test("stale global draw clear refuses every queue; fresh global clear succeeds for all",
       !staleClear,afterStale==queued,M.clearAllStockV2DrawQueues(generations),liveQueues().values.all{it.isEmpty()})
+ // Direct admin delist & immediate relist (bypassing 30m cooldown while preserving generation & archive guards).
+ test("force relist rejects already-listed symbol and stale generation",
+      !M.forceRelistStockV2Symbol("A").ok,!M.forceRelistStockV2Symbol("A",expectedGeneration=1L).ok)
+ val genBeforeForceDelist=M.loadStockV2MarketSnapshot().symbols.single{it.symbol=="A"}.listingGeneration
+ val bBeforeForceDelist=M.loadStockV2MarketSnapshot().symbols.single{it.symbol=="B"}
+ val forceDrop=M.StockV2PulseSymbolUpdate("A",seed.basePriceMilli,seed.basePriceMilli,0,0,0,seed.basePriceMilli,seed.basePriceMilli,day,"9:100000:100000:0:0","","收盘归零，标的已退市",genBeforeForceDelist)
+ commit(forceDrop)
+ val bAfterForceDelist=M.loadStockV2MarketSnapshot().symbols.single{it.symbol=="B"}
+ val delistedA=M.loadStockV2MarketSnapshot().symbols.single{it.symbol=="A"}
+ test("single-symbol admin delist leaves other symbols untouched and sets delistedAt",
+      delistedA.lastPriceMilli==0L && delistedA.delistedAt!=null,
+      bAfterForceDelist.lastPriceMilli==bBeforeForceDelist.lastPriceMilli && bAfterForceDelist.listingGeneration==bBeforeForceDelist.listingGeneration)
+ val delistedTime=checkNotNull(delistedA.delistedAt)
+ val staleForceRelist=M.forceRelistStockV2Symbol("A",expectedGeneration=genBeforeForceDelist-1L,asOf=delistedTime.plusSeconds(1))
+ val immediateRelist=M.forceRelistStockV2Symbol("A",expectedGeneration=genBeforeForceDelist,asOf=delistedTime.plusSeconds(1))
+ val relistedA=M.loadStockV2MarketSnapshot().symbols.single{it.symbol=="A"}
+ val repeatRelist=M.forceRelistStockV2Symbol("A",asOf=delistedTime.plusSeconds(2))
+ test("force relist bypasses 30m cooldown, increments generation, resets price, and rejects repeats",
+      !staleForceRelist.ok,immediateRelist.ok,immediateRelist.listingGeneration==genBeforeForceDelist+1L,
+      relistedA.listingGeneration==genBeforeForceDelist+1L,relistedA.lastPriceMilli==seed.basePriceMilli,
+      relistedA.delistedAt==null,relistedA.barsCompact.isEmpty(),!repeatRelist.ok)
+ // Dynamic new stock symbol creation via 4-level console.
+ test("create stock validates code, name, price, tier, and rejects duplicates",
+      !M.createStockV2Symbol("1BAD","错码",10_000L,"FREE").ok,
+      !M.createStockV2Symbol("SILC","[red]坏名",10_000L,"FREE").ok,
+      !M.createStockV2Symbol("SILC","低价",500L,"FREE").ok,
+      !M.createStockV2Symbol("SILC","错档",10_000L,"VIP").ok,
+      !M.createStockV2Symbol("A","重复",10_000L,"FREE").ok)
+ val created=M.createStockV2Symbol("silc","硅晶科技",50_000L,"free",asOf=delistedTime.plusSeconds(5))
+ val createdRec=M.loadStockV2MarketSnapshot().symbols.single{it.symbol=="SILC"}
+ val buyCreated=M.executeStockV2SpotBuy("account:3","SILC",1,1000,0,pol,tm,"192.0.2.3",pool=ordinary,expectedGeneration=1L)
+ test("created stock appears in snapshot, starts at base price gen=1, rejects duplicate, and is tradable",
+      created.ok,created.symbol=="SILC",createdRec.name=="硅晶科技",createdRec.basePriceMilli==50_000L,
+      createdRec.lastPriceMilli==50_000L,createdRec.listingGeneration==1L,
+      !M.createStockV2Symbol("SILC","再建",50_000L,"FREE").ok,buyCreated.ok)
 
 }

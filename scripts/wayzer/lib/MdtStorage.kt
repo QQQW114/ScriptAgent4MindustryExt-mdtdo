@@ -8326,61 +8326,195 @@ object MdtStorage {
     }
 
     const val STOCK_V2_RELIST_SECONDS = 1_800L
+    const val STOCK_V2_MIN_BASE_PRICE_MILLI = 1_000L
+    const val STOCK_V2_MAX_BASE_PRICE_MILLI = 10_000_000L
+    const val STOCK_V2_MAX_SYMBOLS = 24
+    private val STOCK_V2_SYMBOL_CODE_REGEX = Regex("^[A-Z][A-Z0-9]{1,7}$")
+    private val STOCK_V2_VALID_TIERS = setOf("FREE", "GO", "PLUS", "PRO", "ULTRA")
+
+    data class StockV2CreateSymbolResult(
+        val ok: Boolean,
+        val message: String,
+        val symbol: String = "",
+        val name: String = "",
+        val tierRequired: String = "FREE",
+        val basePriceMilli: Long = 0L,
+    )
+
+    data class StockV2RelistResult(
+        val ok: Boolean,
+        val message: String,
+        val listingGeneration: Long = 0L,
+        val newBaseMilli: Long = 0L,
+    )
+
+    /** Admin create a new tradable stock symbol directly in DB, immediately listed at basePriceMilli. */
+    fun createStockV2Symbol(
+        symbol: String,
+        name: String,
+        basePriceMilli: Long,
+        tierRequired: String = "FREE",
+        asOf: Instant = now(),
+    ): StockV2CreateSymbolResult = transactionWithDeadlockRetry {
+        val sym = symbol.trim().uppercase()
+        if (!STOCK_V2_SYMBOL_CODE_REGEX.matches(sym)) {
+            return@transactionWithDeadlockRetry StockV2CreateSymbolResult(
+                false,
+                "股票代码格式无效（需 2–8 位大写字母/数字，且以字母开头，如 SILC、NEW1）。",
+            )
+        }
+        val cleanName = name.trim()
+        if (cleanName.isEmpty() || cleanName.length > 16 || cleanName.any { it == '\n' || it == '\r' || it == '[' || it == ']' }) {
+            return@transactionWithDeadlockRetry StockV2CreateSymbolResult(
+                false,
+                "股票名称无效（需 1–16 字，且不能包含换行或 [ ] 色标符号）。",
+            )
+        }
+        if (basePriceMilli !in STOCK_V2_MIN_BASE_PRICE_MILLI..STOCK_V2_MAX_BASE_PRICE_MILLI) {
+            return@transactionWithDeadlockRetry StockV2CreateSymbolResult(
+                false,
+                "发行价需在 1.00 ~ 10000.00 MDC 之间。",
+            )
+        }
+        val normTier = tierRequired.trim().uppercase().ifEmpty { "FREE" }
+        if (normTier !in STOCK_V2_VALID_TIERS) {
+            return@transactionWithDeadlockRetry StockV2CreateSymbolResult(
+                false,
+                "未知准入档位：$tierRequired（仅支持 FREE / GO / PLUS / PRO / ULTRA）。",
+            )
+        }
+        val s = StockV2Symbols
+        lockStockV2StateInTx(ts = asOf)
+        if (s.select(s.id).where { s.id eq sym }.limit(1).any()) {
+            return@transactionWithDeadlockRetry StockV2CreateSymbolResult(false, "标的 $sym 已存在，不能重复新增。")
+        }
+        val totalCount = s.selectAll().count()
+        if (totalCount >= STOCK_V2_MAX_SYMBOLS) {
+            return@transactionWithDeadlockRetry StockV2CreateSymbolResult(false, "标的数已达上限（最多 $STOCK_V2_MAX_SYMBOLS 只）。")
+        }
+        val day = shanghaiDateString(asOf)
+        s.insert {
+            it[id] = sym
+            it[s.name] = cleanName
+            it[s.tierRequired] = normTier
+            it[s.basePriceMilli] = basePriceMilli
+            it[lastPriceMilli] = basePriceMilli
+            it[prevPriceMilli] = basePriceMilli
+            it[dayOpenMilli] = basePriceMilli
+            it[dayKey] = day
+            it[barsCompact] = ""
+            it[drawQueueCompact] = ""
+            it[lastEventText] = "新股发行上市，按发行价开盘"
+            it[updatedAt] = asOf
+        }
+        StockV2CreateSymbolResult(
+            ok = true,
+            message = "新股 $cleanName ($sym) 已发行上市。",
+            symbol = sym,
+            name = cleanName,
+            tierRequired = normTier,
+            basePriceMilli = basePriceMilli,
+        )
+    }
 
     /** The interval is wall time, independent of pulse count, uptime, market hours or the day boundary. */
     fun relistDueStockV2Symbols(asOf: Instant = now()): Int = transactionWithDeadlockRetry {
         relistDueStockV2SymbolsInTx(asOf)
     }
 
+    /** Admin immediate relist: bypasses the 30-minute cooldown while preserving all position/archive/generation guards. */
+    fun forceRelistStockV2Symbol(
+        symbol: String,
+        expectedGeneration: Long? = null,
+        asOf: Instant = now(),
+    ): StockV2RelistResult = transactionWithDeadlockRetry {
+        val sym = symbol.trim().uppercase()
+        val s = StockV2Symbols
+        lockStockV2StateInTx(ts = asOf)
+        val row = s.selectAll().where { s.id eq sym }.forUpdate().firstOrNull()
+            ?: return@transactionWithDeadlockRetry StockV2RelistResult(false, "未找到标的：$sym")
+        if (expectedGeneration != null && row[s.listingGeneration] != expectedGeneration) {
+            return@transactionWithDeadlockRetry StockV2RelistResult(false, "$sym 上市代际已变，请刷新后重试。")
+        }
+        if (row[s.lastPriceMilli] != 0L) {
+            return@transactionWithDeadlockRetry StockV2RelistResult(false, "$sym 当前已在市，无需重新上市。")
+        }
+        relistSingleSymbolInTx(row, asOf, bypassCooldown = true)
+    }
+
     private fun relistDueStockV2SymbolsInTx(asOf: Instant): Int {
         val s = StockV2Symbols
         // Same lock as admissions and settlement. Reading an empty/live market must not mint a daily grant.
         lockStockV2StateInTx(ts = asOf)
-        val h = StockV2Holdings
-        val p = StockV2Positions
-        val a = StockV2ListingArchive
         var count = 0
         val rows = s.selectAll().where { s.lastPriceMilli eq 0L }.orderBy(s.id to SortOrder.ASC).forUpdate().toList()
         for (row in rows) {
-            val sym = row[s.id].value
-            val since = row[s.delistedAt]
+            if (relistSingleSymbolInTx(row, asOf, bypassCooldown = false).ok) count++
+        }
+        return count
+    }
+
+    private fun relistSingleSymbolInTx(
+        row: ResultRow,
+        asOf: Instant,
+        bypassCooldown: Boolean,
+    ): StockV2RelistResult {
+        val s = StockV2Symbols
+        val h = StockV2Holdings
+        val p = StockV2Positions
+        val a = StockV2ListingArchive
+        val sym = row[s.id].value
+        val since = row[s.delistedAt]
+        if (!bypassCooldown) {
             if (since == null) {
                 // Imported zero quote with no reliable timestamp: start a full wait, never infer it from updated_at.
                 s.update({ (s.id eq sym) and (s.lastPriceMilli eq 0L) and s.delistedAt.isNull() }) {
                     it[delistedAt] = asOf
                 }
-                continue
+                return StockV2RelistResult(false, "$sym 正在确认退市时间。")
             }
-            if (asOf.isBefore(since.plusSeconds(STOCK_V2_RELIST_SECONDS))) continue
-            val gen = row[s.listingGeneration]
-            val base = row[s.basePriceMilli]
-            if (base <= 0L || gen <= 0L || gen == Long.MAX_VALUE) continue
-            if (h.select(h.id).where { (h.symbol eq sym) and (h.shares neq 0L) }.limit(1).any()) continue
-            if (p.select(p.id).where { (p.symbol eq sym) and (p.kind eq "LEVERAGE") and (p.status eq "OPEN") }.limit(1).any()) continue
-            val key = "$sym:$gen"
-            // If an independently restored database has conflicting history, isolate that ticker rather than overwrite it.
-            if (a.select(a.id).where { a.id eq key }.limit(1).any()) continue
-            val changed = s.update({ (s.id eq sym) and (s.lastPriceMilli eq 0L) and (s.listingGeneration eq gen) }) {
-                it[listingGeneration] = gen + 1L
-                it[delistedAt] = null
-                it[lastPriceMilli] = base
-                it[prevPriceMilli] = base
-                it[dayOpenMilli] = base
-                it[dayKey] = shanghaiDateString(asOf)
-                it[barsCompact] = ""
-                it[drawQueueCompact] = ""
-                it[lastEventText] = "重新上市，按发行价开盘"
-                it[updatedAt] = asOf
+            if (asOf.isBefore(since.plusSeconds(STOCK_V2_RELIST_SECONDS))) {
+                return StockV2RelistResult(false, "$sym 仍在退市冷却中。")
             }
-            if (changed != 1) continue
-            a.insert {
-                it[id] = key; it[symbol] = sym; it[listingGeneration] = gen
-                it[delistedAt] = since; it[relistedAt] = asOf; it[newBaseMilli] = base
-                it[terminalBars] = row[s.barsCompact]; it[terminalEvent] = row[s.lastEventText]
-            }
-            count++
         }
-        return count
+        val gen = row[s.listingGeneration]
+        val base = row[s.basePriceMilli]
+        if (base <= 0L || gen <= 0L || gen == Long.MAX_VALUE) {
+            return StockV2RelistResult(false, "$sym 发行价或代际异常，无法重新上市。")
+        }
+        if (h.select(h.id).where { (h.symbol eq sym) and (h.shares neq 0L) }.limit(1).any()) {
+            return StockV2RelistResult(false, "$sym 仍有未结清现货持仓，禁止重新上市。")
+        }
+        if (p.select(p.id).where { (p.symbol eq sym) and (p.kind eq "LEVERAGE") and (p.status eq "OPEN") }.limit(1).any()) {
+            return StockV2RelistResult(false, "$sym 仍有未平仓杠杆单，禁止重新上市。")
+        }
+        val key = "$sym:$gen"
+        // If an independently restored database has conflicting history, isolate that ticker rather than overwrite it.
+        if (a.select(a.id).where { a.id eq key }.limit(1).any()) {
+            return StockV2RelistResult(false, "$sym 上期归档记录冲突，已拦截重新上市。")
+        }
+        val nextGen = gen + 1L
+        val changed = s.update({ (s.id eq sym) and (s.lastPriceMilli eq 0L) and (s.listingGeneration eq gen) }) {
+            it[listingGeneration] = nextGen
+            it[delistedAt] = null
+            it[lastPriceMilli] = base
+            it[prevPriceMilli] = base
+            it[dayOpenMilli] = base
+            it[dayKey] = shanghaiDateString(asOf)
+            it[barsCompact] = ""
+            it[drawQueueCompact] = ""
+            it[lastEventText] = "重新上市，按发行价开盘"
+            it[updatedAt] = asOf
+        }
+        if (changed != 1) {
+            return StockV2RelistResult(false, "$sym 状态已变化，未重新上市。")
+        }
+        a.insert {
+            it[id] = key; it[symbol] = sym; it[listingGeneration] = gen
+            it[delistedAt] = since ?: asOf; it[relistedAt] = asOf; it[newBaseMilli] = base
+            it[terminalBars] = row[s.barsCompact]; it[terminalEvent] = row[s.lastEventText]
+        }
+        return StockV2RelistResult(true, "$sym 已重新上市。", listingGeneration = nextGen, newBaseMilli = base)
     }
 
     private fun stockV2BoundaryReason(row: ResultRow, direction: String): String? {
