@@ -116,6 +116,8 @@ private val debtAccountFloorMdc by config.key(2_500L, "负池高倍新仓账户�
 private val debtAccountMarginFactor by config.key(5, "负池高倍新仓账户名义额度的套餐保证金倍数")
 private val debtSymbolGrossCapMdc by config.key(100_000L, "负池高倍新仓同标的全服多空毛名义上限")
 private val debtTurnoverFactor by config.key(2, "负池高倍新仓5小时累计额度/账户额度")
+private val personalRiskLimitMdc by config.key(10_000L, "独立个人风险额度上限（非现金）")
+private val personalRiskDailyRestoreMdc by config.key(1_000L, "个人风险账本每日恢复上限（非现金）")
 private val normalPoolDebtAllowanceMdc by config.key(30_000L, "普通池新增风险的负债容忍额(MDC)，不截断旧仓兑付")
 private val staffPoolDebtAllowanceMdc by config.key(30_000L, "管理池新增风险的负债容忍额(MDC)，与普通池独立")
 private fun poolDebtAllowance(pool: MdtStorage.StockPool): Long =
@@ -2887,7 +2889,7 @@ command("stock", "打开社区模拟盘或开关个人快讯私发") {
 
 command("stockadmin", "社区模拟盘管理：状态/步进/手绘/事件/新增股票/上市退市/设置水位/回水比例/历史补差") {
     aliases = listOf("股市管理", "股票管理")
-    usage = "<status|risk|poolset <普通|管理> <余额>|poolratio [普通|管理] <0..100>|comp <scan|preview|apply|show|undo-preview|undo> ...|step [1..5]|draw <代码> <序列|clear>|draw clearall|event [代码]|add <代码> <名称> <发行价> [档位]|delist <代码>|relist <代码>>"
+    usage = "<status|risk|pauseopen|resumeopen|poolset <普通|管理> <余额>|poolratio [普通|管理] <0..100>|comp <scan|preview|apply|show|undo-preview|undo> ...|step [1..5]|draw <代码> <序列|clear>|draw clearall|event [代码]|add <代码> <名称> <发行价> [档位]|delist <代码>|relist <代码>>"
     requirePermission("wayzer.admin.stockMarket")
     body {
         val sub = arg.getOrNull(0)?.lowercase(Locale.ROOT) ?: "status"
@@ -2922,6 +2924,20 @@ command("stockadmin", "社区模拟盘管理：状态/步进/手绘/事件/新�
                         pool.label + "：" + MdtStorage.stockV2RiskStatus(pool, poolDebtAllowance(pool))
                     } }
                     reply(lines.joinToString("\n").with())
+                }
+            }
+            "pauseopen", "resumeopen" -> {
+                if (arg.size != 1) returnReply("[red]用法：/stockadmin <pauseopen|resumeopen>".with())
+                launch(Dispatchers.game) {
+                    if (!isCoreStockAdmin(player)) {
+                        reply("[red]权限已变化，未修改暂停状态。".with())
+                        return@launch
+                    }
+                    val actor = player?.let { PlayerData[it].id } ?: "console"
+                    val paused = sub == "pauseopen"
+                    runCatching { withContext(Dispatchers.IO) { MdtStorage.setStockV2OpeningPaused(actor, paused) } }
+                        .onSuccess { reply((if (paused) "[yellow]已暂停全服新增仓位，正常退出不受影响。" else "[green]已恢复新增仓位；其他风险守卫仍有效。").with()) }
+                        .onFailure { reply("[red]暂停状态修改失败，请核对后再试。".with()) }
                 }
             }
             "poolset" -> {
@@ -3077,7 +3093,7 @@ command("stockadmin", "社区模拟盘管理：状态/步进/手绘/事件/新�
                     reply((if (res.ok) "[green]${res.message}" else "[red]${res.message}").with())
                 }
             }
-            else -> reply("[red]用法：/stockadmin <status|risk|poolset|poolratio|comp|step|draw|event|add|delist|relist>".with())
+            else -> reply("[red]用法：/stockadmin <status|risk|pauseopen|resumeopen|poolset|poolratio|comp|step|draw|event|add|delist|relist>".with())
         }
     }
 }
@@ -3318,6 +3334,7 @@ onEnable {
                 defaultPoolFloorMdc = dailyPoolFloorMdc.coerceAtLeast(0L),
                 todayKey = todayKey,
             )
+            MdtStorage.configureStockV2PersonalRisk(personalRiskLimitMdc.coerceIn(0L, 1_000_000_000L), personalRiskDailyRestoreMdc.coerceIn(0L, personalRiskLimitMdc.coerceIn(0L, 1_000_000_000L)))
             cachedMarketSnapshot = snap
             runCatching {
                 val stats = MdtStorage.getSignInTodayStats(todayKey)
@@ -4215,6 +4232,14 @@ private fun UiContainerScope.renderSymbolTradePanel(
             label(ctx.pool?.let { describeStockPool(market, it) } ?: poolLookupFailure,
                 align = "left", wrap = true, cell = { growX(); minWidth(0f); padBottom(4f) })
             row()
+            ctx.snapshot?.let { personal ->
+                val reserved = personal.personalRiskReservedMdc
+                val available = reserved?.let { java.math.BigInteger.valueOf(personal.personalRiskBalanceMdc).subtract(it).max(java.math.BigInteger.ZERO) }
+                label("个人风险账本（非现金）：余额 ${personal.personalRiskBalanceMdc} · 占用 ${reserved ?: "待核对"} · 可用 ${available ?: "待核对"} MDC" +
+                    if (personal.openingPaused) " · 全服暂停新增仓位" else "",
+                    align = "left", wrap = true, cell = { growX(); minWidth(0f); padBottom(4f) })
+                row()
+            }
             if (crossPoolHolding) {
                 label(MenuV4Theme.tint(MenuV4Theme.WARNING, "该股旧持仓属于${holding?.pool?.label}，卖清后才能在当前池重新买入。"),
                     align = "left", wrap = true, cell = { growX(); minWidth(0f); padBottom(4f) })

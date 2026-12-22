@@ -11,7 +11,7 @@ private fun fresh2(tag:String,initPool:Long) {
    }
  }
  for(i in 1..4) check(M.transferStockV2CashIn("account:"+i,100000,false,null,{500000},tm,"127.0.0.1").ok)
- M.ensureStockV2Initialized(listOf("A","B","C","D").map{M.StockV2SymbolSeed(it,it,"FREE",100000)},1000,day);setpool(initPool)
+ M.ensureStockV2Initialized(listOf("A","B","C","D").map{M.StockV2SymbolSeed(it,it,"FREE",100000)},1000,day);setpool(initPool); M.configureStockV2PersonalRisk(1_000_000_000L, 0L)
 }
 private fun place2(i:Int=1,sym:String="A",direction:String="LONG",lev:Int=10,margin:Long=250,at:Long=tm,
   bps:Int=50,policy:wayzer.lib.StockV2DebtRisk.Policy=wayzer.lib.StockV2DebtRisk.Policy(),
