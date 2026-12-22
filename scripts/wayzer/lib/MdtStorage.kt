@@ -9471,7 +9471,12 @@ object MdtStorage {
         val candidateIds = mutableListOf<Int>()
         openPositions.forEach { pos ->
             val upd = updateBySymbol[pos.symbol] ?: return@forEach
-            val isLiq = if (pos.side == "SHORT") upd.highMilli >= pos.liqPriceMilli else upd.lowMilli <= pos.liqPriceMilli
+            val isLiq = if (pos.side == "SHORT") {
+                // 仅在本轮走势不利（或收平）时，才按该方向的影线判断爆仓。
+                upd.closeMilli >= upd.openMilli && upd.highMilli >= pos.liqPriceMilli
+            } else {
+                upd.closeMilli <= upd.openMilli && upd.lowMilli <= pos.liqPriceMilli
+            }
             val rawPnlAtClose = computeStockV2RawPnlMdc(pos.marginMdc, pos.leverage, pos.side, pos.entryPriceMilli, upd.closeMilli)
             val triggerStatus: String
             val closeMilli: Long
