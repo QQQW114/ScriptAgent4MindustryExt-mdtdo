@@ -7360,19 +7360,6 @@ object MdtStorage {
             .toLong()
     }
 
-    private fun computeStockV2LiqPriceMilli(entryPriceMilli: Long, side: String, leverage: Int, cushion: Double): Long {
-        val entry = entryPriceMilli.coerceAtLeast(1L)
-        val lev = leverage.coerceAtLeast(1)
-        val moveRatio = BigDecimal.valueOf(cushion.coerceIn(0.01, 0.99))
-            .divide(BigDecimal.valueOf(lev.toLong()), 12, RoundingMode.HALF_UP)
-        val factor = if (side == "SHORT") BigDecimal.ONE.add(moveRatio) else BigDecimal.ONE.subtract(moveRatio)
-        return BigDecimal.valueOf(entry)
-            .multiply(factor)
-            .setScale(0, RoundingMode.HALF_UP)
-            .toLong()
-            .coerceAtLeast(1L)
-    }
-
     private fun computeStockV2RawPnlMdc(
         marginMdc: Long,
         leverage: Int,
@@ -9129,11 +9116,11 @@ object MdtStorage {
         }
         stockV2BoundaryReason(symRow,normSide)?.let { return@transactionWithDeadlockRetry StockV2TradeResult(false,it,symbol=sym,cashAfter=account.cashMdc) }
         val entryPriceMilli = symRow[StockV2Symbols.lastPriceMilli]
-        val liqPriceMilli = computeStockV2LiqPriceMilli(entryPriceMilli, normSide, leverage, cushion)
+        val liqPriceMilli = StockV2DebtRisk.liquidationPriceMilli(entryPriceMilli, normSide, leverage, cushion)
         if (normSide == "SHORT" && !StockV2DebtRisk.priceBounds(symRow[StockV2Symbols.basePriceMilli]).admitsShortLiquidation(liqPriceMilli)) {
             return@transactionWithDeadlockRetry StockV2TradeResult(
                 false,
-                "边界风控：当前价位接近上界，${leverage}x 空单强平价已超出可触发上限，请调高杠杆或等待回落后再开空",
+                "边界风控：${leverage}x 空单强平价超过报价上界的 95%，请等待回落后再开空",
                 symbol = sym,
                 cashAfter = account.cashMdc,
             )
