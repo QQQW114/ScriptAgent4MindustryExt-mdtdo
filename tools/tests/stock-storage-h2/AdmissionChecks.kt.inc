@@ -41,6 +41,7 @@ private fun admissionChecks() {
  test("admission uses both persisted closes with inclusive directional guards",
       !bounds.admits("LONG",45_000,1_000),bounds.admits("LONG",1_001,1_001),
       !bounds.admits("SHORT",285_000,284_999),bounds.admits("SHORT",284_999,284_999),
+      !bounds.admits("SHORT",1_000,1_000),bounds.admits("SHORT",1_001,1_001),
       !bounds.admits("SHORT",bounds.low,bounds.low),
       !bounds.admits("SHORT",1_000,0),!bounds.admits("LONG",1_000,0))
  val huge=risk.priceBounds(Long.MAX_VALUE)
@@ -78,9 +79,13 @@ private fun admissionChecks() {
  fixture("risk_edge",0,0);quote(45_000,50_000)
  test("quote at the former 45 percent floor allows ordinary new spot",spot().ok)
  quote(1100,1000);val hold=financialFingerprint()
- test("one inside-band close is not enough to re-open long or spot",!lever(i=2).ok,!spot().ok,hold==financialFingerprint())
+ test("one inside-band close is not enough to re-open long, short, or spot",!lever(i=2).ok,!lever(i=2,side="SHORT").ok,!spot().ok,hold==financialFingerprint())
  quote(1100,1100);test("two clear closes admit long",lever(i=2).ok)
  quote(285000,284999);test("near upper band blocks only new shorts",!lever(i=3,side="SHORT").ok,lever(i=3).ok)
+ quote(240_000,240_000);val beforeLiqCap=financialFingerprint()
+ val liqBlock=lever(i=4,side="SHORT")
+ test("short whose liquidation exceeds 95 percent upper bound is rejected without moving money",
+      !liqBlock.ok,liqBlock.message.contains("强平价"),beforeLiqCap==financialFingerprint(),lever(i=4).ok)
  fixture("risk_zero",1000,1000)
  val long=lever(i=1);val short=lever(i=2,p=staff,side="SHORT")
  check(long.ok&&short.ok&&spot(i=3,n=3).ok&&spot(i=4,p=staff,n=2).ok)
