@@ -9128,6 +9128,16 @@ object MdtStorage {
             updatedDebtEvents = appendStockV2WindowEvent(events, nowEpochSec, requested)
         }
         stockV2BoundaryReason(symRow,normSide)?.let { return@transactionWithDeadlockRetry StockV2TradeResult(false,it,symbol=sym,cashAfter=account.cashMdc) }
+        val entryPriceMilli = symRow[StockV2Symbols.lastPriceMilli]
+        val liqPriceMilli = computeStockV2LiqPriceMilli(entryPriceMilli, normSide, leverage, cushion)
+        if (normSide == "SHORT" && !StockV2DebtRisk.priceBounds(symRow[StockV2Symbols.basePriceMilli]).admitsShortLiquidation(liqPriceMilli)) {
+            return@transactionWithDeadlockRetry StockV2TradeResult(
+                false,
+                "边界风控：当前价位接近上界，${leverage}x 空单强平价已超出可触发上限，请调高杠杆或等待回落后再开空",
+                symbol = sym,
+                cashAfter = account.cashMdc,
+            )
+        }
         val reserve = BigInteger.valueOf(StockV2PoolMath.leverageCap(marginMdc,leverage))
         personalRiskRejectInTx(uid, reserve, ts, todayKey = todayKey)?.let {
             return@transactionWithDeadlockRetry StockV2TradeResult(false,it,symbol=sym,cashAfter=account.cashMdc)
@@ -9136,9 +9146,7 @@ object MdtStorage {
             return@transactionWithDeadlockRetry StockV2TradeResult(false,it,symbol=sym,cashAfter=account.cashMdc)
         }
         persistPersonalRiskIfNeededInTx(uid, ts, todayKey)
-        val entryPriceMilli = symRow[StockV2Symbols.lastPriceMilli]
         val currentPulse = readStockV2PulseSeqInTx()
-        val liqPriceMilli = computeStockV2LiqPriceMilli(entryPriceMilli, normSide, leverage, cushion)
         val expirePulse = currentPulse + maxPulses.coerceAtLeast(1L)
         val newCash = account.cashMdc - marginMdc
         val newTradeEvents = appendStockV2WindowEvent(account.quotaTradeEvents, nowEpochSec, marginMdc)

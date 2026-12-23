@@ -538,7 +538,7 @@ private val SYMBOL_SPECS: List<StockV2SymbolSpec> = listOf(
         basePriceMilli = 680_000L,
         maxHoldingShares = 60L,
         sigmaMin = 0.060,
-        sigmaMax = 0.150,
+        sigmaMax = 0.140,
         wickFactor = 1.6,
         style = SymbolStyle.ULTRA_FOMO,
         themeTag = "高爆妖股",
@@ -553,8 +553,8 @@ private val SYMBOL_SPECS: List<StockV2SymbolSpec> = listOf(
         tierRequired = StockPlanTier.ULTRA,
         basePriceMilli = 999_000L,
         maxHoldingShares = 60L,
-        sigmaMin = 0.080,
-        sigmaMax = 0.220,
+        sigmaMin = 0.070,
+        sigmaMax = 0.160,
         wickFactor = 1.6,
         style = SymbolStyle.ULTRA_ROLLER,
         themeTag = "双面插针",
@@ -1627,6 +1627,41 @@ private fun previewRegretCard(
 }
 
 // ==================== 定价与脉冲引擎（§C3） ====================
+private fun exactUniformCosh(halfWidth: Double, cap: Double): Double {
+    if (halfWidth <= 1e-12) return 1.0
+    return if (halfWidth <= cap) {
+        kotlin.math.sinh(halfWidth) / halfWidth
+    } else {
+        (kotlin.math.sinh(cap) + (halfWidth - cap) * kotlin.math.cosh(cap)) / halfWidth
+    }
+}
+
+private fun sampleMartingaleMixture(
+    rng: ThreadLocalRandom,
+    components: List<Pair<Double, Double>>,
+    scale: Double,
+    symCap: Double,
+): Double {
+    var expectedMult = 0.0
+    for ((w, hw) in components) {
+        expectedMult += w * exactUniformCosh(hw * scale, symCap)
+    }
+    val jensenOffset = kotlin.math.ln(expectedMult.coerceAtLeast(1.0))
+    val u = rng.nextDouble()
+    var acc = 0.0
+    var chosenHalf = components.last().second
+    for ((w, hw) in components) {
+        acc += w
+        if (u < acc) {
+            chosenHalf = hw
+            break
+        }
+    }
+    val scaledHalf = (chosenHalf * scale).coerceAtLeast(0.0)
+    val raw = if (scaledHalf <= 0.0) 0.0 else rng.nextDouble(-scaledHalf, scaledHalf)
+    return raw.coerceIn(-symCap, symCap) - jensenOffset
+}
+
 private fun computeNextSymbolUpdate(
     rec: MdtStorage.StockV2SymbolRecord,
     nextPulseSeq: Long,
@@ -1685,66 +1720,53 @@ private fun computeNextSymbolUpdate(
         }
         val communityAct = ctrLotteryDraws.get() + ctrLikes.get() + ctrForumPosts.get() + ctrShopBuys.get() + ctrWaves.get()
 
-        // 所有外部人流/互动/建造/签到信号仅对称微调波动幅度(volBoost)，且各标的涨跌概率近似对称，杜绝单边做空/做多刷池
-        var delta = when (spec?.style) {
+        // 所有外部人流/互动/建造/签到信号仅对称微调波动幅度(volBoost)；
+        // 全部标的采用以 0 为中心的对称混合对数收益分布(无均值回归、离开基准线后自由生长)，
+        // 并按当根脉冲参数闭式计算精确鞅修正 ln(E[cosh(clamp)])，消除 20x–100x 凸性套利与多脉冲漂移套利
+        val symCap = maxOf(kotlin.math.ln((maxP.toDouble() / open.toDouble()).coerceAtLeast(1.0)), 0.03)
+        val naturalScale = if (eventScript == null) (1.0 - crowdBrake).coerceIn(0.0, 1.0) else 1.0
+        val mixture: List<Pair<Double, Double>> = when (spec?.style) {
             SymbolStyle.ENTRY_GENTLE -> {
                 val volBoost = (1.0 + (avgOnline.coerceAtMost(25) * 0.005 + ctrWaves.get().coerceAtMost(15) * 0.008)).coerceIn(1.0, 1.22)
-                rng.nextDouble(-sigma, sigma) * volBoost - 0.0005
+                listOf(0.90 to sigma * volBoost, 0.10 to 1.60 * sigma * volBoost)
             }
             SymbolStyle.ENTRY_LIVELY -> {
                 val score = ctrLotteryDraws.get() + ctrLikes.get() + ctrForumPosts.get() + ctrFormChanges.get() + ctrCatgirlForms.get()
                 val volBoost = (1.0 + score.coerceAtMost(25) * 0.008).coerceIn(1.0, 1.22)
-                rng.nextDouble(-sigma, sigma) * volBoost - 0.0008
+                listOf(0.88 to sigma * volBoost, 0.12 to 1.60 * sigma * volBoost)
             }
             SymbolStyle.MID_STEADY -> {
                 val volBoost = (1.0 + lastSignInDelta.coerceAtMost(20) * 0.01).coerceIn(1.0, 1.22)
-                val sign = if (rng.nextDouble() < 0.51) -1.0 else 1.0
-                sign * rng.nextDouble(0.20 * sigma, sigma) * volBoost - 0.0005
+                listOf(0.25 to 0.25 * sigma * volBoost, 0.65 to sigma * volBoost, 0.10 to 1.60 * sigma * volBoost)
             }
             SymbolStyle.MID_VOLATILE -> {
                 val volBoost = (1.0 + (ctrShopBuys.get() + ctrUnitDestroys.get() / 25.0).coerceAtMost(25.0) * 0.01).coerceIn(1.0, 1.25)
-                val sign = if (rng.nextDouble() < 0.51) -1.0 else 1.0
-                sign * rng.nextDouble(0.20 * sigma, sigma) * volBoost - 0.0005
+                listOf(0.25 to 0.25 * sigma * volBoost, 0.65 to sigma * volBoost, 0.10 to 1.65 * sigma * volBoost)
             }
             SymbolStyle.HIGH_SLOW_UP -> {
                 val volBoost = (1.0 + communityAct.coerceAtMost(25) * 0.01).coerceIn(1.0, 1.25)
-                val dropProb = if (open > base) 0.515 else 0.505
-                if (rng.nextDouble() < dropProb) {
-                    -rng.nextDouble(0.25 * sigma, sigma) * volBoost
-                } else {
-                    rng.nextDouble(0.25 * sigma, 0.95 * sigma) * volBoost
-                }
+                listOf(0.25 to 0.25 * sigma * volBoost, 0.65 to sigma * volBoost, 0.10 to 1.55 * sigma * volBoost)
             }
             SymbolStyle.PRO_HARDCORE -> {
                 val volBoost = (1.0 + ctrHighBlockAbs.get().coerceAtMost(25) * 0.01).coerceIn(1.0, 1.25)
-                val dropProb = if (open > base) 0.515 else 0.505
-                val sign = if (rng.nextDouble() < dropProb) -1.0 else 1.0
-                sign * rng.nextDouble(0.25 * sigma, sigma) * volBoost - 0.001
+                listOf(0.30 to 0.25 * sigma * volBoost, 0.60 to sigma * volBoost, 0.10 to 1.50 * sigma * volBoost)
             }
             SymbolStyle.ULTRA_FOMO -> {
-                // 18% 诱人急拉(+5%..+10%) + 82% 宽幅震荡（涨跌概率近五五开、均值微偏空，兼顾防做多/做空双边印钞）
-                if (rng.nextDouble() < 0.18) {
-                    rng.nextDouble(0.05, 0.10)
-                } else {
-                    if (rng.nextDouble() < 0.60) {
-                        -rng.nextDouble(0.40 * sigma, 1.05 * sigma)
-                    } else {
-                        rng.nextDouble(0.20 * sigma, 0.75 * sigma)
-                    }
-                }
+                // 四态零中心重尾对称分布（30% 窄幅蓄力 / 58% 宽幅震荡 / 9% 爆拉或闪崩 / 3% 黑天鹅），严格鞅修正
+                listOf(0.30 to 0.25 * sigma, 0.58 to 1.05 * sigma, 0.09 to 0.20, 0.03 to 0.28)
             }
             SymbolStyle.ULTRA_ROLLER -> {
-                val sign = if (rng.nextDouble() < 0.515) -1.0 else 1.0
-                sign * rng.nextDouble(0.30 * sigma, sigma) - 0.002
+                // 四态零中心极端过山车重尾对称分布（32% 潜伏 / 56% 过山车 / 9% 超载或熔毁 / 3% 黑天鹅），严格鞅修正
+                listOf(0.32 to 0.25 * sigma, 0.56 to 1.05 * sigma, 0.09 to 0.22, 0.03 to 0.30)
             }
-            null -> rng.nextDouble(-sigma, sigma) - 0.0008
+            null -> listOf(1.0 to sigma)
         }
 
-        // Positive and negative *final natural* moves shrink by the same factor. No forced move from a position change.
-        if (eventScript == null) delta *= 1.0 - crowdBrake
+        // Positive and negative *final natural* moves shrink by the same factor, and exact martingale offset keeps E[close | open] == open.
+        var delta = sampleMartingaleMixture(rng, mixture, naturalScale, symCap)
 
         if (eventScript != null) {
-            delta += eventBps / 10_000.0
+            delta += kotlin.math.ln((1.0 + eventBps / 10_000.0).coerceAtLeast(0.01))
             newEventText = eventScript.headline.take(128)
         }
 

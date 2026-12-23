@@ -20,21 +20,26 @@ object StockV2DebtRisk {
                 else -> false
             }
         }
+
+        fun admitsShortLiquidation(liqPriceMilli: Long): Boolean =
+            liqPriceMilli > 0L && pct(liqPriceMilli, 100L) <= pct(high, 95L)
     }
 
     fun priceBounds(baseMilli: Long): Bounds {
         val b = BigInteger.valueOf(baseMilli.coerceAtLeast(1_000L))
         fun rounded(n: Long): Long = b.multiply(BigInteger.valueOf(n)).add(BigInteger.valueOf(50))
             .divide(BigInteger.valueOf(100)).min(BigInteger.valueOf(Long.MAX_VALUE)).longValueExact()
-        return Bounds(0L, maxOf(2_000L, rounded(220)))
+        return Bounds(0L, maxOf(2_000L, rounded(300)))
     }
 
-    /** Mean-preserving tick rounding: a small negative move at one tick can reach zero. */
+    /** Mean-preserving tick rounding over log-return moves (exp(delta)):
+     * eliminates linear volatility drag so high-volatility symbols do not decay toward zero,
+     * while a negative move at one tick (open == 1L) still reaches zero to delist. */
     fun naturalClose(open: Long, delta: Double, draw01: Double, upper: Long): Long {
         require(open >= 0L && upper > 0L && delta.isFinite() && draw01 >= 0.0 && draw01 < 1.0)
         if (open == 0L) return 0L
-        val raw = (open * (1.0 + delta)).coerceIn(0.0,upper.toDouble())
-        val floor = raw.toLong().coerceIn(0L,upper)
+        val raw = (open * kotlin.math.exp(delta.coerceIn(-10.0, 10.0))).coerceIn(0.0, upper.toDouble())
+        val floor = raw.toLong().coerceIn(0L, upper)
         return if (floor < upper && draw01 < raw - floor.toDouble()) floor + 1 else floor
     }
 
