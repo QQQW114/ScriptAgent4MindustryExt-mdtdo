@@ -4924,6 +4924,7 @@ private fun UiContainerScope.renderSymbolTradePanel(
                     val p = currentPreview(latest, chosenLev, chosenMargin, tpOn, slOn)
                     if (p == null || p.quoteRejection != null) {
                         openStockActionAlertModal(player, "暂时无法开仓", p?.quoteRejection ?: staleOrder)
+                        menu.send()
                         return@action
                     }
                     val sideStr = if (levSide == "LONG") "做多" else "做空"
