@@ -421,6 +421,7 @@ private data class StockV2LeveragePreview(
     val maxPulses: Long,
     val takeProfitPct: Int,
     val stopLossPct: Int,
+    val quoteRejection: String?,
 )
 
 private data class StockV2FeedEvent(
@@ -1532,19 +1533,24 @@ private fun buildSymbolDriverSummary(symbol: String): String {
 }
 
 private fun previewLeverageOrder(
-    symbol: String,
+    rec: MdtStorage.StockV2SymbolRecord,
     side: String,
     leverage: Int,
     marginMdc: Long,
     takeProfitPct: Int,
     stopLossPct: Int,
 ): StockV2LeveragePreview? {
-    val rec = cachedMarketSnapshot.symbols.firstOrNull { it.symbol.equals(symbol, ignoreCase = true) } ?: return null
     val entry = rec.lastPriceMilli.takeIf { it > 0L } ?: return null
     val lev = leverage.coerceIn(2, 100)
     val normSide = if (side.equals("SHORT", ignoreCase = true)) "SHORT" else "LONG"
     val cushion = leverageCushion(lev)
     val liq = StockV2DebtRisk.liquidationPriceMilli(entry, normSide, lev, cushion)
+    val bounds = StockV2DebtRisk.priceBounds(rec.basePriceMilli)
+    val quoteRejection = when {
+        !bounds.admits(normSide, rec.prevPriceMilli, entry) -> "当前报价不允许新开该方向仓位。"
+        normSide == "SHORT" && !bounds.admitsShortLiquidation(liq) -> "当前倍率的预估强平价不符合报价风控，暂不能开空。"
+        else -> null
+    }
     return StockV2LeveragePreview(
         symbol = rec.symbol,
         side = normSide,
@@ -1556,6 +1562,7 @@ private fun previewLeverageOrder(
         maxPulses = leverageMaxPulses(lev),
         takeProfitPct = takeProfitPct.coerceAtLeast(0),
         stopLossPct = stopLossPct.coerceAtLeast(0),
+        quoteRejection = quoteRejection,
     )
 }
 
@@ -2211,7 +2218,10 @@ private suspend fun loadInternalBoards(limit: Int = 10): MdtStorage.StockV2Inter
 }
 
 // ==================== 全部业务动作（§C7） ====================
-private suspend fun doTransferIn(player: Player, amount: Int): StockV2ActionResult {
+private suspend fun doTransferIn(
+    player: Player, amount: Int,
+    quoteGuard: ((MdtStorage.StockV2MarketSnapshot) -> String?)? = null,
+): StockV2ActionResult {
     val st = currentMarketStatus()
     if (st != MarketStatus.OPEN) return StockV2ActionResult(false, marketStatusDeniedMessage(st))
     val (okElig, msgElig) = checkAccountEligibility(player)
@@ -2230,7 +2240,7 @@ private suspend fun doTransferIn(player: Player, amount: Int): StockV2ActionResu
     val nowSec = now.epochSecond
 
     val res = withContext(Dispatchers.IO) {
-        MdtStorage.transferStockV2CashIn(
+        fun transfer() = MdtStorage.transferStockV2CashIn(
             uid = uid,
             amountMdc = amount,
             isNativeAdmin = isNativeAdmin,
@@ -2239,6 +2249,11 @@ private suspend fun doTransferIn(player: Player, amount: Int): StockV2ActionResu
             nowEpochSec = nowSec,
             ip = ip,
         )
+        if (quoteGuard == null) transfer() else marketMutex.withLock {
+            // Recheck after any agreement dialog, immediately before the separate wallet action.
+            val reason = quoteGuard(refreshMarketSnapshotLocked())
+            if (reason == null) transfer() else MdtStorage.StockV2CashOpResult(false, reason)
+        }
     }
     if (res.ok && res.amountMdc > 0) {
         with(trustPoint) { onStockMdcSettled(uid, -res.amountMdc, res.walletAfter, "Stock:transferIn") }
@@ -3954,10 +3969,29 @@ private fun UiContainerScope.renderSymbolTradePanel(
     val bounds = StockV2DebtRisk.priceBounds(rec.basePriceMilli)
     val canAddLong = bounds.admits("LONG", rec.prevPriceMilli, rec.lastPriceMilli)
     val canAddShort = bounds.admits("SHORT", rec.prevPriceMilli, rec.lastPriceMilli)
-    val canAddLeverage = if (dock.levSide == "SHORT") canAddShort else canAddLong
+    val levSide = dock.levSide
+    val levPreviewForChart = if (dock.mode == "LEV") {
+        previewLeverageOrder(
+            rec,
+            levSide,
+            dock.levMultiplier,
+            dock.levMargin.toLong(),
+            if (dock.useTp) 30 else 0,
+            if (dock.useSl) 20 else 0,
+        )
+    } else {
+        null
+    }
+    val canAddLeverage = levPreviewForChart != null && levPreviewForChart.quoteRejection == null
+    fun currentPreview(snapshot: MdtStorage.StockV2MarketSnapshot, lev: Int, margin: Int, tp: Boolean, sl: Boolean): StockV2LeveragePreview? {
+        if (snapshot.state.openingPaused) return null
+        val current = snapshot.symbols.firstOrNull { it.symbol == rec.symbol && it.listingGeneration == rec.listingGeneration } ?: return null
+        return previewLeverageOrder(current, levSide, lev, margin.toLong(), if (tp) 30 else 0, if (sl) 20 else 0)
+    }
+    val staleOrder = "新仓暂停或标的行情已更新，请刷新后重新预估。"
     val crossPoolHolding = holding != null && heldShares > 0L && ctx.pool != null && holding.pool != ctx.pool
 
-    suspend fun executeQuickTopup(neededMdc: Long) {
+    suspend fun executeQuickTopup(neededMdc: Long, quoteGuard: ((MdtStorage.StockV2MarketSnapshot) -> String?)? = null) {
         if (!ctx.authed) {
             openStockActionAlertModal(player, "补划失败", "游客模式无法划转资金，请先输入 /login 登录正式账号。")
             return
@@ -3968,7 +4002,7 @@ private fun UiContainerScope.renderSymbolTradePanel(
             openStockActionAlertModal(player, "补划失败", "主钱包可用余额或 5 小时划转额度不足，无法一键补划。")
             return
         }
-        val res = doTransferIn(player, amt)
+        val res = doTransferIn(player, amt, quoteGuard)
         showStockActionToast(player, res, "快捷补划")
         menu.send()
     }
@@ -4129,18 +4163,6 @@ private fun UiContainerScope.renderSymbolTradePanel(
     row()
 
     // 2. 大号原生 K 线主图 + 轻量生态动态注脚（不堆叠多余底框）
-    val levPreviewForChart = if (dock.mode == "LEV") {
-        previewLeverageOrder(
-            rec.symbol,
-            dock.levSide,
-            dock.levMultiplier,
-            dock.levMargin.toLong(),
-            if (dock.useTp) 30 else 0,
-            if (dock.useSl) 20 else 0,
-        )
-    } else {
-        null
-    }
     renderOhlcChart(
         bars = bars,
         fallbackPriceMilli = rec.lastPriceMilli,
@@ -4775,6 +4797,22 @@ private fun UiContainerScope.renderSymbolTradePanel(
                 }
                 row()
 
+                if (effMaxLev > 2) {
+                    button(
+                        text = "按当前设置刷新预估",
+                        style = "flatBordert",
+                        action = action("stock_lev_requote") { res ->
+                            dock.levMultiplier = (res.int(levSliderId) ?: dock.levMultiplier).coerceIn(2, effMaxLev)
+                            dock.levMargin = (res.int(sliderId) ?: dock.levMargin).coerceIn(minM, capM)
+                            dock.useTp = res.bool(tpId, dock.useTp)
+                            dock.useSl = res.bool(slId, dock.useSl)
+                            menu.send()
+                        },
+                        cell = { growX(); height(32f); padBottom(5f) },
+                    )
+                    row()
+                }
+
                 // 统一风险与爆仓预估卡（不再与图下重复出现两条红框）
                 if (levPreviewForChart != null) {
                     val notional = dock.levMargin.toLong() * dock.levMultiplier.toLong()
@@ -4803,6 +4841,11 @@ private fun UiContainerScope.renderSymbolTradePanel(
                             wrap = true,
                             cell = { growX(); minWidth(0f); padTop(2f) },
                         )
+                        levPreviewForChart.quoteRejection?.let { reason ->
+                            row()
+                            label(MenuV4Theme.tint(MenuV4Theme.WARNING, reason), align = "left", wrap = true,
+                                cell = { growX(); minWidth(0f); padTop(2f) })
+                        }
                         if (levPreviewForChart.liqDistancePct < (spec?.sigmaMin ?: 0.02) * 100.0) {
                             row()
                             label(
@@ -4831,12 +4874,22 @@ private fun UiContainerScope.renderSymbolTradePanel(
                     row()
                 }
 
-                val needTopup = canAddLeverage && ctx.authed && cashMdc < dock.levMargin.toLong() && !isExitOnly && !isHalted && !isCalmLocked
+                val openDisabled = openingPaused || !canAddLeverage || !ctx.authed || !ctx.eligible || isExitOnly || isHalted || isCalmLocked || openLevForSym != null
+                val needTopup = !openDisabled && cashMdc < dock.levMargin.toLong()
                 if (needTopup) {
                     val levTopupAct = action("stock_lev_topup") { res ->
+                        val chosenLev = (res.int(levSliderId) ?: dock.levMultiplier).coerceIn(2, effMaxLev)
                         val chosenMargin = (res.int(sliderId) ?: dock.levMargin).coerceIn(minM, capM)
+                        dock.levMultiplier = chosenLev
                         dock.levMargin = chosenMargin
-                        executeQuickTopup((chosenMargin.toLong() - cashMdc).coerceAtLeast(100L))
+                        if (chosenMargin.toLong() <= cashMdc) {
+                            menu.send()
+                            return@action
+                        }
+                        executeQuickTopup((chosenMargin.toLong() - cashMdc).coerceAtLeast(100L)) { snapshot ->
+                            val preview = currentPreview(snapshot, chosenLev, chosenMargin, false, false)
+                            if (preview == null) staleOrder else preview.quoteRejection
+                        }
                     }
                     iconTextButton(
                         text = MenuV4Theme.tint(MenuV4Theme.INFO, "现金不足，一键补划 ${formatMdc(dock.levMargin.toLong() - cashMdc)} MDC"),
@@ -4849,7 +4902,6 @@ private fun UiContainerScope.renderSymbolTradePanel(
                     row()
                 }
 
-                val openDisabled = openingPaused || !canAddLeverage || !ctx.authed || !ctx.eligible || isExitOnly || isHalted || isCalmLocked || openLevForSym != null
                 if (openLevForSym != null) {
                     label(
                         MenuV4Theme.tint(MenuV4Theme.WARNING, "本股已持有 1 笔杠杆仓位（见上方蓝色持仓卡），平仓后方可新开。"),
@@ -4868,17 +4920,17 @@ private fun UiContainerScope.renderSymbolTradePanel(
                     dock.levMargin = chosenMargin
                     dock.useTp = tpOn
                     dock.useSl = slOn
-                    val p = previewLeverageOrder(rec.symbol, dock.levSide, chosenLev, chosenMargin.toLong(), if (tpOn) 30 else 0, if (slOn) 20 else 0)
-                    if (p == null || (p.side == "SHORT" && !bounds.admitsShortLiquidation(p.liqPriceMilli))) {
-                        val reason = if (p == null) "报价已失效，请刷新行情。" else "空单预估强平价超过报价上界的 95%，请等待回落。"
-                        openStockActionAlertModal(player, "暂时无法开仓", reason)
+                    val latest = withContext(Dispatchers.IO) { marketMutex.withLock { refreshMarketSnapshotLocked() } }
+                    val p = currentPreview(latest, chosenLev, chosenMargin, tpOn, slOn)
+                    if (p == null || p.quoteRejection != null) {
+                        openStockActionAlertModal(player, "暂时无法开仓", p?.quoteRejection ?: staleOrder)
                         return@action
                     }
-                    val sideStr = if (dock.levSide == "LONG") "做多" else "做空"
+                    val sideStr = if (levSide == "LONG") "做多" else "做空"
                     val quotedSurcharge = activeSurchargeBps()
                     val confirmMsg = buildString {
                         append("开仓 ").append(MenuV4Theme.tint(MenuV4Theme.ACCENT, "${rec.name}(${rec.symbol})")).append(" ")
-                        append(MenuV4Theme.tint(if (dock.levSide == "LONG") COLOR_UP else COLOR_DOWN, "${chosenLev}x $sideStr")).append('\n')
+                        append(MenuV4Theme.tint(if (levSide == "LONG") COLOR_UP else COLOR_DOWN, "${chosenLev}x $sideStr")).append('\n')
                         append("保证金：${formatMdc(chosenMargin.toLong())} MDC（撬动 ${formatMdc(chosenMargin.toLong() * chosenLev)} MDC）\n")
                         append("预估爆仓价：").append(MenuV4Theme.tint(COLOR_UP, formatPrice(p.liqPriceMilli))).append('\n')
                         append("税费：原阶梯盈利税＋本仓正毛利 ${quotedSurcharge / 100.0}%（锁定税率，合并后向上取整）。\n")
@@ -4896,7 +4948,7 @@ private fun UiContainerScope.renderSymbolTradePanel(
                         val actRes = doOpenLeverage(
                             player = player,
                             symbol = rec.symbol,
-                            side = dock.levSide,
+                            side = levSide,
                             leverage = chosenLev,
                             marginMdc = chosenMargin.toLong(),
                             tpPct = if (tpOn) 30 else 0,
