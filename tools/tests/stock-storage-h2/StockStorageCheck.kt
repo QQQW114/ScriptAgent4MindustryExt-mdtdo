@@ -30,7 +30,14 @@ fun open(side:String="LONG",lev:Int=2,margin:Long=3000,maxP:Long=99,tp:Int=0,sl:
 fun close(id:Int)=M.closeStockV2LeveragePosition(uid,id,::calcLeverageProfitTax,60,1000,day,tm,"127.0.0.1",{_,_,_,_->""})
 fun log(t:String,side:String,lev:Int,m:Long,entry:Long,close:Long,real:Long,out:Long,fee:Long,msg:String):Int=M.inTransaction{P.insertAndGetId{it[P.uid]="account:1";it[symbol]="A";it[kind]=t;it[P.side]=side;it[leverage]=lev;it[marginMdc]=m;it[entryPriceMilli]=entry;it[closePriceMilli]=close;it[status]="CLOSED";it[realizedPnlMdc]=real;it[payoutMdc]=out;it[feeMdc]=fee;it[note]=msg;it[settledAt]=Instant.now().minusSeconds(100)}}.value
 fun together(size:Int,f:()->Any):List<Any>{val ex=Executors.newFixedThreadPool(size);return try{ex.invokeAll((1..size).map{Callable(f)}).map{it.get()}}finally{ex.shutdown()}}
-fun main(){
+fun main(args:Array<String>){
+ if(args.contentEquals(arrayOf("--postgres"))){
+   DBApi.withPostgresFixtures(::admissionChecks)
+   println("PASS PostgreSQL admission checks: $n")
+   return
+ }
+ require(args.isEmpty())
+ checkMigration()
  DBApi.db.value=Database.connect("jdbc:h2:mem:stock_endtoend;MODE=MySQL;DB_CLOSE_DELAY=-1;LOCK_TIMEOUT=8000",driver="org.h2.Driver",user="sa",password="")
  M.inTransaction {SchemaUtils.create(*M.tables()); M.Accounts.insert{it[username]="synthetic";it[passwordHash]="unusable"}; M.TrustProfiles.insert{it[id]=uid;it[currentPoints]=60000}}
  val funding=M.transferStockV2CashIn(uid,50000,false,null,{100000},tm,"127.0.0.1")

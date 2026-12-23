@@ -1,18 +1,54 @@
-// Offline H2 storage contract: no sockets, server data, game commands, or live identities.
+// Shared admission contract for synthetic H2 and local PostgreSQL fixtures.
 private fun admissionChecks() {
  val risk=wayzer.lib.StockV2DebtRisk
  val bounds=risk.priceBounds(100_000L)
+ val bySymbol=EVENT_SCRIPTS.groupBy { it.symbol }
+ test("all 24 stories remain selectable with zero mean impulse per symbol",
+     bySymbol.size==8,EVENT_SCRIPTS.size==24,bySymbol.values.all { stories ->
+       val weights=eventWeights(stories)
+       weights.all { it>0 } && stories.zip(weights).sumOf { (e,w) -> (e.minBps+e.maxBps)*w }==0
+     })
+ val near=299_999L
+ val cap=naturalLogCap(near,bounds.high)
+ val up=kotlin.math.exp(eventLogImpulse(near,bounds.high,0.0,1200,1200))
+ val down=kotlin.math.exp(eventLogImpulse(near,bounds.high,0.0,-1200,1200))
+ test("one tick below the ceiling preserves symmetric headroom, at the ceiling quotes can retreat",
+     cap>0.0,kotlin.math.abs(near*kotlin.math.exp(cap)-bounds.high)<1e-8,
+     up>1.0,near*up<=bounds.high+1e-8,kotlin.math.abs(up+down-2.0)<1e-14,
+     naturalLogCap(bounds.high,bounds.high)>0.0)
+ // Independently integrate exp(clamp(x)) instead of repeating the closed-form offset.
+ for (limit in listOf(0.3,0.025,cap)) {
+   val width=0.28*0.95
+   val integral=(0 until 100_000).sumOf { i ->
+     val raw=width*((i+0.5)/50_000-1.0)
+     kotlin.math.exp(raw.coerceIn(-limit,limit))
+   } / 100_000
+   test("scaled and clipped log return preserves expected price at cap $limit",
+        kotlin.math.abs(integral/exactUniformCosh(width,limit)-1.0)<1e-10)
+ }
+ test("fractional tick liquidation ties round once for both directions",
+     risk.liquidationPriceMilli(1_100L,"SHORT",100,0.75)==1_108L,
+     risk.liquidationPriceMilli(1_000_200L,"SHORT",100,0.75)==1_007_702L,
+     risk.liquidationPriceMilli(1_000_200L,"LONG",100,0.75)==992_699L)
  test("old range is traversable and upper quote remains bounded",
-      bounds.low==0L,bounds.high==220_000L,risk.naturalClose(45_000L,-0.10,0.5,bounds.high)==40_500L,
-      risk.naturalClose(45_000L,0.10,0.5,bounds.high)==49_500L,
-      risk.naturalClose(220_000L,0.10,0.5,bounds.high)==220_000L)
+      bounds.low==0L,bounds.high==300_000L,risk.naturalClose(45_000L,-0.10,0.5,bounds.high)==40_718L,
+      risk.naturalClose(45_000L,0.10,0.5,bounds.high)==49_733L,
+      risk.naturalClose(300_000L,0.10,0.5,bounds.high)==300_000L,
+      risk.naturalClose(risk.naturalClose(100_000L,0.25,0.5,bounds.high),-0.25,0.5,bounds.high) in 99_999L..100_001L)
  test("last positive pricing tick can naturally close at zero; zero is absorbing",
       risk.naturalClose(1L,-0.2,0.9,bounds.high)==0L,risk.naturalClose(1L,-0.2,0.1,bounds.high)==1L,
       risk.naturalClose(0L,0.5,0.0,bounds.high)==0L)
  test("admission uses both persisted closes with inclusive directional guards",
       !bounds.admits("LONG",45_000,1_000),bounds.admits("LONG",1_001,1_001),
-      !bounds.admits("SHORT",209_000,208_999),bounds.admits("SHORT",208_999,208_999),
-      bounds.admits("SHORT",1_000,1_000),!bounds.admits("SHORT",1_000,0),!bounds.admits("LONG",1_000,0))
+      !bounds.admits("SHORT",285_000,284_999),bounds.admits("SHORT",284_999,284_999),
+      !bounds.admits("SHORT",1_000,1_000),bounds.admits("SHORT",1_001,1_001),
+      !bounds.admits("SHORT",bounds.low,bounds.low),
+      !bounds.admits("SHORT",1_000,0),!bounds.admits("LONG",1_000,0))
+ val huge=risk.priceBounds(Long.MAX_VALUE)
+ val maxLiq=8_762_203_435_012_037_016L // floor(95% of Long.MAX_VALUE)
+ test("95 percent liquidation threshold stays exact for a saturated upper bound",
+      huge.high==Long.MAX_VALUE,huge.admitsShortLiquidation(maxLiq),!huge.admitsShortLiquidation(maxLiq+1),
+      !huge.admitsShortLiquidation(0L),risk.liquidationPriceMilli(Long.MAX_VALUE,"SHORT",2,0.85)==Long.MAX_VALUE)
  fun quote(p:Long,v:Long,sym:String="A"){M.inTransaction{Y.update({Y.id eq sym}){it[lastPriceMilli]=p;it[prevPriceMilli]=v}}}
  fun lever(i:Int=1,p:M.StockPool=ordinary,margin:Long=100,side:String="LONG",allowance:Long=30000,which:String="A",ttl:Long=50)=
      M.openStockV2LeveragePosition("account:"+i,which,side,2,margin,0.85,0,0,ttl,0,true,{gatePolicy},tm,"192.0.2."+i,
@@ -31,10 +67,10 @@ private fun admissionChecks() {
  test("debt ceiling rejects spot and even low leverage without moving money",!block1.ok,!block2.ok,
      block1.message.contains("警戒线"),prev==financialFingerprint(),spot(i=2,p=staff,b=250).ok)
  fixture("risk_spot",0,0)
- check(spot(b=235).ok);quote(110_000,100_000)
- test("weighted replacement lot is counted once, including all remaining shares",spot(b=235).ok)
+ check(spot(b=395).ok);quote(110_000,100_000)
+ test("weighted replacement lot is counted once, including all remaining shares",spot(b=395).ok)
  val pre=financialFingerprint()
- test("hidden cross-symbol spot obligation cannot exceed aggregate risk",!spot(which="B",b=250).ok,pre==financialFingerprint())
+ test("hidden cross-symbol spot obligation cannot exceed aggregate risk",!spot(which="B",b=410).ok,pre==financialFingerprint())
  fixture("risk_race",0,0)
  val calls=java.util.concurrent.atomic.AtomicInteger()
  val opens=together(2){lever(i=calls.incrementAndGet(),allowance=200)}.map{it as M.StockV2TradeResult}
@@ -43,9 +79,13 @@ private fun admissionChecks() {
  fixture("risk_edge",0,0);quote(45_000,50_000)
  test("quote at the former 45 percent floor allows ordinary new spot",spot().ok)
  quote(1100,1000);val hold=financialFingerprint()
- test("one inside-band close is not enough to re-open long or spot",!lever(i=2).ok,!spot().ok,hold==financialFingerprint())
+ test("one inside-band close is not enough to re-open long, short, or spot",!lever(i=2).ok,!lever(i=2,side="SHORT").ok,!spot().ok,hold==financialFingerprint())
  quote(1100,1100);test("two clear closes admit long",lever(i=2).ok)
- quote(209000,208999);test("near upper band blocks only new shorts",!lever(i=3,side="SHORT").ok,lever(i=3).ok)
+ quote(285000,284999);test("near upper band blocks only new shorts",!lever(i=3,side="SHORT").ok,lever(i=3).ok)
+ quote(240_000,240_000);val beforeLiqCap=financialFingerprint()
+ val liqBlock=lever(i=4,side="SHORT")
+ test("short whose liquidation exceeds 95 percent upper bound is rejected without moving money",
+      !liqBlock.ok,liqBlock.message.contains("强平价"),beforeLiqCap==financialFingerprint(),lever(i=4).ok)
  fixture("risk_zero",1000,1000)
  val long=lever(i=1);val short=lever(i=2,p=staff,side="SHORT")
  check(long.ok&&short.ok&&spot(i=3,n=3).ok&&spot(i=4,p=staff,n=2).ok)

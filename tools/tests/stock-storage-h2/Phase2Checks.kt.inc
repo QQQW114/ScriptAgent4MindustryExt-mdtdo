@@ -1,8 +1,8 @@
 // Appended to the harness so it sees the exact production tax callbacks extracted by run.py.
-// Fixture never accepts a DB URL, credentials, or a real address.
+// Use isolated in-memory H2 databases unless explicitly running local PostgreSQL admission checks.
 private val gatePolicy = M.StockV2TierPolicy(5000000,5000000,100,500,20,true,3)
 private fun fresh2(tag:String,initPool:Long) {
- DBApi.db.value=Database.connect("jdbc:h2:mem:stage2_"+tag+";MODE=MySQL;DB_CLOSE_DELAY=-1;LOCK_TIMEOUT=10000",driver="org.h2.Driver",user="sa",password="")
+ DBApi.db.value=DBApi.fixtureDatabase(tag)
  M.inTransaction {
    SchemaUtils.create(M.Accounts,M.TrustProfiles,S,A,P,Y,M.StockV2Holdings,M.StockV2PoolDailyGrants,M.StockV2PoolRatioAudit,M.StockV2PersonalRiskAudit,M.StockV2OpeningPauseAudit)
    for(i in 1..4) {

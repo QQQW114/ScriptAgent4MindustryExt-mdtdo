@@ -7360,19 +7360,6 @@ object MdtStorage {
             .toLong()
     }
 
-    private fun computeStockV2LiqPriceMilli(entryPriceMilli: Long, side: String, leverage: Int, cushion: Double): Long {
-        val entry = entryPriceMilli.coerceAtLeast(1L)
-        val lev = leverage.coerceAtLeast(1)
-        val moveRatio = BigDecimal.valueOf(cushion.coerceIn(0.01, 0.99))
-            .divide(BigDecimal.valueOf(lev.toLong()), 12, RoundingMode.HALF_UP)
-        val factor = if (side == "SHORT") BigDecimal.ONE.add(moveRatio) else BigDecimal.ONE.subtract(moveRatio)
-        return BigDecimal.valueOf(entry)
-            .multiply(factor)
-            .setScale(0, RoundingMode.HALF_UP)
-            .toLong()
-            .coerceAtLeast(1L)
-    }
-
     private fun computeStockV2RawPnlMdc(
         marginMdc: Long,
         leverage: Int,
@@ -9128,6 +9115,16 @@ object MdtStorage {
             updatedDebtEvents = appendStockV2WindowEvent(events, nowEpochSec, requested)
         }
         stockV2BoundaryReason(symRow,normSide)?.let { return@transactionWithDeadlockRetry StockV2TradeResult(false,it,symbol=sym,cashAfter=account.cashMdc) }
+        val entryPriceMilli = symRow[StockV2Symbols.lastPriceMilli]
+        val liqPriceMilli = StockV2DebtRisk.liquidationPriceMilli(entryPriceMilli, normSide, leverage, cushion)
+        if (normSide == "SHORT" && !StockV2DebtRisk.priceBounds(symRow[StockV2Symbols.basePriceMilli]).admitsShortLiquidation(liqPriceMilli)) {
+            return@transactionWithDeadlockRetry StockV2TradeResult(
+                false,
+                "边界风控：${leverage}x 空单强平价超过报价上界的 95%，请等待回落后再开空",
+                symbol = sym,
+                cashAfter = account.cashMdc,
+            )
+        }
         val reserve = BigInteger.valueOf(StockV2PoolMath.leverageCap(marginMdc,leverage))
         personalRiskRejectInTx(uid, reserve, ts, todayKey = todayKey)?.let {
             return@transactionWithDeadlockRetry StockV2TradeResult(false,it,symbol=sym,cashAfter=account.cashMdc)
@@ -9136,9 +9133,7 @@ object MdtStorage {
             return@transactionWithDeadlockRetry StockV2TradeResult(false,it,symbol=sym,cashAfter=account.cashMdc)
         }
         persistPersonalRiskIfNeededInTx(uid, ts, todayKey)
-        val entryPriceMilli = symRow[StockV2Symbols.lastPriceMilli]
         val currentPulse = readStockV2PulseSeqInTx()
-        val liqPriceMilli = computeStockV2LiqPriceMilli(entryPriceMilli, normSide, leverage, cushion)
         val expirePulse = currentPulse + maxPulses.coerceAtLeast(1L)
         val newCash = account.cashMdc - marginMdc
         val newTradeEvents = appendStockV2WindowEvent(account.quotaTradeEvents, nowEpochSec, marginMdc)

@@ -421,6 +421,7 @@ private data class StockV2LeveragePreview(
     val maxPulses: Long,
     val takeProfitPct: Int,
     val stopLossPct: Int,
+    val quoteRejection: String?,
 )
 
 private data class StockV2FeedEvent(
@@ -510,10 +511,10 @@ private val SYMBOL_SPECS: List<StockV2SymbolSpec> = listOf(
         sigmaMax = 0.090,
         wickFactor = 1.1,
         style = SymbolStyle.HIGH_SLOW_UP,
-        themeTag = "缓涨急跌",
-        driverDesc = "社区综合热度驱动慢牛急杀行情",
+        themeTag = "双向震荡",
+        driverDesc = "社区综合热度放大双向波动",
         sprite = "block-hyper-processor-ui",
-        tagline = "算力概念龙头 · 慢牛急杀",
+        tagline = "算力概念龙头 · 双向震荡",
         fallbackSprite = "hyper-processor",
     ),
     StockV2SymbolSpec(
@@ -538,11 +539,11 @@ private val SYMBOL_SPECS: List<StockV2SymbolSpec> = listOf(
         basePriceMilli = 680_000L,
         maxHoldingShares = 60L,
         sigmaMin = 0.060,
-        sigmaMax = 0.150,
+        sigmaMax = 0.140,
         wickFactor = 1.6,
         style = SymbolStyle.ULTRA_FOMO,
         themeTag = "高爆妖股",
-        driverDesc = "偶发暴力拉升与急撤，适合短线快进快出",
+        driverDesc = "可能突然大涨或大跌，注意高倍风险",
         sprite = "block-impact-reactor-ui",
         tagline = "奇点爆发概念 · 极速过山车",
         fallbackSprite = "impact-reactor",
@@ -553,8 +554,8 @@ private val SYMBOL_SPECS: List<StockV2SymbolSpec> = listOf(
         tierRequired = StockPlanTier.ULTRA,
         basePriceMilli = 999_000L,
         maxHoldingShares = 60L,
-        sigmaMin = 0.080,
-        sigmaMax = 0.220,
+        sigmaMin = 0.070,
+        sigmaMax = 0.160,
         wickFactor = 1.6,
         style = SymbolStyle.ULTRA_ROLLER,
         themeTag = "双面插针",
@@ -743,6 +744,8 @@ private val EVENT_SCRIPTS: List<StockV2EventScript> = listOf(
     StockV2EventScript("THOR", -1200, -680, "警报！有人把冷冻液管误接成了钛矿带，钍核超算光电熔毁跳水"),
     StockV2EventScript("THOR", -1100, 1100, "冲击反应堆与钍堆同时过载，钍核超算光电上演极限过山车"),
 )
+
+private val eventsBySymbol = EVENT_SCRIPTS.groupBy { it.symbol }
 
 // ==================== 运行时状态与 O(1) 计数器 ====================
 private val marketMutex = Mutex()
@@ -1520,33 +1523,33 @@ private fun buildSymbolDriverSummary(symbol: String): String {
         "HYBD" -> "上轮商店成交 ${prevPulseShop} · 战损 ${prevPulseUnits} · 双向波段活跃"
         "GPTX" -> {
             val act = prevPulseLottery + prevPulseSocial + prevPulseShop + prevPulseWaves
-            "上轮社区综合热度 ${act} · 慢牛急杀风格"
+            "上轮社区综合热度 ${act} · 双向震荡"
         }
         "ANUK" -> "上轮高阶科技建造/摧毁 ${prevPulseHighBlocks} · 双向宽幅博弈"
-        "SING" -> "高爆发概念妖股 · 偶发急拉后急杀，长期赔率偏空"
+        "SING" -> "高爆发概念妖股 · 可能突然大涨或大跌"
         "THOR" -> "极端双面过山车 · 高频上下插针，高倍极易归零"
         else -> resolveSymbolSpec(symbol)?.driverDesc ?: "随市场随机震荡"
     }
 }
 
 private fun previewLeverageOrder(
-    symbol: String,
+    rec: MdtStorage.StockV2SymbolRecord,
     side: String,
     leverage: Int,
     marginMdc: Long,
     takeProfitPct: Int,
     stopLossPct: Int,
 ): StockV2LeveragePreview? {
-    val rec = cachedMarketSnapshot.symbols.firstOrNull { it.symbol.equals(symbol, ignoreCase = true) } ?: return null
     val entry = rec.lastPriceMilli.takeIf { it > 0L } ?: return null
     val lev = leverage.coerceIn(2, 100)
     val normSide = if (side.equals("SHORT", ignoreCase = true)) "SHORT" else "LONG"
     val cushion = leverageCushion(lev)
-    val moveRatio = cushion / lev.toDouble()
-    val liq = if (normSide == "LONG") {
-        (entry * (1.0 - moveRatio)).roundToLong().coerceAtLeast(1L)
-    } else {
-        (entry * (1.0 + moveRatio)).roundToLong().coerceAtLeast(entry + 1L)
+    val liq = StockV2DebtRisk.liquidationPriceMilli(entry, normSide, lev, cushion)
+    val bounds = StockV2DebtRisk.priceBounds(rec.basePriceMilli)
+    val quoteRejection = when {
+        !bounds.admits(normSide, rec.prevPriceMilli, entry) -> "当前报价不允许新开该方向仓位。"
+        normSide == "SHORT" && !bounds.admitsShortLiquidation(liq) -> "当前倍率的预估强平价不符合报价风控，暂不能开空。"
+        else -> null
     }
     return StockV2LeveragePreview(
         symbol = rec.symbol,
@@ -1555,10 +1558,11 @@ private fun previewLeverageOrder(
         marginMdc = marginMdc.coerceAtLeast(0L),
         entryPriceMilli = entry,
         liqPriceMilli = liq,
-        liqDistancePct = moveRatio * 100.0,
+        liqDistancePct = abs(liq - entry) * 100.0 / entry,
         maxPulses = leverageMaxPulses(lev),
         takeProfitPct = takeProfitPct.coerceAtLeast(0),
         stopLossPct = stopLossPct.coerceAtLeast(0),
+        quoteRejection = quoteRejection,
     )
 }
 
@@ -1627,6 +1631,76 @@ private fun previewRegretCard(
 }
 
 // ==================== 定价与脉冲引擎（§C3） ====================
+// Each signed group gets the opposite group's total absolute midpoint as its weight.
+// Multiplying by two keeps half-basis-point midpoints exact. Neutral stories contribute zero.
+private fun eventWeights(events: List<StockV2EventScript>): List<Int> {
+    val mids = events.map { it.minBps + it.maxBps }
+    val up = mids.sumOf { it.coerceAtLeast(0) }
+    val down = mids.sumOf { (-it).coerceAtLeast(0) }
+    require(up > 0 && down > 0) { "事件剧本必须同时包含正负冲击" }
+    return mids.map { when {
+        it > 0 -> down
+        it < 0 -> up
+        else -> (up + down) / 2
+    } }
+}
+
+private fun chooseEvent(events: List<StockV2EventScript>, rng: ThreadLocalRandom): StockV2EventScript {
+    val weights = eventWeights(events)
+    var draw = rng.nextInt(weights.sum())
+    for (i in events.indices) {
+        draw -= weights[i]
+        if (draw < 0) return events[i]
+    }
+    error("事件抽样权重异常")
+}
+
+// At the ceiling a non-constant martingale is impossible. Allow a retreat only there.
+private fun naturalLogCap(open: Long, upper: Long): Double {
+    return if (open == upper) 0.03 else kotlin.math.ln1p((upper - open).toDouble() / open)
+}
+
+private fun eventLogImpulse(open: Long, upper: Long, delta: Double, bps: Int, maxAbsBps: Int): Double {
+    // Use the same scale for both signs, before a single stochastic rounding of the final price.
+    val room = (upper / (open * kotlin.math.exp(delta)) - 1.0).coerceAtLeast(0.0)
+    return kotlin.math.ln1p(bps * minOf(0.0001, room / maxAbsBps))
+}
+
+private fun exactUniformCosh(halfWidth: Double, cap: Double): Double {
+    if (halfWidth <= 1e-12) return 1.0
+    return if (halfWidth <= cap) {
+        kotlin.math.sinh(halfWidth) / halfWidth
+    } else {
+        (kotlin.math.sinh(cap) + (halfWidth - cap) * kotlin.math.cosh(cap)) / halfWidth
+    }
+}
+
+private fun sampleMartingaleMixture(
+    rng: ThreadLocalRandom,
+    components: List<Pair<Double, Double>>,
+    scale: Double,
+    symCap: Double,
+): Double {
+    var expectedMult = 0.0
+    for ((w, hw) in components) {
+        expectedMult += w * exactUniformCosh(hw * scale, symCap)
+    }
+    val jensenOffset = kotlin.math.ln(expectedMult.coerceAtLeast(1.0))
+    val u = rng.nextDouble()
+    var acc = 0.0
+    var chosenHalf = components.last().second
+    for ((w, hw) in components) {
+        acc += w
+        if (u < acc) {
+            chosenHalf = hw
+            break
+        }
+    }
+    val scaledHalf = (chosenHalf * scale).coerceAtLeast(0.0)
+    val raw = if (scaledHalf <= 0.0) 0.0 else rng.nextDouble(-scaledHalf, scaledHalf)
+    return raw.coerceIn(-symCap, symCap) - jensenOffset
+}
+
 private fun computeNextSymbolUpdate(
     rec: MdtStorage.StockV2SymbolRecord,
     nextPulseSeq: Long,
@@ -1685,73 +1759,59 @@ private fun computeNextSymbolUpdate(
         }
         val communityAct = ctrLotteryDraws.get() + ctrLikes.get() + ctrForumPosts.get() + ctrShopBuys.get() + ctrWaves.get()
 
-        // 所有外部人流/互动/建造/签到信号仅对称微调波动幅度(volBoost)，且各标的涨跌概率近似对称，杜绝单边做空/做多刷池
-        var delta = when (spec?.style) {
+        // 所有外部人流/互动/建造/签到信号仅对称微调波动幅度(volBoost)；
+        // 未触顶时按实际剩余空间对称截断，再按当根参数修正价格期望。
+        val symCap = naturalLogCap(open, maxP)
+        val naturalScale = if (eventScript == null) (1.0 - crowdBrake).coerceIn(0.0, 1.0) else 1.0
+        val mixture: List<Pair<Double, Double>> = when (spec?.style) {
             SymbolStyle.ENTRY_GENTLE -> {
                 val volBoost = (1.0 + (avgOnline.coerceAtMost(25) * 0.005 + ctrWaves.get().coerceAtMost(15) * 0.008)).coerceIn(1.0, 1.22)
-                rng.nextDouble(-sigma, sigma) * volBoost - 0.0005
+                listOf(0.90 to sigma * volBoost, 0.10 to 1.60 * sigma * volBoost)
             }
             SymbolStyle.ENTRY_LIVELY -> {
                 val score = ctrLotteryDraws.get() + ctrLikes.get() + ctrForumPosts.get() + ctrFormChanges.get() + ctrCatgirlForms.get()
                 val volBoost = (1.0 + score.coerceAtMost(25) * 0.008).coerceIn(1.0, 1.22)
-                rng.nextDouble(-sigma, sigma) * volBoost - 0.0008
+                listOf(0.88 to sigma * volBoost, 0.12 to 1.60 * sigma * volBoost)
             }
             SymbolStyle.MID_STEADY -> {
                 val volBoost = (1.0 + lastSignInDelta.coerceAtMost(20) * 0.01).coerceIn(1.0, 1.22)
-                val sign = if (rng.nextDouble() < 0.51) -1.0 else 1.0
-                sign * rng.nextDouble(0.20 * sigma, sigma) * volBoost - 0.0005
+                listOf(0.25 to 0.25 * sigma * volBoost, 0.65 to sigma * volBoost, 0.10 to 1.60 * sigma * volBoost)
             }
             SymbolStyle.MID_VOLATILE -> {
                 val volBoost = (1.0 + (ctrShopBuys.get() + ctrUnitDestroys.get() / 25.0).coerceAtMost(25.0) * 0.01).coerceIn(1.0, 1.25)
-                val sign = if (rng.nextDouble() < 0.51) -1.0 else 1.0
-                sign * rng.nextDouble(0.20 * sigma, sigma) * volBoost - 0.0005
+                listOf(0.25 to 0.25 * sigma * volBoost, 0.65 to sigma * volBoost, 0.10 to 1.65 * sigma * volBoost)
             }
             SymbolStyle.HIGH_SLOW_UP -> {
                 val volBoost = (1.0 + communityAct.coerceAtMost(25) * 0.01).coerceIn(1.0, 1.25)
-                val dropProb = if (open > base) 0.515 else 0.505
-                if (rng.nextDouble() < dropProb) {
-                    -rng.nextDouble(0.25 * sigma, sigma) * volBoost
-                } else {
-                    rng.nextDouble(0.25 * sigma, 0.95 * sigma) * volBoost
-                }
+                listOf(0.25 to 0.25 * sigma * volBoost, 0.65 to sigma * volBoost, 0.10 to 1.55 * sigma * volBoost)
             }
             SymbolStyle.PRO_HARDCORE -> {
                 val volBoost = (1.0 + ctrHighBlockAbs.get().coerceAtMost(25) * 0.01).coerceIn(1.0, 1.25)
-                val dropProb = if (open > base) 0.515 else 0.505
-                val sign = if (rng.nextDouble() < dropProb) -1.0 else 1.0
-                sign * rng.nextDouble(0.25 * sigma, sigma) * volBoost - 0.001
+                listOf(0.30 to 0.25 * sigma * volBoost, 0.60 to sigma * volBoost, 0.10 to 1.50 * sigma * volBoost)
             }
             SymbolStyle.ULTRA_FOMO -> {
-                // 18% 诱人急拉(+5%..+10%) + 82% 宽幅震荡（涨跌概率近五五开、均值微偏空，兼顾防做多/做空双边印钞）
-                if (rng.nextDouble() < 0.18) {
-                    rng.nextDouble(0.05, 0.10)
-                } else {
-                    if (rng.nextDouble() < 0.60) {
-                        -rng.nextDouble(0.40 * sigma, 1.05 * sigma)
-                    } else {
-                        rng.nextDouble(0.20 * sigma, 0.75 * sigma)
-                    }
-                }
+                // 四态零中心重尾对称分布（30% 窄幅蓄力 / 58% 宽幅震荡 / 9% 爆拉或闪崩 / 3% 黑天鹅），严格鞅修正
+                listOf(0.30 to 0.25 * sigma, 0.58 to 1.05 * sigma, 0.09 to 0.20, 0.03 to 0.28)
             }
             SymbolStyle.ULTRA_ROLLER -> {
-                val sign = if (rng.nextDouble() < 0.515) -1.0 else 1.0
-                sign * rng.nextDouble(0.30 * sigma, sigma) - 0.002
+                // 四态零中心极端过山车重尾对称分布（32% 潜伏 / 56% 过山车 / 9% 超载或熔毁 / 3% 黑天鹅），严格鞅修正
+                listOf(0.32 to 0.25 * sigma, 0.56 to 1.05 * sigma, 0.09 to 0.22, 0.03 to 0.30)
             }
-            null -> rng.nextDouble(-sigma, sigma) - 0.0008
+            null -> listOf(1.0 to sigma)
         }
 
-        // Positive and negative *final natural* moves shrink by the same factor. No forced move from a position change.
-        if (eventScript == null) delta *= 1.0 - crowdBrake
+        var delta = sampleMartingaleMixture(rng, mixture, naturalScale, symCap)
 
         if (eventScript != null) {
-            delta += eventBps / 10_000.0
+            val maxShock = eventsBySymbol.getValue(rec.symbol).maxOf { max(abs(it.minBps), abs(it.maxBps)) }
+            delta += eventLogImpulse(open, maxP, delta, eventBps, maxShock)
             newEventText = eventScript.headline.take(128)
         }
 
         // An outward or sub-tick move may produce an unchanged close. Never manufacture a reverse move.
         close = StockV2DebtRisk.naturalClose(open,delta,rng.nextDouble(),maxP)
         // 常规 K 线仅在收涨/收跌同侧生成自然影线，反向影线默认归零（彻底杜绝猜对方向仍被随机巨针误杀）；
-        // 仅按档位以低概率触发显式「盘中双向插针洗盘」并写入事件提示，确保高倍杠杆依然维持严格负期望且体感透明。
+        // 仅按档位以低概率触发显式「盘中双向插针洗盘」。
         val sameSideWick = (open * rng.nextDouble(0.0, max(0.15 * sigma, wickFactor * 0.65 * sigma))).roundToLong()
         val baseWashoutProb = when (spec?.tierRequired) {
             StockPlanTier.ULTRA -> 0.12
@@ -1852,15 +1912,23 @@ private suspend fun executeSinglePulseLocked(
     var chosenScript: StockV2EventScript? = null
     var chosenBps = 0
     if (shouldTriggerEvent) {
-        val live = snap.symbols.filter { it.lastPriceMilli > 0L }.mapTo(hashSetOf()) { it.symbol }
-        val pool = EVENT_SCRIPTS.filter { it.symbol in live && (forceEventSymbol == null || forceEventSymbol == "*" || it.symbol.equals(forceEventSymbol,true)) }
-        if (forceEventSymbol != null && pool.isEmpty()) throw ManualStockEventUnavailable()
-        if (pool.isNotEmpty()) {
-            val event = pool[ThreadLocalRandom.current().nextInt(pool.size)]
+        val rng = ThreadLocalRandom.current()
+        val available = snap.symbols.filter {
+            it.symbol in eventsBySymbol && it.lastPriceMilli > 0L && parseDrawQueueCompact(it.drawQueueCompact).isEmpty()
+        }.map { it.symbol }
+        // Keep the original odds for every automatic event. Never transfer a delisted symbol's draw.
+        val target = when (forceEventSymbol) {
+            null -> eventsBySymbol.keys.elementAt(rng.nextInt(eventsBySymbol.size)).takeIf { it in available }
+            "*" -> if (available.isEmpty()) null else available[rng.nextInt(available.size)]
+            else -> available.firstOrNull { it.equals(forceEventSymbol, true) }
+        }
+        if (forceEventSymbol != null && target == null) throw ManualStockEventUnavailable()
+        if (target != null) {
+            val event = chooseEvent(eventsBySymbol.getValue(target), rng)
             chosenScript = event
             val lo = min(event.minBps,event.maxBps)
             val hi = max(event.minBps,event.maxBps)
-            chosenBps = if (lo == hi) lo else ThreadLocalRandom.current().nextInt(lo,hi + 1)
+            chosenBps = if (lo == hi) lo else rng.nextInt(lo,hi + 1)
         }
     }
 
@@ -1952,7 +2020,7 @@ private fun maybeBroadcastBigLossOnGameThread(
     val symName = resolveSymbolSpec(symbol)?.name ?: symbol
     val dirText = if (side.equals("SHORT", ignoreCase = true)) "做空" else "做多"
     val msg = if (isLiq) {
-        "[#ff6b72]【赛普罗防上头警报】[] 玩家 [accent]$cleanName[] 在 [white]「$symName」[] 开 [#ffd37f]${leverage}x $dirText[] 遭遇插针强平爆仓，单笔亏损 [#ff6b72]-${formatMdc(loss)} MDC[]！[lightgray]（本服仅播报亏损以警醒众人，高倍模拟赔率偏空，切勿现实模仿）"
+        "[#ff6b72]【赛普罗防上头警报】[] 玩家 [accent]$cleanName[] 在 [white]「$symName」[] 开 [#ffd37f]${leverage}x $dirText[] 遭遇插针强平爆仓，单笔亏损 [#ff6b72]-${formatMdc(loss)} MDC[]！[lightgray]（本服仅播报亏损以警醒众人，高倍杠杆易爆仓，切勿现实模仿）"
     } else if (kind == "LEVERAGE") {
         "[#ff6b72]【赛普罗风控播报】[] 玩家 [accent]$cleanName[] 在 [white]「$symName」[] ${leverage}x $dirText 单笔亏损 [#ff6b72]-${formatMdc(loss)} MDC[] 离场。[lightgray]（模拟盘风险极高且长期赔本概率高于盈利，请理性娱乐、切勿赌博）"
     } else {
@@ -2150,7 +2218,10 @@ private suspend fun loadInternalBoards(limit: Int = 10): MdtStorage.StockV2Inter
 }
 
 // ==================== 全部业务动作（§C7） ====================
-private suspend fun doTransferIn(player: Player, amount: Int): StockV2ActionResult {
+private suspend fun doTransferIn(
+    player: Player, amount: Int,
+    quoteGuard: ((MdtStorage.StockV2MarketSnapshot) -> String?)? = null,
+): StockV2ActionResult {
     val st = currentMarketStatus()
     if (st != MarketStatus.OPEN) return StockV2ActionResult(false, marketStatusDeniedMessage(st))
     val (okElig, msgElig) = checkAccountEligibility(player)
@@ -2169,7 +2240,7 @@ private suspend fun doTransferIn(player: Player, amount: Int): StockV2ActionResu
     val nowSec = now.epochSecond
 
     val res = withContext(Dispatchers.IO) {
-        MdtStorage.transferStockV2CashIn(
+        fun transfer() = MdtStorage.transferStockV2CashIn(
             uid = uid,
             amountMdc = amount,
             isNativeAdmin = isNativeAdmin,
@@ -2178,6 +2249,11 @@ private suspend fun doTransferIn(player: Player, amount: Int): StockV2ActionResu
             nowEpochSec = nowSec,
             ip = ip,
         )
+        if (quoteGuard == null) transfer() else marketMutex.withLock {
+            // Recheck after any agreement dialog, immediately before the separate wallet action.
+            val reason = quoteGuard(refreshMarketSnapshotLocked())
+            if (reason == null) transfer() else MdtStorage.StockV2CashOpResult(false, reason)
+        }
     }
     if (res.ok && res.amountMdc > 0) {
         with(trustPoint) { onStockMdcSettled(uid, -res.amountMdc, res.walletAfter, "Stock:transferIn") }
@@ -2719,7 +2795,7 @@ private suspend fun doAdminTriggerEvent(player: Player?, symbol: String? = null,
                 executeSinglePulseLocked(roundMillisDelta = 0L, forceEventSymbol = sym ?: "*", expectedEventGeneration = expectedGeneration)
             } catch (_: ManualStockEventUnavailable) { null }
         }
-    } ?: return StockV2ActionResult(false,"该标的退市或无可用事件，未推进行情")
+    } ?: return StockV2ActionResult(false,"标的已退市、有待执行的手绘或无可用事件，未推进行情")
     dispatchPulseNotifications(outcome)
     val headline = outcome.triggeredEvent?.headline ?: return StockV2ActionResult(false, "没有可用的在市标的事件；未触发事件")
     logger.info("[StockMarket] 手动触发事件 by=${player?.name ?: "CONSOLE"} pulse=${outcome.pulseSeq} text=$headline")
@@ -3893,10 +3969,29 @@ private fun UiContainerScope.renderSymbolTradePanel(
     val bounds = StockV2DebtRisk.priceBounds(rec.basePriceMilli)
     val canAddLong = bounds.admits("LONG", rec.prevPriceMilli, rec.lastPriceMilli)
     val canAddShort = bounds.admits("SHORT", rec.prevPriceMilli, rec.lastPriceMilli)
-    val canAddLeverage = if (dock.levSide == "SHORT") canAddShort else canAddLong
+    val levSide = dock.levSide
+    val levPreviewForChart = if (dock.mode == "LEV") {
+        previewLeverageOrder(
+            rec,
+            levSide,
+            dock.levMultiplier,
+            dock.levMargin.toLong(),
+            if (dock.useTp) 30 else 0,
+            if (dock.useSl) 20 else 0,
+        )
+    } else {
+        null
+    }
+    val canAddLeverage = levPreviewForChart != null && levPreviewForChart.quoteRejection == null
+    fun currentPreview(snapshot: MdtStorage.StockV2MarketSnapshot, lev: Int, margin: Int, tp: Boolean, sl: Boolean): StockV2LeveragePreview? {
+        if (snapshot.state.openingPaused) return null
+        val current = snapshot.symbols.firstOrNull { it.symbol == rec.symbol && it.listingGeneration == rec.listingGeneration } ?: return null
+        return previewLeverageOrder(current, levSide, lev, margin.toLong(), if (tp) 30 else 0, if (sl) 20 else 0)
+    }
+    val staleOrder = "新仓暂停或标的行情已更新，请刷新后重新预估。"
     val crossPoolHolding = holding != null && heldShares > 0L && ctx.pool != null && holding.pool != ctx.pool
 
-    suspend fun executeQuickTopup(neededMdc: Long) {
+    suspend fun executeQuickTopup(neededMdc: Long, quoteGuard: ((MdtStorage.StockV2MarketSnapshot) -> String?)? = null) {
         if (!ctx.authed) {
             openStockActionAlertModal(player, "补划失败", "游客模式无法划转资金，请先输入 /login 登录正式账号。")
             return
@@ -3907,7 +4002,7 @@ private fun UiContainerScope.renderSymbolTradePanel(
             openStockActionAlertModal(player, "补划失败", "主钱包可用余额或 5 小时划转额度不足，无法一键补划。")
             return
         }
-        val res = doTransferIn(player, amt)
+        val res = doTransferIn(player, amt, quoteGuard)
         showStockActionToast(player, res, "快捷补划")
         menu.send()
     }
@@ -4068,18 +4163,6 @@ private fun UiContainerScope.renderSymbolTradePanel(
     row()
 
     // 2. 大号原生 K 线主图 + 轻量生态动态注脚（不堆叠多余底框）
-    val levPreviewForChart = if (dock.mode == "LEV") {
-        previewLeverageOrder(
-            rec.symbol,
-            dock.levSide,
-            dock.levMultiplier,
-            dock.levMargin.toLong(),
-            if (dock.useTp) 30 else 0,
-            if (dock.useSl) 20 else 0,
-        )
-    } else {
-        null
-    }
     renderOhlcChart(
         bars = bars,
         fallbackPriceMilli = rec.lastPriceMilli,
@@ -4714,6 +4797,22 @@ private fun UiContainerScope.renderSymbolTradePanel(
                 }
                 row()
 
+                if (effMaxLev > 2) {
+                    button(
+                        text = "按当前设置刷新预估",
+                        style = "flatBordert",
+                        action = action("stock_lev_requote") { res ->
+                            dock.levMultiplier = (res.int(levSliderId) ?: dock.levMultiplier).coerceIn(2, effMaxLev)
+                            dock.levMargin = (res.int(sliderId) ?: dock.levMargin).coerceIn(minM, capM)
+                            dock.useTp = res.bool(tpId, dock.useTp)
+                            dock.useSl = res.bool(slId, dock.useSl)
+                            menu.send()
+                        },
+                        cell = { growX(); height(32f); padBottom(5f) },
+                    )
+                    row()
+                }
+
                 // 统一风险与爆仓预估卡（不再与图下重复出现两条红框）
                 if (levPreviewForChart != null) {
                     val notional = dock.levMargin.toLong() * dock.levMultiplier.toLong()
@@ -4742,6 +4841,11 @@ private fun UiContainerScope.renderSymbolTradePanel(
                             wrap = true,
                             cell = { growX(); minWidth(0f); padTop(2f) },
                         )
+                        levPreviewForChart.quoteRejection?.let { reason ->
+                            row()
+                            label(MenuV4Theme.tint(MenuV4Theme.WARNING, reason), align = "left", wrap = true,
+                                cell = { growX(); minWidth(0f); padTop(2f) })
+                        }
                         if (levPreviewForChart.liqDistancePct < (spec?.sigmaMin ?: 0.02) * 100.0) {
                             row()
                             label(
@@ -4770,12 +4874,22 @@ private fun UiContainerScope.renderSymbolTradePanel(
                     row()
                 }
 
-                val needTopup = canAddLeverage && ctx.authed && cashMdc < dock.levMargin.toLong() && !isExitOnly && !isHalted && !isCalmLocked
+                val openDisabled = openingPaused || !canAddLeverage || !ctx.authed || !ctx.eligible || isExitOnly || isHalted || isCalmLocked || openLevForSym != null
+                val needTopup = !openDisabled && cashMdc < dock.levMargin.toLong()
                 if (needTopup) {
                     val levTopupAct = action("stock_lev_topup") { res ->
+                        val chosenLev = (res.int(levSliderId) ?: dock.levMultiplier).coerceIn(2, effMaxLev)
                         val chosenMargin = (res.int(sliderId) ?: dock.levMargin).coerceIn(minM, capM)
+                        dock.levMultiplier = chosenLev
                         dock.levMargin = chosenMargin
-                        executeQuickTopup((chosenMargin.toLong() - cashMdc).coerceAtLeast(100L))
+                        if (chosenMargin.toLong() <= cashMdc) {
+                            menu.send()
+                            return@action
+                        }
+                        executeQuickTopup((chosenMargin.toLong() - cashMdc).coerceAtLeast(100L)) { snapshot ->
+                            val preview = currentPreview(snapshot, chosenLev, chosenMargin, false, false)
+                            if (preview == null) staleOrder else preview.quoteRejection
+                        }
                     }
                     iconTextButton(
                         text = MenuV4Theme.tint(MenuV4Theme.INFO, "现金不足，一键补划 ${formatMdc(dock.levMargin.toLong() - cashMdc)} MDC"),
@@ -4788,7 +4902,6 @@ private fun UiContainerScope.renderSymbolTradePanel(
                     row()
                 }
 
-                val openDisabled = openingPaused || !canAddLeverage || !ctx.authed || !ctx.eligible || isExitOnly || isHalted || isCalmLocked || openLevForSym != null
                 if (openLevForSym != null) {
                     label(
                         MenuV4Theme.tint(MenuV4Theme.WARNING, "本股已持有 1 笔杠杆仓位（见上方蓝色持仓卡），平仓后方可新开。"),
@@ -4807,14 +4920,20 @@ private fun UiContainerScope.renderSymbolTradePanel(
                     dock.levMargin = chosenMargin
                     dock.useTp = tpOn
                     dock.useSl = slOn
-                    val p = previewLeverageOrder(rec.symbol, dock.levSide, chosenLev, chosenMargin.toLong(), if (tpOn) 30 else 0, if (slOn) 20 else 0)
-                    val sideStr = if (dock.levSide == "LONG") "做多" else "做空"
+                    val latest = withContext(Dispatchers.IO) { marketMutex.withLock { refreshMarketSnapshotLocked() } }
+                    val p = currentPreview(latest, chosenLev, chosenMargin, tpOn, slOn)
+                    if (p == null || p.quoteRejection != null) {
+                        openStockActionAlertModal(player, "暂时无法开仓", p?.quoteRejection ?: staleOrder)
+                        menu.send()
+                        return@action
+                    }
+                    val sideStr = if (levSide == "LONG") "做多" else "做空"
                     val quotedSurcharge = activeSurchargeBps()
                     val confirmMsg = buildString {
                         append("开仓 ").append(MenuV4Theme.tint(MenuV4Theme.ACCENT, "${rec.name}(${rec.symbol})")).append(" ")
-                        append(MenuV4Theme.tint(if (dock.levSide == "LONG") COLOR_UP else COLOR_DOWN, "${chosenLev}x $sideStr")).append('\n')
+                        append(MenuV4Theme.tint(if (levSide == "LONG") COLOR_UP else COLOR_DOWN, "${chosenLev}x $sideStr")).append('\n')
                         append("保证金：${formatMdc(chosenMargin.toLong())} MDC（撬动 ${formatMdc(chosenMargin.toLong() * chosenLev)} MDC）\n")
-                        append("预估爆仓价：").append(MenuV4Theme.tint(COLOR_UP, formatPrice(p?.liqPriceMilli ?: 0L))).append('\n')
+                        append("预估爆仓价：").append(MenuV4Theme.tint(COLOR_UP, formatPrice(p.liqPriceMilli))).append('\n')
                         append("税费：原阶梯盈利税＋本仓正毛利 ${quotedSurcharge / 100.0}%（锁定税率，合并后向上取整）。\n")
                         append("自动止盈：${if (tpOn) "+30%" else "关闭"}  |  自动止损：${if (slOn) "-20%" else "关闭"}\n")
                         append(MenuV4Theme.tint(MenuV4Theme.WARNING, "风险警醒：行情插针击穿爆仓价将强制归零（逐仓保护不扣主钱包），且系统赔本概率高于盈利，大额亏损/爆仓将全服播报警醒众人，切勿现实模仿！"))
@@ -4830,7 +4949,7 @@ private fun UiContainerScope.renderSymbolTradePanel(
                         val actRes = doOpenLeverage(
                             player = player,
                             symbol = rec.symbol,
-                            side = dock.levSide,
+                            side = levSide,
                             leverage = chosenLev,
                             marginMdc = chosenMargin.toLong(),
                             tpPct = if (tpOn) 30 else 0,
