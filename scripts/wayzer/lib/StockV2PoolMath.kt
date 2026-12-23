@@ -10,11 +10,8 @@ object StockV2PoolMath {
 
     fun split(balance: Long, received: Long, normalPct: Int): Split {
         require(received >= 0L && normalPct in 0..100)
-        // Avoid negating Long.MIN_VALUE (debt exceeds every representable positive receipt).
-        val debtPart = if (balance == Long.MIN_VALUE) received else minOf(received, (-minOf(0L, balance)))
-        val surplus = received - debtPart
-        val normalPart = (surplus / 100L) * normalPct + ((surplus % 100L) * normalPct / 100L)
-        return Split(debtPart + normalPart, surplus - normalPart)
+        // 取消回收水池后的比例销毁：100% 全部留在水池，0% 销毁。
+        return Split(received, 0L)
     }
 
     /** Fixed daily grant capped only by Long.MAX_VALUE overflow protection (target kept for signature compatibility). */

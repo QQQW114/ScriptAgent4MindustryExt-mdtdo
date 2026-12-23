@@ -1,8 +1,6 @@
-"""Run the full offline H2 suite or just the admission checks on local PostgreSQL.
+"""Run the full offline H2 suite for the full-custody stock market storage layer.
 Usage: python tools/tests/stock-storage-h2/run.py /path/to/dependency-jars [--postgres]
 Requires Exposed 0.59.0 (core/dao/jdbc/java-time), slf4j-api, Kotlin and H2 2.0.206 or pgJDBC 42.7.5.
---postgres uses PGPORT, PGUSER and PGPASSWORD for 127.0.0.1/mdtdo_stock_test only.
-Use a disposable test database and a role allowed to create schemas. All data is synthetic.
 """
 import os, shutil, subprocess, sys, tempfile
 from pathlib import Path
@@ -41,24 +39,10 @@ script=(ROOT/"scripts"/"wayzer"/"user"/"stockMarket.kts").read_text(encoding='ut
 def fun(name):
     i=script.index("private fun "+name+"("); end=script.index("\n}",i)+2
     return script[i:end]
-def declaration(prefix):
-    i=script.index(prefix)
-    return script[i:script.index("\n)",i)+2]
 with tempfile.TemporaryDirectory() as t:
     tmp=Path(t); main=tmp/"Run.kt"
     body=(HERE/"StockStorageCheck.kt").read_text(encoding='utf-8')
-    body+="\n"+(HERE/"Phase2Checks.kt.inc").read_text(encoding='utf-8')+"\n"
-    assert body.count(" phase2Checks()\n")==1, "partition test entry point missing"
-    body=body.replace(" phase2Checks()\n"," phase2Checks()\n partitionChecks()\n")
-    body+="\n"+(HERE/"PartitionChecks.kt.inc").read_text(encoding='utf-8')+"\n"
-    assert body.count(" partitionChecks()\n")==1
-    body=body.replace(" partitionChecks()\n"," partitionChecks()\n admissionChecks()\n")
-    body+="\n"+(HERE/"AdmissionChecks.kt.inc").read_text(encoding="utf-8")+"\n"
-    body=body.replace(" admissionChecks()\n"," admissionChecks()\n personalRiskChecks()\n")
-    body+="\n"+(HERE/"PersonalRiskChecks.kt.inc").read_text(encoding="utf-8")+"\n"
-    body+="\n"+declaration("private data class StockV2EventScript(")
-    body+="\n"+declaration("private val EVENT_SCRIPTS:")
-    functions=("calcLeverageProfitTax","calcSpotSellFee","ceilPercent","naturalLogCap","exactUniformCosh","eventWeights","eventLogImpulse")
+    functions=("calcLeverageProfitTax","calcSpotSellFee","ceilPercent")
     main.write_text(body+"\n"+"\n".join(fun(n) for n in functions),encoding="utf-8")
     files=[HERE/(n+".kt") for n in ("DB","Get","Json","Map","Player","MigrationCheck")]
     files.extend(core/(n+".kt") for n in ("MdtStorage","StockV2Restitution","StockV2PoolMath","StockV2DebtRisk"))
