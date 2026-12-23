@@ -143,11 +143,11 @@ fun checkMigration(){
  LegacyPool.insert { it[id]="global";it[payoutPoolMdc]=291;it[poolFloorDayKey]="2025-11-10";it[totalBurnedMdc]=19;it[totalRecycledMdc]=44 }
  TableVersion.update(LegacyPool,1)
  TableVersion.check(M.StockV2State)
- check(TableVersion.get(M.StockV2State)==3)
+ check(TableVersion.get(M.StockV2State)==4)
  val r=M.StockV2State.selectAll().single()
  val s=M.StockV2State
- check(r[s.payoutPoolMdc]==291L && r[s.poolFloorDayKey]=="2025-11-10" && r[s.totalBurnedMdc]==19L && r[s.totalRecycledMdc]==44L && r[s.refillRatioOverridePct]==null && r[s.totalDailyInjectedMdc]==0L)
- TableVersion.check(M.StockV2State);check(TableVersion.get(M.StockV2State)==3)
+ check(r[s.payoutPoolMdc]==291L && r[s.poolFloorDayKey]=="2025-11-10" && r[s.totalBurnedMdc]==19L && r[s.totalRecycledMdc]==44L && r[s.refillRatioOverridePct]==null && r[s.totalDailyInjectedMdc]==0L && r[s.depletedBySummary].isEmpty())
+ TableVersion.check(M.StockV2State);check(TableVersion.get(M.StockV2State)==4)
 
  SchemaUtils.create(LegacyStockV2Accounts,LegacyStockV2Positions)
  LegacyStockV2Accounts.insert{it[id]="account:1";it[cashMdc]=1234L;it[quotaTradeEvents]="10:200"}

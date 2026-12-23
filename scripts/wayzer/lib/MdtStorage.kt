@@ -7651,9 +7651,6 @@ object MdtStorage {
     }
 
     @Volatile private var stockV2DailyTopUpLimitMdc = 1_000L
-    @Volatile private var stockV2PersonalRiskLimitMdc = 10_000L
-    @Volatile private var stockV2PersonalRiskDailyRestoreMdc = 1_000L
-    @Volatile private var stockV2PersonalRiskFloorMdc = -30_000L
 
     /** Local config is read by stockMarket; cross-node daily idempotence is recorded in the database. */
     fun stockPoolPolicy(dailyTopUpLimitMdc: Long) {
@@ -7733,23 +7730,6 @@ object MdtStorage {
             }
             old
         }
-
-    /** Caller must pass the existing level-4/console permission gate before invoking. */
-    fun setStockPoolRefillOverride(actor: String, pct: Int, pool: StockPool = StockPool.NORMAL): Int? = transactionWithDeadlockRetry {
-        require(actor.isNotBlank() && actor.length <= UID_LENGTH && pct in 0..100)
-        val old = lockStockV2StateInTx(pool = pool)[StockV2State.refillRatioOverridePct]
-        StockV2State.update({ StockV2State.id eq pool.key }) {
-            it[refillRatioOverridePct] = pct
-            it[updatedAt] = now()
-        }
-        StockV2PoolRatioAudit.insert {
-            it[poolKey] = pool.key
-            it[actorUid] = actor
-            it[previousOverride] = old
-            it[newOverride] = pct
-        }
-        old
-    }
 
     /** 供同包补偿模块使用：带死锁重试的事务入口。 */
     fun <T> inStockTransaction(block: Transaction.() -> T): T = transactionWithDeadlockRetry(block = block)
@@ -8053,9 +8033,6 @@ object MdtStorage {
     fun loadStockV2MarketSnapshot(): StockV2MarketSnapshot = transaction {
         loadStockV2MarketSnapshotInTx()
     }
-
-    /** 个人风险账本已关闭；保留签名避免兼容破坏，不再读写数据库。 */
-    fun observeStockV2PersonalRiskDay(uid: String, ts: Instant = now()): Boolean = false
 
     /** 3. 读取单玩家完整快照（纯内存只读投影已到期订阅与跨日收益，不写库）。 */
     fun loadPlayerStockV2Snapshot(
@@ -8602,105 +8579,8 @@ object MdtStorage {
         return null
     }
 
-    /** Read all open obligations under the same global -> selected pool locks as trade and settlement.
-     * A replacement lot is counted at its post-buy cost, never added on top of its pre-buy exposure.
-     * Missing legacy quotes/invalid obligations block new risk, not exits. No user or IP identifiers leave this scope. */
-    private fun stockV2ReservedInTx(pool: StockPool?, replacementUid: String? = null, replacementSymbol: String? = null, onlyUid: String? = null): BigInteger? {
-        val s = StockV2Symbols
-        val ceilings = s.select(s.id, s.basePriceMilli, s.lastPriceMilli).associate { row ->
-            val base = row[s.basePriceMilli]
-            val last = row[s.lastPriceMilli]
-            row[s.id].value to when { last == 0L -> 0L; base <= 0L || last < 0L -> null; else -> maxOf(last,StockV2DebtRisk.priceBounds(base).high) }
-        }
-        var total = BigInteger.ZERO
-        val h = StockV2Holdings
-        for (row in h.select(h.uid,h.symbol,h.shares,h.avgCostMilli).where { if (onlyUid != null) h.uid eq onlyUid else h.poolKey eq requireNotNull(pool).key }) {
-            val sym = row[h.symbol]
-            val shares = row[h.shares]
-            if (shares == 0L) continue
-            if (shares < 0L || row[h.avgCostMilli] <= 0L) return null
-            val ceiling = ceilings[sym] ?: return null
-            if (row[h.uid] == replacementUid && sym == replacementSymbol) continue
-            total = total.add(StockV2DebtRisk.spotReserve(shares,row[h.avgCostMilli],ceiling))
-        }
-        val p = StockV2Positions
-        for (row in p.select(p.marginMdc,p.leverage).where { (if (onlyUid != null) p.uid eq onlyUid else p.poolKey eq requireNotNull(pool).key) and (p.status eq "OPEN") and (p.kind eq "LEVERAGE") }) {
-            val margin = row[p.marginMdc]
-            val lev = row[p.leverage]
-            if (margin <= 0L || lev < 2) return null
-            total = total.add(BigInteger.valueOf(StockV2PoolMath.leverageCap(margin,lev)))
-        }
-        return total
-    }
-
-    // Virtual account budget: no wallet or actual payout-pool entries are written here.
     private fun riskSettingsInTx(): ResultRow = StockV2State.selectAll()
         .where { StockV2State.id eq STOCK_V2_GLOBAL_KEY }.first()
-
-    private fun resolvePersonalRiskDay(todayKey: String, ts: Instant): String =
-        todayKey.trim().ifEmpty { shanghaiDateString(ts) }
-
-    private fun auditPersonalRiskInTx(uid: String, before: Long?, after: Long, reason: String, ts: Instant) {
-        StockV2PersonalRiskAudit.insert {
-            it[StockV2PersonalRiskAudit.uid] = uid
-            it[beforeMdc] = before
-            it[afterMdc] = after
-            it[StockV2PersonalRiskAudit.reason] = reason
-            it[changedAt] = ts
-        }
-    }
-
-    private fun personalRiskBalanceInTx(uid: String, row: ResultRow?, ts: Instant, persist: Boolean, todayKey: String = ""): Long {
-        val limit = stockV2PersonalRiskLimitMdc
-        val floor = stockV2PersonalRiskFloorMdc
-        val today = resolvePersonalRiskDay(todayKey, ts)
-        val prior = row?.get(StockV2Accounts.personalRiskBalance)
-        val priorDay = row?.get(StockV2Accounts.personalRiskDay).orEmpty()
-        // Restore once on a later observed Shanghai date, never for missed dates or a backwards clock.
-        val grant = if (prior != null && priorDay.isNotEmpty() && today > priorDay) stockV2PersonalRiskDailyRestoreMdc else 0L
-        val balance = BigInteger.valueOf(prior ?: limit).add(BigInteger.valueOf(grant))
-            .min(BigInteger.valueOf(limit))
-            .max(BigInteger.valueOf(floor)).longValueExact()
-        if (persist && (prior != balance || priorDay < today)) {
-            StockV2Accounts.update({ StockV2Accounts.id eq uid }) {
-                it[personalRiskBalance] = balance
-                it[personalRiskDay] = maxOf(priorDay, today)
-            }
-            val reason = if (prior == null) "INITIAL" else if (priorDay < today) "DAY_REFRESH" else "LIMIT_CLAMP"
-            auditPersonalRiskInTx(uid, prior, balance, reason, ts)
-        }
-        return balance
-    }
-
-    private fun persistPersonalRiskIfNeededInTx(uid: String, ts: Instant, todayKey: String = "") {
-        val account = StockV2Accounts.selectAll().where { StockV2Accounts.id eq uid }.first()
-        personalRiskBalanceInTx(uid, account, ts, true, todayKey)
-    }
-
-    private fun adjustPersonalRiskInTx(uid: String, pnl: Long, ts: Instant, reason: String = "SETTLEMENT", todayKey: String = "") {
-        val limit = stockV2PersonalRiskLimitMdc
-        val floor = stockV2PersonalRiskFloorMdc
-        val account = StockV2Accounts.selectAll().where { StockV2Accounts.id eq uid }.first()
-        val existing = personalRiskBalanceInTx(uid, account, ts, true, todayKey)
-        val balance = BigInteger.valueOf(existing).subtract(BigInteger.valueOf(pnl))
-            .min(BigInteger.valueOf(limit))
-            .max(BigInteger.valueOf(floor)).longValueExact()
-        if (balance != existing) {
-            StockV2Accounts.update({ StockV2Accounts.id eq uid }) { it[personalRiskBalance] = balance }
-            auditPersonalRiskInTx(uid, existing, balance, reason, ts)
-        }
-    }
-
-    private fun personalRiskRejectInTx(uid: String, addition: BigInteger, ts: Instant, replacementSymbol: String? = null, todayKey: String = ""): String? {
-        val settings = riskSettingsInTx()
-        if (settings[StockV2State.openingPaused]) return "全服已暂停新增仓位；已有仓位仍可退出"
-        val account = StockV2Accounts.selectAll().where { StockV2Accounts.id eq uid }.first()
-        val balance = personalRiskBalanceInTx(uid, account, ts, false, todayKey)
-        val reserved = stockV2ReservedInTx(null, uid, replacementSymbol, onlyUid = uid)
-            ?: return "个人风险账本需核对；已有仓位仍可退出"
-        if (reserved.add(addition) > BigInteger.valueOf(balance)) return "个人可用风险额度不足；已有仓位仍可退出"
-        return null
-    }
 
     /** The caller must enforce core-admin permission before changing the persisted pause. */
     fun setStockV2OpeningPaused(actor: String, paused: Boolean, ts: Instant = now()): Boolean = transactionWithDeadlockRetry {
@@ -8715,28 +8595,14 @@ object MdtStorage {
         old
     }
 
-    /** Process-local personal risk parameters synced from stockMarket config; avoids cross-server DB clobbering. */
-    fun configureStockV2PersonalRisk(limit: Long, restore: Long, floor: Long = stockV2PersonalRiskFloorMdc) {
-        require(limit in 0L..1_000_000_000L && restore in 0L..limit && floor in -1_000_000_000L..0L)
-        stockV2PersonalRiskLimitMdc = limit
-        stockV2PersonalRiskDailyRestoreMdc = restore
-        stockV2PersonalRiskFloorMdc = floor
-    }
-
     fun stockV2PersonalRiskStatus(): String = transactionWithDeadlockRetry {
         val paused = lockStockV2StateInTx()[StockV2State.openingPaused]
         val pauseText = if (paused) "全服暂停新增仓位" else "正常开放"
         "新仓总开关=$pauseText（个人风险账本与全池毛风险预留已关闭）"
     }
 
-    private fun stockV2BudgetRejectInTx(pool: StockPool, balance: Long, allowance: Long, addition: BigInteger,
-        replacementUid: String? = null, replacementSymbol: String? = null): String? {
-        // 全池承诺毛风险机制已关闭。
-        return null
-    }
-
     /** Caller is read-only; does not settle a daily grant. Fetch pools in standard lock order. */
-    fun stockV2RiskStatus(pool: StockPool, allowance: Long): String = transactionWithDeadlockRetry {
+    fun stockV2RiskStatus(pool: StockPool, allowance: Long = 0L): String = transactionWithDeadlockRetry {
         val balance = lockStockV2StateInTx(pool = pool)[StockV2State.payoutPoolMdc]
         val h = StockV2Holdings
         var spotCost = 0L
@@ -8764,7 +8630,6 @@ object MdtStorage {
         ip: String,
         pool: StockPool = StockPool.NORMAL,
         todayKey: String = "",
-        poolDebtAllowanceMdc: Long = StockV2DebtRisk.DEFAULT_POOL_ALLOWANCE,
         expectedGeneration: Long = 1L,
         poolMatchesRole: ((String?) -> Boolean)? = null,
     ): StockV2TradeResult = transactionWithDeadlockRetry {
@@ -9043,10 +8908,8 @@ object MdtStorage {
         nowEpochSec: Long,
         ip: String,
         profitSurchargeBps: Int = 50,
-        debtPolicy: StockV2DebtRisk.Policy = StockV2DebtRisk.Policy(),
         pool: StockPool = StockPool.NORMAL,
         todayKey: String = "",
-        poolDebtAllowanceMdc: Long = StockV2DebtRisk.DEFAULT_POOL_ALLOWANCE,
         expectedGeneration: Long = 1L,
         poolMatchesRole: ((String?) -> Boolean)? = null,
     ): StockV2TradeResult = transactionWithDeadlockRetry {
@@ -9359,7 +9222,6 @@ object MdtStorage {
         nowEpochSec: Long,
         ip: String,
         expectedCardPriceMdc: Long? = null,
-        allowanceForPool: (StockPool) -> Long = { StockV2DebtRisk.DEFAULT_POOL_ALLOWANCE },
         paidLimitForCycle: (tierCode: String, cycleCode: String) -> Int = { t, _ -> policyForTier(t).paidRegretLimit },
     ): StockV2RegretResult = transactionWithDeadlockRetry {
         if (!isPersistentAccountUid(uid)) return@transactionWithDeadlockRetry StockV2RegretResult(false, "请先登录正式账号")
@@ -9657,7 +9519,7 @@ object MdtStorage {
             val last = current[StockV2Symbols.lastPriceMilli]
             // Fence stale snapshots and admin queues even across processes. An already delisted symbol has no next market.
             if (last == 0L) return@forEach
-            val upper = maxOf(last, StockV2DebtRisk.priceBounds(current[StockV2Symbols.basePriceMilli]).high)
+            val upper = maxOf(last, StockV2DebtRisk.MAX_PRICE_MILLI)
             require(requested.lastPriceMilli == requested.closeMilli && requested.openMilli in 0L..upper &&
                 requested.closeMilli in 0L..upper && requested.lowMilli in 0L..minOf(requested.openMilli,requested.closeMilli) &&
                 requested.highMilli in maxOf(requested.openMilli,requested.closeMilli)..upper) { "Invalid market bar" }

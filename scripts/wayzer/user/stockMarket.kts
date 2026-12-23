@@ -104,32 +104,11 @@ private val TIME_FMT_SHORT: DateTimeFormatter =
 private val pulseIntervalSeconds by config.key(180, "行情脉冲推进间隔(秒，默认180=3分钟)")
 private val effectiveRoundMinutes by config.key(15, "触发一次战局大事件所需的累计有效对局时长(分钟)")
 private val dailyPoolFloorMdc by config.key(1000L, "水池历史兼容配置项(MDC；每日补给已改为按 dailyPoolTopUpLimitMdc 固定注入)")
-private val dailyPoolTopUpLimitMdc by config.key(1000L, "每个上海自然日固定分别补入普通池、管理池的金额(MDC，0为停补)；不补发错过的天数")
-private val poolRefillRatioPct by config.key(60, "正常水位回水比例(%；4级覆盖优先；负池先按100%还债)")
+private val dailyPoolTopUpLimitMdc by config.key(1000L, "每个上海自然日固定分别补入普通池、管理池的金额(MDC，0为停补)；无水位上限，不补发错过的天数")
 private val poolLowThresholdMdc by config.key(1000L, "各水池状态提示阈值(MDC)，不影响影线")
 private val crowdBrakeBps by config.key(300, "普通标的自然波幅最大缩减，基点(0..500；0=关闭)")
 private val crowdBrakeHighBps by config.key(500, "Pro/Ultra 标的自然波幅最大缩减，基点(0..500；0=关闭)")
 private val newLeverageProfitSurchargeBps by config.key(50, "新开杠杆正毛利附加税率，基点(0..100；0=关闭，开仓锁定)")
-private val debtMaxLeverage by config.key(10, "所属池负数时新开仓最高倍率(5..100)")
-private val debtOrdinaryMaxLeverage by config.key(5, "负池不受高倍敞口附加限制的最大倍率")
-private val debtAccountFloorMdc by config.key(2_500L, "负池高倍新仓账户名义额度的最低值")
-private val debtAccountMarginFactor by config.key(5, "负池高倍新仓账户名义额度的套餐保证金倍数")
-private val debtSymbolGrossCapMdc by config.key(100_000L, "负池高倍新仓同标的全服多空毛名义上限")
-private val debtTurnoverFactor by config.key(2, "负池高倍新仓5小时累计额度/账户额度")
-private val personalRiskLimitMdc by config.key(10_000L, "独立个人风险额度上限（非现金）")
-private val personalRiskDailyRestoreMdc by config.key(1_000L, "个人风险账本每日恢复上限（非现金）")
-private val personalRiskFloorMdc by config.key(-30_000L, "个人风险账本允许扣减的最低负余额下限（非现金；主服默认 -30000，分服可配 -100000）")
-private val normalPoolDebtAllowanceMdc by config.key(30_000L, "普通池新增风险的负债容忍额(MDC)，不截断旧仓兑付")
-private val staffPoolDebtAllowanceMdc by config.key(30_000L, "管理池新增风险的负债容忍额(MDC)，与普通池独立")
-private fun poolDebtAllowance(pool: MdtStorage.StockPool): Long =
-    (if (pool == MdtStorage.StockPool.STAFF) staffPoolDebtAllowanceMdc else normalPoolDebtAllowanceMdc)
-        .coerceIn(0L, StockV2DebtRisk.MAX_POOL_ALLOWANCE)
-private fun currentDebtPolicy(): StockV2DebtRisk.Policy {
-    val maximum = debtMaxLeverage.coerceIn(5, 100)
-    return StockV2DebtRisk.Policy(maxLeverage = maximum, ordinaryMax = debtOrdinaryMaxLeverage.coerceIn(2, maximum),
-        accountFloorMdc = debtAccountFloorMdc.coerceIn(1L, 1_000_000_000_000L), accountMarginFactor = debtAccountMarginFactor.coerceIn(1,100),
-        symbolGrossCapMdc = debtSymbolGrossCapMdc.coerceIn(1L, 1_000_000_000_000L), turnoverFactor = debtTurnoverFactor.coerceIn(1,100))
-}
 private fun activeSurchargeBps() = newLeverageProfitSurchargeBps.coerceIn(0,100)
 private fun crowdCeiling(symbol: String): Int =
     (if ((resolveSymbolSpec(symbol)?.tierRequired?.order ?: 0) >= StockPlanTier.PRO.order) crowdBrakeHighBps else crowdBrakeBps).coerceIn(0,500)
@@ -807,10 +786,6 @@ private fun resetCycleCounters() {
 
 private fun syncStockPoolPolicy() {
     MdtStorage.stockPoolPolicy(dailyPoolTopUpLimitMdc.coerceAtLeast(0L))
-    val limit = personalRiskLimitMdc.coerceIn(0L, 1_000_000_000L)
-    val restore = personalRiskDailyRestoreMdc.coerceIn(0L, limit)
-    val floor = personalRiskFloorMdc.coerceIn(-1_000_000_000L, 0L)
-    MdtStorage.configureStockV2PersonalRisk(limit, restore, floor)
 }
 
 private fun buildEmptyMarketSnapshot(): MdtStorage.StockV2MarketSnapshot {
@@ -1961,7 +1936,7 @@ private suspend fun executeSinglePulseLocked(
         resetRoundMillis = totalRoundMs >= thresholdMs,
         appendedEventsJson = appendedJson,
         taxCalc = ::calcLeverageProfitTax,
-        refillRatioPct = poolRefillRatioPct.coerceIn(0, 100),
+        refillRatioPct = 100,
         poolFloorMdc = dailyPoolFloorMdc.coerceAtLeast(0L),
         todayKey = todayKey,
         nowEpochSec = nowEpochSec,
@@ -2350,7 +2325,7 @@ private suspend fun doSubscribe(
             isNativeAdmin = isNativeAdmin,
             effectiveLevelCode = levelCode,
             grantFreeRegret = grantFreeRegret,
-            refillRatioPct = poolRefillRatioPct.coerceIn(0, 100),
+            refillRatioPct = 100,
             poolFloorMdc = dailyPoolFloorMdc.coerceAtLeast(0L),
             todayKey = todayKey,
             nowEpochSec = nowSec,
@@ -2391,7 +2366,6 @@ private suspend fun doSpotBuy(player: Player, symbol: String, shares: Long, expe
     val res = withContext(Dispatchers.IO) {
         MdtStorage.executeStockV2SpotBuy(
             expectedGeneration = expectedGeneration,
-            poolDebtAllowanceMdc = poolDebtAllowance(membership.pool),
             todayKey = todayKey,
             uid = uid,
             pool = membership.pool,
@@ -2433,7 +2407,7 @@ private suspend fun doSpotSell(player: Player, symbol: String, shares: Long, exp
             symbol = spec.symbol,
             shares = shares,
             feeCalc = ::calcSpotSellFee,
-            refillRatioPct = poolRefillRatioPct.coerceIn(0, 100),
+            refillRatioPct = 100,
             poolFloorMdc = dailyPoolFloorMdc.coerceAtLeast(0L),
             todayKey = todayKey,
             nowEpochSec = nowSec,
@@ -2506,7 +2480,6 @@ private suspend fun doOpenLeverage(
     val res = withContext(Dispatchers.IO) {
         MdtStorage.openStockV2LeveragePosition(
             expectedGeneration = expectedGeneration,
-            poolDebtAllowanceMdc = poolDebtAllowance(membership.pool),
             uid = uid,
             pool = membership.pool,
             poolMatchesRole = { membership.matchesStoredRole(it) },
@@ -2516,7 +2489,6 @@ private suspend fun doOpenLeverage(
             marginMdc = marginMdc,
             todayKey = todayKey,
             profitSurchargeBps = quotedSurchargeBps,
-            debtPolicy = currentDebtPolicy(),
             cushion = leverageCushion(leverage),
             takeProfitPct = tpPct.coerceIn(0, 500),
             stopLossPct = slPct.coerceIn(0, 95),
@@ -2550,7 +2522,7 @@ private suspend fun doCloseLeverage(player: Player, positionId: Int): StockV2Act
             uid = uid,
             positionId = positionId,
             taxCalc = ::calcLeverageProfitTax,
-            refillRatioPct = poolRefillRatioPct.coerceIn(0, 100),
+            refillRatioPct = 100,
             poolFloorMdc = dailyPoolFloorMdc.coerceAtLeast(0L),
             todayKey = todayKey,
             nowEpochSec = nowSec,
@@ -2636,12 +2608,11 @@ private suspend fun doApplyRegretCard(
             paidPriceCalc = { tierCode, nw, orderLoss -> calcPaidRegretCardPrice(StockPlanTier.fromCode(tierCode), nw, orderLoss) },
             isNativeAdmin = isNativeAdmin,
             effectiveLevelCode = levelCode,
-            refillRatioPct = poolRefillRatioPct.coerceIn(0, 100),
+            refillRatioPct = 100,
             poolFloorMdc = dailyPoolFloorMdc.coerceAtLeast(0L),
             todayKey = todayKey,
             nowEpochSec = nowSec,
             ip = ip,
-            allowanceForPool = ::poolDebtAllowance,
             expectedCardPriceMdc = if (usePaid) expectedCardPriceMdc else null,
             paidLimitForCycle = { tierCode, cycleCode -> StockPlanTier.fromCode(tierCode).effectivePaidRegretLimit(cycleCode) },
         )
@@ -2853,7 +2824,7 @@ private suspend fun doAdminDelist(player: Player?, symbol: String, expectedGener
                 resetRoundMillis = false,
                 appendedEventsJson = appendedJson,
                 taxCalc = ::calcLeverageProfitTax,
-                refillRatioPct = poolRefillRatioPct.coerceIn(0, 100),
+                refillRatioPct = 100,
                 poolFloorMdc = dailyPoolFloorMdc.coerceAtLeast(0L),
                 todayKey = todayKey,
                 nowEpochSec = nowEpochSec,
@@ -2965,7 +2936,7 @@ command("stock", "打开社区模拟盘或开关个人快讯私发") {
 
 command("stockadmin", "社区模拟盘管理：状态/步进/手绘/事件/新增股票/上市退市/设置水位/回水比例/历史补差") {
     aliases = listOf("股市管理", "股票管理")
-    usage = "<status|risk|pauseopen|resumeopen|poolset <普通|管理> <余额>|poolratio [普通|管理] <0..100>|comp <scan|preview|apply|show|undo-preview|undo> ...|step [1..5]|draw <代码> <序列|clear>|draw clearall|event [代码]|add <代码> <名称> <发行价> [档位]|delist <代码>|relist <代码>>"
+    usage = "<status|risk|pauseopen|resumeopen|poolset <普通|管理> <余额>|comp <scan|preview|apply|show|undo-preview|undo> ...|step [1..5]|draw <代码> <序列|clear>|draw clearall|event [代码]|add <代码> <名称> <发行价> [档位]|delist <代码>|relist <代码>>"
     requirePermission("wayzer.admin.stockMarket")
     body {
         val sub = arg.getOrNull(0)?.lowercase(Locale.ROOT) ?: "status"
@@ -3008,7 +2979,7 @@ command("stockadmin", "社区模拟盘管理：状态/步进/手绘/事件/新�
                     val lines = withContext(Dispatchers.IO) {
                         syncStockPoolPolicy()
                         MdtStorage.StockPool.values().map { pool ->
-                            pool.label + "：" + MdtStorage.stockV2RiskStatus(pool, poolDebtAllowance(pool))
+                            pool.label + "：" + MdtStorage.stockV2RiskStatus(pool)
                         } + MdtStorage.stockV2PersonalRiskStatus()
                     }
                     reply(lines.joinToString("\n").with())
@@ -3059,9 +3030,6 @@ command("stockadmin", "社区模拟盘管理：状态/步进/手绘/事件/新�
                         reply("[red]设置水位失败；请通过 status 和审计记录核对后再试。".with())
                     }
                 }
-            }
-            "poolratio" -> {
-                returnReply("[yellow]当前已取消水池比例销毁机制：所有买入、保证金、税费与订阅费 100% 留存水池（0% 销毁），无需调整回水比例。".with())
             }
             "comp" -> {
                 val params = arg.drop(1)
@@ -3157,7 +3125,7 @@ command("stockadmin", "社区模拟盘管理：状态/步进/手绘/事件/新�
                     reply((if (res.ok) "[green]${res.message}" else "[red]${res.message}").with())
                 }
             }
-            else -> reply("[red]用法：/stockadmin <status|risk|pauseopen|resumeopen|poolset|poolratio|comp|step|draw|event|add|delist|relist>".with())
+            else -> reply("[red]用法：/stockadmin <status|risk|pauseopen|resumeopen|poolset|comp|step|draw|event|add|delist|relist>".with())
         }
     }
 }
@@ -5120,7 +5088,8 @@ private suspend fun openStockGuideModal(player: Player, focusSection: String = "
                                             "  Plus：30% / 10% / 1%（顶 5,000） · 加购 max(350, 本笔亏损 20%)\n" +
                                             "  Pro：60.6% / 18% / 2%（顶 10,000） · 加购 max(1,200, 本笔亏损 45%)\n" +
                                             "  Ultra：91% / 25% / 3%（顶 15,000） · 加购 max(总资产含损 15%, 本笔亏损 75%, 800)\n" +
-                                            "· 现货防拆单税：卖出按整仓市值阶梯计税（1% / 2% / 3.5% / 5%），买入向上取整、卖出向下取整，现货按实收印花税及价差结算，不受水池余额限制。",
+                                            "· 现货与资金池规则：现货买入本金与杠杆保证金均从交易行钱包扣款并 100% 投入对应水池（0% 销毁、每日固定补给、无水位上限）；卖出按整仓市值阶梯计税（1% / 2% / 3.5% / 5%），买入向上取整、卖出向下取整。\n" +
+                                            "· 水池为空（≤ 0）规则：水池为正时允许单笔卖出将其打负；水池 ≤ 0 后暂停新开杠杆，强行卖出现货（无论盈亏）仅得 0 MDC，弹窗会列出导致水池为空的玩家及操作，建议等水池恢复为正后再卖出。水池为正时已开的杠杆单，后续即使水池变负仍正常全额结算。",
                                     ),
                                     align = "left",
                                     wrap = true,
@@ -5757,7 +5726,6 @@ private suspend fun openAdminAddSymbolModal(
         val market = getCachedMarketSnapshot()
         val currentCount = market.symbols.size
         val parsedPriceMilli = parseBasePriceMilli(draftPriceRaw)
-        val previewUpperMilli = parsedPriceMilli?.let { StockV2DebtRisk.priceBounds(it).high }
 
         ui {
             val editCodeAct = action("stock_add_code") {
@@ -5823,8 +5791,8 @@ private suspend fun openAdminAddSymbolModal(
 
             stockResponsiveModal(isMobile = menu.isMobileLayoutActiveNow, desktopWidth = 540f, compactWidth = 396f, margin = 10f) { _, _, _ ->
                 tintedPlate(bgColor = STOCK_BG_SURFACE_ALT, accentBarColor = MenuV4Theme.INFO, padV = 6f, padH = 9f, cell = { growX(); padBottom(6f) }) {
-                    val priceDesc = if (parsedPriceMilli != null && previewUpperMilli != null) {
-                        "${formatPrice(parsedPriceMilli)} MDC（波幅上限 ${formatPrice(previewUpperMilli)}）"
+                    val priceDesc = if (parsedPriceMilli != null) {
+                        "${formatPrice(parsedPriceMilli)} MDC（无 3 倍发行价上限）"
                     } else {
                         MenuV4Theme.tint(MenuV4Theme.DANGER, "无效价格：$draftPriceRaw")
                     }
@@ -6023,7 +5991,7 @@ private suspend fun openAdminDebugModal(player: Player) {
                 // 管理员专属后端运维仪表条（不再暴露给普通玩家顶栏）
                 tintedPlate(bgColor = STOCK_BG_SURFACE_ALT, accentBarColor = MenuV4Theme.INFO, padV = 5f, padH = 9f, cell = { growX(); padBottom(5f) }) {
                     label(
-                        "$poolSummary\n设置余额：/stockadmin poolset；调整回水：/stockadmin poolratio  ·  " +
+                        "$poolSummary\n设置余额：/stockadmin poolset  ·  全额托管（0% 销毁）  ·  " +
                             "${MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, "活跃倍率单")} ${market.openLeverageCount}  ·  " +
                             "${MenuV4Theme.tint(MenuV4Theme.TEXT_MUTED, "有效局")} $roundMin/${targetRoundMin}m",
                         align = "left",
