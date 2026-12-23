@@ -7793,16 +7793,6 @@ object MdtStorage {
         }
     }
 
-    /** Deduct the full gross gain; the exchange, never the player's wallet, may be in debt. */
-    private fun payTradingProfitInTx(profit: Long, ts: Instant, pool: StockPool = StockPool.NORMAL) {
-        if (profit <= 0L) return
-        val state = lockStockV2StateInTx(ts = ts, pool = pool)
-        StockV2State.update({ StockV2State.id eq pool.key }) {
-            it[payoutPoolMdc] = Math.subtractExact(state[StockV2State.payoutPoolMdc], profit)
-            it[updatedAt] = ts
-        }
-    }
-
     private fun lockStockV2AccountInTx(uid: String): ResultRow {
         StockV2Accounts.insertIgnore {
             it[id] = uid
@@ -8802,11 +8792,17 @@ object MdtStorage {
         val realizedPnl: Long
         val recycledStat: Long
         if (poolBlocked) {
-            // 水池为负或为零时强行卖出现货无法赎回，仅得 0 MDC；需等水池转正后再正常结算。
+            // 水池为负或为零时强行卖出现货无法赎回，仅得 0 MDC；与退市核销口径一致，将作废成本计入 totalRecycledMdc，不改动水池余额。
             fee = 0L
             net = 0L
             realizedPnl = -costBasis
             recycledStat = costBasis
+            if (recycledStat > 0L) {
+                StockV2State.update({ StockV2State.id eq pool.key }) {
+                    it[totalRecycledMdc] = Math.addExact(poolState[StockV2State.totalRecycledMdc], recycledStat)
+                    it[updatedAt] = ts
+                }
+            }
         } else {
             fee = if (gross == 0L) 0L else feeCalc(gross, maxOf(gross, fullHoldingGross)).coerceIn(0L, gross)
             val settlement = StockV2PoolMath.spot(gross, costBasis, fee)

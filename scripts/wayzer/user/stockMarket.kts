@@ -2934,7 +2934,7 @@ command("stock", "打开社区模拟盘或开关个人快讯私发") {
     }
 }
 
-command("stockadmin", "社区模拟盘管理：状态/步进/手绘/事件/新增股票/上市退市/设置水位/回水比例/历史补差") {
+command("stockadmin", "社区模拟盘管理：状态/步进/手绘/事件/新增股票/上市退市/设置水位/历史补差") {
     aliases = listOf("股市管理", "股票管理")
     usage = "<status|risk|pauseopen|resumeopen|poolset <普通|管理> <余额>|comp <scan|preview|apply|show|undo-preview|undo> ...|step [1..5]|draw <代码> <序列|clear>|draw clearall|event [代码]|add <代码> <名称> <发行价> [档位]|delist <代码>|relist <代码>>"
     requirePermission("wayzer.admin.stockMarket")
@@ -4571,50 +4571,24 @@ private fun UiContainerScope.renderSymbolTradePanel(
                         roundFloorMilliToMdc(chosen.toLong(), rec.lastPriceMilli)
                     }
                     val titleStr = if (dock.spotSide == "BUY") "买入现货" else "卖出现货"
-                    val holdPoolState = holding?.let { cachedMarketSnapshot.poolState(it.pool) }
-                    val holdPoolBal = holdPoolState?.payoutPoolMdc ?: 0L
-                    val isEmptyPoolSell = dock.spotSide == "SELL" && holdPoolBal <= 0L
-                    val modalTitle = if (isEmptyPoolSell) {
-                        MenuV4Theme.tint(MenuV4Theme.DANGER, "水池为空")
-                    } else {
-                        "确认$titleStr"
-                    }
-                    val msg = if (dock.spotSide == "BUY") {
-                        "买入 ${MenuV4Theme.tint(MenuV4Theme.ACCENT, "${rec.name}(${rec.symbol})")} × $chosen 股\n" +
+                    val ok = if (dock.spotSide == "BUY") {
+                        val buyMsg = "买入 ${MenuV4Theme.tint(MenuV4Theme.ACCENT, "${rec.name}(${rec.symbol})")} × $chosen 股\n" +
                             "按现价约需 ${formatMdc(cost)} MDC，买入后下一次跳价即可卖出。\n" +
                             MenuV4Theme.tint(STOCK_TEXT_HINT, "风险提示：模拟盘赔本概率高于盈利，请理性娱乐、切勿现实模仿。")
-                    } else if (isEmptyPoolSell) {
-                        val poolName = holding?.pool?.label ?: "资金池"
-                        val causeLines = holdPoolState?.depletedBySummary
-                            ?.lineSequence()
-                            ?.map { it.trim() }
-                            ?.filter { it.isNotEmpty() }
-                            ?.toList()
-                            .orEmpty()
-                        val causeBlock = if (causeLines.isEmpty()) {
-                            MenuV4Theme.tint(STOCK_TEXT_HINT, "• 暂无近期打空记录（可能为初始零水位或历史余额）")
-                        } else {
-                            causeLines.joinToString("\n") { MenuV4Theme.tint(MenuV4Theme.WARNING, "• $it") }
-                        }
-                        MenuV4Theme.tint(MenuV4Theme.DANGER, "水池为空！当前${poolName}余额为 ${formatMdc(holdPoolBal)} MDC（≤0），暂无法正常赎回。") +
-                            "\n\n" +
-                            MenuV4Theme.tint(MenuV4Theme.ACCENT, "导致水池为空的玩家及操作：") + "\n" +
-                            causeBlock +
-                            "\n\n" +
-                            "若仍强行卖出 ${MenuV4Theme.tint(MenuV4Theme.ACCENT, "${rec.name}(${rec.symbol})")} × $chosen 股，" +
-                            MenuV4Theme.tint(MenuV4Theme.DANGER, "实得 0 MDC") +
-                            "！建议取消并等待水池恢复为正后再卖出。"
+                        MenuV4.confirm(player, "确认$titleStr", buyMsg, confirmText = MenuV4Theme.tint(COLOR_UP, "确认$titleStr"))
                     } else {
                         val fee = calcSpotSellFee(cost, fullHeldGross)
-                        "卖出 ${MenuV4Theme.tint(MenuV4Theme.ACCENT, "${rec.name}(${rec.symbol})")} × $chosen 股\n" +
-                            "预计到账约 ${formatMdc((cost - fee).coerceAtLeast(0L))} MDC（按整仓阶梯扣印花税 ${formatMdc(fee)} MDC）。"
+                        confirmStockSpotSell(
+                            player = player,
+                            symbolName = rec.name,
+                            symbolCode = rec.symbol,
+                            shares = chosen.toLong(),
+                            grossMdc = cost,
+                            feeMdc = fee,
+                            holdPool = holding?.pool,
+                            isSellAll = false,
+                        )
                     }
-                    val confirmBtnText = if (isEmptyPoolSell) {
-                        MenuV4Theme.tint(MenuV4Theme.DANGER, "仍强行卖出（得 0 MDC）")
-                    } else {
-                        MenuV4Theme.tint(if (dock.spotSide == "BUY") COLOR_UP else COLOR_DOWN, "确认$titleStr")
-                    }
-                    val ok = MenuV4.confirm(player, modalTitle, msg, confirmText = confirmBtnText)
                     if (ok) {
                         val actRes = if (dock.spotSide == "BUY") doSpotBuy(player, rec.symbol, chosen.toLong(), rec.listingGeneration) else doSpotSell(player, rec.symbol, chosen.toLong(), rec.listingGeneration)
                         showStockActionToast(player, actRes, titleStr)
@@ -5041,6 +5015,60 @@ private suspend fun openLeverageTutorialModal(player: Player, isFirstTime: Boole
     } finally {
         untrackStockMenu(modal)
     }
+}
+
+private suspend fun confirmStockSpotSell(
+    player: Player,
+    symbolName: String,
+    symbolCode: String,
+    shares: Long,
+    grossMdc: Long,
+    feeMdc: Long,
+    holdPool: MdtStorage.StockPool?,
+    isSellAll: Boolean = false,
+): Boolean {
+    val holdPoolState = holdPool?.let { cachedMarketSnapshot.poolState(it) }
+    val holdPoolBal = holdPoolState?.payoutPoolMdc ?: 0L
+    val isEmptyPoolSell = holdPoolBal <= 0L
+    val modalTitle = if (isEmptyPoolSell) {
+        MenuV4Theme.tint(MenuV4Theme.DANGER, "水池为空")
+    } else if (isSellAll) {
+        "确认全部卖出"
+    } else {
+        "确认卖出现货"
+    }
+    val actionPrefix = if (isSellAll) "卖出全部" else "卖出"
+    val msg = if (isEmptyPoolSell) {
+        val poolName = holdPool?.label ?: "资金池"
+        val causeLines = holdPoolState?.depletedBySummary
+            ?.lineSequence()
+            ?.map { it.trim() }
+            ?.filter { it.isNotEmpty() }
+            ?.toList()
+            .orEmpty()
+        val causeBlock = if (causeLines.isEmpty()) {
+            MenuV4Theme.tint(STOCK_TEXT_HINT, "• 暂无近期打空记录（可能为初始零水位或历史余额）")
+        } else {
+            causeLines.joinToString("\n") { MenuV4Theme.tint(MenuV4Theme.WARNING, "• $it") }
+        }
+        MenuV4Theme.tint(MenuV4Theme.DANGER, "水池为空！当前${poolName}余额为 ${formatMdc(holdPoolBal)} MDC（≤0），暂无法正常赎回。") +
+            "\n\n" +
+            MenuV4Theme.tint(MenuV4Theme.ACCENT, "导致水池为空的玩家及操作：") + "\n" +
+            causeBlock +
+            "\n\n" +
+            "若仍强行$actionPrefix ${MenuV4Theme.tint(MenuV4Theme.ACCENT, "$symbolName($symbolCode)")} × $shares 股，" +
+            MenuV4Theme.tint(MenuV4Theme.DANGER, "实得 0 MDC") +
+            "！建议取消并等待水池恢复为正后再卖出。"
+    } else {
+        "$actionPrefix ${MenuV4Theme.tint(MenuV4Theme.ACCENT, "$symbolName($symbolCode)")} × $shares 股\n" +
+            "预计到账约 ${formatMdc((grossMdc - feeMdc).coerceAtLeast(0L))} MDC（按整仓阶梯扣印花税 ${formatMdc(feeMdc)} MDC）。"
+    }
+    val confirmBtnText = if (isEmptyPoolSell) {
+        MenuV4Theme.tint(MenuV4Theme.DANGER, "仍强行卖出（得 0 MDC）")
+    } else {
+        MenuV4Theme.tint(COLOR_DOWN, if (isSellAll) "确认全部卖出" else "确认卖出现货")
+    }
+    return MenuV4.confirm(player, modalTitle, msg, confirmText = confirmBtnText)
 }
 
 // ==================== 玩法与规则说明弹窗 ====================
@@ -6934,10 +6962,15 @@ suspend fun openStockMarketMenu(player: Player) {
                                         val generation = rec?.listingGeneration ?: return@action
                                         val grossFloor = roundFloorMilliToMdc(h.shares, curPrice)
                                         val fee = calcSpotSellFee(grossFloor, grossFloor)
-                                        val ok = MenuV4.confirm(
-                                            player,
-                                            "确认全部卖出",
-                                            "卖出全部 ${MenuV4Theme.tint(MenuV4Theme.ACCENT, "$specName(${h.symbol})")} × ${h.shares} 股？\n预计到账 ${formatMdc((grossFloor - fee).coerceAtLeast(0L))} MDC（按整仓阶梯扣印花税 ${formatMdc(fee)} MDC）。",
+                                        val ok = confirmStockSpotSell(
+                                            player = player,
+                                            symbolName = specName,
+                                            symbolCode = h.symbol,
+                                            shares = h.shares,
+                                            grossMdc = grossFloor,
+                                            feeMdc = fee,
+                                            holdPool = h.pool,
+                                            isSellAll = true,
                                         )
                                         if (ok) {
                                             val res = doSpotSell(player, h.symbol, h.shares, generation)
