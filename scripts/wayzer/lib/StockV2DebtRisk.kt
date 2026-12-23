@@ -1,6 +1,8 @@
 package wayzer.lib
 
+import java.math.BigDecimal
 import java.math.BigInteger
+import java.math.RoundingMode
 
 /** Public, symmetric admission limits; not a classification of individual players. */
 object StockV2DebtRisk {
@@ -13,28 +15,42 @@ object StockV2DebtRisk {
         private fun pct(x: Long, factor: Long) = BigInteger.valueOf(x).multiply(BigInteger.valueOf(factor))
         // A decision uses the persisted last two closes, so restarting never clears the hold.
         fun admits(side: String, previous: Long, current: Long): Boolean {
-            if (previous <= 0 || current <= 0) return false
+            // A single tick at very low prices can exceed the entire margin on a short.
+            if (minOf(previous, current) <= 1_000L) return false
             return when (side) {
-                "LONG" -> minOf(previous,current) > 1_000L
+                "LONG" -> true
                 "SHORT" -> pct(maxOf(previous,current),100L) < pct(high,95L)
                 else -> false
             }
         }
+
+        fun admitsShortLiquidation(liqPriceMilli: Long): Boolean =
+            liqPriceMilli > 0L && pct(liqPriceMilli, 100L) <= pct(high, 95L)
     }
 
     fun priceBounds(baseMilli: Long): Bounds {
         val b = BigInteger.valueOf(baseMilli.coerceAtLeast(1_000L))
         fun rounded(n: Long): Long = b.multiply(BigInteger.valueOf(n)).add(BigInteger.valueOf(50))
             .divide(BigInteger.valueOf(100)).min(BigInteger.valueOf(Long.MAX_VALUE)).longValueExact()
-        return Bounds(0L, maxOf(2_000L, rounded(220)))
+        return Bounds(0L, maxOf(2_000L, rounded(300)))
     }
 
-    /** Mean-preserving tick rounding: a small negative move at one tick can reach zero. */
+    /** Round the final price once, using the same contract for preview and storage. */
+    fun liquidationPriceMilli(entryPriceMilli: Long, side: String, leverage: Int, cushion: Double): Long {
+        val entry = BigDecimal.valueOf(entryPriceMilli.coerceAtLeast(1L))
+        val lev = BigDecimal.valueOf(leverage.coerceAtLeast(1).toLong())
+        val buffer = BigDecimal.valueOf(cushion.coerceIn(0.01, 0.99))
+        val factor = if (side == "SHORT") lev + buffer else lev - buffer
+        return (entry * factor).divide(lev, 0, RoundingMode.HALF_UP)
+            .min(BigDecimal.valueOf(Long.MAX_VALUE)).longValueExact().coerceAtLeast(1L)
+    }
+
+    /** Unbiased rounding of the bounded price. At one tick a negative move can delist. */
     fun naturalClose(open: Long, delta: Double, draw01: Double, upper: Long): Long {
         require(open >= 0L && upper > 0L && delta.isFinite() && draw01 >= 0.0 && draw01 < 1.0)
         if (open == 0L) return 0L
-        val raw = (open * (1.0 + delta)).coerceIn(0.0,upper.toDouble())
-        val floor = raw.toLong().coerceIn(0L,upper)
+        val raw = (open * kotlin.math.exp(delta.coerceIn(-10.0, 10.0))).coerceIn(0.0, upper.toDouble())
+        val floor = raw.toLong().coerceIn(0L, upper)
         return if (floor < upper && draw01 < raw - floor.toDouble()) floor + 1 else floor
     }
 
