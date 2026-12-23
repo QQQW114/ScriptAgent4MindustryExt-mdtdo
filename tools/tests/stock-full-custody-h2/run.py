@@ -64,7 +64,8 @@ private fun checkRule(name: String, vararg conds: Boolean) {
 }
 
 private val day = "2026-12-23"
-private val tm = Instant.parse("2026-12-23T15:00:00Z").epochSecond
+private val tmInstant = Instant.parse("2026-12-23T08:00:00Z")
+private val tm = tmInstant.epochSecond
 private val tierPol = { _: String -> M.StockV2TierPolicy(1_000_000L, 1_000_000L, 100, 100_000L, 10, true, 2) }
 
 private fun setupDb(name: String) {
@@ -81,7 +82,7 @@ private fun setupDb(name: String) {
         defaultPoolFloorMdc = 0L,
         todayKey = day,
     )
-    M.setStockPoolBalance("console", 500L, 0L, pool = M.StockPool.NORMAL)
+    M.setStockPoolBalance("console", 500L, 0L, ts = tmInstant, pool = M.StockPool.NORMAL)
     for (i in 1..6) {
         val uid = "account:$i"
         M.inTransaction {
@@ -143,18 +144,20 @@ fun main() {
         cashOf(u4) == 9_800L,
     )
 
-    // 4. 允许第一次盈利卖出现货把水池打成负数
+    // 4. 允许第一次盈利卖出现货把水池打成负数，并记录导致水池为空的玩家及操作
     setPrice("AAA", 1_000_000L) // 100 -> 1000 MDC (2 股 = 2000 MDC)
     val s1 = M.executeStockV2SpotSell(u1, "AAA", 2, ::calcSpotSellFee, 60, 0L, day, tm, "192.0.2.1", { _, _, _ -> "" }, bypassUnlockPulse = true)
+    val depAfterSell = M.loadStockV2MarketSnapshot().poolState(M.StockPool.NORMAL).depletedBySummary
     // gross=2000, fee=ceil(2000*2%)=40, net=1960; pool: 1300 - 1960 = -660
     checkRule(
-        "4. 水池为正时允许第一次卖出把水池打成负数，税费 0% 销毁",
+        "4. 水池为正时允许第一次卖出把水池打成负数，记录打空玩家与操作，税费 0% 销毁",
         s1.ok && !s1.poolCapped,
         s1.payoutMdc == 1_960L,
         poolBal() == 1_300L - 1_960L,
         poolBal() < 0L,
         poolBurned() == 0L,
         cashOf(u1) == 9_800L + 1_960L,
+        depAfterSell.contains("u1") && depAfterSell.contains("卖出现货 AAA ×2股"),
     )
 
     // 5. 水池为负后，禁止新开杠杆
@@ -202,7 +205,7 @@ fun main() {
     )
 
     // 9. 水池重新转正后，现货恢复正常赎回、杠杆恢复可开仓
-    M.setStockPoolBalance("console", 500L, 0L, pool = M.StockPool.NORMAL)
+    M.setStockPoolBalance("console", 500L, 0L, ts = tmInstant, pool = M.StockPool.NORMAL)
     val b5 = M.executeStockV2SpotBuy(u5, "BBB", 2, 100, 0, tierPol, tm, "192.0.2.5", pool = M.StockPool.NORMAL, todayKey = day) // 2*50 = 100 -> pool 600
     val s5 = M.executeStockV2SpotSell(u5, "BBB", 2, ::calcSpotSellFee, 60, 0L, day, tm, "192.0.2.5", { _, _, _ -> "" }, bypassUnlockPulse = true) // gross=100, fee=1, net=99 -> pool 501
     val levAgain = M.openStockV2LeveragePosition(u5, "BBB", "LONG", 5, 100L, 0.90, 0, 0, 50L, 0, true, tierPol, tm, "192.0.2.5", 0, pool = M.StockPool.NORMAL, todayKey = day)
@@ -231,7 +234,7 @@ fun main() {
     )
 
     // 11. 每日固定补给保留且无水位上限（高水位时依然照常 +1000）
-    M.setStockPoolBalance("console", 50_000L, 0L, pool = M.StockPool.NORMAL)
+    M.setStockPoolBalance("console", 50_000L, 0L, ts = tmInstant, pool = M.StockPool.NORMAL)
     val nextDay = "2026-12-24"
     val seq2 = M.loadStockV2MarketSnapshot().state.pulseSeq
     M.commitStockV2Pulse(emptyList(), 0L, false, null, ::calcLeverageProfitTax, 60, 1_000L, nextDay, tm + 86400L, { "" }, expectedPreviousPulse = seq2)
@@ -242,10 +245,11 @@ fun main() {
     )
 
     // 12. 负池下自动止盈/到期杠杆单仍正常结算（继续加深负池，不卡单）
-    M.setStockPoolBalance("console", 200L, 0L, pool = M.StockPool.NORMAL)
+    val nextInstant = tmInstant.plusSeconds(86400L)
+    M.setStockPoolBalance("console", 200L, 0L, ts = nextInstant, pool = M.StockPool.NORMAL)
     setPrice("AAA", 100_000L)
     val levAuto = M.openStockV2LeveragePosition("account:6", "AAA", "LONG", 5, 200L, 0.90, 10, 0, 50L, 0, true, tierPol, tm + 86400L, "192.0.2.6", 0, pool = M.StockPool.NORMAL, todayKey = nextDay)
-    M.setStockPoolBalance("console", -50L, 0L, pool = M.StockPool.NORMAL)
+    M.setStockPoolBalance("console", -50L, 0L, ts = nextInstant, pool = M.StockPool.NORMAL)
     val seq3 = M.loadStockV2MarketSnapshot().state.pulseSeq
     val upBar = M.StockV2PulseSymbolUpdate("AAA", 100_000L, 110_000L, 100_000L, 110_000L, 110_000L, 100_000L, 100_000L, nextDay, "1:100000:110000:100000:110000", "", "", 1L)
     val pulseAuto = M.commitStockV2Pulse(listOf(upBar), 0L, false, null, ::calcLeverageProfitTax, 60, 1_000L, nextDay, tm + 86500L, { "" }, expectedPreviousPulse = seq3)
@@ -258,6 +262,26 @@ fun main() {
         poolBal() == -50L - 299L,
         cashOf("account:6") == 10_000L - 200L + 299L,
         poolBurned() == 0L,
+    )
+
+    // 13. 负池追加记录 & 转正后自动清空打空记录
+    val depWhenNeg = M.loadStockV2MarketSnapshot().poolState(M.StockPool.NORMAL).depletedBySummary
+    M.setStockPoolBalance("console", 100L, 0L, ts = nextInstant, pool = M.StockPool.NORMAL)
+    val depAfterPositive = M.loadStockV2MarketSnapshot().poolState(M.StockPool.NORMAL).depletedBySummary
+    checkRule(
+        "13. 负池持续记录扣空操作（含自动止盈），水池转正后自动清空记录",
+        depWhenNeg.contains("u6") && depWhenNeg.contains("自动止盈 AAA 5x 买涨"),
+        depAfterPositive.isEmpty(),
+    )
+
+    // 14. 个人风险账本彻底停止数据库读写（observe 返回 false，快照固定 0）
+    val obsRes = M.observeStockV2PersonalRiskDay(u1)
+    val playerSnap = M.loadPlayerStockV2Snapshot(u1, false, null, nextDay, tm + 86500L)
+    checkRule(
+        "14. 个人风险账本不再读写库（observe=false，snapshot 风险字段固定 0）",
+        !obsRes,
+        playerSnap.personalRiskBalanceMdc == 0L,
+        playerSnap.personalRiskReservedMdc == java.math.BigInteger.ZERO,
     )
 
     println("ALL $passed FULL-CUSTODY LOGIC CHECKS PASS")

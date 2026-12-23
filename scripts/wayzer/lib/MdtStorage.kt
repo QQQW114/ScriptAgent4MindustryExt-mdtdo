@@ -928,7 +928,7 @@ object MdtStorage {
 
     /** 社区模拟盘 v2 全局状态表（单行 global，记录脉冲序号、累计对局时长与水池/销毁统计）。 */
     object StockV2State : IdTable<String>("MdtStockV2State"), WithUpgrade {
-        override val version: Int = 3
+        override val version: Int = 4
         val personalRiskLimit = long("personal_risk_limit").default(10000L)
         val personalRiskDailyRestore = long("personal_risk_daily_restore").default(1000L)
         val openingPaused = bool("opening_paused").default(false)
@@ -943,6 +943,7 @@ object MdtStorage {
         val totalBurnedMdc = long("total_burned_mdc").default(0L)
         val totalRecycledMdc = long("total_recycled_mdc").default(0L)
         val recentEventsJson = text("recent_events_json").default("[]")
+        val depletedBySummary = text("depleted_by_summary").default("")
         val updatedAt = timestamp("updated_at").defaultExpression(CurrentTimestamp)
     }
 
@@ -7082,6 +7083,7 @@ object MdtStorage {
         val refillRatioOverridePct: Int? = null,
         val totalDailyInjectedMdc: Long = 0L,
         val openingPaused: Boolean = false,
+        val depletedBySummary: String = "",
     )
 
     data class StockV2SymbolRecord(
@@ -7494,7 +7496,55 @@ object MdtStorage {
         refillRatioOverridePct = this[StockV2State.refillRatioOverridePct],
         totalDailyInjectedMdc = this[StockV2State.totalDailyInjectedMdc],
         openingPaused = this[StockV2State.openingPaused],
+        depletedBySummary = this[StockV2State.depletedBySummary],
     )
+
+    private val STOCK_COLOR_TAG_REGEX = Regex("\\[[^\\]]*\\]")
+    private val STOCK_DEPLETED_TIME_FMT = java.time.format.DateTimeFormatter.ofPattern("MM-dd HH:mm")
+        .withZone(java.time.ZoneId.of("Asia/Shanghai"))
+
+    private fun resolveStockActorLabelInTx(uid: String): String {
+        val raw = uid.trim()
+        if (raw.isEmpty() || raw.equals("console", ignoreCase = true)) return "控制台"
+        val lastName = PlayerSubjects.select(PlayerSubjects.lastName)
+            .where { PlayerSubjects.id eq raw }
+            .firstOrNull()?.get(PlayerSubjects.lastName)
+            ?.replace(STOCK_COLOR_TAG_REGEX, "")
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+        if (lastName != null) return lastName
+        if (raw.startsWith("account:")) {
+            val accId = raw.removePrefix("account:").toIntOrNull()
+            if (accId != null) {
+                val uname = Accounts.select(Accounts.username)
+                    .where { Accounts.id eq accId }
+                    .firstOrNull()?.get(Accounts.username)
+                    ?.trim()
+                    ?.takeIf { it.isNotEmpty() }
+                if (uname != null) return uname
+            }
+        }
+        return raw
+    }
+
+    private fun nextDepletedSummaryInTx(
+        existing: String,
+        beforeBal: Long,
+        afterBal: Long,
+        actorUid: String,
+        actionDesc: String,
+        ts: Instant,
+    ): String {
+        if (afterBal > 0L) return ""
+        if (beforeBal <= 0L && afterBal >= beforeBal) return existing
+        val actor = resolveStockActorLabelInTx(actorUid)
+        val timeStr = STOCK_DEPLETED_TIME_FMT.format(ts)
+        val entry = "$timeStr | $actor | $actionDesc（水池 $beforeBal -> $afterBal MDC）"
+        val lines = existing.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toMutableList()
+        lines.add(entry)
+        val kept = if (lines.size <= 8) lines else listOf(lines.first()) + lines.takeLast(7)
+        return kept.joinToString("\n")
+    }
 
     private fun ResultRow.toStockV2SymbolRecord() = StockV2SymbolRecord(
         symbol = this[StockV2Symbols.id].value,
@@ -7651,6 +7701,7 @@ object MdtStorage {
                 it[payoutPoolMdc] = fundedBalance
                 it[totalDailyInjectedMdc] = Math.addExact(row[StockV2State.totalDailyInjectedMdc], grant)
                 it[poolFloorDayKey] = day
+                if (fundedBalance > 0L) it[depletedBySummary] = ""
                 it[updatedAt] = ts
             }
             return readLocked(pool)
@@ -7665,9 +7716,12 @@ object MdtStorage {
         transactionWithDeadlockRetry {
             require(actor.isNotBlank() && actor.length <= UID_LENGTH && target in -STOCK_POOL_MANUAL_LIMIT..STOCK_POOL_MANUAL_LIMIT)
             // Settle any due grant first; a fresh-day status or pulse must not immediately overwrite the requested level.
-            val old = lockStockV2StateInTx(defaultFloorMdc, shanghaiDateString(ts), ts, pool)[StockV2State.payoutPoolMdc]
+            val stateRow = lockStockV2StateInTx(defaultFloorMdc, shanghaiDateString(ts), ts, pool)
+            val old = stateRow[StockV2State.payoutPoolMdc]
+            val nextDepleted = nextDepletedSummaryInTx(stateRow[StockV2State.depletedBySummary], old, target, actor, "管理员调整水池", ts)
             StockV2State.update({ StockV2State.id eq pool.key }) {
                 it[payoutPoolMdc] = target
+                it[depletedBySummary] = nextDepleted
                 it[updatedAt] = ts
             }
             StockV2PoolBalanceAudit.insert {
@@ -8000,16 +8054,8 @@ object MdtStorage {
         loadStockV2MarketSnapshotInTx()
     }
 
-    /** Authenticated menu access is an independent calendar event, not a trading attempt. */
-    fun observeStockV2PersonalRiskDay(uid: String, ts: Instant = now()): Boolean = transactionWithDeadlockRetry {
-        if (!isPersistentAccountUid(uid)) return@transactionWithDeadlockRetry false
-        // Do not request a real-pool daily grant. Serialize with finance writers and account deletion.
-        lockStockV2StateInTx(ts = ts)
-        if (!lockAccountLifecycleInTx(uid)) return@transactionWithDeadlockRetry false
-        val account = lockStockV2AccountInTx(uid)
-        personalRiskBalanceInTx(uid, account, ts, true)
-        true
-    }
+    /** 个人风险账本已关闭；保留签名避免兼容破坏，不再读写数据库。 */
+    fun observeStockV2PersonalRiskDay(uid: String, ts: Instant = now()): Boolean = false
 
     /** 3. 读取单玩家完整快照（纯内存只读投影已到期订阅与跨日收益，不写库）。 */
     fun loadPlayerStockV2Snapshot(
@@ -8068,8 +8114,8 @@ object MdtStorage {
             holdings = holdings,
             openPositions = openPositions,
             recentSettled = recentSettled,
-            personalRiskBalanceMdc = personalRiskBalanceInTx(uid, rawAccount, ts, false, todayKey),
-            personalRiskReservedMdc = stockV2ReservedInTx(null, onlyUid = uid),
+            personalRiskBalanceMdc = 0L,
+            personalRiskReservedMdc = BigInteger.ZERO,
             openingPaused = personalSettings?.get(StockV2State.openingPaused) ?: false,
         )
     }
@@ -8792,8 +8838,10 @@ object MdtStorage {
             .toLong()
         val newCash = account.cashMdc - cost
         val newTradeEvents = appendStockV2WindowEvent(account.quotaTradeEvents, nowEpochSec, cost)
+        val newPoolBal = Math.addExact(state[StockV2State.payoutPoolMdc], cost)
         StockV2State.update({ StockV2State.id eq pool.key }) {
-            it[payoutPoolMdc] = Math.addExact(state[StockV2State.payoutPoolMdc], cost)
+            it[payoutPoolMdc] = newPoolBal
+            if (newPoolBal > 0L) it[depletedBySummary] = ""
             it[updatedAt] = ts
         }
         StockV2Accounts.update({ StockV2Accounts.id eq uid }) {
@@ -8901,9 +8949,19 @@ object MdtStorage {
             realizedPnl = net - costBasis
             recycledStat = settlement.recycle
             // 买入本金已全额进池；卖出时直接从水池扣除净回款（允许本次将水池打成负数），税费与亏损 100% 留池不销毁。
+            val poolBalAfter = Math.subtractExact(poolBalBefore, net)
+            val nextDepleted = nextDepletedSummaryInTx(
+                poolState[StockV2State.depletedBySummary],
+                poolBalBefore,
+                poolBalAfter,
+                uid,
+                "卖出现货 $sym ×${shares}股（实得 $net MDC）",
+                ts,
+            )
             StockV2State.update({ StockV2State.id eq pool.key }) {
-                it[payoutPoolMdc] = Math.subtractExact(poolBalBefore, net)
+                it[payoutPoolMdc] = poolBalAfter
                 it[totalRecycledMdc] = Math.addExact(poolState[StockV2State.totalRecycledMdc], recycledStat)
+                it[depletedBySummary] = nextDepleted
                 it[updatedAt] = ts
             }
         }
@@ -9126,8 +9184,10 @@ object MdtStorage {
         val newCash = account.cashMdc - marginMdc
         val newTradeEvents = appendStockV2WindowEvent(account.quotaTradeEvents, nowEpochSec, marginMdc)
         // 开仓保证金全额投入对应水池，平仓/结算时直接从水池返还。
+        val newPoolBal = Math.addExact(state[StockV2State.payoutPoolMdc], marginMdc)
         StockV2State.update({ StockV2State.id eq pool.key }) {
-            it[payoutPoolMdc] = Math.addExact(state[StockV2State.payoutPoolMdc], marginMdc)
+            it[payoutPoolMdc] = newPoolBal
+            if (newPoolBal > 0L) it[depletedBySummary] = ""
             it[updatedAt] = ts
         }
         StockV2Accounts.update({ StockV2Accounts.id eq uid }) {
@@ -9223,9 +9283,21 @@ object MdtStorage {
         val payout = Math.addExact(margin, realizedPnl)
         val recycleAmount = if (rawPnl > 0L) fee else -realizedPnl
         // 水池为正时已开的杠杆单，平仓时无论水池是否已为负均正常全额结算；保证金已在开仓时进池，税费与亏损 100% 留池不销毁。
+        val poolBalBefore = poolState[StockV2State.payoutPoolMdc]
+        val poolBalAfter = Math.subtractExact(poolBalBefore, payout)
+        val sideLabel = if (side == "SHORT") "买跌" else "买涨"
+        val nextDepleted = nextDepletedSummaryInTx(
+            poolState[StockV2State.depletedBySummary],
+            poolBalBefore,
+            poolBalAfter,
+            uid,
+            "平仓杠杆 $sym ${leverage}x $sideLabel（实得 $payout MDC）",
+            ts,
+        )
         StockV2State.update({ StockV2State.id eq pool.key }) {
-            it[payoutPoolMdc] = Math.subtractExact(poolState[StockV2State.payoutPoolMdc], payout)
+            it[payoutPoolMdc] = poolBalAfter
             it[totalRecycledMdc] = Math.addExact(poolState[StockV2State.totalRecycledMdc], recycleAmount)
+            it[depletedBySummary] = nextDepleted
             it[updatedAt] = ts
         }
         val newCash = Math.addExact(account.cashMdc, payout)
@@ -9502,10 +9574,21 @@ object MdtStorage {
             it[regretRefundMdc] = refund
         }
         if (refund > 0L || cardPrice > 0L) {
+            val poolBalBefore = stateRow[StockV2State.payoutPoolMdc]
+            val delta = Math.subtractExact(cardPrice, refund)
+            val poolBalAfter = Math.addExact(poolBalBefore, delta)
+            val nextDepleted = nextDepletedSummaryInTx(
+                stateRow[StockV2State.depletedBySummary],
+                poolBalBefore,
+                poolBalAfter,
+                uid,
+                "使用后悔卡（返还 $refund MDC）",
+                ts,
+            )
             StockV2State.update({ StockV2State.id eq pool.key }) {
                 // 取消销毁：加购费 100% 进池，返还额从原单所属水池支出。
-                val delta = Math.subtractExact(cardPrice, refund)
-                it[payoutPoolMdc] = Math.addExact(stateRow[StockV2State.payoutPoolMdc], delta)
+                it[payoutPoolMdc] = poolBalAfter
+                it[depletedBySummary] = nextDepleted
                 if (cardPrice > 0L) {
                     with(SqlExpressionBuilder) {
                         it.update(totalRecycledMdc, totalRecycledMdc + cardPrice)
@@ -9560,6 +9643,7 @@ object MdtStorage {
             var balance = row[StockV2State.payoutPoolMdc]
             var burned = row[StockV2State.totalBurnedMdc]
             var recycled = row[StockV2State.totalRecycledMdc]
+            var depletedSummary = row[StockV2State.depletedBySummary]
         }
         val normal = Ledger(stateRow)
         val staff = Ledger(staffRow)
@@ -9749,9 +9833,27 @@ object MdtStorage {
                 it[settledAt] = ts
             }
             if (updated != 1) return@forEach
+            val prevBal = ledger.balance
             ledger.balance = nextPoolBalance
             ledger.burned = nextTotalBurned
             ledger.recycled = nextTotalRecycled
+            if (nextPoolBalance != prevBal) {
+                val sideLabel = if (pos.side == "SHORT") "买跌" else "买涨"
+                val statusLabel = when (triggerStatus) {
+                    "AUTO_TP" -> "自动止盈"
+                    "AUTO_SL" -> "自动止损"
+                    "EXPIRED" -> "到期结算"
+                    else -> "杠杆结算"
+                }
+                ledger.depletedSummary = nextDepletedSummaryInTx(
+                    ledger.depletedSummary,
+                    prevBal,
+                    nextPoolBalance,
+                    pos.uid,
+                    "${statusLabel} ${pos.symbol} ${pos.leverage}x $sideLabel（实得 $payout MDC）",
+                    ts,
+                )
+            }
             settlements += notice
             accountCashDelta[pos.uid] = Math.addExact(accountCashDelta[pos.uid] ?: 0L, payout)
             accountPnlList.getOrPut(pos.uid) { mutableListOf() }.add(realizedPnl)
@@ -9794,13 +9896,15 @@ object MdtStorage {
             it[totalBurnedMdc] = normal.burned
             it[totalRecycledMdc] = normal.recycled
             it[recentEventsJson] = mergedEventsJson
+            it[depletedBySummary] = normal.depletedSummary
             it[updatedAt] = ts
         }
-        if (staff.balance != staffRow[StockV2State.payoutPoolMdc] || staff.recycled != staffRow[StockV2State.totalRecycledMdc] || staff.burned != staffRow[StockV2State.totalBurnedMdc]) {
+        if (staff.balance != staffRow[StockV2State.payoutPoolMdc] || staff.recycled != staffRow[StockV2State.totalRecycledMdc] || staff.burned != staffRow[StockV2State.totalBurnedMdc] || staff.depletedSummary != staffRow[StockV2State.depletedBySummary]) {
             StockV2State.update({ StockV2State.id eq StockPool.STAFF.key }) {
                 it[payoutPoolMdc] = staff.balance
                 it[totalBurnedMdc] = staff.burned
                 it[totalRecycledMdc] = staff.recycled
+                it[depletedBySummary] = staff.depletedSummary
                 it[updatedAt] = ts
             }
         }
