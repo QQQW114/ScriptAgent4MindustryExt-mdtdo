@@ -383,8 +383,13 @@ def record_verify(cache, path, expected=None):
         raise ValueError("env_incomplete")
     covers = []
     if scope in ("cold", "cold+clearCache"):
-        if (data["action"] not in ("verify", "start") or fp["database"] != "PostgreSQL"
-                or metrics.get("postgresqlProviderReady") is not True
+        db_ok = (
+            (fp["database"] == "PostgreSQL" and metrics.get("postgresqlProviderReady") is True)
+            or (fp["database"] == "H2" and metrics.get("h2FallbackUsed") is True
+                and metrics.get("databaseProviderReady") is True
+                and metrics.get("postgresqlProviderReady") is not True)
+        )
+        if (data["action"] not in ("verify", "start") or not db_ok
                 or not fp["java"].isdigit() or fp["serverJar"] in ("N/A", "unknown")
                 or metrics["scriptsErrors"] != 0 or metrics["scriptDiagParsed"] is not True
                 or metrics["scriptDiagFailed"] != 0 or metrics["rootCommands"] <= 0
@@ -425,10 +430,26 @@ def lookup(records, check, tree, env):
         if record["scope"] in ("cold", "cold+clearCache") and not verified_scripts(record):
             reasons.add("unverified_server_scripts")
             continue
-        if check in (COLD, CLEAR) and (record["fingerprint"].get("database") != "PostgreSQL"
-                                      or record["metrics"].get("postgresqlProviderReady") is not True):
-            reasons.add("unverified_postgresql")
-            continue
+        if check in (COLD, CLEAR):
+            rec_db = record["fingerprint"].get("database")
+            rec_metrics = record["metrics"]
+            if env.get("database") == "PostgreSQL":
+                if rec_db != "PostgreSQL" or rec_metrics.get("postgresqlProviderReady") is not True:
+                    reasons.add("unverified_postgresql")
+                    continue
+            elif rec_db == "PostgreSQL":
+                if rec_metrics.get("postgresqlProviderReady") is not True:
+                    reasons.add("unverified_postgresql")
+                    continue
+            elif rec_db == "H2":
+                if (rec_metrics.get("h2FallbackUsed") is not True
+                        or rec_metrics.get("databaseProviderReady") is not True
+                        or rec_metrics.get("postgresqlProviderReady") is True):
+                    reasons.add("unverified_h2_fallback")
+                    continue
+            else:
+                reasons.add("unverified_postgresql")
+                continue
         fields = env if check in WINDOWS else ("osFamily", "java", "serverJar", "scriptAgentJar", "database")
         mismatch = [f"env_{k}_mismatch" for k in fields if record["fingerprint"].get(k) != env[k]]
         if not mismatch:
@@ -438,7 +459,7 @@ def lookup(records, check, tree, env):
     return dict(reused=False, reasons=sorted(reasons) or [reason])
 
 
-def execute_missing(report, cache, root, server):
+def execute_missing(report, cache, root, server, allow_h2_fallback=False):
     pending = report["pendingChecks"]
     tip = report["candidateCommit"]
     cold = next((c for c in pending if c in (COLD, CLEAR)), None)
@@ -449,6 +470,8 @@ def execute_missing(report, cache, root, server):
     base = ["--base-ref", report["baseCommit"]]
     if cold:
         cmd = dev + ["verify", "--mode", "cold", "--server-dir", str(server), "--sync-to-server"] + base
+        if allow_h2_fallback:
+            cmd.append("--allow-h2-fallback")
         if cold == CLEAR:
             cmd.append("--clear-cache")
         if "check" not in pending:
@@ -532,7 +555,7 @@ def verify_candidate(args, cache, report):
     if report["windowsOnly"]:
         report["smokeFingerprint"] = smoke_fp
     if args.execute:
-        execute_missing(report, cache, root, server)
+        execute_missing(report, cache, root, server, allow_h2_fallback=bool(getattr(args, "allow_h2_fallback", False)))
     return report
 
 
@@ -612,6 +635,7 @@ def main():
             sub.add_argument("--candidate", default="HEAD")
         if name == "verify-candidate":
             sub.add_argument("--execute", action="store_true", help="在当前干净候选工作树执行缺失的自动检查")
+            sub.add_argument("--allow-h2-fallback", action="store_true", help="无法运行独立 PostgreSQL 测试库时显式降级为 H2 冷启动验收")
         if name == "mark-ready":
             sub.add_argument("--note")
             sub.add_argument("--commit", default="HEAD")
@@ -621,6 +645,7 @@ def main():
             sub.add_argument("--dir", type=Path)
         if name == "integrate":
             sub.add_argument("--verify", dest="execute", action="store_true", help="在整合工作树执行缺失的自动检查")
+            sub.add_argument("--allow-h2-fallback", action="store_true", help="无法运行独立 PostgreSQL 测试库时显式降级为 H2 冷启动验收")
             sub.add_argument("--candidate-branch")
             sub.add_argument("--candidate-dir", type=Path)
             sub.add_argument("--dry-run", action="store_true")

@@ -340,11 +340,15 @@ def target_has_postgresql_url(server_dir: str) -> bool:
     return any(key.search(line) for line in lines if not line.lstrip().startswith(("#", "//")))
 
 
-def postgresql_provider_ready(content: str) -> bool:
+def database_provider_ready(content: str, expected_backend: str = "PostgreSQL") -> bool:
     """Only a backend label is retained; never copy JDBC connection details into the summary."""
     pools = list(re.finditer(r"\[数据库\] 连接池已建立\(([^)\r\n]+)\):", content))
-    return (bool(pools) and all(m[1] == "PostgreSQL" for m in pools)
+    return (bool(pools) and all(m[1] == expected_backend for m in pools)
             and "[数据库] SA 3.4 Database Provider 已注册" in content[pools[-1].end():])
+
+
+def postgresql_provider_ready(content: str) -> bool:
+    return database_provider_ready(content, "PostgreSQL")
 
 
 def get_server_database_type(target_server_dir: Optional[str], local_cfg: Optional[Dict[str, Any]] = None) -> str:
@@ -2404,6 +2408,7 @@ class MdtDevApp:
         run_report: Optional[Dict[str, Any]] = None,
         force_restart_override: bool = False,
         require_scripts_match: bool = False,
+        allow_h2_fallback: bool = False,
     ) -> bool:
         srv_dir = self.get_effective_server_dir()
         self.assert_safe_server_dir(srv_dir, "start")
@@ -2501,6 +2506,7 @@ class MdtDevApp:
 
             previous_consoles = set(logs_dir.glob("console-*.log"))
             pg_ready = False
+            h2_ready = False
             start_wall_epoch = time.time()
             fam = get_os_family()
 
@@ -2638,6 +2644,7 @@ class MdtDevApp:
                         if (meta and meta.get("consoleLog") and cf == Path(str(meta["consoleLog"]))
                                 and cf not in previous_consoles):
                             pg_ready = postgresql_provider_ready(content)
+                            h2_ready = database_provider_ready(content, "H2")
                         if not banner_line:
                             bm = banner_re.search(content)
                             if bm:
@@ -2742,6 +2749,9 @@ class MdtDevApp:
             if run_report is not None:
                 m = run_report.setdefault("metrics", {})
                 m["postgresqlProviderReady"] = pg_ready
+                if allow_h2_fallback:
+                    m["h2FallbackUsed"] = True
+                    m["databaseProviderReady"] = h2_ready
                 m["banner"] = banner_line
                 m["scriptsTotal"] = banner_total
                 m["scriptsLoaded"] = banner_loaded
@@ -2761,8 +2771,12 @@ class MdtDevApp:
                 run_report["javaPid"] = int(meta.get("javaPid") or 0) if meta else 0
 
             fail_reasons: List[str] = []
-            if require_scripts_match and not pg_ready:
-                fail_reasons.append("本次冷启动未确认 PostgreSQL 连接池及数据库 Provider 就绪，不能通过正式验收。")
+            if require_scripts_match:
+                if allow_h2_fallback:
+                    if not h2_ready:
+                        fail_reasons.append("本次 H2 降级冷启动未确认 H2 连接池及数据库 Provider 就绪，不能通过验收。")
+                elif not pg_ready:
+                    fail_reasons.append("本次冷启动未确认 PostgreSQL 连接池及数据库 Provider 就绪，不能通过正式验收。")
             if banner_total <= 0 or banner_errs != 0:
                 fail_reasons.append(f"启动汇总异常：{banner_line}（要求 scriptsTotal>0 且 出错0）")
             if not socket_ok:
@@ -3309,8 +3323,16 @@ class MdtDevApp:
                 srv_dir = self.get_effective_server_dir()
                 self.assert_safe_server_dir(srv_dir, "verify")
 
-                if not target_has_postgresql_url(srv_dir):
-                    raise RuntimeError("正式冷启动验收仅使用隔离 PostgreSQL 测试库；目标 config.conf 缺少明确的 PostgreSQL JDBC URL。")
+                has_pg_url = target_has_postgresql_url(srv_dir)
+                allow_h2_fallback = bool(getattr(self.args, "allow_h2_fallback", False))
+                if not has_pg_url and not allow_h2_fallback:
+                    raise RuntimeError(
+                        "正式冷启动验收优先使用隔离 PostgreSQL 测试库；目标 config.conf 缺少明确的 PostgreSQL JDBC URL。"
+                        "如当前环境确实无法运行 PostgreSQL，可显式传入 --allow-h2-fallback 降级执行 H2 冷启动验收。"
+                    )
+                use_h2_fallback = (not has_pg_url) and allow_h2_fallback
+                if use_h2_fallback:
+                    print("[Verify] 目标未配置 PostgreSQL 且已启用 --allow-h2-fallback，降级执行 H2 冷启动验收（摘要将标注未测 PostgreSQL）。")
                 lock_handle = self.enter_server_dir_lock(srv_dir, "verify", wait_lock_sec)
                 started_server = False
                 try:
@@ -3342,6 +3364,7 @@ class MdtDevApp:
                             run_report=run_report,
                             force_restart_override=True,
                             require_scripts_match=True,
+                            allow_h2_fallback=use_h2_fallback,
                         )
                 finally:
                     if started_server and not keep_running:
@@ -4488,6 +4511,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ver.add_argument("--keep-running", action="store_true", help="验收通过后保持开发服运行并持有目录锁")
     p_ver.add_argument("--skip-check", action="store_true", help="跳过静态预检")
     p_ver.add_argument("--skip-doc-lint", action="store_true", help="跳过文档卫生检查")
+    p_ver.add_argument("--allow-h2-fallback", action="store_true", help="仅在无法运行独立 PostgreSQL 测试库时显式降级为 H2 冷启动验收（摘要标注未测 PostgreSQL）")
 
     # logs
     p_logs = sub.add_parser("logs", help="查看最新控制台/游戏/脚本加载/错误日志")

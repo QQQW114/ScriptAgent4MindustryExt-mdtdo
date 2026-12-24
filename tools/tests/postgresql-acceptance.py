@@ -49,21 +49,40 @@ class PostgreSQLAcceptance(unittest.TestCase):
             (POOL + "fixture\n" + READY, True),
             (POOL + "fixture\n" + READY + "\n" + POOL.replace("PostgreSQL", "JDBC"), False),
         ]:
-            with self.subTest(ok=ok):
+            with self.subTest(backend="PostgreSQL", ok=ok):
                 self.assertIs(dev.postgresql_provider_ready(log), ok)
+        h2_pool = POOL.replace("PostgreSQL", "H2")
+        for log, ok in [
+            ("", False), (h2_pool, False), (READY + "\n" + h2_pool, False),
+            (POOL + "fixture\n" + READY, False),
+            (h2_pool + "fixture\n" + READY, True),
+        ]:
+            with self.subTest(backend="H2", ok=ok):
+                self.assertIs(dev.database_provider_ready(log, "H2"), ok)
 
     def test_cold_cache(self):
         fp = dict(osFamily="linux", java="21", serverJar="test", scriptAgentJar="test", database="PostgreSQL")
         proof = dict(scriptsContentMatch=True, worktreeScriptsDigest="tree", serverScriptsDigest="tree")
-        for backend, metrics, want in [("PostgreSQL", {}, False), ("H2", {}, False),
-                                        ("H2", {"postgresqlProviderReady": True}, False),
-                                        ("PostgreSQL", {"postgresqlProviderReady": True}, True)]:
-            env = dict(fp, database=backend)
+        h2_ok = {"postgresqlProviderReady": False, "h2FallbackUsed": True, "databaseProviderReady": True}
+        cases = [
+            ("PostgreSQL", "PostgreSQL", {}, False),
+            ("PostgreSQL", "PostgreSQL", {"postgresqlProviderReady": True}, True),
+            ("H2", "PostgreSQL", {}, False),
+            ("H2", "PostgreSQL", {"postgresqlProviderReady": True}, False),
+            ("H2", "PostgreSQL", h2_ok, False),
+            ("H2", "H2", {}, False),
+            ("H2", "H2", {"postgresqlProviderReady": True}, False),
+            ("H2", "H2", {"h2FallbackUsed": True, "databaseProviderReady": False}, False),
+            ("H2", "H2", h2_ok, True),
+        ]
+        for rec_db, target_db, metrics, want in cases:
+            rec_env = dict(fp, database=rec_db)
+            target_env = dict(fp, database=target_db)
             for check in (integrate.COLD, integrate.CLEAR):
                 rec = dict(dirty=False, result="PASS", treeSha="tree", scope="cold+clearCache",
                            covers=[integrate.COLD, integrate.CLEAR], metrics=metrics,
-                           scriptsVerification=proof, fingerprint=env)
-                self.assertIs(integrate.lookup([rec], check, "tree", env)["reused"], want)
+                           scriptsVerification=proof, fingerprint=rec_env)
+                self.assertIs(integrate.lookup([rec], check, "tree", target_env)["reused"], want)
 
     def test_import_rejects_old_or_non_pg_evidence(self):
         commit = integrate.commit("HEAD")
@@ -80,11 +99,16 @@ class PostgreSQLAcceptance(unittest.TestCase):
                     scriptsVerification=proof, platformCapabilities=caps, finishedAt="test", untested=[])
         with tempfile.TemporaryDirectory() as tmp:
             src = Path(tmp, "record.json")
-            for backend, ready, ok in [("H2", True, False), ("PostgreSQL", None, False),
-                                       ("unknown", True, False), ("PostgreSQL", True, True)]:
-                data.update(environment=dict(env, database=backend), metrics=dict(metrics))
-                if ready is not None:
-                    data["metrics"]["postgresqlProviderReady"] = ready
+            for backend, extra_metrics, ok in [
+                ("H2", {"postgresqlProviderReady": True}, False),
+                ("H2", {}, False),
+                ("H2", {"h2FallbackUsed": True, "databaseProviderReady": False, "postgresqlProviderReady": False}, False),
+                ("H2", {"h2FallbackUsed": True, "databaseProviderReady": True, "postgresqlProviderReady": False}, True),
+                ("PostgreSQL", {}, False),
+                ("unknown", {"postgresqlProviderReady": True}, False),
+                ("PostgreSQL", {"postgresqlProviderReady": True}, True),
+            ]:
+                data.update(environment=dict(env, database=backend), metrics={**metrics, **extra_metrics})
                 src.write_text(json.dumps(data))
                 if ok:
                     self.assertIn(integrate.COLD, integrate.record_verify(Path(tmp, "cache"), src)["covers"])
@@ -98,14 +122,16 @@ class PostgreSQLAcceptance(unittest.TestCase):
             srv.mkdir()
             (srv / "server.properties").write_text("environment=test\n", encoding="utf-8")
             summary = Path(tmp) / "result.json"
-            cmds = [[sys.executable, "-B", str(ROOT / "tools/mdt-dev.py"), "verify",
-                     "--server-dir", str(srv), "--summary-json", str(summary)]]
+            cmds = [
+                ([sys.executable, "-B", str(ROOT / "tools/mdt-dev.py"), "verify",
+                  "--server-dir", str(srv), "--summary-json", str(summary)], "--allow-h2-fallback"),
+            ]
             shell = shutil.which("pwsh") or shutil.which("powershell")
             if shell:
-                cmds.append([shell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
-                             str(ROOT / "tools/mdt-dev.ps1"), "verify", "-ServerDir", str(srv),
-                             "-SummaryJson", str(summary)])
-            for cmd in cmds:
+                cmds.append(([shell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+                              str(ROOT / "tools/mdt-dev.ps1"), "verify", "-ServerDir", str(srv),
+                              "-SummaryJson", str(summary)], "-AllowH2Fallback"))
+            for cmd, fallback_flag in cmds:
                 with self.subTest(tool=cmd[0]):
                     summary.unlink(missing_ok=True)
                     proc = subprocess.run(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -114,6 +140,7 @@ class PostgreSQLAcceptance(unittest.TestCase):
                     result = json.loads(summary.read_text(encoding="utf-8-sig"))
                     self.assertEqual(result["result"], "FAIL")
                     self.assertIn("PostgreSQL", result["failure"]["firstError"])
+                    self.assertIn(fallback_flag, result["failure"]["firstError"])
                     self.assertEqual([x.name for x in srv.iterdir()], ["server.properties"])
 
 
