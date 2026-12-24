@@ -264,7 +264,7 @@ if ($runEmail) {
         Write-Host ('阶段 3/3 结果：email-service 退出码 {0}' -f $emailExit) -ForegroundColor $(if ($emailExit -eq 0) { 'Green' } else { 'Yellow' })
         if ($emailExit -eq 0 -and -not $DryRun -and -not $NoRestartEmailService) {
             try {
-                $restartConfig = Get-EffectiveConfig -UpdaterDir $UpdaterDir -Cli $cli
+                $restartConfig = Get-EffectiveConfig -UpdaterDir $UpdaterDir -Cli $cli -Kind 'email'
                 $taskName = [string]$restartConfig.EmailServiceTaskName
                 if ([string]::IsNullOrWhiteSpace($taskName)) { $taskName = 'MDT Email Service' }
                 $restartEnabled = $restartConfig.RestartEmailServiceAfterUpdate

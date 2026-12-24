@@ -106,8 +106,12 @@ with tempfile.TemporaryDirectory(prefix="role-guard-", dir=SCRATCH) as temp:
     sub_cfg=dict(cfg0,serverRole="sub",serverScriptsPath=str(sub/"config/scripts"))
     legacy_cfg=dict(cfg0,branch="mdc-do",serverScriptsPath=str(sub/"config/scripts"))
     independent=dict(cfg0,serverRole="sub",statsWebPath=str(t/"web"))
+    email_target=t/"email-target"
+    email_target.mkdir()
+    email_independent=dict(cfg0,serverRole="main",emailServicePath=str(email_target),
+                           backupPath=str(t/"email-backup"),restartEmailServiceAfterUpdate=False)
     unknown=dict(cfg0,statsWebPath=str(t/"web"))
-    for n,cfg in [("main",main_cfg),("sub",sub_cfg),("legacy",legacy_cfg),("independent",independent),("unknown",unknown)]:
+    for n,cfg in [("main",main_cfg),("sub",sub_cfg),("legacy",legacy_cfg),("independent",independent),("email-independent",email_independent),("unknown",unknown)]:
         (t/(n+".json")).write_text(json.dumps(cfg),encoding="utf-8")
     launcher=ROOT/"tools/server-launchers/start-server.ps1"
     shutil.copyfile(launcher,sub/"start-server.ps1")
@@ -131,6 +135,9 @@ Assert-True ($legacy.ServerRole -ceq 'sub' -and $legacy.Branch -ceq 'main') 'leg
 Assert-Refused { Get-EffectiveConfig -UpdaterDir $up -Cli @{Config=(Join-Path $Tmp 'main.json');ExpectedRole='sub'} } 'wrong shortcut rejected'
 $web=Get-EffectiveConfig -UpdaterDir $up -Cli @{Config=(Join-Path $Tmp 'independent.json')} -Kind web
 Assert-True ($web.ServerRole -ceq 'sub' -and -not $web.ServerScriptsPath) 'independent web role'
+$email=Get-EffectiveConfig -UpdaterDir $up -Cli @{Config=(Join-Path $Tmp 'email-independent.json')} -Kind email
+Assert-True ($email.ServerRole -ceq 'main' -and -not $email.ServerScriptsPath) 'independent email role'
+Assert-Refused { Get-EffectiveConfig -UpdaterDir $up -Cli @{Config=(Join-Path $Tmp 'email-independent.json')} } 'independent email default kind rejected'
 Assert-Refused { Get-EffectiveConfig -UpdaterDir $up -Cli @{Config=(Join-Path $Tmp 'unknown.json')} -Kind web } 'unknown standalone role rejected'
 $settings=Get-KindSettings -Config $sub -Kind plugins
 $old=[pscustomobject]@{branch='mdc-do';repo=$sub.Repo;targetPath=$settings.TargetPath;kind='plugins'}
@@ -201,4 +208,63 @@ Assert-True (Test-Path (Join-Path $backupDir '20260103-010101')) 'unknown backup
     check("DryRun did not place fixture scripts",not (sub/"config/scripts/test").exists())
     (sub/"start-server.ps1").write_text("# old launcher fixture\n",encoding="utf-8")
     check("real entrypoint requires matching installed launcher",preview(good).returncode==2)
+    def decode_ps(data):
+        try:
+            return data.decode("utf-8")
+        except UnicodeDecodeError:
+            return data.decode("gb18030", errors="replace")
+    email_zip = t / "email.zip"
+    with zipfile.ZipFile(email_zip, "w") as z:
+        z.comment = b"1" * 40
+        for name in ("server.ps1", "Send-Email.ps1", "start-email-service.bat", "config.example.json", "README.md"):
+            z.writestr("email-service/" + name, "# fixture\n")
+    email_cfg_path = str(t / "email-independent.json")
+    for label, script, extra in (
+        ("standalone email entrypoint restart config", ROOT / "updater/update-email-service.ps1", []),
+        ("mainserver email-only entrypoint restart config", ROOT / "updater/update-mainserver.ps1", ["-NoScripts", "-NoAssets", "-Force"]),
+    ):
+        rr = subprocess.run([ps, "-NoProfile", "-File", str(script), "-Config", email_cfg_path, "-SourceZip", str(email_zip)] + extra, capture_output=True)
+        out = decode_ps(rr.stdout)
+        err = decode_ps(rr.stderr)
+        ok = (rr.returncode == 0 and "restartEmailServiceAfterUpdate=false" in out
+              and "REFUSED" not in out and "请手动重启 email-service" not in out)
+        if not ok:
+            print(out)
+            print(err)
+        check(label, ok)
+    exec_fn = INTEGRATE["execute_missing"]
+    exec_globals = exec_fn.__globals__
+    orig_subprocess = exec_globals["subprocess"]
+    orig_record_verify = exec_globals["record_verify"]
+    captured_cmds = []
+    class FakeProc:
+        returncode = 0
+    class FakeSubprocess:
+        stderr = subprocess.stderr if hasattr(subprocess, "stderr") else None
+        @staticmethod
+        def run(cmd, cwd=None, stdout=None):
+            captured_cmds.append(list(cmd))
+            return FakeProc()
+    def fake_record_verify(cache, path, tip):
+        role = "main" if "@main" in path.name else "sub"
+        return dict(covers=["check", INTEGRATE["COLD"]], fingerprint=dict(serverRole=role))
+    try:
+        exec_globals["subprocess"] = FakeSubprocess
+        exec_globals["record_verify"] = fake_record_verify
+        fake_report = dict(
+            pendingChecks=["check", f"{INTEGRATE['COLD']}@main", f"{INTEGRATE['COLD']}@sub"],
+            candidateCommit="1" * 40,
+            baseCommit="0" * 40,
+            roleEndpoints={"main": {"socketPort": 6859, "gamePort": 6567}, "sub": {"socketPort": 6860, "gamePort": 6568}},
+            executed={},
+        )
+        exec_fn(fake_report, {}, ROOT, {"main": main, "sub": sub})
+    finally:
+        exec_globals["subprocess"] = orig_subprocess
+        exec_globals["record_verify"] = orig_record_verify
+    check("execute_missing runs both role verify commands", len(captured_cmds) == 2)
+    check("execute_missing runs check on first role only",
+          "--skip-check" not in captured_cmds[0] and "--skip-check" in captured_cmds[1])
+    check("execute_missing clears pendingChecks and incomplete flag",
+          fake_report["pendingChecks"] == [] and not fake_report["incompleteRoleValidation"])
 print("PASS all",passed,"checks (including PowerShell helper matrix)")

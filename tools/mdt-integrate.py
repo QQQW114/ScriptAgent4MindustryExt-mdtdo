@@ -482,6 +482,7 @@ def execute_missing(report, cache, root, servers, allow_h2_fallback=False):
     commands = []
     dev = [sys.executable, "-X", "utf8", "tools/mdt-dev.py"]
     base = ["--base-ref", report["baseCommit"]]
+    need_check = "check" in pending
     for name in cold_roles:
         cold, _, role = name.partition("@")
         server = servers.get(role)
@@ -495,8 +496,10 @@ def execute_missing(report, cache, root, servers, allow_h2_fallback=False):
             cmd.append("--allow-h2-fallback")
         if cold == CLEAR:
             cmd.append("--clear-cache")
-        if "check" not in pending:
+        if not need_check:
             cmd.append("--skip-check")
+        else:
+            need_check = False
         commands.append((name, cmd))
     if not commands and "check" in pending:
         commands.append(("check", dev + ["check"] + base))
