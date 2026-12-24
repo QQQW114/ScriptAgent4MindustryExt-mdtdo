@@ -105,7 +105,8 @@ param(
     [switch]$KeepTemp,
     [switch]$NoHotReload,
     [string]$HotReload = '',
-    [switch]$NoAssets
+    [switch]$NoAssets,
+    [switch]$ClearCache
 )
 
 $ErrorActionPreference = 'Stop'
@@ -147,7 +148,8 @@ $isRollback = ([bool]$Rollback -or -not [string]::IsNullOrWhiteSpace($RollbackTo
 $runAssets = (-not [bool]$NoAssets -and -not $isRollback)
 $exitCodes = New-Object System.Collections.Generic.List[int]
 
-$scriptExit = [int](Invoke-MdtUpdater -Kind 'plugins' -UpdaterDir $UpdaterDir -Cli $cli)
+$pluginKind = if ($ClearCache) { 'plugins-clear-cache' } else { 'plugins' }
+$scriptExit = [int](Invoke-MdtUpdater -Kind $pluginKind -UpdaterDir $UpdaterDir -Cli $cli)
 $exitCodes.Add($scriptExit)
 
 if ($runAssets) {

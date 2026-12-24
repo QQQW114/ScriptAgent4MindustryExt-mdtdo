@@ -21,6 +21,7 @@ import com.google.common.cache.Cache
 import com.google.common.cache.CacheBuilder
 import coreLibrary.lib.CommandContext
 import coreLibrary.lib.CommandHandler
+import coreLibrary.lib.CommandInfo
 import coreMindustry.lib.ClientOnly
 import coreMindustry.lib.MenuV4
 import coreMindustry.lib.MenuV4Action
@@ -339,21 +340,90 @@ private suspend fun useRequirementError(player: Player, def: SkillShopDefinition
 private suspend fun storeSkillVisible(player: Player, def: SkillShopDefinition): Boolean =
     useRequirementError(player, def) == null
 
-private suspend fun spendUseCost(player: Player, def: SkillShopDefinition): Boolean {
+private suspend fun spendUseCostAmount(player: Player, def: SkillShopDefinition): Int {
     val cost = def.useCost.coerceAtLeast(0)
-    if (cost <= 0) return true
+    if (cost <= 0) return 0
     SkillCostManager.freeCostSponsor()?.let { sponsor ->
         player.sendMessage("[yellow]本局技能消费由 [white]$sponsor[yellow] 买单，本次免除 [white]$cost MDC")
-        return true
+        return 0
     }
     val playerUid = uid(player)
-    return with(trustPoint) { spendTrustPoints(playerUid, cost, "Skill:${def.code}") }
+    return if (with(trustPoint) { spendTrustPoints(playerUid, cost, "Skill:${def.code}") }) cost else -1
 }
 
-private suspend fun prepareUseError(player: Player, def: SkillShopDefinition): String? {
-    useRequirementError(player, def)?.let { return it }
-    if (!spendUseCost(player, def)) return "MDC不足：使用该技能需要 ${def.useCost} MDC"
-    return null
+private suspend fun prepareUseOrAbort(
+    player: Player,
+    def: SkillShopDefinition,
+    requirePlaying: Boolean = !def.ignoreNoSkills,
+    requireAliveUnit: Boolean = !def.allowDead,
+    requireSameTeam: Boolean = !def.allowDead,
+    extraError: (() -> String?)? = null,
+) {
+    val ctx = skillsCore.captureSkillCastContext(player)
+    useRequirementError(player, def)?.let { err ->
+        if (Groups.player.contains(player) && player.con != null) {
+            player.sendMessage("[red]无法使用技能：$err")
+        }
+        CommandInfo.Return()
+    }
+    val paid = spendUseCostAmount(player, def)
+    if (paid < 0) {
+        if (Groups.player.contains(player) && player.con != null) {
+            player.sendMessage("[red]无法使用技能：MDC不足：使用该技能需要 ${def.useCost} MDC")
+        }
+        CommandInfo.Return()
+    }
+    val postCheck: () -> String? = {
+        val blockedByMap = !def.ignoreNoSkills && (
+            Vars.state.rules.tags.getBool("@noSkills") ||
+                (def.protocolTier != ProtocolTier.NONE && Vars.state.rules.tags.getBool("@pure"))
+        )
+        when {
+            blockedByMap -> "当前地图已禁用技能"
+            def.pvpDisabled && Vars.state.rules.pvp -> "当前模式禁用该技能"
+            else -> extraError?.invoke()
+        }
+    }
+    if (skillsCore.abortSkillSpendIfInvalid(
+            player = player,
+            ctx = ctx,
+            paidAmount = paid,
+            code = def.code,
+            requirePlaying = requirePlaying,
+            requireAliveUnit = requireAliveUnit,
+            requireSameTeam = requireSameTeam,
+            extraError = postCheck,
+        ) != null
+    ) {
+        CommandInfo.Return()
+    }
+}
+
+/**
+ * 检索本队所有有效电池/储能建筑。
+ * 注意：原版 Battery（大小电池）的 `update = false`，不会出现在 `Groups.build` 中，
+ * 必须通过 `team.data().buildings` 遍历全量己方建筑。
+ */
+private fun findTeamBatteries(team: Team): List<Building> {
+    val batteries = mutableListOf<Building>()
+    team.data().buildings.each { b ->
+        val cons = b.block.consPower
+        if (b.isValid && !b.dead && b.enabled && b.power != null && cons != null && cons.buffered && cons.capacity > 0f) {
+            batteries += b
+        }
+    }
+    return batteries
+}
+
+/** 检索本队所有受损建筑（含墙体/电池等 `update = false` 建筑）。 */
+private fun findTeamDamagedBuildings(team: Team): List<Building> {
+    val damaged = mutableListOf<Building>()
+    team.data().buildings.each { b ->
+        if (b.isValid && !b.dead && b.damaged()) {
+            damaged += b
+        }
+    }
+    return damaged
 }
 
 private class ShopSkillPrecheck(private val def: SkillShopDefinition) : CommandHandler {
@@ -2516,7 +2586,7 @@ command("radar", "商店技能：雷达".with(), commands = SkillCommands) {
     val def = skillByCode.getValue("radar")
     attr(ShopSkillPrecheck(def)); attr(SkillCooldown(def.cooldownMillis ?: -1))
     skillBody {
-        prepareUseError(player, def)?.let { returnReply("[red]无法使用技能：$it".with()) }
+        prepareUseOrAbort(player, def)
         // 2026-09-12 修复：原实现在 `!rules.fog` 时直接回「当前地图没有战争迷雾可开启」，
         // 但绝大多数地图默认 fog=false，导致这个技能实际上只能看着不能用。
         // 现在改为：无论当前是否开雾都以「开雾 300 秒」结算——记录释放前的 fog 值，到点按原值恢复。
@@ -2553,7 +2623,7 @@ command("fluid", "商店技能：随机液体".with(), commands = SkillCommands)
         // 出生点保护（2026-09-27 口径①）：2x2 铺地板会把 Blocks.spawn 覆盖层一并清成 air，
         // 也就是直接抹掉刷怪点 —— 和核心区是同一个机制，同样先校验后扣费。
         spawnOverlapError(player, 0..1, "随机液体")?.let { returnReply(it.with()) }
-        prepareUseError(player, def)?.let { returnReply("[red]无法使用技能：$it".with()) }
+        prepareUseOrAbort(player, def) { spawnOverlapError(player, 0..1, "随机液体") }
         setFloorSquare(player, randomLiquidFloor(), 0..1)
         broadcastSkill("随机液体")
     }
@@ -2567,7 +2637,7 @@ command("randomore", "商店技能：随机矿".with(), commands = SkillCommands
         // 出生点保护（2026-09-27 口径①）：2x2 覆盖层改写会把 Blocks.spawn 标记替换成矿脉，
         // 刷怪点随即被 WaveSpawner 移除 —— 同样先校验后扣费。
         spawnOverlapError(player, 0..1, "随机矿")?.let { returnReply(it.with()) }
-        prepareUseError(player, def)?.let { returnReply("[red]无法使用技能：$it".with()) }
+        prepareUseOrAbort(player, def) { spawnOverlapError(player, 0..1, "随机矿") }
         setOreSquare(player, randomOre(), 0..1)
         broadcastSkill("随机矿")
     }
@@ -2578,8 +2648,9 @@ command("wallkiller", "商店技能：粉碎墙壁".with(), commands = SkillComm
     val def = skillByCode.getValue("wallkiller")
     attr(ShopSkillPrecheck(def)); attr(SkillCooldown(def.cooldownMillis ?: -1))
     skillBody {
-        prepareUseError(player, def)?.let { returnReply("[red]无法使用技能：$it".with()) }
-        val unit = player.unit() ?: returnReply("[red]无法获取当前单位".with())
+        if (player.unit() == null) returnReply("[red]无法获取当前单位".with())
+        prepareUseOrAbort(player, def)
+        val unit = player.unit()!!
         var removed = 0
         for (x in -1..1) for (y in -1..1) {
             val tile = Vars.world.tile(unit.tileX() + x, unit.tileY() + y) ?: continue
@@ -2602,7 +2673,7 @@ command("corezone4", "商店技能：核心区4x4".with(), commands = SkillComma
         // 先校验、后扣费（2026-09-27 用户反馈「只扣 MDC」）：范围不合法被拒绝时，不能已经把 MDC 扣掉。
         if (player.unit() == null) returnReply("[red]无法获取当前单位".with())
         spawnOverlapError(player, -1..2, "核心区4x4")?.let { returnReply(it.with()) }
-        prepareUseError(player, def)?.let { returnReply("[red]无法使用技能：$it".with()) }
+        prepareUseOrAbort(player, def) { spawnOverlapError(player, -1..2, "核心区4x4") }
         val report = setFloorSquare(player, Blocks.coreZone, -1..2)
             ?: returnReply("[red]无法获取当前单位".with())
         player.sendMessage("[green]核心区4x4 释放完成：[white]${report.text("核心区")}")
@@ -2618,14 +2689,19 @@ command("betray", "商店技能：叛变".with(), commands = SkillCommands) {
     val def = skillByCode.getValue("betray")
     attr(ShopSkillPrecheck(def)); attr(SkillCooldown(def.cooldownMillis ?: -1))
     skillBody {
-        val targets = Groups.unit.filter { it.team != player.team() && !it.isPlayer }.toList().shuffled().take(5)
-        if (targets.isEmpty()) returnReply("[yellow]当前没有可叛变的单位".with())
-        prepareUseError(player, def)?.let { returnReply("[red]无法使用技能：$it".with()) }
-        targets.forEach {
+        if (Groups.unit.none { it.isValid && !it.dead && it.team != player.team() && !it.isPlayer }) {
+            returnReply("[yellow]当前没有可叛变的单位".with())
+        }
+        var liveTargets: List<MindustryUnit> = emptyList()
+        prepareUseOrAbort(player, def) {
+            liveTargets = Groups.unit.filter { it.isValid && !it.dead && it.team != player.team() && !it.isPlayer }.toList().shuffled().take(5)
+            if (liveTargets.isEmpty()) "当前没有可叛变的单位" else null
+        }
+        liveTargets.forEach {
             it.team(player.team())
             it.apply(StatusEffects.overclock, 60f * 5f)
         }
-        player.sendMessage("[green]已策反单位：[white]${targets.size}")
+        player.sendMessage("[green]已策反单位：[white]${liveTargets.size}")
         broadcastSkill("叛变")
     }
 }
@@ -2635,7 +2711,7 @@ command("banme", "商店技能：BAN自己5分钟".with(), commands = SkillComma
     val def = skillByCode.getValue("banme")
     attr(ClientOnly)
     skillBody {
-        prepareUseError(player, def)?.let { returnReply("[red]无法使用技能：$it".with()) }
+        prepareUseOrAbort(player, def)
         val playerUid = uid(player)
         db { with(trustPoint) { addTrustPoints(playerUid, 5, "Skill:banme") } }
         player.sendMessage("[green]+5 MDC[gray]（BAN自己5分钟）")
@@ -2652,7 +2728,13 @@ command("reptile", "商店技能：爬爬盲盒".with(), commands = SkillCommand
         if (Vars.state.rules.bannedBlocks.contains(Blocks.groundFactory)) returnReply("[red]该地图地面工厂已禁封，禁止召唤爬爬".with())
         val unit = player.unit() ?: returnReply("[red]无法获取当前单位".with())
         if (unit.blockOn() != Blocks.air) returnReply("[red]你只能在空地使用爬爬盲盒".with())
-        prepareUseError(player, def)?.let { returnReply("[red]无法使用技能：$it".with()) }
+        prepareUseOrAbort(player, def) {
+            when {
+                Vars.state.rules.bannedBlocks.contains(Blocks.groundFactory) -> "该地图地面工厂已禁封"
+                player.unit()?.blockOn() != Blocks.air -> "脚下已不是空地"
+                else -> null
+            }
+        }
         val roll = Random.nextInt(100)
         val type = when (roll) {
             in 0..29 -> UnitTypes.crawler
@@ -2670,11 +2752,18 @@ command("teleportation", "商店技能：传送".with(), commands = SkillCommand
     val def = skillByCode.getValue("teleportation")
     attr(ShopSkillPrecheck(def)); attr(SkillCooldown(def.cooldownMillis ?: -1))
     skillBody {
-        val center = player.unit() ?: returnReply("[red]无法获取当前单位".with())
-        val targets = Groups.unit.filter { it != center }.toList().shuffled().take(10)
-        if (targets.isEmpty()) returnReply("[yellow]当前没有可传送的单位".with())
-        prepareUseError(player, def)?.let { returnReply("[red]无法使用技能：$it".with()) }
-        targets.forEach {
+        val preCenter = player.unit() ?: returnReply("[red]无法获取当前单位".with())
+        if (Groups.unit.none { it.isValid && !it.dead && it != preCenter }) {
+            returnReply("[yellow]当前没有可传送的单位".with())
+        }
+        var liveTargets: List<MindustryUnit> = emptyList()
+        prepareUseOrAbort(player, def) {
+            val curCenter = player.unit() ?: return@prepareUseOrAbort "单位已死亡"
+            liveTargets = Groups.unit.filter { it.isValid && !it.dead && it != curCenter }.toList().shuffled().take(10)
+            if (liveTargets.isEmpty()) "当前没有可传送的单位" else null
+        }
+        val center = player.unit()!!
+        liveTargets.forEach {
             it.set(center.x, center.y)
             it.snapInterpolation()
         }
@@ -2687,7 +2776,7 @@ command("rain", "商店技能：唤雨".with(), commands = SkillCommands) {
     val def = skillByCode.getValue("rain")
     attr(ShopSkillPrecheck(def)); attr(SkillCooldown(def.cooldownMillis ?: -1))
     skillBody {
-        prepareUseError(player, def)?.let { returnReply("[red]无法使用技能：$it".with()) }
+        prepareUseOrAbort(player, def, requirePlaying = true)
         Call.createWeather(Weathers.rain, 1f, 60f * 60f, 0f, 0f)
         broadcastSkill("唤雨")
     }
@@ -2698,7 +2787,7 @@ command("kickmebutoct", "商店技能：踢自己送oct".with(), commands = Skil
     val def = skillByCode.getValue("kickmebutoct")
     attr(ShopSkillPrecheck(def)); attr(SkillCooldown())
     skillBody {
-        prepareUseError(player, def)?.let { returnReply("[red]无法使用技能：$it".with()) }
+        prepareUseOrAbort(player, def)
         spawnAround(UnitTypes.oct, player, 1, 16f)
         broadcastSkill("踢自己送oct")
         player.con.kick("[yellow]你踢出了自己，并为队伍召唤了一只 oct。", 1_000L)
@@ -2710,7 +2799,7 @@ command("imcute", "商店技能：我很可爱，请给我钱".with(), commands 
     val def = skillByCode.getValue("imcute")
     attr(ShopSkillPrecheck(def)); attr(SkillCooldown())
     skillBody {
-        prepareUseError(player, def)?.let { returnReply("[red]无法使用技能：$it".with()) }
+        prepareUseOrAbort(player, def)
         val playerUid = uid(player)
         db { with(trustPoint) { addTrustPoints(playerUid, 2, "Skill:imcute") } }
         player.sendMessage("[green]+2 MDC[gray]（我很可爱，请给我钱）")
@@ -2723,8 +2812,8 @@ command("lottery", "商店技能：抽奖".with(), commands = SkillCommands) {
     val def = skillByCode.getValue("lottery")
     attr(ShopSkillPrecheck(def)); attr(SkillCooldown())
     skillBody {
-        if (!with(riskAgreement) { ensureRiskAgreementAccepted(player, "商店技能 · 抽奖") }) return@skillBody
-        prepareUseError(player, def)?.let { returnReply("[red]无法使用技能：$it".with()) }
+        if (!with(riskAgreement) { ensureRiskAgreementAccepted(player, "商店技能 · 抽奖") }) CommandInfo.Return()
+        prepareUseOrAbort(player, def)
         val reward = lotteryReward()
         val playerUid = uid(player)
         db { with(trustPoint) { addTrustPoints(playerUid, reward, "Skill:lottery") } }
@@ -2738,7 +2827,7 @@ command("randomunit", "商店技能：随机单位".with(), commands = SkillComm
     attr(ShopSkillPrecheck(def)); attr(SkillCooldown())
     skillBody {
         val type = randomSummonableUnit() ?: returnReply("[red]当前内容列表中没有可召唤单位".with())
-        prepareUseError(player, def)?.let { returnReply("[red]无法使用技能：$it".with()) }
+        prepareUseOrAbort(player, def)
         spawnAround(type, player, 1, 16f)
         broadcast("[yellow]{player.name}[white]召唤了随机单位：[accent]{unit}[white]！".with(
             "player" to player,
@@ -2754,7 +2843,7 @@ command("missilestorm", "商店技能：导弹风暴".with(), commands = SkillCo
     skillBody {
         val missileTypes = availableMissileStormUnits()
         if (missileTypes.isEmpty()) returnReply("[red]未找到可用的创伤导弹单位，无法释放导弹风暴".with())
-        prepareUseError(player, def)?.let { returnReply("[red]无法使用技能：$it".with()) }
+        prepareUseOrAbort(player, def)
         broadcast("[purple]{player.name}[white]释放了[purple]导弹风暴[white]！".with("player" to player), quite = true)
         launch(Dispatchers.game) {
             repeat(10) {
@@ -2776,7 +2865,7 @@ command("missileburst", "商店技能：导弹连射".with(), commands = SkillCo
     skillBody {
         val missileType = unitTypeByName("scathe-missile-surge-split")
             ?: returnReply("[red]未找到单位 scathe-missile-surge-split，无法释放导弹连射".with())
-        prepareUseError(player, def)?.let { returnReply("[red]无法使用技能：$it".with()) }
+        prepareUseOrAbort(player, def)
         broadcast("[orange]{player.name}[white]开始[orange]导弹连射[white]！".with("player" to player), quite = true)
         launch(Dispatchers.game) {
             for (i in 0 until 40) {
@@ -2793,7 +2882,8 @@ command("facephd", "商店技能：[gold]对面对面读博".with(), commands = 
     attr(ClientOnly)
     skillBody {
         useRequirementError(player, def)?.let { returnReply("[red]无法使用技能：$it".with()) }
-        openFaceDoctorWagerMenu(player)
+        launch(Dispatchers.game) { openFaceDoctorWagerMenu(player) }
+        CommandInfo.Return()
     }
 }
 
@@ -2802,7 +2892,7 @@ command("fishonlyyou", "商店技能：此生只属鱼你".with(), commands = Sk
     val def = skillByCode.getValue("fishonlyyou")
     attr(ShopSkillPrecheck(def))
     skillBody {
-        prepareUseError(player, def)?.let { returnReply("[red]无法使用技能：$it".with()) }
+        prepareUseOrAbort(player, def)
         val existing = exclusiveFishOf(player.uuid())
         if (existing != null) {
             val center = player.unit()
@@ -2830,8 +2920,8 @@ command("ultirandom", "商店技能：[purple]终极随机".with(), commands = S
     val def = skillByCode.getValue("ultirandom")
     attr(ShopSkillPrecheck(def)); attr(SkillCooldown(def.cooldownMillis ?: -1))
     skillBody {
-        if (!with(riskAgreement) { ensureRiskAgreementAccepted(player, "商店技能 · 终极随机") }) return@skillBody
-        prepareUseError(player, def)?.let { returnReply("[red]无法使用技能：$it".with()) }
+        if (!with(riskAgreement) { ensureRiskAgreementAccepted(player, "商店技能 · 终极随机") }) CommandInfo.Return()
+        prepareUseOrAbort(player, def)
         broadcast("[purple]{player.name}[white]释放了[purple]终极随机[white]，即将开始....".with("player" to player), quite = true)
         for (i in 3 downTo 1) {
             broadcast("[purple]$i".with(), quite = true)
@@ -2950,29 +3040,33 @@ command("proto_full_battery", "传说协议：能源满充协议".with(), comman
     attr(ShopSkillPrecheck(def)); attr(SkillCooldown(-1))
     skillBody {
         val team = player.team()
-        val batteries = mutableListOf<Building>()
-        var needCharge = 0
-        Groups.build.each { b ->
-            val cons = b.block.consPower
-            if (b.team == team && b.enabled && b.power != null && cons != null && cons.buffered && cons.capacity > 0f) {
-                batteries += b
-                if (b.power.status < 0.999f) needCharge++
-            }
-        }
-        if (batteries.isEmpty()) {
+        val preBatteries = findTeamBatteries(team)
+        if (preBatteries.isEmpty()) {
             returnReply("[yellow]当前队伍没有可充能的电池建筑，未扣除 MDC 或冷却。".with())
         }
-        if (needCharge == 0) {
+        if (preBatteries.none { it.power.status < 0.999f }) {
             returnReply("[yellow]当前队伍所有电池储备均已满载，未扣除 MDC 或冷却。".with())
         }
-        prepareUseError(player, def)?.let { returnReply("[red]无法使用技能：$it".with()) }
-        batteries.forEach { b ->
+        var liveBatteries: List<Building> = emptyList()
+        prepareUseOrAbort(player, def) {
+            liveBatteries = findTeamBatteries(team)
+            when {
+                liveBatteries.isEmpty() -> "本队已没有可充能的电池建筑"
+                liveBatteries.none { it.power.status < 0.999f } -> "本队电池储备已满载"
+                else -> null
+            }
+        }
+        liveBatteries.forEach { b ->
             b.power.status = 1f
+        }
+        // 原版 Battery sync=false / update=false，显式分片下发快照以立即刷新客户端电量显示
+        liveBatteries.chunked(64).forEach { chunk ->
+            syncTile(*chunk.toTypedArray())
         }
         broadcast(
             "[gold][传说协议] [white]{player.name}[gold] 启动了 [white]能源满充协议[gold]，为本队 [white]{count}[gold] 座电池瞬间充满储备！".with(
                 "player" to player,
-                "count" to batteries.size,
+                "count" to liveBatteries.size,
             ),
             quite = true
         )
@@ -2994,7 +3088,11 @@ command("proto_overdrive600", "传说协议：过充超速协议".with(), comman
         if (!targetBlock.block.canOverdrive) {
             returnReply("[yellow]脚下建筑 [white]${targetBlock.block.localizedName}[yellow] 不支持超速倍率（未扣费/未进冷却）。".with())
         }
-        prepareUseError(player, def)?.let { returnReply("[red]无法使用技能：$it".with()) }
+        prepareUseOrAbort(player, def) {
+            if (!targetBlock.isValid || targetBlock.dead || targetBlock.team != player.team() || !targetBlock.block.canOverdrive) {
+                "目标建筑已损毁或归属变更"
+            } else null
+        }
 
         targetBlock.applyBoost(6.0f, 60f * 120f)
         syncTile(targetBlock)
@@ -3051,14 +3149,18 @@ command("proto_last_breath", "传说协议：最后一息协议".with(), command
     attr(ShopSkillPrecheck(def)); attr(SkillCooldown(-1))
     skillBody {
         val team = player.team()
-        val cores = team.cores().toList().filter { it.isValid && !it.dead }
-        if (cores.isEmpty()) {
+        if (team.cores().none { it.isValid && !it.dead }) {
             returnReply("[yellow]当前队伍没有存活的核心，无法激活最后一息协议（未扣费/未进冷却）。".with())
         }
         if (activeCoreShieldTeams.containsKey(team.id)) {
             returnReply("[yellow]当前队伍的核心保护罩已在生效中，无需重复启动（未扣费/未进冷却）。".with())
         }
-        prepareUseError(player, def)?.let { returnReply("[red]无法使用技能：$it".with()) }
+        var cores: List<CoreBlock.CoreBuild> = emptyList()
+        prepareUseOrAbort(player, def) {
+            if (activeCoreShieldTeams.containsKey(team.id)) return@prepareUseOrAbort "本队核心保护罩已被队友激活"
+            cores = team.cores().toList().filter { it.isValid && !it.dead }
+            if (cores.isEmpty()) "当前队伍已没有存活核心" else null
+        }
 
         val now = System.currentTimeMillis()
         val expireAt = now + 120_000L
@@ -3120,8 +3222,8 @@ command("proto_fireworks", "传说协议：烟花庆祝协议".with(), commands 
     val def = skillByCode.getValue("proto_fireworks")
     attr(ShopSkillPrecheck(def)); attr(SkillCooldown(def.cooldownMillis ?: 500_000))
     skillBody {
+        prepareUseOrAbort(player, def, requirePlaying = true)
         val u = player.unit()
-        prepareUseError(player, def)?.let { returnReply("[red]无法使用技能：$it".with()) }
 
         val cx = u?.x ?: player.x
         val cy = u?.y ?: player.y
@@ -3165,9 +3267,13 @@ command("proto_res_supply", "传说协议：资源补充协议".with(), commands
     val def = skillByCode.getValue("proto_res_supply")
     attr(ShopSkillPrecheck(def)); attr(SkillCooldown(def.cooldownMillis ?: 500_000))
     skillBody {
-        val core = player.team().core()
-            ?: returnReply("[yellow]当前队伍没有核心，无法补充资源（未扣费/未进冷却）。".with())
-        prepareUseError(player, def)?.let { returnReply("[red]无法使用技能：$it".with()) }
+        if (player.team().core() == null) {
+            returnReply("[yellow]当前队伍没有核心，无法补充资源（未扣费/未进冷却）。".with())
+        }
+        prepareUseOrAbort(player, def) {
+            if (player.team().core() == null) "当前队伍已没有核心" else null
+        }
+        val core = player.team().core()!!
 
         val cap = core.storageCapacity
         val addCopper = (cap - core.items.get(Items.copper)).coerceIn(0, 1500)
@@ -3199,7 +3305,9 @@ command("proto_turtle", "超越协议：王八协议".with(), commands = SkillCo
         if (activeTurtleTeams.containsKey(team.id)) {
             returnReply("[yellow]当前队伍的王八协议仍在生效中，不可重复叠加（未扣费/未进冷却）。".with())
         }
-        prepareUseError(player, def)?.let { returnReply("[red]无法使用技能：$it".with()) }
+        prepareUseOrAbort(player, def) {
+            if (activeTurtleTeams.containsKey(team.id)) "本队王八协议已被队友激活" else null
+        }
 
         val token = turtleTokenCounter.getAndIncrement()
         val epoch = protoSessionEpoch.get()
@@ -3257,12 +3365,16 @@ command("proto_hunter", "超越协议：猎击协议".with(), commands = SkillCo
         if (activeHunterTeams.containsKey(team.id)) {
             returnReply("[yellow]当前队伍已有活跃的猎击协议炮击区，待其结束后再释放（未扣费/未进冷却）。".with())
         }
-        prepareUseError(player, def)?.let { returnReply("[red]无法使用技能：$it".with()) }
+        val rawHx = player.mouseX
+        val rawHy = player.mouseY
+        prepareUseOrAbort(player, def) {
+            if (activeHunterTeams.containsKey(team.id)) "本队猎击协议已被队友激活" else null
+        }
 
         val maxX = (Vars.world.unitWidth() - 16f).coerceAtLeast(16f)
         val maxY = (Vars.world.unitHeight() - 16f).coerceAtLeast(16f)
-        val hx = player.mouseX.coerceIn(16f, maxX)
-        val hy = player.mouseY.coerceIn(16f, maxY)
+        val hx = rawHx.coerceIn(16f, maxX)
+        val hy = rawHy.coerceIn(16f, maxY)
         val radius = 40f * Vars.tilesize // 半径 40 格（直径 80 格，面积为原 3 级炮击的 4 倍）
         val token = hunterTokenCounter.getAndIncrement()
         val epoch = protoSessionEpoch.get()
@@ -3344,11 +3456,14 @@ command("proto_medic_all", "超越协议：救护协议".with(), commands = Skil
     attr(ShopSkillPrecheck(def)); attr(SkillCooldown(-1))
     skillBody {
         val team = player.team()
-        val units = team.data().units.toList().filter { it.isValid && !it.dead }
-        if (units.isEmpty()) {
+        if (team.data().units.none { it.isValid && !it.dead }) {
             returnReply("[yellow]当前队伍没有存活单位（未扣费/未进冷却）。".with())
         }
-        prepareUseError(player, def)?.let { returnReply("[red]无法使用技能：$it".with()) }
+        var units: List<MindustryUnit> = emptyList()
+        prepareUseOrAbort(player, def) {
+            units = team.data().units.toList().filter { it.isValid && !it.dead }
+            if (units.isEmpty()) "当前队伍已没有存活单位" else null
+        }
 
         var healed = 0
         var fxCount = 0
@@ -3436,7 +3551,9 @@ command("proto_portal", "超越协议：传送协议".with(), commands = SkillCo
         val endPos = chosenEnd
             ?: returnReply("[yellow][传送协议] 选点已超时或中断，传送门未建立（未扣除 MDC 或冷却）。".with())
 
-        prepareUseError(player, def)?.let { returnReply("[red]无法使用技能：$it".with()) }
+        prepareUseOrAbort(player, def) {
+            if (protoSessionEpoch.get() != epoch || !Vars.state.isPlaying) "对局已切换或结束" else null
+        }
 
         activePortals.remove(player.uuid())?.let(::destroyPortalEntry)
 
@@ -3498,16 +3615,14 @@ command("proto_repair_all", "超越协议：修复协议".with(), commands = Ski
     attr(ShopSkillPrecheck(def)); attr(SkillCooldown(def.cooldownMillis ?: 600_000))
     skillBody {
         val team = player.team()
-        val damagedBuilds = mutableListOf<Building>()
-        Groups.build.each { b ->
-            if (b.team == team && b.isValid && !b.dead && b.damaged()) {
-                damagedBuilds += b
-            }
-        }
-        if (damagedBuilds.isEmpty()) {
+        if (findTeamDamagedBuildings(team).isEmpty()) {
             returnReply("[yellow]当前队伍所有建筑均处于满血状态，无需修复（未扣费/未进冷却）。".with())
         }
-        prepareUseError(player, def)?.let { returnReply("[red]无法使用技能：$it".with()) }
+        var damagedBuilds: List<Building> = emptyList()
+        prepareUseOrAbort(player, def) {
+            damagedBuilds = findTeamDamagedBuildings(team)
+            if (damagedBuilds.isEmpty()) "当前队伍已没有受损建筑" else null
+        }
 
         var fxCount = 0
         for (b in damagedBuilds) {
@@ -3539,12 +3654,17 @@ command("proto_reinforce", "超越协议：支援协议".with(), commands = Skil
     attr(ShopSkillPrecheck(def)); attr(SkillCooldown(def.cooldownMillis ?: 600_000))
     skillBody {
         val team = player.team()
-        val u = player.unit() ?: returnReply("[red]当前没有存活单位。".with())
+        if (player.unit() == null) returnReply("[red]当前没有存活单位。".with())
         val initialPool = legalReinforceUnits(team, protoReinforceT2 + protoReinforceT3 + protoReinforceT4 + protoReinforceT5)
         if (initialPool.isEmpty()) {
             returnReply("[yellow]当前地图或单位上限下无法投放支援单位（未扣费/未进冷却）。".with())
         }
-        prepareUseError(player, def)?.let { returnReply("[red]无法使用技能：$it".with()) }
+        prepareUseOrAbort(player, def) {
+            if (legalReinforceUnits(team, protoReinforceT2 + protoReinforceT3 + protoReinforceT4 + protoReinforceT5).isEmpty()) {
+                "当前地图或单位上限下无法投放支援单位"
+            } else null
+        }
+        val u = player.unit()!!
 
         val fallbackX = u.x
         val fallbackY = u.y

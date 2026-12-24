@@ -2661,6 +2661,14 @@ function Invoke-UpdateFlow {
         Write-Log '本地没有版本标记（首次运行，或备份目录被清理过）。'
     }
 
+    if ($null -ne $localMarker -and $localMarker.targetPath -eq $Settings.TargetPath -and
+        -not [string]::IsNullOrWhiteSpace([string]$localMarker.branch) -and
+        $localMarker.branch -cne $Config.Branch -and
+        ($localMarker.branch -ceq 'mdc-do' -or $Config.Branch -ceq 'mdc-do') -and
+        -not $force) {
+        throw ('REFUSED: 当前目标目录已部署 {0} 分支，禁止直接切换到 {1} 分支（防止主服与分服串分支误同步邮箱服务代码）。请改用对应入口或核对 config.json 后再执行；如确需跨分支修正可加 -Force。' -f $localMarker.branch, $Config.Branch)
+    }
+
     $sameVersion = $false
     # 旧标记可能记录了分支推进前的 SHA，首次升级必须实际比对。
     if ($localMarker.schema -eq 2 -and $localMarker.targetPath -eq $Settings.TargetPath -and $localMarker.source -eq $remote.Source) {

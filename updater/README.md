@@ -97,7 +97,7 @@ update-subserver.bat -Commit %SUB_SHA%
 |---|---|---|---|---|
 | `update-mainserver.bat` | **主服一键**：`scripts/**`（严格镜像 + 运行中逐个热重载）+ `assets/**` + `email-service/**`（只新增/更新） | 插件部分同 `update-plugins`；email-service 不需要停游戏服 | `data\`、`external-cp\`、`cache\`；`email-service` 的 `config.json`、`logs\`、`dist\` | 邮件服务如正在运行需**重启**；涉及 `.kt` 时游戏服需冷启动 |
 | `update-mainserver-scripts.bat` | **主服插件与资源**：同步 `assets/**` 和 `scripts/**`（`main`，严格镜像 + 运行中逐个热重载），不检查/不更新 email-service | 同 `update-plugins`（socket 可用时逐个热重载） | `data\`、`external-cp\`、`cache\` | 无（服务器未运行则手动启动验证） |
-| `update-subserver.bat` | **分服一键**：同步 `scripts/**` 和 `assets/**`（`mdc-do`） | 同 `update-plugins`（socket 可用时热重载） | `data\`、`external-cp\`、`cache\` | 无（服务器未运行则手动启动验证） |
+| `update-subserver.bat` | **分服一键**：同步 `scripts/**` 和 `assets/**`（`mdc-do`，支持 `-ClearCache` 停服清 `.ktc` 缓存） | 同 `update-plugins`（socket 可用时热重载；`-ClearCache` 须停服） | `data\`、`external-cp\`、`cache\` | 无（服务器未运行或清缓存后手动冷启动验证） |
 | `update-email-service.bat` | 只同步 `email-service/**`（默认只新增/更新、不删除本地文件） | 否 | `config.json`、`logs\`、`dist\` | 更新后自动重启计划任务（`-NoRestartEmailService` 可关闭） |
 | `update-plugins.bat` | 严格镜像 `scripts/**` → `serverScriptsPath`；服务器运行中时通过 console socket **逐个**热重载变更脚本 | **否**（socket 可用时逐个热重载；首次部署 socket 需停服一次） | `data\`、`external-cp\`、`cache\`（不碰不备份不删） | 无（服务器未运行则手动启动验证） |
 | `update-web.bat` | 严格镜像 `stats-web/**` → `statsWebPath` | 否 | `web-data\`、`web-config.json`、`web-config.ps1` | **重启 Web 进程** |

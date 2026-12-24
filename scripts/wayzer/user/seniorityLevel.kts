@@ -31,6 +31,7 @@ import coreMindustry.lib.pillTag
 import coreMindustry.lib.progressBar
 import coreMindustry.lib.responsiveListColumn
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import kotlin.math.max
 import kotlin.time.Duration.Companion.seconds
@@ -648,7 +649,9 @@ onEnable {
 
 onDisable {
     Groups.player.forEach { safeTickPlayTime(it, "disable") }
-    flushPendingPlayMillisBlocking("disable")
+    withContext(NonCancellable + Dispatchers.IO) {
+        flushPendingPlayMillisBlocking("disable")
+    }
     playTickAt.clear()
     playTickAuthed.clear()
     seniorityLevelCache.invalidateAll()

@@ -280,20 +280,24 @@ private fun findDescription(id: Int): DescItem? = loadDescriptions().firstOrNull
 
 onEnable {
     launch(Dispatchers.IO) {
-        val added = runCatching {
+        val initResult = runCatching {
             val count = seedDefaultDescriptions()
             loadDescriptions()
-            rotationEnabled()
+            val enabled = rotationEnabled()
             currentAppliedId()
             lockedDescriptionId()
-            count
+            val initialPicked = if (enabled) lockedDescription() ?: pickNextDescription() else null
+            count to initialPicked
         }.onFailure {
             logger.warning("初始化服务器介绍轮播失败：${it.message}")
-        }.getOrDefault(0)
-        if (added > 0) logger.info("服务器介绍轮播已导入默认介绍 $added 条")
-        withContext(Dispatchers.game) {
-            if (rotationEnabled()) {
-                applyLockedOrNextDescription()
+        }.getOrNull()
+        if (initResult != null) {
+            val (added, initialPicked) = initResult
+            if (added > 0) logger.info("服务器介绍轮播已导入默认介绍 $added 条")
+            if (initialPicked != null) {
+                withContext(Dispatchers.game) {
+                    applyDescriptionText(initialPicked.text, initialPicked.id)
+                }
             }
         }
     }
