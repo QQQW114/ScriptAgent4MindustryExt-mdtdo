@@ -2,6 +2,8 @@
 
 package coreMindustry
 
+import coreLibrary.lib.MdtDeploymentRole
+
 import arc.util.Scaling
 import coreLibrary.lib.CommandContext
 import coreLibrary.lib.CommandInfo
@@ -137,10 +139,10 @@ private val lastHelpOpenAt = mutableMapOf<String, Long>()
 @Volatile
 var unboundEmailChecker: (suspend (Player) -> Boolean)? = null
 
-private val playerHelpEntries = listOf(
+private val playerHelpEntries = listOfNotNull(
     HelpEntryDef("account", "账号系统", "注册/登录/修改密码"),
-    HelpEntryDef("register", "注册账号", "注册 MDT 账号（需 QQ 邮箱验证码；注册后解锁等级/技能/经济等完整功能）"),
-    HelpEntryDef("bindemail", "绑定QQ邮箱", "补绑 QQ 邮箱（验证码）；未绑定信任等级最高 2 级，绑定后恢复并奖励 1000 MDC"),
+    if (MdtDeploymentRole.isMain) HelpEntryDef("register", "注册账号", "注册 MDT 账号（需 QQ 邮箱验证码；注册后解锁等级/技能/经济等完整功能）") else HelpEntryDef("register", "注册账号", "注册 MDT 账号（注册后解锁等级/技能/经济等完整功能）"),
+    if (MdtDeploymentRole.isMain) HelpEntryDef("bindemail", "绑定QQ邮箱", "补绑 QQ 邮箱（验证码）；未绑定信任等级最高 2 级，绑定后恢复并奖励 1000 MDC") else null,
     HelpEntryDef("login", "登录账号", "登录 MDT 账号"),
     HelpEntryDef("changepassword", "修改密码", "修改当前登录账号密码"),
     HelpEntryDef(
@@ -262,7 +264,7 @@ private val voteHelpEntries = listOf(
     HelpEntryDef("votednd", "投票免打扰", "开启后投票时自动投中立、跳过弹窗；用法 /votednd on|off|status（别名 dnd/免打扰）", "/votednd"),
 )
 
-private val adminHelpEntries = listOf(
+private val adminHelpEntries = listOfNotNull(
     HelpEntryDef("quickops", "[cyan]协管快捷操作", "3++/4级：列出全部投票项，点击直接执行（免投票通过）"),
     HelpEntryDef("security", "[cyan]安全风控菜单", "管理聊天/菜单/连接风控与IP封禁"),
     HelpEntryDef("serverfeatures", "[cyan]服务器功能总览", "查看功能状态与打开管理菜单"),
@@ -359,8 +361,8 @@ private val adminHelpEntries = listOf(
     HelpEntryDef("setpassword", "[yellow]重置密码", "管理重置玩家账号密码"),
     HelpEntryDef("deleteaccount", "[red]删除账号", "管理删除玩家账号"),
     HelpEntryDef("accountqq", "[yellow]查询QQ账号", "按三位UID等查询QQ"),
-    HelpEntryDef("emailbind", "[cyan]邮箱绑定管理", "查询/清除玩家 QQ 邮箱绑定"),
-    HelpEntryDef("migrateaccount", "[yellow]迁移账号QQ", "只改 username/QQ binding，保留 account ID/MDC/称号/资历；用于历史乱填 QQ 账号迁移"),
+    if (MdtDeploymentRole.isMain) HelpEntryDef("emailbind", "[cyan]邮箱绑定管理", "查询/清除玩家 QQ 邮箱绑定") else null,
+    if (MdtDeploymentRole.isMain) HelpEntryDef("migrateaccount", "[yellow]迁移账号QQ", "只改 username/QQ binding，保留 account ID/MDC/称号/资历；用于历史乱填 QQ 账号迁移") else null,
     HelpEntryDef("guestob", "[cyan]游客观战控制", "查看/设置今日未登录玩家强制观战"),
     HelpEntryDef("ipguard", "[cyan]IP防熊", "查看/解除IP临时限制与账号绑定"),
     HelpEntryDef("ipregion", "[cyan]IP地区", "查询玩家IP地区识别结果"),

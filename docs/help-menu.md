@@ -57,7 +57,7 @@ mdtserver/config/scripts/coreMindustry/menu.kts
 
 - `/points`、`/pay`、`/redpacket`、`/grab`：MDC查询、转账与红包；单个红包最多 500 MDC；MDC变动时会私聊提示本人。
 - `/seniority`、`/资历`、`/playtime`：查看资历等级、累计在线时长与下一资历等级条件。
-- `/register`、`/login`、`/bindemail`、`/logout`、`/changepassword`、`/deleteownaccount`：主服注册与老号补绑使用 QQ 邮箱验证码（无 `/captcha`，登录无需验证码）；分服 `mdc-do` 不部署邮箱绑定与 `/captcha`，直接 QQ 号+密码注册。
+- `/register`、`/login`、`/bindemail`、`/logout`、`/changepassword`、`/deleteownaccount`：主服注册与老号补绑使用 QQ 邮箱验证码（无 `/captcha`，登录无需验证码）；分服角色 `sub` 不启用邮箱绑定与 `/captcha`，直接 QQ 号+密码注册；主服和分服账号分别注册、各自独立。
 - `/msg`、`/r`：私聊与回复最近私聊对象。
 - `/rank`：排行榜入口，查看MDC、帖子、赞踩、认可排行。
 - `/tips`：玩家随机 Tips。

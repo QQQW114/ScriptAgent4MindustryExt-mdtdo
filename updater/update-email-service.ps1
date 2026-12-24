@@ -125,7 +125,7 @@ $cli = @{
 $exitCode = Invoke-MdtUpdater -Kind 'email' -UpdaterDir $UpdaterDir -Cli $cli
 if ($exitCode -eq 0 -and -not $DryRun -and -not $NoRestartEmailService) {
     try {
-        $restartConfig = Get-EffectiveConfig -UpdaterDir $UpdaterDir -Cli $cli
+        $restartConfig = Get-EffectiveConfig -UpdaterDir $UpdaterDir -Cli $cli -Kind 'email'
         $taskName = [string]$restartConfig.EmailServiceTaskName
         if ([string]::IsNullOrWhiteSpace($taskName)) { $taskName = 'MDT Email Service' }
         $restartEnabled = $restartConfig.RestartEmailServiceAfterUpdate

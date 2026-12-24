@@ -1,6 +1,6 @@
-# QQ 邮箱绑定与注册验证（主服 `main`）
+# QQ 邮箱绑定与注册验证（仅主服角色）
 
-> **适用范围**：仅**主服 MDT DO（`main` 分支）**启用；分服 MDC DO（`mdc-do` 分支）不部署本功能与 `email-service/`（详见 [mdc-do-sync.md](mdc-do-sync.md)）。  
+> **适用范围**：仅**主服 MDT DO（角色 `main`）**启用；分服 MDC DO（角色 `sub`）不启用本功能、不部署独立 `email-service/` 服务（详见 [mdc-do-sync.md](mdc-do-sync.md)）。
 > **对应脚本**：`scripts/wayzer/user/emailBind.kts`、`emailOnboarding.kts`、`accountMigrate.kts`、`accountAuth.kts`；发信服务见 [email-service.md](email-service.md)。
 
 ---

@@ -39,6 +39,7 @@
   "_comment_logDir": "日志目录。留空 = <更新器目录>\\\\logs；每次运行写一个 update-<plugins|web>-<时间>.log。",
   "repo": "QQQW114/ScriptAgent4MindustryExt-mdtdo",
   "branch": "main",
+  "serverRole": "main",
   "proxy": "",
   "proxyPort": 0,
   "proxyFallbackDirect": true,

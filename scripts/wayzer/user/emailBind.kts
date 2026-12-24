@@ -9,6 +9,8 @@
 
 package wayzer.user
 
+import coreLibrary.lib.MdtDeploymentRole
+
 import arc.util.Log
 import cf.wayzer.placehold.PlaceHoldApi.with
 import coreMindustry.UtilTextInput
@@ -138,13 +140,16 @@ private fun unlockAfterBind(accountId: Int, uid: String) {
     MdtStorage.setSetting("email.lock.$accountId", null)
 }
 
-fun isEmailBound(accountId: Int): Boolean =
-    MdtStorage.getSetting("email.bind.$accountId") != null
+fun isEmailBound(accountId: Int): Boolean {
+    check(MdtDeploymentRole.isMain) { "Email binding is main-server only" }
+    return MdtStorage.getSetting("email.bind.$accountId") != null
+}
 
 /** 是否 3++/4 级工作人员（未绑定也不降信任等级，入服弹窗也不打扰）。 */
 fun isStaffUid(uid: String): Boolean = isAdminTier(uid)
 
 fun onAccountLogin(accountId: Int, uid: String) {
+    check(MdtDeploymentRole.isMain) { "Email binding is main-server only" }
     val block = {
         runCatching {
             if (!isEmailBound(accountId)) lockForUnbound(accountId, uid)
@@ -435,6 +440,7 @@ private suspend fun verifyEmailCode(player: Player, email: String, purpose: Stri
 
 /** 绑定邮箱；返回 null 表示成功，否则错误文案。 */
 fun bindEmail(accountId: Int, emailRaw: String, qqRaw: String, isNewAccount: Boolean): String? {
+    check(MdtDeploymentRole.isMain) { "Email binding is main-server only" }
     val email = normalizeEmail(emailRaw)
     val qq = qqRaw.trim()
     if (!isQqEmail(email)) return "只允许 数字@qq.com"
@@ -467,6 +473,7 @@ fun bindEmail(accountId: Int, emailRaw: String, qqRaw: String, isNewAccount: Boo
 
 /** 注册流程：验证邮箱并返回 (QQ, 邮箱)。 */
 suspend fun verifyEmailForRegistration(player: Player): Pair<String, String>? {
+    check(MdtDeploymentRole.isMain) { "Email binding is main-server only" }
     val ip = playerIp(player)
     if (!withContext(Dispatchers.IO) { canRegisterFromIp(ip) }) {
         player.sendMessage("[red]该 IP 今日注册次数已达上限".with())
@@ -598,77 +605,82 @@ private suspend fun bindExisting(player: Player) {
 }
 
 /** 供入服弹窗“绑定邮箱”按钮/其它脚本复用的公开入口。 */
-suspend fun bindEmailFlow(player: Player) = bindExisting(player)
-
-command("bindemail", "绑定/补绑 QQ 邮箱（验证码，绑定后信任等级恢复并奖励 1000 MDC）") {
-    aliases = listOf("绑定邮箱", "emailbindme")
-    usage = "[无需参数，按提示输入 数字@qq.com 与验证码]"
-    body {
-        val p = player ?: returnReply("[red]仅限游戏内使用".with())
-        bindExisting(p)
-    }
+suspend fun bindEmailFlow(player: Player) {
+    check(MdtDeploymentRole.isMain) { "Email binding is main-server only" }
+    bindExisting(player)
 }
 
-command("emailbind", "管理指令：查询/清除玩家邮箱绑定") {
-    usage = "<accountId> [reset]"
-    permission = "wayzer.admin.account"
-    body {
-        val id = arg.getOrNull(0)?.toIntOrNull() ?: returnReply("[red]用法：/emailbind <accountId> [reset]".with())
-        val isReset = arg.getOrNull(1) == "reset"
-        val email = withContext(Dispatchers.IO) {
-            val bound = MdtStorage.getSetting("email.bind.$id") ?: return@withContext null
-            if (isReset) {
-                val boundQq = bound.substringBefore('@').trim()
-                val updates = linkedMapOf<String, String?>(
-                    "email.bind.$id" to null,
-                    "email.index.${sha256(bound)}" to null,
-                )
-                if (boundQq.isNotEmpty()) {
-                    updates["qq.index.$boundQq"] = null
+if (MdtDeploymentRole.isMain) {
+    command("bindemail", "绑定/补绑 QQ 邮箱（验证码，绑定后信任等级恢复并奖励 1000 MDC）") {
+        aliases = listOf("绑定邮箱", "emailbindme")
+        usage = "[无需参数，按提示输入 数字@qq.com 与验证码]"
+        body {
+            val p = player ?: returnReply("[red]仅限游戏内使用".with())
+            bindExisting(p)
+        }
+    }
+
+    command("emailbind", "管理指令：查询/清除玩家邮箱绑定") {
+        usage = "<accountId> [reset]"
+        permission = "wayzer.admin.account"
+        body {
+            val id = arg.getOrNull(0)?.toIntOrNull() ?: returnReply("[red]用法：/emailbind <accountId> [reset]".with())
+            val isReset = arg.getOrNull(1) == "reset"
+            val email = withContext(Dispatchers.IO) {
+                val bound = MdtStorage.getSetting("email.bind.$id") ?: return@withContext null
+                if (isReset) {
+                    val boundQq = bound.substringBefore('@').trim()
+                    val updates = linkedMapOf<String, String?>(
+                        "email.bind.$id" to null,
+                        "email.index.${sha256(bound)}" to null,
+                    )
+                    if (boundQq.isNotEmpty()) {
+                        updates["qq.index.$boundQq"] = null
+                    }
+                    MdtStorage.setSettings(updates)
                 }
-                MdtStorage.setSettings(updates)
+                bound
+            } ?: returnReply("[yellow]account:$id 未绑定邮箱".with())
+            if (isReset) {
+                returnReply("[green]已清除 account:{id} 的邮箱绑定".with("id" to id))
             }
-            bound
-        } ?: returnReply("[yellow]account:$id 未绑定邮箱".with())
-        if (isReset) {
-            returnReply("[green]已清除 account:{id} 的邮箱绑定".with("id" to id))
+            returnReply("[cyan]account:{id} 绑定邮箱：[white]{email}".with("id" to id, "email" to email))
         }
-        returnReply("[cyan]account:{id} 绑定邮箱：[white]{email}".with("id" to id, "email" to email))
     }
-}
 
-listen<EventType.PlayerLeave> { event ->
-    val key = event.player.uuid()
-    pending.remove(key)
-    sendingLocks.remove(key)
-}
+    listen<EventType.PlayerLeave> { event ->
+        val key = event.player.uuid()
+        pending.remove(key)
+        sendingLocks.remove(key)
+    }
 
-onEnable {
-    helpMenu.unboundEmailChecker = { p ->
-        val accountId = withContext(Dispatchers.game) {
-            if (!Groups.player.contains(p)) null
-            else PlayerData[p].takeIf { it.authed }?.id?.substringAfter("account:", "")?.toIntOrNull()
+    onEnable {
+        helpMenu.unboundEmailChecker = { p ->
+            val accountId = withContext(Dispatchers.game) {
+                if (!Groups.player.contains(p)) null
+                else PlayerData[p].takeIf { it.authed }?.id?.substringAfter("account:", "")?.toIntOrNull()
+            }
+            accountId != null && withContext(Dispatchers.IO) { !isEmailBound(accountId) }
         }
-        accountId != null && withContext(Dispatchers.IO) { !isEmailBound(accountId) }
     }
-}
 
-onDisable {
-    helpMenu.unboundEmailChecker = null
-    pending.clear()
-    sendingLocks.clear()
-}
+    onDisable {
+        helpMenu.unboundEmailChecker = null
+        pending.clear()
+        sendingLocks.clear()
+    }
 
-listen<EventType.PlayerJoin> { event ->
-    val p = event.player
-    launch(Dispatchers.IO) {
-        delay(3_000L)
-        val subjectUid = withContext(Dispatchers.game) {
-            if (!Groups.player.contains(p) || !PlayerData[p].authed) null else PlayerData[p].id
-        } ?: return@launch
-        val id = subjectUid.substringAfter("account:", "").toIntOrNull() ?: return@launch
-        runCatching {
-            lockForUnbound(id, subjectUid)
-        }.onFailure { Log.err("[emailBind] 离线/入服同步信任等级失败: ${it.message}") }
+    listen<EventType.PlayerJoin> { event ->
+        val p = event.player
+        launch(Dispatchers.IO) {
+            delay(3_000L)
+            val subjectUid = withContext(Dispatchers.game) {
+                if (!Groups.player.contains(p) || !PlayerData[p].authed) null else PlayerData[p].id
+            } ?: return@launch
+            val id = subjectUid.substringAfter("account:", "").toIntOrNull() ?: return@launch
+            runCatching {
+                lockForUnbound(id, subjectUid)
+            }.onFailure { Log.err("[emailBind] 离线/入服同步信任等级失败: ${it.message}") }
+        }
     }
 }

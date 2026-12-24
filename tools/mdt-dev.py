@@ -290,6 +290,47 @@ def read_server_properties(target_server_dir: Optional[str]) -> Dict[str, str]:
     return props
 
 
+def read_local_server_role(target_server_dir: str) -> str:
+    """Resolve the single trusted launcher role without logging local config values."""
+    role_path = Path(target_server_dir) / "server.properties"
+    if not target_server_dir or not role_path.is_file():
+        raise RuntimeError("缺少目标 server.properties，无法核对启动角色。")
+    role, seen = "main", False
+    for raw in role_path.read_text(encoding="utf-8-sig").splitlines():
+        line = raw.strip()
+        if not line or line.startswith(("#", ";")) or "=" not in line:
+            continue
+        key, value = (part.strip() for part in line.split("=", 1))
+        if key.lower() == "mdt.server.role":
+            if seen or key != "mdt.server.role" or value not in ("main", "sub"):
+                raise RuntimeError("本地服务器角色重复或无效。")
+            role, seen = value, True
+        elif key.lower() in ("javaoptions", "javaopts") and re.search(r"(?i)-Dmdt\.server\.role(?:[=\s]|$)", value):
+            raise RuntimeError("JVM 角色须由独立本地配置键指定。")
+    return role
+
+
+def observe_started_server_role(console_path: str) -> str:
+    """Only use this process's console log, never stale server logs."""
+    if not console_path:
+        return ""
+    try:
+        content = Path(console_path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    roles = set(re.findall(r"\bMDT deployment role: (main|sub)\b", content))
+    return next(iter(roles)) if len(roles) == 1 else ""
+
+
+def report_server_role(target_server_dir: str) -> str:
+    if not target_server_dir:
+        return "not-applicable"
+    try:
+        return read_local_server_role(target_server_dir)
+    except (OSError, UnicodeError, RuntimeError):
+        return "unverified"
+
+
 def get_server_prop_value(props: Dict[str, str], names: Sequence[str], default: str = "") -> str:
     for name in names:
         val = props.get(name, "")
@@ -925,6 +966,7 @@ class MdtDevApp:
             "tool": "mdt-dev.py",
             "java": get_java_version_summary(props),
             "serverDir": target_server_dir if target_server_dir else None,
+            "serverRole": report_server_role(target_server_dir),
             "serverJar": get_server_jar_name(target_server_dir, props, self.server_jar_override),
             "scriptAgentJar": get_script_agent_jar_name(target_server_dir),
             "database": get_server_database_type(target_server_dir, self.local_cfg),
@@ -967,10 +1009,7 @@ class MdtDevApp:
                     merge_base_sha = chk_lines[0].strip()
                     detection_mode = "explicit-commit"
             else:
-                if cur_branch.lower() == "mdc-do" or re.match(r"^(mdc-|fix/mdc-)", cur_branch):
-                    candidates = ["origin/mdc-do", "mdc-do", "origin/main", "main"]
-                else:
-                    candidates = ["origin/main", "main", "origin/mdc-do", "mdc-do"]
+                candidates = ["origin/main", "main"]
                 for cand in candidates:
                     chk_code, chk_lines = run_git_capture(["rev-parse", "--verify", f"{cand}^{{commit}}"])
                     if chk_code == 0 and chk_lines:
@@ -1092,6 +1131,13 @@ class MdtDevApp:
                     raise RuntimeError(f"拒绝执行 {operation}：目标目录存在生产保护标记 ({marker})，严禁开发工具触碰生产服: {full_srv}")
 
             props = read_server_properties(full_srv)
+            if operation not in ("stop", "status") and (srv_path / "server.properties").is_file():
+                role = read_local_server_role(full_srv)
+                expected = getattr(self.args, "server_role", "") or ""
+                if expected and expected != role:
+                    raise RuntimeError("期望服务器角色与目标启动配置不一致。")
+            elif require_existing_markers and operation not in ("stop", "status"):
+                raise RuntimeError("缺少目标 server.properties，无法核对启动角色。")
             forbid_flag = get_server_prop_value(props, ["mdtDevForbid", "forbidMdtDev"], "")
             env_flag = get_server_prop_value(props, ["environment", "env", "serverEnv"], "")
             if re.match(r"^(true|1|yes|on)$", forbid_flag, re.IGNORECASE) or re.match(r"^(prod|production)$", env_flag, re.IGNORECASE):
@@ -2412,6 +2458,7 @@ class MdtDevApp:
     ) -> bool:
         srv_dir = self.get_effective_server_dir()
         self.assert_safe_server_dir(srv_dir, "start")
+        expected_role = read_local_server_role(srv_dir)
         self.test_server_port_consistency(srv_dir)
 
         use_clear_cache = bool(getattr(self.args, "clear_cache", False)) or effective_clear_cache
@@ -2777,6 +2824,15 @@ class MdtDevApp:
                         fail_reasons.append("本次 H2 降级冷启动未确认 H2 连接池及数据库 Provider 就绪，不能通过验收。")
                 elif not pg_ready:
                     fail_reasons.append("本次冷启动未确认 PostgreSQL 连接池及数据库 Provider 就绪，不能通过正式验收。")
+            role_log = str(meta.get("consoleLog", "")) if meta else ""
+            observed_role = observe_started_server_role(role_log) if role_log and Path(role_log) not in previous_consoles else ""
+            role_verified = observed_role == expected_role
+            if run_report is not None:
+                run_report["metrics"]["expectedServerRole"] = expected_role
+                run_report["metrics"]["observedServerRole"] = observed_role
+                run_report["metrics"]["serverRoleVerified"] = role_verified
+            if not role_verified:
+                fail_reasons.append("未取得与本地启动配置一致的本次运行角色日志。")
             if banner_total <= 0 or banner_errs != 0:
                 fail_reasons.append(f"启动汇总异常：{banner_line}（要求 scriptsTotal>0 且 出错0）")
             if not socket_ok:
@@ -3744,6 +3800,7 @@ class MdtDevApp:
             "socketInputPort": str(self.socket_port),
         }
         if not prop_path.is_file():
+            desired_props["mdt.server.role"] = getattr(self.args, "server_role", "") or "main"
             base_lines = tpl_path.read_text(encoding="utf-8-sig").splitlines() if tpl_path.is_file() else []
             out_lines: List[str] = []
             seen_keys: set[str] = set()
@@ -3904,10 +3961,7 @@ class MdtDevApp:
             rc_u, u_lines = run_git_capture(["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"])
             if rc_u == 0 and u_lines and u_lines[0].strip():
                 ref_candidates.append(u_lines[0].strip())
-            if git_ctx["branch"].lower() == "mdc-do" or git_ctx["branch"].startswith("mdc-"):
-                ref_candidates.extend(["origin/mdc-do", "mdc-do", "origin/main", "main"])
-            else:
-                ref_candidates.extend(["origin/main", "main"])
+            ref_candidates.extend(["origin/main", "main"])
             for cand in ref_candidates:
                 rc_v, _ = run_git_capture(["rev-parse", "--verify", f"{cand}^{{commit}}"])
                 if rc_v == 0:
@@ -4022,43 +4076,13 @@ class MdtDevApp:
                 else:
                     srv_status = {"state": "idle", "summary": "空闲", "serverDir": srv_dir}
 
-        # 4. Subserver diff status (read-only via tools/subserver-diff.py if local mdc-do ref exists)
-        sub_status: Dict[str, Any] = {"available": False, "summary": "未检测到本地 mdc-do 引用"}
-        subdiff_path = TOOL_DIR / "subserver-diff.py"
-        if (REPO_ROOT / ".git").exists() and subdiff_path.is_file():
-            main_ref = ""
-            sub_ref = ""
-            for mr in ("origin/main", "main"):
-                if run_git_capture(["rev-parse", "--verify", f"{mr}^{{commit}}"])[0] == 0:
-                    main_ref = mr
-                    break
-            for sr in ("origin/mdc-do", "mdc-do"):
-                if run_git_capture(["rev-parse", "--verify", f"{sr}^{{commit}}"])[0] == 0:
-                    sub_ref = sr
-                    break
-            if main_ref and sub_ref:
-                try:
-                    mod = runpy.run_path(str(subdiff_path))
-                    diff_res = mod["classify_diff"](REPO_ROOT, main_ref, sub_ref)
-                    cnts = diff_res.get("counts", {})
-                    p_cnt = int(cnts.get("pendingSync", 0))
-                    u_cnt = int(cnts.get("unknown", 0))
-                    m_cnt = int(cnts.get("mainOnly", 0))
-                    d_cnt = int(cnts.get("dualCustom", 0))
-                    sum_txt = (
-                        f"仅存在预期定制差异（主服独有 {m_cnt} / 两服定制 {d_cnt}）"
-                        if (p_cnt == 0 and u_cnt == 0)
-                        else f"待同步 {p_cnt} 项 / 未知 {u_cnt} 项（主服独有 {m_cnt} / 两服定制 {d_cnt}）"
-                    )
-                    sub_status = {
-                        "available": True,
-                        "mainRef": main_ref,
-                        "subRef": sub_ref,
-                        "counts": cnts,
-                        "summary": sum_txt,
-                    }
-                except Exception as exc:
-                    sub_status = {"available": False, "summary": f"分服比对失败: {exc}"}
+        # 4. Both deployment roles use the same source commit; legacy branch
+        # comparison remains available only through the explicit migration command.
+        sub_status: Dict[str, Any] = {
+            "available": True,
+            "summary": "统一源码 main；主分服以独立启动角色和配置分别验收",
+            "testServerRole": report_server_role(srv_dir),
+        }
 
         # 5. Capabilities & Notices
         avail_caps = [c["name"] for c in doc_rep["capabilities"] if c["available"]]
@@ -4144,12 +4168,13 @@ class MdtDevApp:
 
     def cmd_smoke_biz(self) -> int:
         mode = getattr(self.args, "mode", "main") or "main"
+        expected_role = "sub" if mode in ("sub", "subserver") else "main"
         auto_start = bool(getattr(self.args, "auto_start", False))
         with_menu = bool(getattr(self.args, "with_menu_preview", False))
         keep_running = bool(getattr(self.args, "keep_running", False))
         as_json = bool(getattr(self.args, "json", False))
 
-        srv_dir = self.get_effective_server_dir(required=auto_start or with_menu)
+        srv_dir = self.get_effective_server_dir(required=True)
         started_by_us = False
         lock_handle: Optional[Dict[str, Any]] = None
 
@@ -4197,6 +4222,9 @@ class MdtDevApp:
             return False, re.sub(r"\r?\n", " | ", last_out).strip()
 
         try:
+            self.assert_safe_server_dir(srv_dir, "smoke-biz")
+            if read_local_server_role(srv_dir) != expected_role:
+                raise RuntimeError("smoke-biz 模式与本地启动角色不一致。")
             sock_open = test_tcp_port_open(self.socket_host, self.socket_port, 350)
             if not sock_open:
                 if not auto_start:
@@ -4401,6 +4429,7 @@ def add_common_server_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--socket-port", type=int, default=0, help="控制台 Socket 端口（默认 6859）")
     p.add_argument("--game-port", type=int, default=0, help="游戏服务端口（默认 6567）")
     p.add_argument("--server-jar", default="", help="可选覆盖服务端 JAR 文件名/路径")
+    p.add_argument("--server-role", choices=["main", "sub"], default="", help="断言隔离测试服的本地启动角色（setup 新建时设置；不覆盖已有配置）")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -4431,7 +4460,7 @@ def build_parser() -> argparse.ArgumentParser:
     # smoke-biz
     p_sbiz = sub.add_parser("smoke-biz", help="通过控制台 Socket 轻量回归核心业务命令接线与主分服注册边界")
     add_common_server_args(p_sbiz)
-    p_sbiz.add_argument("--mode", choices=["main", "subserver"], default="main", help="业务边界模式（main 或 subserver）")
+    p_sbiz.add_argument("--mode", choices=["main", "sub", "subserver"], default="main", help="业务边界模式（main 或 sub；subserver 为兼容别名）")
     p_sbiz.add_argument("--auto-start", action="store_true", help="测试服未运行时自动启停")
     p_sbiz.add_argument("--with-menu-preview", action="store_true", help="串联个人中心 -> 每日签到导航回归")
     p_sbiz.add_argument("--sync-to-server", action="store_true", help="配合 --auto-start 启动前镜像脚本")
@@ -4452,7 +4481,7 @@ def build_parser() -> argparse.ArgumentParser:
     # check
     p_chk = sub.add_parser("check", help="纯 Python 轻量静态预检 + subserver-diff 路径检查 + 核心库差异识别")
     add_common_server_args(p_chk)
-    p_chk.add_argument("--base-ref", default="", help="核心库差异比较基线（默认自动取 main/mdc-do merge-base）")
+    p_chk.add_argument("--base-ref", default="", help="核心库差异比较基线（默认自动取 main merge-base）")
     p_chk.add_argument("--skip-doc-lint", action="store_true", help="跳过文档卫生检查")
     p_chk.add_argument("--summary-json", default="", help="导出 schemaVersion 1 验收摘要 JSON")
 

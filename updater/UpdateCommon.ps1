@@ -252,6 +252,8 @@ function Get-DefaultConfig {
     return [ordered]@{
         Repo                 = 'QQQW114/ScriptAgent4MindustryExt-mdtdo'
         Branch               = 'main'
+        ServerRole           = ''
+        ServerPropertiesPath = ''
         Proxy                = ''
         ProxyPort            = 0
         ProxyFallbackDirect  = $true
@@ -306,10 +308,62 @@ function Get-StringArray {
     return $result.ToArray()
 }
 
+# Read only the deployment role; never log server.properties or unrelated local values.
+function Get-LocalServerRole {
+    param([Parameter(Mandatory = $true)][string]$PropertiesPath)
+    if (-not (Test-Path -LiteralPath $PropertiesPath -PathType Leaf)) {
+        throw 'REFUSED: 无目标 server.properties，不能核验服务器角色。'
+    }
+    $role = 'main'
+    $seen = $false
+    foreach ($line in [System.IO.File]::ReadAllLines($PropertiesPath, [System.Text.Encoding]::UTF8)) {
+        $m = [regex]::Match($line, '^\s*([^#;=\s][^=]*?)\s*=\s*(.*?)\s*$')
+        if (-not $m.Success) { continue }
+        $key = $m.Groups[1].Value.Trim()
+        $value = $m.Groups[2].Value
+        if ($key -ieq 'mdt.server.role') {
+            if ($seen -or $key -cne 'mdt.server.role' -or $value -cnotin @('main', 'sub')) {
+                throw 'REFUSED: 本地服务器角色重复或无效。'
+            }
+            $role = $value
+            $seen = $true
+        }
+        if ($key -iin @('javaOptions', 'javaOpts') -and $value -match '(?i)-Dmdt\.server\.role(?:[=\s]|$)') {
+            throw 'REFUSED: JVM 角色须由独立本地配置键指定。'
+        }
+    }
+    return $role
+}
+
+function Get-DeploymentRecordRole {
+    param([Parameter(Mandatory = $true)]$Record)
+    $role = [string]$Record.serverRole
+    if ($role) {
+        if ($role -cnotin @('main','sub') -or $Record.branch -cnotin @('main','mdc-do') -or ($Record.branch -ceq 'mdc-do' -and $role -cne 'sub')) { throw 'REFUSED: 部署记录中的角色无效。' }
+        return $role
+    }
+    if ($Record.branch -ceq 'main') { return 'main' }
+    if ($Record.branch -ceq 'mdc-do') { return 'sub' }
+    throw 'REFUSED: 不能识别旧部署记录的服务器身份。'
+}
+
+function Assert-DeploymentRecordIdentity {
+    param([AllowNull()]$Record, [Parameter(Mandatory = $true)]$Config, [Parameter(Mandatory = $true)]$Settings)
+    if ($null -eq $Record) { return }
+    $recordRole = Get-DeploymentRecordRole -Record $Record
+    $recordKind = [string]$Record.kind
+    if ($recordKind -eq 'plugins-clear-cache') { $recordKind = 'plugins' }
+    if ($recordRole -cne $Config.ServerRole -or $Record.repo -ine $Config.Repo -or
+        $Record.targetPath -ine $Settings.TargetPath -or $recordKind -cne $Settings.BackupKind) {
+        throw 'REFUSED: 部署/备份记录与当前仓库、服务器角色、组件或目标目录不一致。'
+    }
+}
+
 function Get-EffectiveConfig {
     param(
         [Parameter(Mandatory = $true)][string]$UpdaterDir,
-        [Parameter(Mandatory = $true)][hashtable]$Cli
+        [Parameter(Mandatory = $true)][hashtable]$Cli,
+        [string]$Kind = 'plugins'
     )
 
     $configPath = ''
@@ -333,6 +387,8 @@ function Get-EffectiveConfig {
     $map = @(
         @{ Json = 'repo'; Key = 'Repo'; Kind = 'string' },
         @{ Json = 'branch'; Key = 'Branch'; Kind = 'string' },
+        @{ Json = 'serverRole'; Key = 'ServerRole'; Kind = 'string' },
+        @{ Json = 'serverPropertiesPath'; Key = 'ServerPropertiesPath'; Kind = 'string' },
         @{ Json = 'proxy'; Key = 'Proxy'; Kind = 'string' },
         @{ Json = 'proxyPort'; Key = 'ProxyPort'; Kind = 'int' },
         @{ Json = 'proxyFallbackDirect'; Key = 'ProxyFallbackDirect'; Kind = 'bool' },
@@ -381,12 +437,26 @@ function Get-EffectiveConfig {
         }
     }
 
-    if ($config.Branch -eq 'mdc-do' -and $Cli.Branch -eq 'main') {
-        throw 'REFUSED: 分服配置不能用于主服部署。'
+    # Legacy branch identifies only the old deployment role, never the new source ref.
+    $legacyBranch = [string]$config.Branch
+    if ($legacyBranch -cnotin @('main', 'mdc-do')) { throw 'REFUSED: 统一发布仅接受 main（旧配置 mdc-do 兼容迁移）。' }
+    $configuredRole = [string]$config.ServerRole
+    $explicitRole = -not [string]::IsNullOrWhiteSpace($configuredRole)
+    if ([string]::IsNullOrWhiteSpace($configuredRole)) {
+        $configuredRole = if ($legacyBranch -ceq 'mdc-do') { 'sub' } else { 'main' }
     }
-    # 命令行覆盖（显式传入优先）
+    if ($configuredRole -cnotin @('main', 'sub') -or ($legacyBranch -ceq 'mdc-do' -and $configuredRole -cne 'sub')) {
+        throw 'REFUSED: 本地更新器角色无效或与旧分支身份冲突。'
+    }
+    if ($Cli.ExpectedRole -and [string]$Cli.ExpectedRole -cne $configuredRole) {
+        throw 'REFUSED: 更新入口与本地服务器角色不一致。'
+    }
+    if ($Cli.Branch -and ($Cli.Branch -cne 'main' -and -not ($Cli.Branch -ceq 'mdc-do' -and $configuredRole -ceq 'sub'))) {
+        throw 'REFUSED: 统一发布仅使用 main；mdc-do 仅作为分服旧入口兼容。'
+    }
+    $config.ServerRole = $configuredRole
+    $config.Branch = 'main'
     if ($Cli.ContainsKey('Repo') -and -not [string]::IsNullOrWhiteSpace([string]$Cli.Repo)) { $config.Repo = [string]$Cli.Repo }
-    if ($Cli.ContainsKey('Branch') -and -not [string]::IsNullOrWhiteSpace([string]$Cli.Branch)) { $config.Branch = [string]$Cli.Branch }
     if ($Cli.ContainsKey('Proxy') -and -not [string]::IsNullOrWhiteSpace([string]$Cli.Proxy)) { $config.Proxy = [string]$Cli.Proxy }
     if ($Cli.ContainsKey('ProxyPort') -and [int]$Cli.ProxyPort -gt 0) { $config.ProxyPort = [int]$Cli.ProxyPort }
     if ($Cli.ContainsKey('KeepBackups') -and [int]$Cli.KeepBackups -gt 0) { $config.KeepBackups = [int]$Cli.KeepBackups }
@@ -458,6 +528,30 @@ function Get-EffectiveConfig {
 
     # 路径解析（相对路径按 updater 目录解析；推荐绝对路径）
     $config.ServerScriptsPath = Resolve-UserPath -Path ([string]$config.ServerScriptsPath) -BaseDir $UpdaterDir
+    if ([string]::IsNullOrWhiteSpace([string]$config.ServerScriptsPath)) {
+        # Independent Web/email hosts use their explicit local updater role and
+        # target/backup identity; they do not require a local game launcher.
+        if ($Kind -cnotin @('web','email') -or -not $explicitRole) {
+            throw 'REFUSED: 未配置 serverScriptsPath；独立 Web/邮件组件须在本地配置显式指定 serverRole。'
+        }
+        if ($config.ServerPropertiesPath) { throw 'REFUSED: 独立组件不应引用未绑定游戏目录的启动配置。' }
+    } else {
+        $scriptsRoot = ([string]$config.ServerScriptsPath).TrimEnd([char[]]@('/', '\'))
+        $configRoot = Split-Path -Parent $scriptsRoot
+        if ((Split-Path -Leaf $scriptsRoot) -ine 'scripts' -or (Split-Path -Leaf $configRoot) -ine 'config') {
+            throw 'REFUSED: serverScriptsPath 须指向目标服务器 config/scripts。'
+        }
+        $expectedProperties = Join-Path (Split-Path -Parent $configRoot) 'server.properties'
+        if ($config.ServerPropertiesPath) {
+            $explicitProperties = Resolve-UserPath -Path ([string]$config.ServerPropertiesPath) -BaseDir $UpdaterDir
+            if ($explicitProperties -ine $expectedProperties) { throw 'REFUSED: 启动配置不属于目标服务器目录。' }
+        }
+        $config.ServerPropertiesPath = $expectedProperties
+        $launchRole = Get-LocalServerRole -PropertiesPath $expectedProperties
+        if ($launchRole -cne $config.ServerRole) {
+            throw 'REFUSED: 更新器角色与目标启动配置不一致；先由运维核对角色。'
+        }
+    }
     if ([string]::IsNullOrWhiteSpace([string]$config.ServerAssetsPath)) {
         if (-not [string]::IsNullOrWhiteSpace([string]$config.ServerScriptsPath)) {
             $serverConfigRoot = Split-Path -Parent ([string]$config.ServerScriptsPath).TrimEnd('\')
@@ -813,10 +907,11 @@ function Read-VersionMarker {
     param([Parameter(Mandatory = $true)][string]$Path)
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $null }
     try {
-        return (Read-JsonFile -Path $Path -What '本地版本标记')
+        $marker = Read-JsonFile -Path $Path -What '本地版本标记'
+        if ($null -eq $marker) { throw 'empty marker' }
+        return $marker
     } catch {
-        Write-Log ('本地版本标记损坏，将忽略：{0}' -f $_.Exception.Message) 'WARN'
-        return $null
+        throw 'REFUSED: 本地版本标记损坏；请核实备份身份后再迁移，不能自动忽略。'
     }
 }
 
@@ -857,21 +952,61 @@ function Expand-RepoZip {
     Write-Log ('解压完成（Expand-Archive）：{0}' -f $Destination) 'OK'
 }
 
+function Get-RepoArchiveRoot {
+    param([Parameter(Mandatory = $true)][string]$ExtractDir)
+    # 仓库根下和 stats-web 下都可能有 assets，只允许单一外层归档目录。
+    $top = @(Get-ChildItem -LiteralPath $ExtractDir -Force)
+    if ($top.Count -eq 1 -and $top[0].PSIsContainer -and $top[0].Name -notin @('scripts', 'assets', 'stats-web', 'email-service')) {
+        $ExtractDir = $top[0].FullName
+    }
+    return $ExtractDir
+}
+
 function Get-RepoSourceDir {
     param(
         [Parameter(Mandatory = $true)][string]$ExtractDir,
         [Parameter(Mandatory = $true)][string]$SourceSubdir,
         [switch]$AllowMissing
     )
-    # 仓库根下和 stats-web 下都可能有 assets，只允许单一外层归档目录。
-    $top = @(Get-ChildItem -LiteralPath $ExtractDir -Force)
-    if ($top.Count -eq 1 -and $top[0].PSIsContainer -and $top[0].Name -notin @('scripts', 'assets', 'stats-web', 'email-service')) {
-        $ExtractDir = $top[0].FullName
-    }
-    $direct = Join-Path $ExtractDir $SourceSubdir
+    $direct = Join-Path (Get-RepoArchiveRoot -ExtractDir $ExtractDir) $SourceSubdir
     if (Test-Path -LiteralPath $direct -PathType Container) { return $direct }
     if ($AllowMissing) { return '' }
     throw ('归档中缺少 {0} 目录，请检查仓库和提交。' -f $SourceSubdir)
+}
+
+function Assert-RoleAwareRelease {
+    param([Parameter(Mandatory=$true)][string]$ExtractDir, [Parameter(Mandatory=$true)]$Config)
+    if ($Config.ServerRole -cne 'sub') { return }
+    $ExtractDir = Get-RepoArchiveRoot -ExtractDir $ExtractDir
+    $contractPath = Join-Path $ExtractDir 'updater\deployment-role-contract.json'
+    if (-not (Test-Path -LiteralPath $contractPath -PathType Leaf)) {
+        throw 'REFUSED: 制品无受支持的双角色发布契约；旧分服版本只能从身份匹配的备份恢复。'
+    }
+    $contract = Read-JsonFile -Path $contractPath -What '部署角色契约'
+    if ($contract.schema -ne 1 -or $contract.id -cne 'mdt-unified-role-v1' -or
+        $contract.startupProperty -cne 'mdt.server.role' -or
+        @($contract.roles).Count -ne 2 -or @($contract.roles) -cnotcontains 'main' -or @($contract.roles) -cnotcontains 'sub') {
+        throw 'REFUSED: 双角色发布契约不兼容。'
+    }
+    $resolver = Join-Path $ExtractDir 'scripts\coreLibrary\lib\MdtDeploymentRole.kt'
+    if (-not (Test-Path -LiteralPath $resolver -PathType Leaf)) {
+        throw 'REFUSED: 双角色发布制品缺少角色解析器。'
+    }
+    if ($Config.ServerPropertiesPath) {
+        # Exact role-aware Windows launcher from the release (normalize line endings/BOM).
+        $expectedLauncher = Join-Path $ExtractDir 'tools\server-launchers\start-server.ps1'
+        $installedLauncher = Join-Path (Split-Path -Parent $Config.ServerPropertiesPath) 'start-server.ps1'
+        if (-not (Test-Path -LiteralPath $expectedLauncher -PathType Leaf) -or -not (Test-Path -LiteralPath $installedLauncher -PathType Leaf)) {
+            throw 'REFUSED: 缺少对应新版角色启动器，须先停服并由运维安装。'
+        }
+        $crlf = [string][char]13 + [string][char]10
+        $lf = [string][char]10
+        $expectedText = [System.IO.File]::ReadAllText($expectedLauncher).Replace($crlf,$lf)
+        $installedText = [System.IO.File]::ReadAllText($installedLauncher).Replace($crlf,$lf)
+        if ($expectedText -cne $installedText -or -not $expectedText.Contains('-Dmdt.server.role=')) {
+            throw 'REFUSED: 目标没有对应制品的角色启动器；须先停服安装并核验新版。'
+        }
+    }
 }
 
 function Assert-SourceContent {
@@ -2390,7 +2525,8 @@ function New-TargetBackup {
 
     $metaPath = Join-Path $backupRoot ('.meta-' + $timestamp + '.json')
     $meta = [ordered]@{
-        schema            = 1
+        schema            = 2
+        serverRole        = [string]$Config.ServerRole
         timestamp         = $timestamp
         kind              = $Settings.Kind
         createdAt         = (Get-LogTimestamp)
@@ -2425,18 +2561,31 @@ function Remove-OldBackups {
     param(
         [Parameter(Mandatory = $true)][string]$BackupRoot,
         [Parameter(Mandatory = $true)][int]$Keep,
-        [Parameter(Mandatory = $true)][string]$CurrentTimestamp
+        [Parameter(Mandatory = $true)][string]$CurrentTimestamp,
+        [Parameter(Mandatory = $true)]$Config,
+        [Parameter(Mandatory = $true)]$Settings
     )
     if (-not (Test-Path -LiteralPath $BackupRoot -PathType Container)) { return }
     $backups = @(Get-ChildItem -LiteralPath $BackupRoot -Directory -ErrorAction SilentlyContinue |
         Where-Object { $_.Name -match '^\d{8}-\d{6}$' } |
-        Sort-Object Name -Descending)
+        Where-Object {
+            try {
+                $metaPath = Join-Path $BackupRoot ('.meta-' + $_.Name + '.json')
+                if (-not (Test-Path -LiteralPath $metaPath -PathType Leaf)) { return $false }
+                $record = Read-JsonFile -Path $metaPath -What '备份元数据'
+                if ($null -eq $record) { return $false }
+                Assert-DeploymentRecordIdentity -Record $record -Config $Config -Settings $Settings
+                return $true
+            } catch { return $false }
+        } | Sort-Object Name -Descending)
     if ($backups.Count -le $Keep) {
         Write-Log ('备份保留检查：现有 {0} 份，未超过上限 {1} 份。' -f $backups.Count, $Keep)
         return
     }
     foreach ($dir in @($backups | Select-Object -Skip $Keep)) {
         try {
+            if (($dir.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -or
+                $dir.Parent.FullName -ine (Get-Item -LiteralPath $BackupRoot).FullName) { continue }
             Remove-Item -LiteralPath $dir.FullName -Recurse -Force -ErrorAction Stop
             Remove-Item -LiteralPath (Join-Path $BackupRoot ('.meta-' + $dir.Name + '.json')) -Force -ErrorAction SilentlyContinue
             Write-Log ('已删除旧备份（超出保留份数）：{0}' -f $dir.Name)
@@ -2661,20 +2810,19 @@ function Invoke-UpdateFlow {
         Write-Log '本地没有版本标记（首次运行，或备份目录被清理过）。'
     }
 
-    if ($null -ne $localMarker -and $localMarker.targetPath -eq $Settings.TargetPath -and
-        -not [string]::IsNullOrWhiteSpace([string]$localMarker.branch) -and
-        $localMarker.branch -cne $Config.Branch -and
-        ($localMarker.branch -ceq 'mdc-do' -or $Config.Branch -ceq 'mdc-do') -and
-        -not $force) {
-        throw ('REFUSED: 当前目标目录已部署 {0} 分支，禁止直接切换到 {1} 分支（防止主服与分服串分支误同步邮箱服务代码）。请改用对应入口或核对 config.json 后再执行；如确需跨分支修正可加 -Force。' -f $localMarker.branch, $Config.Branch)
+    Assert-DeploymentRecordIdentity -Record $localMarker -Config $Config -Settings $Settings
+    $legacySubMigration = $Config.ServerRole -ceq 'sub' -and ($null -eq $localMarker -or $localMarker.roleContract -cne 'mdt-unified-role-v1')
+    if ($legacySubMigration -and $Settings.BackupKind -eq 'plugins' -and -not $Cli.DryRun -and $script:HotReloadContext.ServerRunning) {
+        throw 'REFUSED: 分服首次迁移须停服、使用已配置角色的新启动器。'
     }
-
     $sameVersion = $false
-    # 旧标记可能记录了分支推进前的 SHA，首次升级必须实际比对。
-    if ($localMarker.schema -eq 2 -and $localMarker.targetPath -eq $Settings.TargetPath -and $localMarker.source -eq $remote.Source) {
+    # A legacy marker cannot skip the first role-aware comparison.
+    if ($localMarker.schema -eq 3 -and $localMarker.targetPath -eq $Settings.TargetPath -and $localMarker.source -eq $remote.Source) {
         $sameVersion = (([string]$remote.Sha -ieq [string]$localMarker.sha) -and
                      ([string]$localMarker.repo -ieq [string]$Config.Repo) -and
-                     ([string]$localMarker.branch -ieq [string]$Config.Branch))
+                     ([string]$localMarker.branch -ieq [string]$Config.Branch) -and
+                     ([string]$localMarker.serverRole -ceq [string]$Config.ServerRole) -and
+                     ($Config.ServerRole -ceq 'main' -or $localMarker.roleContract -ceq 'mdt-unified-role-v1'))
     }
     $upToDate = $sameVersion -and $localMarker.status -in @('applied', 'applied_stopped')
     $retry = $Settings.BackupKind -eq 'plugins' -and $localMarker.targetPath -eq $Settings.TargetPath -and
@@ -2714,6 +2862,7 @@ function Invoke-UpdateFlow {
         $extractDir = Join-Path $extractDir $root
         if (-not (Test-Path -LiteralPath $extractDir -PathType Container)) { throw '下载归档与锁定的提交不一致。' }
     }
+    Assert-RoleAwareRelease -ExtractDir $extractDir -Config $Config
     $allowMissingSubdir = ($null -ne $Settings.AllowMissingSourceSubdir -and [bool]$Settings.AllowMissingSourceSubdir)
     $sourceDir = Get-RepoSourceDir -ExtractDir $extractDir -SourceSubdir $Settings.SourceSubdir -AllowMissing:$allowMissingSubdir
     if ([string]::IsNullOrWhiteSpace($sourceDir)) {
@@ -2722,13 +2871,8 @@ function Invoke-UpdateFlow {
     }
     Write-Log ('zip 内 {0}\ 目录：{1}' -f $Settings.SourceSubdir, $sourceDir)
     Assert-SourceContent -Settings $Settings -SourceDir $sourceDir
-    if ($Config.Branch -eq 'mdc-do' -and $Settings.BackupKind -eq 'plugins') {
-        foreach ($name in @('emailBind.kts', 'emailOnboarding.kts', 'accountMigrate.kts')) {
-            if (Test-Path -LiteralPath (Join-Path $sourceDir ('wayzer\user\' + $name))) {
-                throw ('REFUSED: 分服归档包含主服专用脚本 ' + $name)
-            }
-        }
-    }
+    # Unified scripts retain dependencies in both roles. Email behavior is gated by
+    # the trusted launcher role; the standalone email service is main-only.
     foreach ($ignored in @('docs', 'README.md', 'LICENSE.md', '.gitignore')) {
         Write-Detail ('忽略 zip 中与本次更新无关的内容：' + $ignored)
     }
@@ -2898,7 +3042,9 @@ function Invoke-UpdateFlow {
     }
     # ---------- 写版本标记 / 保留份数 ----------
     $marker = [ordered]@{
-        schema       = 2
+        schema       = 3
+        serverRole   = [string]$Config.ServerRole
+        roleContract = $(if ($Config.ServerRole -ceq 'sub') { 'mdt-unified-role-v1' } else { '' })
         targetPath   = $Settings.TargetPath
         kind         = $Settings.Kind
         sha          = $remote.Sha
@@ -2916,7 +3062,7 @@ function Invoke-UpdateFlow {
     }
     $hotReloadInfo = Complete-MirrorDeployment -Config $Config -Settings $Settings -Marker $marker -Analysis $analysis -AnnounceEnd $doAnnounce -Stage '更新'
     if ($null -ne $backup) {
-        Remove-OldBackups -BackupRoot $Settings.BackupRoot -Keep ([int]$Config.KeepBackups) -CurrentTimestamp $backup.Timestamp
+        Remove-OldBackups -BackupRoot $Settings.BackupRoot -Keep ([int]$Config.KeepBackups) -CurrentTimestamp $backup.Timestamp -Config $Config -Settings $Settings
     }
     if ($hotReloadInfo.ExitCode) {
         return New-UpdateResult -ExitCode 3 -Summary $hotReloadInfo.Summary
@@ -2993,6 +3139,15 @@ function Resolve-RollbackBackup {
     return $latest[0]
 }
 
+# Historical snapshots may predate version markers. Target ownership is checked
+# separately; a running subserver additionally needs affirmative role support
+# in the version being restored, never an inference from a missing marker.
+function Test-SubserverOfflineRollback {
+    param([Parameter(Mandatory = $true)]$Config, [Parameter(Mandatory = $true)]$Settings, [AllowNull()]$Previous)
+    if ($Config.ServerRole -cne 'sub' -or $Settings.BackupKind -cne 'plugins') { return $false }
+    return ($null -eq $Previous -or $Previous.branch -cne 'main' -or $Previous.roleContract -cne 'mdt-unified-role-v1')
+}
+
 function Invoke-RollbackFlow {
     param(
         [Parameter(Mandatory = $true)]$Config,
@@ -3010,9 +3165,14 @@ function Invoke-RollbackFlow {
     $metaPath = Join-Path $backupRoot ('.meta-' + $backup.Name + '.json')
     $meta = Read-JsonFile -Path $metaPath -What '备份元数据'
     $previous = $meta.previousVersion
-    if ($meta.branch -cne $Config.Branch -or $meta.repo -ne $Config.Repo -or $meta.targetPath -ne $Settings.TargetPath -or
-        ($previous -and ($previous.branch -cne $Config.Branch -or $previous.repo -ne $Config.Repo))) {
-        throw 'REFUSED: 备份与当前仓库、分支或目标路径不匹配。'
+    if ($null -eq $meta) { throw 'REFUSED: 备份元数据缺失。' }
+    Assert-DeploymentRecordIdentity -Record $meta -Config $Config -Settings $Settings
+    Assert-DeploymentRecordIdentity -Record $previous -Config $Config -Settings $Settings
+    $current = Read-VersionMarker -Path $Settings.MarkerPath
+    Assert-DeploymentRecordIdentity -Record $current -Config $Config -Settings $Settings
+    if ((Test-SubserverOfflineRollback -Config $Config -Settings $Settings -Previous $previous) -and
+        -not $Cli.DryRun -and $script:HotReloadContext.ServerRunning) {
+        throw 'REFUSED: 恢复旧分服版本须停服。'
     }
     Write-Log ('目标备份：{0}，恢复到提交：{1}' -f $backup.FullName, $previous.sha)
     $analysis = Get-MirrorAnalysis -SourceRoot $backup.FullName -TargetRoot $Settings.TargetPath -ProtectedDirs $Settings.ProtectedDirs -ProtectedFiles $Settings.ProtectedFiles
@@ -3088,7 +3248,9 @@ function Invoke-RollbackFlow {
 
     # 版本标记回滚到「更新前版本」，避免下次版本检查误判
     $marker = [ordered]@{
-        schema        = $previous.schema
+        schema        = 3
+        serverRole    = [string]$Config.ServerRole
+        roleContract  = [string]$previous.roleContract
         targetPath    = $Settings.TargetPath
         kind          = $Settings.Kind
         sha           = [string]$previous.sha
@@ -3096,7 +3258,7 @@ function Invoke-RollbackFlow {
         cacheCleared  = $cacheCleared
         deployedAt    = (Get-LogTimestamp)
         repo          = [string]$Config.Repo
-        branch        = [string]$Config.Branch
+        branch        = $(if ($previous.branch) { [string]$previous.branch } else { [string]$meta.branch })
         source        = 'rollback'
         rolledBackTo  = $backup.Name
     }
@@ -3155,7 +3317,7 @@ function Show-OptionsSummary {
         Write-Log '配置文件：未找到 config.json，使用内置默认值（目标路径为空时会报错）。'
     }
     Write-Log ('操作类型：{0}' -f $Settings.KindLabel)
-    Write-Log ('仓库 / 分支：{0} / {1}' -f $Config.Repo, $Config.Branch)
+    Write-Log ('仓库 / 分支 / 角色：{0} / {1} / {2}' -f $Config.Repo, $Config.Branch, $Config.ServerRole)
     if (-not [string]::IsNullOrWhiteSpace([string]$Config.Proxy)) {
         $label = [string]$Config.Proxy
         if ($Config.Contains('ProxyFromEnv') -and $Config.ProxyFromEnv) { $label = ('{0}（来自环境变量 {1}）' -f $label, $Config.ProxyEnvName) }
@@ -3309,9 +3471,17 @@ function Invoke-MdtUpdater {
         }
         if ($Cli.SourceZip -and $Cli.SourceRepo) { throw 'REFUSED: 本地仓库和 zip 只能选择一种。' }
 
-        $config = Get-EffectiveConfig -UpdaterDir $UpdaterDir -Cli $Cli
-        if ($Kind -eq 'email' -and $config.Branch -cne 'main') { throw 'REFUSED: 邮件服务只能使用主服 main 分支。' }
+        $config = Get-EffectiveConfig -UpdaterDir $UpdaterDir -Cli $Cli -Kind $Kind
+        if ($Kind -eq 'email' -and $config.ServerRole -cne 'main') { throw 'REFUSED: 独立邮件服务仅允许主服角色。' }
         $settings = Get-KindSettings -Kind $Kind -Config $config
+        Assert-DeploymentRecordIdentity -Record (Read-VersionMarker -Path $settings.MarkerPath) -Config $config -Settings $settings
+        if (Test-Path -LiteralPath $settings.BackupRoot -PathType Container) {
+            foreach ($backupMeta in Get-ChildItem -LiteralPath $settings.BackupRoot -Filter '.meta-*.json' -File -ErrorAction Stop) {
+                $record = Read-JsonFile -Path $backupMeta.FullName -What '备份元数据'
+                if ($null -eq $record) { throw 'REFUSED: 备份元数据为空。' }
+                Assert-DeploymentRecordIdentity -Record $record -Config $config -Settings $settings
+            }
+        }
 
         $logDir = [string]$config.LogDir
         if ([string]::IsNullOrWhiteSpace($logDir)) { $logDir = Join-Path $UpdaterDir 'logs' }

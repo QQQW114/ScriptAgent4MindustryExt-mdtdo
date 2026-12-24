@@ -1,11 +1,11 @@
 ﻿<#
 .SYNOPSIS
-    MDT 分服（MDC DO）快速同步：只同步插件 scripts（默认分服分支 mdc-do），不部署 email-service。
+    MDT 分服（MDC DO）快速同步：只同步插件 scripts（统一 main 主线），不部署 email-service。
 
 .DESCRIPTION
     两个服的分支约定（按锁定的提交下载，不切换分支）：
       * 主服 MDT DO：仓库分支 main（含账号/邮箱验证系统），用 update-mainserver.bat 同步。
-      * 分服 MDC DO：仓库分支 mdc-do（当前 main 基线，保持原有、不含邮箱绑定）——本脚本默认分支。
+      * 分服 MDC DO：统一 main 主线（本地 sub 角色）——本脚本默认分支。
 
     行为与 update-plugins 相同：仓库 scripts/** → serverScriptsPath 严格镜像（新增/覆盖 +
     删除仓库中已不存在的文件），默认保护 data\、external-cp\、cache\（不复制、不备份、不删除）；
@@ -20,7 +20,7 @@
     只下载、校验并显示将「新增/修改/删除」的文件清单与热重载计划，不备份、不改目标、不发 sa 命令。
 
 .PARAMETER Branch
-    分服固定使用 mdc-do。
+    统一 main 主线；旧 mdc-do 参数兼容，服务器身份仍由本地 sub 角色决定。
 
 .PARAMETER NoHotReload
     关闭运行中热重载（等同 -HotReload off）：服务器运行中时按 requireServerStopped 处理（默认拒绝，退出码 2）。
@@ -73,10 +73,10 @@
 
 .EXAMPLE
     .\update-subserver.bat
-    从 mdc-do 分支正式同步分服插件 scripts（运行中经 socket 逐个热重载）。
+    从 main 主线正式同步分服插件 scripts（运行中经 socket 逐个热重载）。
 
 .EXAMPLE
-    .\update-subserver.bat -Branch mdc-do -ProxyPort 7897
+    .\update-subserver.bat -Branch main -ProxyPort 7897
     显式指定分服分支并走本机 7897 代理。
 
 .EXAMPLE
@@ -115,12 +115,12 @@ $ProgressPreference = 'SilentlyContinue'
 $UpdaterDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 . (Join-Path $UpdaterDir 'UpdateCommon.ps1')
 
-if ($Branch -and $Branch -cne 'mdc-do') { Write-Host '分服只允许 mdc-do 分支。' -ForegroundColor Red; exit 2 }
-$subBranch = 'mdc-do'
+if ($Branch -and $Branch -cnotin @('main','mdc-do')) { Write-Host '统一发布只使用 main（mdc-do 仅为旧入口兼容）。' -ForegroundColor Red; exit 2 }
+$subBranch = 'main'
 
 Write-Host ('=' * 78) -ForegroundColor Cyan
 Write-Host 'MDT 分服（MDC DO）快速同步：插件 scripts + 服务器资源 assets' -ForegroundColor Cyan
-Write-Host ('  分支：{0}（分服应使用不含邮箱绑定的分支）{1}' -f $subBranch, $(if ($DryRun) { '    [DryRun 预览]' } else { '' }))
+Write-Host ('  分支：{0}（分服使用独立 sub 角色）{1}' -f $subBranch, $(if ($DryRun) { '    [DryRun 预览]' } else { '' }))
 Write-Host '  不部署 email-service / 邮箱绑定；scripts 严格镜像（保护 data/external-cp/cache），assets 只新增/更新' -ForegroundColor DarkGray
 Write-Host ('=' * 78) -ForegroundColor Cyan
 
@@ -135,6 +135,7 @@ $cli = @{
     RollbackTo  = $RollbackTo
     KeepBackups = $KeepBackups
     Branch      = $subBranch
+    ExpectedRole = 'sub'
     Repo        = $Repo
     Commit      = $Commit
     SourceRepo  = $SourceRepo

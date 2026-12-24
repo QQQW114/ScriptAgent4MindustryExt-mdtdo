@@ -6,7 +6,7 @@
 .DESCRIPTION
     两个服的分支约定（按锁定的提交下载，不切换分支）：
       * 主服 MDT DO：仓库分支 main（含账号/邮箱验证系统；本脚本默认分支）。
-      * 分服 MDC DO：仓库分支 mdc-do（保持原基线、不含账号系统），用 update-subserver.bat 同步。
+      * 分服 MDC DO：统一 main 主线，独立 sub 角色，用 update-subserver.bat 同步。
 
     阶段 1/2：插件 scripts（仓库 scripts/** → config.json 的 serverScriptsPath）
       - 严格镜像：新增/覆盖 + 删除仓库中已不存在的文件；
@@ -192,6 +192,7 @@ function New-PhaseCli {
         RollbackTo  = $RollbackTo
         KeepBackups = $KeepBackups
         Branch      = $PhaseBranch
+        ExpectedRole = 'main'
         Repo        = $Repo
         Commit      = $Commit
         SourceRepo  = $SourceRepo
@@ -210,7 +211,7 @@ $cli = New-PhaseCli -PhaseBranch $mainBranch
 # 避免「插件已经更新完、email 阶段才发现没配置」这种半更新状态。
 if ($runEmail -and -not $isRollback) {
     try {
-        $preflightConfig = Get-EffectiveConfig -UpdaterDir $UpdaterDir -Cli $cli
+        $preflightConfig = Get-EffectiveConfig -UpdaterDir $UpdaterDir -Cli $cli -Kind $(if ($runScripts -or $runAssets) { 'plugins' } else { 'email' })
         $emailPath = [string]$preflightConfig.EmailServicePath
         if ([string]::IsNullOrWhiteSpace($emailPath)) {
             Write-Host '错误：config.json 未配置 emailServicePath（邮件服务目录），已在改动任何文件前中止。' -ForegroundColor Red
@@ -263,7 +264,7 @@ if ($runEmail) {
         Write-Host ('阶段 3/3 结果：email-service 退出码 {0}' -f $emailExit) -ForegroundColor $(if ($emailExit -eq 0) { 'Green' } else { 'Yellow' })
         if ($emailExit -eq 0 -and -not $DryRun -and -not $NoRestartEmailService) {
             try {
-                $restartConfig = Get-EffectiveConfig -UpdaterDir $UpdaterDir -Cli $cli
+                $restartConfig = Get-EffectiveConfig -UpdaterDir $UpdaterDir -Cli $cli -Kind 'email'
                 $taskName = [string]$restartConfig.EmailServiceTaskName
                 if ([string]::IsNullOrWhiteSpace($taskName)) { $taskName = 'MDT Email Service' }
                 $restartEnabled = $restartConfig.RestartEmailServiceAfterUpdate

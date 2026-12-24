@@ -17,9 +17,11 @@ param(
 
     [string]$Command = "",
     [string[]]$Scripts = @(),
-    [ValidateSet("cold", "hot", "main", "subserver")]
+    [ValidateSet("cold", "hot", "main", "sub", "subserver")]
     [string]$Mode = "cold",
     [string]$ServerDir = "",
+    [ValidateSet("", "main", "sub")]
+    [string]$ServerRole = "",
     [string]$ServerJar = "",
     [string]$SaJar = "",
     [string]$LibsDir = "",
@@ -222,6 +224,43 @@ function Get-ServerPropertiesMap {
     return $map
 }
 
+# Match the trusted launcher role contract without showing local configuration.
+function Get-LocalServerRole {
+    param([Parameter(Mandatory=$true)][string]$TargetServerDir)
+    $path = Join-Path $TargetServerDir 'server.properties'
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw '缺少目标 server.properties，无法核对启动角色。' }
+    $role = 'main'
+    $seen = $false
+    foreach ($line in [System.IO.File]::ReadAllLines($path, [System.Text.Encoding]::UTF8)) {
+        $m = [regex]::Match($line, '^\s*([^#;=\s][^=]*?)\s*=\s*(.*?)\s*$')
+        if (-not $m.Success) { continue }
+        $key = $m.Groups[1].Value.Trim()
+        $value = $m.Groups[2].Value
+        if ($key -ieq 'mdt.server.role') {
+            if ($seen -or $key -cne 'mdt.server.role' -or $value -cnotin @('main','sub')) { throw '本地服务器角色重复或无效。' }
+            $role = $value
+            $seen = $true
+        }
+        if ($key -in @('javaOptions','javaOpts') -and $value -match '(?i)-Dmdt\.server\.role(?:[=\s]|$)') { throw 'JVM 角色须由独立本地配置键指定。' }
+    }
+    return $role
+}
+function Get-ReportedServerRole {
+    param([string]$TargetServerDir)
+    if (-not $TargetServerDir) { return 'not-applicable' }
+    try { return (Get-LocalServerRole -TargetServerDir $TargetServerDir) } catch { return 'unverified' }
+}
+function Get-ObservedServerRole {
+    param([string]$ConsolePath)
+    if (-not $ConsolePath -or -not (Test-Path -LiteralPath $ConsolePath -PathType Leaf)) { return '' }
+    try {
+        $content = [System.IO.File]::ReadAllText($ConsolePath, [System.Text.Encoding]::UTF8)
+        $roles = @([regex]::Matches($content, '\bMDT deployment role: (main|sub)\b') | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique)
+        if ($roles.Count -eq 1) { return $roles[0] }
+    } catch { }
+    return ''
+}
+
 function Get-ServerPropValue {
     param([hashtable]$Props, [string[]]$Names, [string]$Default = "")
     if ($null -eq $Props) { return $Default }
@@ -379,6 +418,7 @@ function Get-EnvironmentSummary {
         powershell     = $psVer
         java           = Get-JavaVersionSummary -Props $props
         serverDir      = if ([string]::IsNullOrWhiteSpace($TargetServerDir)) { $null } else { $TargetServerDir }
+        serverRole     = Get-ReportedServerRole -TargetServerDir $TargetServerDir
         serverJar      = Get-ServerJarName -TargetServerDir $TargetServerDir -Props $props
         scriptAgentJar = Get-ServerScriptAgentJarName -TargetServerDir $TargetServerDir
         database       = Get-ServerDatabaseType -TargetServerDir $TargetServerDir
@@ -423,11 +463,7 @@ function Get-CoreLibDiffInfo {
                 $detectionMode = "explicit-commit"
             }
         } else {
-            $candidates = if ($curBranch -ieq "mdc-do" -or $curBranch -match '^(mdc-|fix/mdc-)') {
-                @("origin/mdc-do", "mdc-do", "origin/main", "main")
-            } else {
-                @("origin/main", "main", "origin/mdc-do", "mdc-do")
-            }
+            $candidates = @("origin/main", "main")
             foreach ($cand in $candidates) {
                 $chk = Invoke-GitCapture @("rev-parse", "--verify", "${cand}^{commit}")
                 if ($chk.ExitCode -eq 0 -and $chk.Lines.Count -gt 0) {
@@ -578,6 +614,10 @@ function Assert-SafeServerDir {
         }
     }
     $props = Get-ServerPropertiesMap -TargetServerDir $fullSrv
+    if ($Operation -notin @('stop','status')) {
+        $actualRole = Get-LocalServerRole -TargetServerDir $fullSrv
+        if ($ServerRole -and $ServerRole -cne $actualRole) { throw '期望服务器角色与目标启动配置不一致。' }
+    }
     $forbidFlag = Get-ServerPropValue -Props $props -Names @("mdtDevForbid", "forbidMdtDev") -Default ""
     $envFlag = Get-ServerPropValue -Props $props -Names @("environment", "env", "serverEnv") -Default ""
     if ($forbidFlag -match '^(?i:true|1|yes|on)$' -or $envFlag -match '^(?i:prod|production)$') {
@@ -2259,6 +2299,7 @@ function Start-DevServerInternal {
 
     $srvDir = Get-EffectiveServerDir
     Assert-SafeServerDir -TargetServerDir $srvDir -Operation "start"
+    $expectedRole = Get-LocalServerRole -TargetServerDir $srvDir
     Test-ServerPortConsistency -TargetServerDir $srvDir
 
     $useClearCache = ([bool]$ClearCache) -or ([bool]$EffectiveClearCache)
@@ -2607,6 +2648,15 @@ function Start-DevServerInternal {
                 $failReasons.Add("本次冷启动未确认 PostgreSQL 连接池及数据库 Provider 就绪，不能通过正式验收。")
             }
         }
+        $roleLog = if ($meta) { [string]$meta.consoleLog } else { '' }
+        $observedRole = if ($roleLog -and $roleLog -notin $previousConsoles) { Get-ObservedServerRole -ConsolePath $roleLog } else { '' }
+        $roleVerified = $observedRole -ceq $expectedRole
+        if ($RunReport) {
+            $RunReport["metrics"]["expectedServerRole"] = $expectedRole
+            $RunReport["metrics"]["observedServerRole"] = $observedRole
+            $RunReport["metrics"]["serverRoleVerified"] = $roleVerified
+        }
+        if (-not $roleVerified) { $failReasons.Add('未取得与本地启动配置一致的本次运行角色日志。') }
         if ($bannerTotal -le 0 -or $bannerErrs -ne 0) {
             $failReasons.Add("启动汇总异常：$bannerLine（要求 scriptsTotal>0 且 出错0）")
         }
@@ -3393,6 +3443,7 @@ function Invoke-PythonDevCli {
     $pyArgs.Add((Join-Path $ToolDir "mdt-dev.py"))
     $pyArgs.Add($SubAction)
     if ($BoundParams.ContainsKey("ServerDir") -and (-not [string]::IsNullOrWhiteSpace($ServerDir))) { $pyArgs.Add("--server-dir"); $pyArgs.Add($ServerDir) }
+    if ($ServerRole) { $pyArgs.Add("--server-role"); $pyArgs.Add($ServerRole) }
     if ($BoundParams.ContainsKey("SocketHost") -and (-not [string]::IsNullOrWhiteSpace($SocketHost))) { $pyArgs.Add("--socket-host"); $pyArgs.Add($SocketHost) }
     if ($BoundParams.ContainsKey("SocketPort") -and $SocketPort -gt 0) { $pyArgs.Add("--socket-port"); $pyArgs.Add("$SocketPort") }
     if ($BoundParams.ContainsKey("GamePort") -and $GamePort -gt 0) { $pyArgs.Add("--game-port"); $pyArgs.Add("$GamePort") }
@@ -3403,7 +3454,7 @@ function Invoke-PythonDevCli {
         if ($NonInteractive) { $pyArgs.Add("--non-interactive") }
     }
     if ($SubAction -eq "smoke-biz") {
-        if ($BoundParams.ContainsKey("Mode") -and ($Mode -in @("main", "subserver"))) { $pyArgs.Add("--mode"); $pyArgs.Add($Mode) }
+        if ($BoundParams.ContainsKey("Mode") -and ($Mode -in @("main", "sub", "subserver"))) { $pyArgs.Add("--mode"); $pyArgs.Add($Mode) }
         if ($AutoStart) { $pyArgs.Add("--auto-start") }
         if ($WithMenuPreview) { $pyArgs.Add("--with-menu-preview") }
         if ($SyncToServer) { $pyArgs.Add("--sync-to-server") }

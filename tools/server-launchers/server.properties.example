@@ -2,6 +2,9 @@
 # Copy to <your-isolated-server-dir>/server.properties (NEVER commit real server.properties).
 # Keep socketInputAddress bound to localhost/127.0.0.1 only.
 
+# Deployment role: main keeps mandatory email verification; sub retains separate local registration.
+# Set only in this server-local file. Do not use duplicate Java options.
+mdt.server.role=main
 serverName=MDT Local Dev
 description=Isolated MDT DO dev server
 port=6567

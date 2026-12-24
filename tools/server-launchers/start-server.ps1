@@ -58,6 +58,11 @@ function Read-ServerProperties {
             throw "Invalid config line $lineNumber, empty key: $rawLine"
         }
 
+        if ($key -ieq "mdt.server.role") {
+            if ($key -cne "mdt.server.role" -or $result.Contains($key)) {
+                throw "Duplicate or noncanonical mdt.server.role in server.properties"
+            }
+        }
         $result[$key] = $value
     }
 
@@ -675,6 +680,15 @@ function Invoke-JavaConsoleSessionRaw {
 }
 
 $cfg = Read-ServerProperties -Path $ConfigPath
+$deploymentRole = Get-ConfigValue -Config $cfg -Names @("mdt.server.role") -Default "main"
+if ($deploymentRole -cnotmatch "^(main|sub)$") {
+    throw "Invalid mdt.server.role in server.properties: expected main or sub"
+}
+# The role is reserved for this property; reject duplicate JVM options.
+$roleOptionSources = @((Get-ConfigValue -Config $cfg -Names @("javaOptions")), (Get-ConfigValue -Config $cfg -Names @("javaOpts")), $env:JAVA_TOOL_OPTIONS, $env:JDK_JAVA_OPTIONS, $env:_JAVA_OPTIONS)
+if ($roleOptionSources | Where-Object { $_ -match '(?i)-Dmdt\.server\.role(?:[=\s]|$)' }) {
+    throw "mdt.server.role must be set only in server.properties"
+}
 $commands = [System.Collections.Generic.List[string]]::new()
 
 $jarName = if (-not (Is-Blank $Jar)) { $Jar.Trim() } else { Get-ConfigValue -Config $cfg -Names @("jar", "serverJar") -Default "" }
@@ -819,6 +833,7 @@ foreach ($rawCode in ((Get-ConfigValue -Config $cfg -Names @("autoRestartIgnoreE
 
 $javaArgs = @()
 $javaArgs += $javaOptions
+$javaArgs += "-Dmdt.server.role=$deploymentRole"
 if ($consoleColorActive -and -not ($javaOptions | Where-Object { $_ -like "-Dorg.jline.terminal.dumb.color=*" })) {
     $javaArgs += "-Dorg.jline.terminal.dumb.color=true"
 }
