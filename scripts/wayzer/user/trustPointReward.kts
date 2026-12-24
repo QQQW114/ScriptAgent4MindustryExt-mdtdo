@@ -6,9 +6,11 @@
 package wayzer.user
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import wayzer.lib.MdtStorage
 import wayzer.lib.PlayerLikedEvent
 import wayzer.lib.PlayerData
@@ -128,7 +130,9 @@ onEnable {
 }
 
 onDisable {
-    flushPendingRewards("disable")
+    withContext(NonCancellable + Dispatchers.IO) {
+        flushPendingRewards("disable")
+    }
 }
 
 listenTo<PlayerLikedEvent> {

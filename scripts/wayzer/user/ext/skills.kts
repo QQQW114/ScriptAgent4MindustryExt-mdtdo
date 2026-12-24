@@ -64,6 +64,7 @@ import mindustry.entities.Effect
 import mindustry.entities.bullet.BulletType
 import mindustry.entities.bullet.ContinuousBulletType
 import mindustry.entities.bullet.LiquidBulletType
+import mindustry.game.Rules
 import mindustry.game.Team
 import mindustry.gen.BlockUnitc
 import mindustry.gen.Call
@@ -82,6 +83,8 @@ import mindustry.world.blocks.defense.turrets.Turret
 import mindustry.world.blocks.defense.turrets.LiquidTurret
 import mindustry.world.blocks.environment.StaticWall
 import wayzer.lib.PlayerData
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.lang.reflect.Modifier
 import java.time.LocalDate
 import java.util.Locale
@@ -110,13 +113,96 @@ fun godMenuAllowed(player: Player): Boolean = with(trustLevel) { isSeniorAdminOr
 fun levelError(player: Player, required: String): String? =
     if (levelOrder(player) >= requiredOrder(required)) null else "需要至少资历 ${required} 级才能使用该技能"
 
-suspend fun spendSkillCost(player: Player, cost: Int, code: String): Boolean {
-    if (cost <= 0) return true
+data class SkillCastContext(
+    val uid: String,
+    val team: Team,
+    val rulesRef: Rules,
+)
+
+fun captureSkillCastContext(player: Player): SkillCastContext = SkillCastContext(
+    uid = PlayerData[player].id,
+    team = player.team(),
+    rulesRef = Vars.state.rules,
+)
+
+/**
+ * 扣除技能使用消耗并返回实扣 MDC：
+ * - 返回 -1：MDC 不足，未扣费；
+ * - 返回 0：免消耗（cost <= 0 或本局免费赞助买单）；
+ * - 返回 > 0：实际扣除的 MDC 数额。
+ */
+suspend fun spendSkillCostAmount(player: Player, cost: Int, code: String): Int {
+    if (cost <= 0) return 0
     SkillCostManager.freeCostSponsor()?.let { sponsor ->
         player.sendMessage("[yellow]本局技能消费由 [white]$sponsor[yellow] 买单，本次免除 [white]$cost MDC")
-        return true
+        return 0
     }
-    return with(trustPoint) { spendTrustPoints(PlayerData[player].id, cost, "Skill:$code") }
+    return if (with(trustPoint) { spendTrustPoints(PlayerData[player].id, cost, "Skill:$code") }) cost else -1
+}
+
+suspend fun spendSkillCost(player: Player, cost: Int, code: String): Boolean =
+    spendSkillCostAmount(player, cost, code) >= 0
+
+suspend fun refundSkillCost(playerUid: String, amount: Int, code: String) {
+    if (amount <= 0) return
+    withContext(Dispatchers.IO) {
+        with(trustPoint) { addCurrentTrustPoints(playerUid, amount, "Skill:$code.refund") }
+    }
+}
+
+fun postSpendStateError(
+    player: Player,
+    ctx: SkillCastContext,
+    requirePlaying: Boolean = true,
+    requireAliveUnit: Boolean = true,
+    requireSameTeam: Boolean = true,
+): String? {
+    if (requirePlaying && (!Vars.state.isPlaying || Vars.state.rules !== ctx.rulesRef)) {
+        return "对局已切换或结束"
+    }
+    if (!Groups.player.contains(player) || player.con == null || PlayerData[player].id != ctx.uid) {
+        return "玩家已离线或登录态变更"
+    }
+    if (requireSameTeam && player.team() != ctx.team) {
+        return "所在队伍已变更"
+    }
+    if (requireAliveUnit) {
+        val unit = player.unit()
+        if (player.dead() || unit == null || !unit.isValid || unit.dead) {
+            return "单位已死亡"
+        }
+    }
+    return null
+}
+
+/**
+ * 异步扣费挂起返回后复核状态；若期间状态已失效，自动退还实扣 MDC 并提示原因。
+ */
+suspend fun abortSkillSpendIfInvalid(
+    player: Player,
+    ctx: SkillCastContext,
+    paidAmount: Int,
+    code: String,
+    requirePlaying: Boolean = true,
+    requireAliveUnit: Boolean = true,
+    requireSameTeam: Boolean = true,
+    extraError: (() -> String?)? = null,
+): String? {
+    val reason = postSpendStateError(
+        player = player,
+        ctx = ctx,
+        requirePlaying = requirePlaying,
+        requireAliveUnit = requireAliveUnit,
+        requireSameTeam = requireSameTeam,
+    ) ?: extraError?.invoke() ?: return null
+    if (paidAmount > 0) {
+        refundSkillCost(ctx.uid, paidAmount, code)
+    }
+    val suffix = if (paidAmount > 0) "已退还 $paidAmount MDC，未进冷却。" else "未扣除 MDC，未进冷却。"
+    if (Groups.player.contains(player) && player.con != null) {
+        player.sendMessage("[yellow]技能释放中止（$reason）：$suffix")
+    }
+    return reason
 }
 
 fun canAffordSkillCost(player: Player, cost: Int): Boolean {
