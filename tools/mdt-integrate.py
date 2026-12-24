@@ -383,7 +383,8 @@ def record_verify(cache, path, expected=None):
         raise ValueError("env_incomplete")
     covers = []
     if scope in ("cold", "cold+clearCache"):
-        if (data["action"] not in ("verify", "start") or fp["database"] not in ("H2", "PostgreSQL")
+        if (data["action"] not in ("verify", "start") or fp["database"] != "PostgreSQL"
+                or metrics.get("postgresqlProviderReady") is not True
                 or not fp["java"].isdigit() or fp["serverJar"] in ("N/A", "unknown")
                 or metrics["scriptsErrors"] != 0 or metrics["scriptDiagParsed"] is not True
                 or metrics["scriptDiagFailed"] != 0 or metrics["rootCommands"] <= 0
@@ -423,6 +424,10 @@ def lookup(records, check, tree, env):
             continue
         if record["scope"] in ("cold", "cold+clearCache") and not verified_scripts(record):
             reasons.add("unverified_server_scripts")
+            continue
+        if check in (COLD, CLEAR) and (record["fingerprint"].get("database") != "PostgreSQL"
+                                      or record["metrics"].get("postgresqlProviderReady") is not True):
+            reasons.add("unverified_postgresql")
             continue
         fields = env if check in WINDOWS else ("osFamily", "java", "serverJar", "scriptAgentJar", "database")
         mismatch = [f"env_{k}_mismatch" for k in fields if record["fingerprint"].get(k) != env[k]]

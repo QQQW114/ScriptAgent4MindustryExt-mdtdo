@@ -24,10 +24,10 @@
 | 能力类别 | 涵盖范围 | Windows | macOS / Linux |
 |---|---|---|---|
 | **跨平台核心开发与验收** | `context`、`doctor`、`setup`、`check`、`env-check`、`status`、`start`、`stop`、`cmd`、`reload`、`verify`、`smoke-biz`、`logs`、`diff-subserver`、`sync-subserver`、`menu-preview` | 支持（`mdt-dev.py` 主入口；`mdt-dev.ps1` 为 Windows 后端/薄转发） | 支持（`mdt-dev.py` + `start-server.sh`） |
-| **数据库路径标注** | H2 文件库 vs PostgreSQL 17（工具自动识别 `config.conf` 并在摘要中区分） | 支持 | 支持 |
+| **数据库路径标注** | 正式冷启动验收使用独立 PostgreSQL 测试库；配置检测仅用于预检 | 支持 | 支持 |
 | **Windows 专属能力** | `smoke-web`（`stats-web/server/*.ps1` HttpListener）、`smoke-email`（仅主服 `email-service/server.ps1` HttpListener）、`updater/*.ps1` 自动更新器、`wayzer/reGrief/trafficMonitor.kts`（依赖 Windows `netstat -e` 网卡采样） | 支持 | 不支持（摘要明确标注为未覆盖的 Windows 专属项） |
 
-> 验收口径红线：未在对应平台或数据库上实测的项目，摘要 JSON 与交付说明必须诚实标出未测项（例如 Windows 下运行会标注未在 macOS 实测，H2 环境会标注未测 PostgreSQL，非 B513 JAR 会标注未测 B513 基线）。
+> 验收口径红线：未在对应平台或数据库上实测的项目，摘要 JSON 与交付说明必须诚实标出未测项（例如 Windows 下运行会标注未在 macOS 实测，H2 本地诊断不算 PostgreSQL 验收，非 B513 JAR 会标注未测 B513 基线）。
 
 ### 1.3 干净克隆准备步骤
 
@@ -159,7 +159,9 @@ pwsh -NoProfile -File tools\sync-repo.ps1 -Action push
 
 ---
 
-## 5. H2 数据库本地排查速查
+正式冷启动仍使用原 `verify --mode cold` 或 `verify -Mode cold` 命令。先在隔离测试服 `config/scripts/data/config.conf` 中为 `coreLibrary/DBConnector` 显式设置测试库的 PostgreSQL JDBC URL；禁止使用生产库或复制生产凭据。工具先核对目标配置，随后从本次启动器的新日志确认 PostgreSQL 连接池已建立、表结构初始化后的 Provider 已注册，仅在摘要记录布尔证据 `metrics.postgresqlProviderReady`。H2、缺少运行时证据的旧摘要/缓存不能覆盖正式冷启动或清缓存验收。存储专项仍需对隔离 PostgreSQL 执行对应的业务回归，冷启动不替代该证据。
+
+## 5. 历史 H2 数据库本地排查（不用于正式验收）
 
 默认数据库：`mdtserver/config/scripts/data/h2DB.db`（`user=""`、`password=""`，仅在停服或确认文件锁安全时离线查询）：
 

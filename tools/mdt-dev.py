@@ -330,6 +330,23 @@ def get_script_agent_jar_name(target_server_dir: Optional[str]) -> str:
     return jars[0].name if jars else "N/A"
 
 
+def target_has_postgresql_url(server_dir: str) -> bool:
+    """Check the actual target config, never a source-tree copy or a dev-local hint."""
+    try:
+        lines = (Path(server_dir) / "config/scripts/data/config.conf").read_text(encoding="utf-8-sig").splitlines()
+    except (OSError, UnicodeError):
+        return False
+    key = re.compile(r'(?:^|[{,])\s*"?(?:[\w./-]+\.)?url"?\s*[=:]\s*"?jdbc:postgresql:', re.IGNORECASE)
+    return any(key.search(line) for line in lines if not line.lstrip().startswith(("#", "//")))
+
+
+def postgresql_provider_ready(content: str) -> bool:
+    """Only a backend label is retained; never copy JDBC connection details into the summary."""
+    pools = list(re.finditer(r"\[数据库\] 连接池已建立\(([^)\r\n]+)\):", content))
+    return (bool(pools) and all(m[1] == "PostgreSQL" for m in pools)
+            and "[数据库] SA 3.4 Database Provider 已注册" in content[pools[-1].end():])
+
+
 def get_server_database_type(target_server_dir: Optional[str], local_cfg: Optional[Dict[str, Any]] = None) -> str:
     candidates: List[Path] = []
     if target_server_dir:
@@ -2482,6 +2499,8 @@ class MdtDevApp:
             LEGACY_PID_FILE.unlink(missing_ok=True)
             logs_dir.mkdir(parents=True, exist_ok=True)
 
+            previous_consoles = set(logs_dir.glob("console-*.log"))
+            pg_ready = False
             start_wall_epoch = time.time()
             fam = get_os_family()
 
@@ -2616,6 +2635,9 @@ class MdtDevApp:
                         continue
                     try:
                         content = cf.read_text(encoding="utf-8", errors="replace")
+                        if (meta and meta.get("consoleLog") and cf == Path(str(meta["consoleLog"]))
+                                and cf not in previous_consoles):
+                            pg_ready = postgresql_provider_ready(content)
                         if not banner_line:
                             bm = banner_re.search(content)
                             if bm:
@@ -2719,6 +2741,7 @@ class MdtDevApp:
 
             if run_report is not None:
                 m = run_report.setdefault("metrics", {})
+                m["postgresqlProviderReady"] = pg_ready
                 m["banner"] = banner_line
                 m["scriptsTotal"] = banner_total
                 m["scriptsLoaded"] = banner_loaded
@@ -2738,6 +2761,8 @@ class MdtDevApp:
                 run_report["javaPid"] = int(meta.get("javaPid") or 0) if meta else 0
 
             fail_reasons: List[str] = []
+            if require_scripts_match and not pg_ready:
+                fail_reasons.append("本次冷启动未确认 PostgreSQL 连接池及数据库 Provider 就绪，不能通过正式验收。")
             if banner_total <= 0 or banner_errs != 0:
                 fail_reasons.append(f"启动汇总异常：{banner_line}（要求 scriptsTotal>0 且 出错0）")
             if not socket_ok:
@@ -3284,6 +3309,8 @@ class MdtDevApp:
                 srv_dir = self.get_effective_server_dir()
                 self.assert_safe_server_dir(srv_dir, "verify")
 
+                if not target_has_postgresql_url(srv_dir):
+                    raise RuntimeError("正式冷启动验收仅使用隔离 PostgreSQL 测试库；目标 config.conf 缺少明确的 PostgreSQL JDBC URL。")
                 lock_handle = self.enter_server_dir_lock(srv_dir, "verify", wait_lock_sec)
                 started_server = False
                 try:

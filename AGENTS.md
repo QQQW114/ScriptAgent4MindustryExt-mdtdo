@@ -30,6 +30,8 @@
 
 ## 5. 强制验收矩阵
 
+> 正式冷启动及存储验收使用独立 PostgreSQL 测试库；不连生产，不以 H2 或仅声明驱动的配置代替 PostgreSQL 实测。
+
 > **`check` 仅做秒级文本/路径预检，不编译 Kotlin 也不启动 JVM，绝不可替代服务端冷启动验收。**
 
 | 改动范围 | 必跑验收命令（主入口 `python tools/mdt-dev.py`，Windows 后端亦可用 `tools/mdt-dev.ps1`） | 交付实测证据 |
