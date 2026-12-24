@@ -1885,7 +1885,7 @@ private suspend fun executeSinglePulseLocked(
 
     val snap = MdtStorage.loadStockV2MarketSnapshot()
     if (forceEventSymbol != null && expectedEventGeneration != null &&
-        snap.symbols.none { it.symbol == forceEventSymbol && it.listingGeneration == expectedEventGeneration && it.lastPriceMilli > 0L })
+        snap.symbols.none { it.symbol == forceEventSymbol && it.listingGeneration == expectedEventGeneration && listingCloseMilli(it.lastPriceMilli) > 0L })
         throw ManualStockEventUnavailable()
     val nextSeq = snap.state.pulseSeq + 1L
     val thresholdMs = effectiveRoundMinutes.coerceAtLeast(1) * 60_000L
@@ -1897,7 +1897,7 @@ private suspend fun executeSinglePulseLocked(
     if (shouldTriggerEvent) {
         val rng = ThreadLocalRandom.current()
         val available = snap.symbols.filter {
-            it.symbol in eventsBySymbol && it.lastPriceMilli > 0L && parseDrawQueueCompact(it.drawQueueCompact).isEmpty()
+            it.symbol in eventsBySymbol && listingCloseMilli(it.lastPriceMilli) > 0L && parseDrawQueueCompact(it.drawQueueCompact).isEmpty()
         }.map { it.symbol }
         // Keep the original odds for every automatic event. Never transfer a delisted symbol's draw.
         val target = when (forceEventSymbol) {
@@ -2654,7 +2654,7 @@ private suspend fun doAdminDrawAppend(player: Player?, symbol: String, tokenRaw:
             val cur = snap.symbols.firstOrNull { it.symbol == sym } ?: return@withLock -1
             val list = parseDrawQueueCompact(cur.drawQueueCompact).toMutableList()
             if (expectedGeneration != null && cur.listingGeneration != expectedGeneration) return@withLock -5
-            if (cur.lastPriceMilli == 0L) return@withLock -3
+            if (listingCloseMilli(cur.lastPriceMilli) == 0L) return@withLock -3
             if (list.any { it.isAbs && listingCloseMilli(it.value) == 0L }) return@withLock -4
             if (list.size >= MAX_DRAW_QUEUE) return@withLock -2
             list += parsed
@@ -2666,7 +2666,7 @@ private suspend fun doAdminDrawAppend(player: Player?, symbol: String, tokenRaw:
     return when (sizeAfter) {
         -1 -> StockV2ActionResult(false, "未找到标的：$sym")
         -5 -> StockV2ActionResult(false, "$sym 已重新上市，旧操盘页面失效；请刷新后重试。")
-        -3 -> StockV2ActionResult(false, "$sym 正处于退市冷却或代际已变，未预设行情。")
+        -3 -> StockV2ActionResult(false, "$sym 待退市、处于退市冷却或代际已变，未预设行情。")
         -4 -> StockV2ActionResult(false, "$sym 队列已包含归零退市，不能在其后追加行情。")
         -2 -> StockV2ActionResult(false, "$sym 手绘队列已满（最多 $MAX_DRAW_QUEUE 根）。")
         else -> {
@@ -2689,12 +2689,16 @@ private suspend fun doAdminDrawSet(player: Player?, symbol: String, sequenceRaw:
     val kept = tokens
     val saved = withContext(Dispatchers.IO) {
         marketMutex.withLock {
-            val ok = MdtStorage.updateStockV2DrawQueue(sym, encodeDrawQueueCompact(kept), expectedGeneration)
+            val current = MdtStorage.loadStockV2MarketSnapshot().symbols.firstOrNull { it.symbol == sym }
+                ?: return@withLock false
+            if (listingCloseMilli(current.lastPriceMilli) == 0L) return@withLock false
+            val generation = expectedGeneration ?: current.listingGeneration
+            val ok = MdtStorage.updateStockV2DrawQueue(sym, encodeDrawQueueCompact(kept), generation)
             refreshMarketSnapshotLocked()
             ok
         }
     }
-    if (!saved) return StockV2ActionResult(false, "$sym 正处于退市冷却或代际已变，未预设行情。")
+    if (!saved) return StockV2ActionResult(false, "$sym 待退市、处于退市冷却或代际已变，未预设行情。")
     logger.info("[StockMarket] 手绘覆盖 by=${player?.name ?: "CONSOLE"} sym=$sym len=${kept.size} raw=${encodeDrawQueueCompact(kept)}")
     return StockV2ActionResult(true, "已设置 $sym 手绘队列（${kept.size} 根）：${kept.joinToString(" ") { it.displayLabel() }}")
 }
@@ -2775,7 +2779,7 @@ private suspend fun doAdminTriggerEvent(player: Player?, symbol: String? = null,
                 executeSinglePulseLocked(roundMillisDelta = 0L, forceEventSymbol = sym ?: "*", expectedEventGeneration = expectedGeneration)
             } catch (_: ManualStockEventUnavailable) { null }
         }
-    } ?: return StockV2ActionResult(false,"标的已退市、有待执行的手绘或无可用事件，未推进行情")
+    } ?: return StockV2ActionResult(false,"标的待退市、已退市、有待执行的手绘或无可用事件，未推进行情")
     dispatchPulseNotifications(outcome)
     val headline = outcome.triggeredEvent?.headline ?: return StockV2ActionResult(false, "没有可用的在市标的事件；未触发事件")
     logger.info("[StockMarket] 手动触发事件 by=${player?.name ?: "CONSOLE"} pulse=${outcome.pulseSeq} text=$headline")
@@ -3829,15 +3833,16 @@ private fun simulatePendingBars(
     val highLimit = StockV2DebtRisk.priceBounds(basePriceMilli).high
     var open = lastPriceMilli.coerceIn(0L, highLimit)
     for ((i, tok) in queue.withIndex()) {
-        if (open == 0L) break
-        val close = if (tok.isAbs) {
+        if (listingCloseMilli(open) == 0L) break
+        val rawClose = if (tok.isAbs) {
             tok.value.coerceIn(0L, highLimit)
         } else {
             BigDecimal.valueOf(open).multiply(BigDecimal.valueOf(10_000L + tok.value))
                 .divide(BigDecimal.valueOf(10_000L), 0, RoundingMode.HALF_UP)
                 .coerceIn(BigDecimal.ZERO, BigDecimal.valueOf(highLimit)).longValueExact()
         }
-        val spread = abs(close - open).coerceAtLeast((open * 0.015).roundToLong())
+        val close = listingCloseMilli(rawClose)
+        val spread = abs(rawClose - open).coerceAtLeast((open * 0.015).roundToLong())
         val wick = if (tok.isSpike) (spread * 1.4).roundToLong() else (spread * 0.35).roundToLong()
         val maxBody = max(open, close)
         val high = maxBody + minOf(wick, highLimit - maxBody)
@@ -6071,6 +6076,7 @@ private suspend fun openAdminDebugModal(player: Player) {
                 } else {
                     val history = parseBarsCompact(rec.barsCompact)
                     val queue = parseDrawQueueCompact(rec.drawQueueCompact)
+                    val noFutureQuote = listingCloseMilli(rec.lastPriceMilli) == 0L
                     val pendingBars = simulatePendingBars(rec.lastPriceMilli, market.state.pulseSeq, queue, rec.basePriceMilli)
                     val combined = history + pendingBars
                     val bodyBuilder: UiContainerScope.() -> Unit = {
@@ -6093,7 +6099,7 @@ private suspend fun openAdminDebugModal(player: Player) {
                         )
                         row()
                         tintedPlate(bgColor = STOCK_BG_SURFACE, accentBarColor = MenuV4Theme.ACCENT, padV = 5f, padH = 8f, cell = { growX(); padTop(4f); padBottom(6f) }) {
-                            val queueText = if (rec.lastPriceMilli == 0L) "${formatRelistCooldown(rec.delistedAt)}；冷却期间不能预设行情，可直接点击下方「立即上市」" else if (queue.isEmpty()) "空（按自然随机引擎推进）" else queue.joinToString(" → ") { it.displayLabel() }
+                            val queueText = if (rec.lastPriceMilli == 0L) "${formatRelistCooldown(rec.delistedAt)}；冷却期间不能预设行情，可直接点击下方「立即上市」" else if (noFutureQuote) "收盘价低于 1 MDC，等待下一轮退市结算，不再接受手绘或事件。" else if (queue.isEmpty()) "空（按自然随机引擎推进）" else queue.joinToString(" → ") { it.displayLabel() }
                             label(
                                 "${MenuV4Theme.tint(MenuV4Theme.ACCENT, "待走队列 (${queue.size}/$MAX_DRAW_QUEUE)")}  ${MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, queueText)}",
                                 align = "left",
@@ -6104,22 +6110,22 @@ private suspend fun openAdminDebugModal(player: Player) {
                         row()
                         table(cell = { growX(); padBottom(4f) }) {
                             defaults { height(34f); pad(2f); growX(); uniformX(); minWidth(0f) }
-                            button(MenuV4Theme.tint(COLOR_UP, "小涨+2%"), style = "flatBordert", id = "stock_dbg_up2", disabled = rec.lastPriceMilli == 0L, action = appendAct("stock_dbg_up2", "pct:+200"))
-                            button(MenuV4Theme.tint(COLOR_UP, "大涨+6%"), style = "flatBordert", id = "stock_dbg_up6", disabled = rec.lastPriceMilli == 0L, action = appendAct("stock_dbg_up6", "pct:+600"))
-                            button(MenuV4Theme.tint(COLOR_UP, "暴拉+12%"), style = "flatBordert", id = "stock_dbg_up12", disabled = rec.lastPriceMilli == 0L, action = appendAct("stock_dbg_up12", "pct:+1200"))
+                            button(MenuV4Theme.tint(COLOR_UP, "小涨+2%"), style = "flatBordert", id = "stock_dbg_up2", disabled = noFutureQuote, action = appendAct("stock_dbg_up2", "pct:+200"))
+                            button(MenuV4Theme.tint(COLOR_UP, "大涨+6%"), style = "flatBordert", id = "stock_dbg_up6", disabled = noFutureQuote, action = appendAct("stock_dbg_up6", "pct:+600"))
+                            button(MenuV4Theme.tint(COLOR_UP, "暴拉+12%"), style = "flatBordert", id = "stock_dbg_up12", disabled = noFutureQuote, action = appendAct("stock_dbg_up12", "pct:+1200"))
                         }
                         row()
                         table(cell = { growX(); padBottom(6f) }) {
                             defaults { height(34f); pad(2f); growX(); uniformX(); minWidth(0f) }
-                            button(MenuV4Theme.tint(COLOR_DOWN, "小跌-2%"), style = "flatBordert", id = "stock_dbg_dn2", disabled = rec.lastPriceMilli == 0L, action = appendAct("stock_dbg_dn2", "pct:-200"))
-                            button(MenuV4Theme.tint(COLOR_DOWN, "跳水-6%"), style = "flatBordert", id = "stock_dbg_dn6", disabled = rec.lastPriceMilli == 0L, action = appendAct("stock_dbg_dn6", "pct:-600"))
-                            button(MenuV4Theme.tint(COLOR_DOWN, "插针-12%"), style = "flatBordert", id = "stock_dbg_spike12", disabled = rec.lastPriceMilli == 0L, action = appendAct("stock_dbg_spike12", "pct:-1200s"))
+                            button(MenuV4Theme.tint(COLOR_DOWN, "小跌-2%"), style = "flatBordert", id = "stock_dbg_dn2", disabled = noFutureQuote, action = appendAct("stock_dbg_dn2", "pct:-200"))
+                            button(MenuV4Theme.tint(COLOR_DOWN, "跳水-6%"), style = "flatBordert", id = "stock_dbg_dn6", disabled = noFutureQuote, action = appendAct("stock_dbg_dn6", "pct:-600"))
+                            button(MenuV4Theme.tint(COLOR_DOWN, "插针-12%"), style = "flatBordert", id = "stock_dbg_spike12", disabled = noFutureQuote, action = appendAct("stock_dbg_spike12", "pct:-1200s"))
                         }
                         row()
                         table(cell = { growX(); padBottom(3f) }) {
                             defaults { height(36f); pad(2f); growX(); uniformX(); minWidth(0f) }
                             iconTextButton(MenuV4Theme.tint(MenuV4Theme.SUCCESS, "立即步进"), icon = "play", iconColor = MenuV4Theme.SUCCESS, style = "defaultt", id = "stock_dbg_step", action = stepAct)
-                            iconTextButton(MenuV4Theme.tint(MenuV4Theme.INFO, "触发本股事件"), icon = "star", iconColor = MenuV4Theme.INFO, style = "flatBordert", id = "stock_dbg_event", disabled = rec.lastPriceMilli == 0L, action = eventAct)
+                            iconTextButton(MenuV4Theme.tint(MenuV4Theme.INFO, "触发本股事件"), icon = "star", iconColor = MenuV4Theme.INFO, style = "flatBordert", id = "stock_dbg_event", disabled = noFutureQuote, action = eventAct)
                             iconTextButton("撤销末根", icon = "undo", style = "flatBordert", disabled = rec.lastPriceMilli == 0L || queue.isEmpty(), id = "stock_dbg_pop", action = popAct)
                         }
                         row()

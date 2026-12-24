@@ -39,14 +39,31 @@ def wiring():
         require_in_order(fn, "newOrderQuoteError(cachedMarketSnapshot, spec.symbol, expectedGeneration)",
                          "MdtStorage."+call+"(")
     assert MARKET.count("it.isAbs && listingCloseMilli(it.value) == 0L") == 2
+    event = function("private suspend fun executeSinglePulseLocked(", "val generations = snap.symbols")
+    assert event.count("listingCloseMilli(it.lastPriceMilli) > 0L") == 2
+    append_draw = function("private suspend fun doAdminDrawAppend(", "private suspend fun doAdminDrawSet(")
+    set_draw = function("private suspend fun doAdminDrawSet(", "private suspend fun doAdminDrawPopLast(")
+    require_in_order(append_draw, "if (listingCloseMilli(cur.lastPriceMilli) == 0L)", "MdtStorage.updateStockV2DrawQueue(")
+    require_in_order(set_draw, "if (listingCloseMilli(current.lastPriceMilli) == 0L)", "MdtStorage.updateStockV2DrawQueue(")
+    preview = function("private fun simulatePendingBars(", "private class StockTradeDockState(")
+    require_in_order(preview, "if (listingCloseMilli(open) == 0L) break", "val close = listingCloseMilli(rawClose)",
+                     "StockV2Bar(basePulseSeq + i + 1L, open, high, low, close)", "open = close")
     assert "if (MdtStorage.relistDueStockV2Symbols() > 0)" in MARKET
 
 
 def kotlin_source():
     rule = re.search(r"^private val DELIST_BELOW_MILLI = [^\n]+\nprivate fun listingCloseMilli\([^\n]+", MARKET, re.M)
     guard = re.search(r"^private fun newOrderQuoteError\([^\n]+\n.*?^}", MARKET, re.M | re.S)
-    assert rule and guard
-    return "\n".join((rule[0], """
+    bar = re.search(r"^private data class StockV2Bar\(\n.*?^\)", MARKET, re.M | re.S)
+    preview = re.search(r"^private fun simulatePendingBars\(\n.*?^}", MARKET, re.M | re.S)
+    risk = (ROOT / "scripts/wayzer/lib/StockV2DebtRisk.kt").read_text(encoding="utf-8")
+    bounds = [line for line in risk.splitlines() if line.strip().startswith((
+        "const val MAX_PRICE_MILLI =", "data class Bounds(", "fun priceBounds("))]
+    assert rule and guard and bar and preview and len(bounds) == 3
+    return "\n".join(("import java.math.*\nimport kotlin.math.*", rule[0], bar[0],
+                      "object StockV2DebtRisk {", *bounds, "}",
+                      "private data class StockV2DrawToken(val isAbs: Boolean, val value: Long, val isSpike: Boolean=false)",
+                      preview[0], """
 object MdtStorage {
     data class Symbol(val symbol: String, val listingGeneration: Long, val lastPriceMilli: Long)
     data class StockV2MarketSnapshot(val symbols: List<Symbol>)
@@ -67,7 +84,17 @@ fun main() {
     check(newOrderQuoteError(quote(1001), "TEST", 1) == null)
     check(newOrderQuoteError(quote(2000, 2), "TEST", 1) != null)
     check(newOrderQuoteError(quote(2000, 2), "TEST", 2) == null)
-    println("Stock delist close/quote: 13 checks PASS")
+    fun absPrice(milli: Long) = StockV2DrawToken(true, milli)
+    fun bars(open: Long, vararg queue: StockV2DrawToken) =
+        simulatePendingBars(open, 40L, queue.toList(), 2000L)
+    check(bars(999L, absPrice(2000L)).isEmpty())
+    val retired = bars(2000L, absPrice(999L), absPrice(3000L)).single()
+    check(retired.closeMilli == 0L && retired.lowMilli == 0L && retired.pulseSeq == 41L)
+    val flat = bars(2000L, absPrice(1000L), absPrice(1001L))
+    check(flat.map { it.closeMilli } == listOf(1000L, 1001L))
+    check(flat.first().lowMilli < 1000L && flat.first().closeMilli == 1000L)
+    check(bars(1000L, StockV2DrawToken(false, -10L), absPrice(2000L)).single().closeMilli == 0L)
+    println("Stock delist close/quote/preview: 18 checks PASS")
 }
 """))
 
