@@ -67,6 +67,38 @@ import kotlin.random.Random
 private val skillsCore = contextScript<Skills>()
 private fun levelError(player: Player, required: String): String? = skillsCore.levelError(player, required)
 private suspend fun spendSkillCost(player: Player, cost: Int, code: String): Boolean = skillsCore.spendSkillCost(player, cost, code)
+private suspend fun spendOrAbort(
+    player: Player,
+    cost: Int,
+    code: String,
+    displayName: String,
+    requirePlaying: Boolean = true,
+    requireAliveUnit: Boolean = true,
+    requireSameTeam: Boolean = true,
+    extraError: (() -> String?)? = null,
+) {
+    val ctx = skillsCore.captureSkillCastContext(player)
+    val paid = skillsCore.spendSkillCostAmount(player, cost, code)
+    if (paid < 0) {
+        if (Groups.player.contains(player) && player.con != null) {
+            player.sendMessage("[red]MDC不足：${displayName}需要 ${cost} MDC")
+        }
+        CommandInfo.Return()
+    }
+    if (skillsCore.abortSkillSpendIfInvalid(
+            player = player,
+            ctx = ctx,
+            paidAmount = paid,
+            code = code,
+            requirePlaying = requirePlaying,
+            requireAliveUnit = requireAliveUnit,
+            requireSameTeam = requireSameTeam,
+            extraError = extraError,
+        ) != null
+    ) {
+        CommandInfo.Return()
+    }
+}
 private val playerTitle get() = skillsCore.playerTitle
 private val skillHealColor: Color get() = skillsCore.skillHealColor
 private fun setCoreZone(player: Player, range: IntRange) = skillsCore.setCoreZone(player, range)
@@ -279,8 +311,9 @@ command("shield", "2级技能：护盾".with(), commands = SkillCommands) {
     attr(SkillPrecheck); attr(SkillNoPvp); attr(SkillCooldown(120_000))
     skillBody {
         levelError(player, "2")?.let { returnReply("[red]$it".with()) }
-        val unit = player.unit() ?: returnReply("[red]无法获取当前单位".with())
-        if (!spendSkillCost(player, 2, "shield")) returnReply("[red]MDC不足：护盾需要 2 MDC".with())
+        if (player.unit() == null) returnReply("[red]无法获取当前单位".with())
+        spendOrAbort(player, 2, "shield", "护盾")
+        val unit = player.unit()!!
         unit.shield(unit.maxHealth)
         broadcastSkill("护盾")
     }
@@ -291,8 +324,9 @@ command("health", "2级技能：范围治愈".with(), commands = SkillCommands) 
     attr(SkillPrecheck); attr(SkillNoPvp); attr(SkillCooldown(120_000))
     skillBody {
         levelError(player, "2")?.let { returnReply("[red]$it".with()) }
-        val unit = player.unit() ?: returnReply("[red]无法获取当前单位".with())
-        if (!spendSkillCost(player, 2, "health")) returnReply("[red]MDC不足：范围治愈需要 2 MDC".with())
+        if (player.unit() == null) returnReply("[red]无法获取当前单位".with())
+        spendOrAbort(player, 2, "health", "范围治愈")
+        val unit = player.unit()!!
         val radius = 200f
         var healedUnits = 0
         var healedBuilds = 0
@@ -304,14 +338,18 @@ command("health", "2级技能：范围治愈".with(), commands = SkillCommands) 
                 Call.effect(Fx.heal, it.x, it.y, 0f, skillHealColor)
                 healedUnits++
             }
-        Groups.build.toList()
-            .filter { it.team == unit.team && it.dst(unit) < radius && it.damaged() }
-            .forEach {
-                it.heal((it.maxHealth * 0.2f).coerceAtLeast(25f))
-                notifyHealthChangedCompat(it)
-                Call.effect(Fx.healBlock, it.x, it.y, it.block.size.toFloat(), skillHealColor)
-                healedBuilds++
+        val teamBuilds = mutableListOf<mindustry.gen.Building>()
+        unit.team.data().buildings.each { b ->
+            if (b.isValid && !b.dead && b.dst(unit) < radius && b.damaged()) {
+                teamBuilds += b
             }
+        }
+        teamBuilds.forEach {
+            it.heal((it.maxHealth * 0.2f).coerceAtLeast(25f))
+            notifyHealthChangedCompat(it)
+            Call.effect(Fx.healBlock, it.x, it.y, it.block.size.toFloat(), skillHealColor)
+            healedBuilds++
+        }
         Call.effect(Fx.healWave, unit.x, unit.y, radius, skillHealColor)
         player.sendMessage("[green]范围治愈完成：单位 [white]$healedUnits[green]，建筑 [white]$healedBuilds")
         broadcastSkill("范围治愈")
@@ -323,8 +361,9 @@ command("fullheal", "2级技能：完全痊愈".with(), commands = SkillCommands
     attr(SkillPrecheck); attr(SkillNoPvp); attr(SkillCooldown(120_000))
     skillBody {
         levelError(player, "2")?.let { returnReply("[red]$it".with()) }
-        val unit = player.unit() ?: returnReply("[red]无法获取当前单位".with())
-        if (!spendSkillCost(player, 5, "fullheal")) returnReply("[red]MDC不足：完全痊愈需要 5 MDC".with())
+        if (player.unit() == null) returnReply("[red]无法获取当前单位".with())
+        spendOrAbort(player, 5, "fullheal", "完全痊愈")
+        val unit = player.unit()!!
         unit.health = unit.maxHealth
         unit.heal(unit.maxHealth)
         Call.effect(Fx.heal, unit.x, unit.y, 0f, skillHealColor)
@@ -341,23 +380,31 @@ command("fortune", "2级技能：查看今日运势".with(), commands = SkillCom
         val uid = PlayerData[player].id
         val today = LocalDate.now().toString()
         val key = "skill.fortune.$uid.lastDate"
-        if (MdtStorage.getSetting(key) == today) {
+        val alreadyChecked = withContext(Dispatchers.IO) { MdtStorage.getSetting(key) == today }
+        if (alreadyChecked) {
             returnReply("[yellow]今天已经查看过今日运势了，明天再来吧。".with())
         }
+        if (!Groups.player.contains(player) || player.con == null || PlayerData[player].id != uid) {
+            CommandInfo.Return()
+        }
 
-        MdtStorage.setSetting(key, today)
         val fortune = dailyFortunes.random()
-        player.sendMessage(fortune.message)
-        if (fortune.grantTitle) {
-            val titleCode = DAILY_FORTUNE_TITLE_CODE
-            val titleDisplay = DAILY_FORTUNE_TITLE_DISPLAY
-            val granted = with(playerTitle) {
-                grantTitle(uid, titleCode, titleDisplay, "今日运势大吉奖励")
+        val granted = withContext(Dispatchers.IO) {
+            MdtStorage.setSetting(key, today)
+            if (fortune.grantTitle) {
+                with(playerTitle) {
+                    grantTitle(uid, DAILY_FORTUNE_TITLE_CODE, DAILY_FORTUNE_TITLE_DISPLAY, "今日运势大吉奖励")
+                }
+            } else false
+        }
+        if (Groups.player.contains(player) && player.con != null) {
+            player.sendMessage(fortune.message)
+            if (fortune.grantTitle) {
+                player.sendMessage(
+                    if (granted) "[gold]你获得了 ${DAILY_FORTUNE_TITLE_DISPLAY}[gold] 称号，可在 /title 中佩戴。"
+                    else "[gold]你再次抽到了大吉，${DAILY_FORTUNE_TITLE_DISPLAY}[gold] 称号已经属于你了。"
+                )
             }
-            player.sendMessage(
-                if (granted) "[gold]你获得了 ${titleDisplay}[gold] 称号，可在 /title 中佩戴。"
-                else "[gold]你再次抽到了大吉，${titleDisplay}[gold] 称号已经属于你了。"
-            )
         }
         broadcast(
             "[yellow]{player.name}[white]查看了今日运势：[accent]{fortune}[white]。".with(
@@ -375,8 +422,11 @@ command("monoMother", "2级技能：递归mono".with(), commands = SkillCommands
     skillBody {
         levelError(player, "2")?.let { returnReply("[red]$it".with()) }
         if (Vars.state.rules.bannedBlocks.contains(Blocks.airFactory)) returnReply("[red]该地图空军工厂已禁封，禁止召唤mono".with())
-        val unit = player.unit() ?: returnReply("[red]无法获取当前单位".with())
-        if (!spendSkillCost(player, 2, "monoMother")) returnReply("[red]MDC不足：递归mono需要 2 MDC".with())
+        if (player.unit() == null) returnReply("[red]无法获取当前单位".with())
+        spendOrAbort(player, 2, "monoMother", "递归mono") {
+            if (Vars.state.rules.bannedBlocks.contains(Blocks.airFactory)) "该地图空军工厂已禁封" else null
+        }
+        val unit = player.unit()!!
         UnitTypes.mono.create(player.team()).apply {
             abilities = arrayOf(UnitSpawnAbility(UnitTypes.mono, 100f, x, y))
             set(unit.x, unit.y)
@@ -410,9 +460,17 @@ command("sourcelottery", "2级技能：欧皇物品源".with(), commands = Skill
         levelError(player, "2")?.let { returnReply("[red]$it".with()) }
         // 出生点保护（2026-09-27 口径①）：方块就放在脚下，压到 Blocks.spawn 标记会占住刷怪点。
         spawnOverlapError(player, 0..0, "欧皇物品源")?.let { returnReply(it.with()) }
-        val tile = player.unit()?.tileOn() ?: returnReply("[red]无法获取脚下位置".with())
-        if (tile.block() != Blocks.air) returnReply("[red]脚下已有方块，不能抽取物品源".with())
-        if (!spendSkillCost(player, 2, "sourcelottery")) returnReply("[red]MDC不足：欧皇物品源需要 2 MDC".with())
+        val preTile = player.unit()?.tileOn() ?: returnReply("[red]无法获取脚下位置".with())
+        if (preTile.block() != Blocks.air) returnReply("[red]脚下已有方块，不能抽取物品源".with())
+        val tx = preTile.x.toInt()
+        val ty = preTile.y.toInt()
+        spendOrAbort(player, 2, "sourcelottery", "欧皇物品源") {
+            val cur = Vars.world.tile(tx, ty)
+            if (cur == null || cur.block() != Blocks.air) "目标地块已被占用"
+            else if (cur.overlay() == Blocks.spawn) "目标地块为出生点"
+            else null
+        }
+        val tile = Vars.world.tile(tx, ty)!!
         val block = if (Random.nextInt(100) == 0) Blocks.itemSource else Blocks.sorter
         tile.setNet(block, player.team(), 0)
         broadcastSkill(if (block == Blocks.itemSource) "欧皇物品源" else "分类器安慰奖")
@@ -426,9 +484,17 @@ command("coreshard", "2级技能：小伙子,来点读品？".with(), commands =
         levelError(player, "2")?.let { returnReply("[red]$it".with()) }
         // 出生点保护（2026-09-27 口径①）：方块就放在脚下，压到 Blocks.spawn 标记会占住刷怪点。
         spawnOverlapError(player, 0..0, "读品")?.let { returnReply(it.with()) }
-        val tile = player.unit()?.tileOn() ?: returnReply("[red]无法获取脚下位置".with())
-        if (tile.block() != Blocks.air) returnReply("[red]脚下已有方块".with())
-        if (!spendSkillCost(player, 2, "coreshard")) returnReply("[red]MDC不足：读品需要 2 MDC".with())
+        val preTile = player.unit()?.tileOn() ?: returnReply("[red]无法获取脚下位置".with())
+        if (preTile.block() != Blocks.air) returnReply("[red]脚下已有方块".with())
+        val tx = preTile.x.toInt()
+        val ty = preTile.y.toInt()
+        spendOrAbort(player, 2, "coreshard", "读品") {
+            val cur = Vars.world.tile(tx, ty)
+            if (cur == null || cur.block() != Blocks.air) "目标地块已被占用"
+            else if (cur.overlay() == Blocks.spawn) "目标地块为出生点"
+            else null
+        }
+        val tile = Vars.world.tile(tx, ty)!!
         tile.setNet(Blocks.microProcessor, player.team(), 0)
         broadcastSkill("小伙子,来点读品？")
     }
@@ -441,7 +507,9 @@ command("coreZone", "2级技能：核心区".with(), commands = SkillCommands) {
         levelError(player, "2")?.let { returnReply("[red]$it".with()) }
         // 出生点保护：核心区地板会占位，盖在敌方出生点上会让敌人刷不出来。
         spawnOverlapError(player, -1..1, "核心区")?.let { returnReply(it.with()) }
-        if (!spendSkillCost(player, 2, "coreZone")) returnReply("[red]MDC不足：核心区需要 2 MDC".with())
+        spendOrAbort(player, 2, "coreZone", "核心区") {
+            spawnOverlapError(player, -1..1, "核心区")
+        }
         setCoreZone(player, -1..1)
         broadcastSkill("核心区")
     }
@@ -452,8 +520,9 @@ command("flying", "2级技能：飞起".with(), commands = SkillCommands) {
     attr(SkillPrecheck); attr(SkillNoPvp); attr(SkillCooldown(120_000))
     skillBody {
         levelError(player, "2")?.let { returnReply("[red]$it".with()) }
-        val unit = player.unit() ?: returnReply("[red]无法获取当前单位".with())
-        if (!spendSkillCost(player, 2, "flying")) returnReply("[red]MDC不足：飞起需要 2 MDC".with())
+        if (player.unit() == null) returnReply("[red]无法获取当前单位".with())
+        spendOrAbort(player, 2, "flying", "飞起")
+        val unit = player.unit()!!
         unit.apply { elevation = 1f; update() }
         broadcastSkill("飞起")
     }
@@ -464,8 +533,9 @@ command("landing", "2级技能：坠机".with(), commands = SkillCommands) {
     attr(SkillPrecheck); attr(SkillNoPvp); attr(SkillCooldown(120_000))
     skillBody {
         levelError(player, "2")?.let { returnReply("[red]$it".with()) }
-        val unit = player.unit() ?: returnReply("[red]无法获取当前单位".with())
-        if (!spendSkillCost(player, 10, "landing")) returnReply("[red]MDC不足：坠机需要 10 MDC".with())
+        if (player.unit() == null) returnReply("[red]无法获取当前单位".with())
+        spendOrAbort(player, 10, "landing", "坠机")
+        val unit = player.unit()!!
         unit.apply { elevation = 0f; update() }
         broadcastSkill("坠机")
     }
@@ -476,8 +546,9 @@ command("runfaster", "2级技能：你跑不过我你信不信".with(), commands
     attr(SkillPrecheck); attr(SkillNoPvp)
     skillBody {
         levelError(player, "2")?.let { returnReply("[red]$it".with()) }
-        val unit = player.unit() ?: returnReply("[red]无法获取当前单位".with())
-        if (!spendSkillCost(player, 20, "runfaster")) returnReply("[red]MDC不足：你跑不过我你信不信需要 20 MDC".with())
+        if (player.unit() == null) returnReply("[red]无法获取当前单位".with())
+        spendOrAbort(player, 20, "runfaster", "你跑不过我你信不信")
+        val unit = player.unit()!!
         // 原版 apply 会合并同名 StatusEffect；这里直接追加 StatusEntry，让 fast 实际叠 3 层。
         applyStackedStatus(unit, StatusEffects.fast, 120f * 60f, stacks = 3)
         val name = player.name
@@ -497,7 +568,7 @@ command("boundmega", "2级技能：绑定mega".with(), commands = SkillCommands)
     attr(SkillPrecheck); attr(SkillNoPvp); attr(SkillCooldown())
     skillBody {
         levelError(player, "2")?.let { returnReply("[red]$it".with()) }
-        if (!spendSkillCost(player, 5, "boundmega")) returnReply("[red]MDC不足：绑定mega需要 5 MDC".with())
+        spendOrAbort(player, 5, "boundmega", "绑定mega")
         boundMegaOf(player.uuid())?.let {
             player.unit(it)
             player.sendMessage("[cyan]你的绑定 mega 仍然存活，已重新尝试附身。")
@@ -514,8 +585,9 @@ command("laststand", "2级技能：拼死一搏".with(), commands = SkillCommand
     attr(SkillPrecheck); attr(SkillNoPvp); attr(SkillCooldown(300_000))
     skillBody {
         levelError(player, "2")?.let { returnReply("[red]$it".with()) }
-        val unit = player.unit() ?: returnReply("[red]无法获取当前单位".with())
-        if (!spendSkillCost(player, 5, "laststand")) returnReply("[red]MDC不足：拼死一搏需要 5 MDC".with())
+        if (player.unit() == null) returnReply("[red]无法获取当前单位".with())
+        spendOrAbort(player, 5, "laststand", "拼死一搏")
+        val unit = player.unit()!!
         unit.shield(unit.maxHealth)
         applyStackedStatus(unit, StatusEffects.overclock, 20f * 60f, stacks = 5)
         val name = player.name
@@ -535,8 +607,9 @@ command("rocket", "2级技能：空对地导弹".with(), commands = SkillCommand
     attr(SkillPrecheck); attr(SkillNoPvp)
     skillBody {
         levelError(player, "2")?.let { returnReply("[red]$it".with()) }
-        val old = player.unit() ?: returnReply("[red]无法获取当前单位".with())
-        if (!spendSkillCost(player, 2, "rocket")) returnReply("[red]MDC不足：空对地导弹需要 2 MDC".with())
+        if (player.unit() == null) returnReply("[red]无法获取当前单位".with())
+        spendOrAbort(player, 2, "rocket", "空对地导弹")
+        val old = player.unit()!!
         val missileType = unitTypeByName("scathe-missile-phase") ?: UnitTypes.elude
         if (missileType == UnitTypes.elude) player.sendMessage("[yellow]未找到单位 scathe-missile-phase，已临时使用 elude。")
         val missile = missileType.create(player.team()).apply {
@@ -554,7 +627,7 @@ command("decisiveSquad", "2级技能：决胜中队".with(), commands = SkillCom
     attr(SkillPrecheck); attr(SkillNoPvp); attr(SkillCooldown(120_000))
     skillBody {
         levelError(player, "2")?.let { returnReply("[red]$it".with()) }
-        if (!spendSkillCost(player, 6, "decisiveSquad")) returnReply("[red]MDC不足：决胜中队需要 6 MDC".with())
+        spendOrAbort(player, 6, "decisiveSquad", "决胜中队")
         spawnAround(UnitTypes.zenith, player, 5) {
             it.apply(StatusEffects.shielded, 60f * 10f)
             it.addItem(Items.blastCompound, 60)
@@ -568,7 +641,7 @@ command("anvilSquad", "2级技能：铁砧小队".with(), commands = SkillComman
     attr(SkillPrecheck); attr(SkillNoPvp); attr(SkillCooldown(120_000))
     skillBody {
         levelError(player, "2")?.let { returnReply("[red]$it".with()) }
-        if (!spendSkillCost(player, 6, "anvilSquad")) returnReply("[red]MDC不足：铁砧小队需要 6 MDC".with())
+        spendOrAbort(player, 6, "anvilSquad", "铁砧小队")
         launchSquadDeliveryQuad(
             player,
             "铁砧小队",
@@ -586,7 +659,7 @@ command("hammerSquad", "2级技能：铁锤小队".with(), commands = SkillComma
     attr(SkillPrecheck); attr(SkillNoPvp); attr(SkillCooldown(120_000))
     skillBody {
         levelError(player, "2")?.let { returnReply("[red]$it".with()) }
-        if (!spendSkillCost(player, 6, "hammerSquad")) returnReply("[red]MDC不足：铁锤小队需要 6 MDC".with())
+        spendOrAbort(player, 6, "hammerSquad", "铁锤小队")
         launchSquadDeliveryQuad(
             player,
             "铁锤小队",
@@ -605,8 +678,9 @@ command("randompermbuff", "2级技能：随机永久效果".with(), commands = S
     attr(SkillPrecheck); attr(SkillNoPvp); attr(SkillCooldown(120_000))
     skillBody {
         levelError(player, "2")?.let { returnReply("[red]$it".with()) }
-        if (!spendSkillCost(player, 10, "randompermbuff")) returnReply("[red]MDC不足：随机永久效果需要 10 MDC".with())
-        val unit = player.unit() ?: returnReply("[red]无法获取当前单位".with())
+        if (player.unit() == null) returnReply("[red]无法获取当前单位".with())
+        spendOrAbort(player, 10, "randompermbuff", "随机永久效果")
+        val unit = player.unit()!!
 
         // 随机永久效果：正向池沿用 docs/hybrid-system-design.md 的"可识别 Buff"正向/常用
         //（加速/超频/超速/护盾/Boss/潮湿）；按用户要求加入**负面池**，有概率抽到减益。

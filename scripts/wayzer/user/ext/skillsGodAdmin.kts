@@ -993,7 +993,8 @@ command("godmenu", "神权菜单".with(), commands = SkillCommands) {
     attr(ClientOnly)
     skillBody {
         if (!godMenuAllowed(player)) returnReply("[red]权限不足：神权菜单仅限4级信任等级/已登录原生admin使用。".with())
-        openGodMenu(player)
+        launch(Dispatchers.game) { openGodMenu(player) }
+        CommandInfo.Return()
     }
 }
 
@@ -1014,9 +1015,11 @@ command("examtime", "管理员技能：考试时间！".with(), commands = Skill
                 broadcast("[yellow]${result.name}[white]在高考中取得了[accent]${result.score}分[white]的傲人成绩！".with(), quite = true)
             }
             val top = participants.sortedByDescending { it.score }.take(3)
-            top.forEach { result ->
-                if (result.uid.startsWith("account:")) {
-                    with(trustPoint) { addTrustPoints(result.uid, result.reward, "Skill:examtime") }
+            withContext(Dispatchers.IO) {
+                top.forEach { result ->
+                    if (result.uid.startsWith("account:")) {
+                        with(trustPoint) { addTrustPoints(result.uid, result.reward, "Skill:examtime") }
+                    }
                 }
             }
             val champion = top.first()

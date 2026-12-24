@@ -5,6 +5,8 @@
 
 ## Unreleased
 
+- **技能异步结算、能源满充协议与主线程 DB 治理（#58 / #65）**：修复 `proto_full_battery` 能源满充协议、`proto_repair_all` 修复协议与 `health` 范围治愈改用 `team.data().buildings` 以覆盖原版 `update = false` 电池/墙体并同步客户端电量；修复 `supplyitem`、`tietie`、`hybrid`（含自选基因杂交）菜单触发 `skillBody` 重入导致误报“技能正在结算，请稍候”及拒签协议误耗冷却；为异步扣款技能补齐挂起后状态复核与自动退款；异步化 `fortune`/`gaokao`/`examtime`/`refundSkillCost`、`seniorityLevel`/`trustPointReward` `onDisable` 落盘及 `serverDescription` 预热回退路径；更新器 `UpdateCommon.ps1` 增加主/分服跨分支切换拦截，`update-subserver.ps1` 支持 `-ClearCache`。
+
 - **模拟盘行情与新仓校验**：修正事件权重和报价取整，统一强平价预览与入账检查；已有合约沿用原结算规则。核心库更新需清缓存冷启动。见[模拟盘规则](docs/stock-market.md)。
 
 - **模拟盘归零退市与分池风控**：收盘可跌至零。退市时全服该股现货作废、本金不退，杠杆按原合同结清；30 分钟后按发行价开新一期，旧仓不恢复。普通池和管理池独立预留赔付预算，默认各在 −30,000 MDC 停止新增；价格接近边界时只限制对应方向的新仓，不影响旧仓退出。涉及核心库和表结构，须停服清缓存冷启动。见[模拟盘规则](docs/stock-market.md)。

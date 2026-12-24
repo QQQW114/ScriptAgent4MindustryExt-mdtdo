@@ -80,6 +80,38 @@ private val skillsCore = contextScript<Skills>()
 private val soundEffects = contextScript<wayzer.ext.SoundEffectMenu>()
 private fun levelError(player: Player, required: String): String? = skillsCore.levelError(player, required)
 private suspend fun spendSkillCost(player: Player, cost: Int, code: String): Boolean = skillsCore.spendSkillCost(player, cost, code)
+private suspend fun spendOrAbort(
+    player: Player,
+    cost: Int,
+    code: String,
+    displayName: String,
+    requirePlaying: Boolean = true,
+    requireAliveUnit: Boolean = true,
+    requireSameTeam: Boolean = true,
+    extraError: (() -> String?)? = null,
+) {
+    val ctx = skillsCore.captureSkillCastContext(player)
+    val paid = skillsCore.spendSkillCostAmount(player, cost, code)
+    if (paid < 0) {
+        if (Groups.player.contains(player) && player.con != null) {
+            player.sendMessage("[red]MDC不足：${displayName}需要 ${cost} MDC")
+        }
+        CommandInfo.Return()
+    }
+    if (skillsCore.abortSkillSpendIfInvalid(
+            player = player,
+            ctx = ctx,
+            paidAmount = paid,
+            code = code,
+            requirePlaying = requirePlaying,
+            requireAliveUnit = requireAliveUnit,
+            requireSameTeam = requireSameTeam,
+            extraError = extraError,
+        ) != null
+    ) {
+        CommandInfo.Return()
+    }
+}
 private val trustPoint get() = skillsCore.trustPoint
 private val playerTitle get() = skillsCore.playerTitle
 private val tietieColor: Color get() = skillsCore.tietieColor
@@ -196,8 +228,11 @@ private suspend fun openSupplyItemMenu(caster: Player) {
             if (isCompact) {
                 val itemActs = items.mapIndexed { idx, item ->
                     action("supply_item_$idx") {
+                        if (selfMenu.isClosed) return@action
                         selfMenu.close()
-                        RootCommands.handleInput("/skill supplyitem ${item.name}", caster, "/")
+                        launch(Dispatchers.game) {
+                            RootCommands.handleInput("/skill supplyitem ${item.name}", caster, "/")
+                        }
                     }
                 }
                 responsiveModal(desktopWidth = 540f, compactWidth = 420f) {
@@ -233,8 +268,11 @@ private suspend fun openSupplyItemMenu(caster: Player) {
 
                         val itemActs = slice.mapIndexed { idx, item ->
                             action("supply_item_$idx") {
+                                if (selfMenu.isClosed) return@action
                                 selfMenu.close()
-                                RootCommands.handleInput("/skill supplyitem ${item.name}", caster, "/")
+                                launch(Dispatchers.game) {
+                                    RootCommands.handleInput("/skill supplyitem ${item.name}", caster, "/")
+                                }
                             }
                         }
                         val prevAct = action("supply_prev") {
@@ -355,8 +393,11 @@ private suspend fun openTietieTargetMenu(caster: Player) {
                 val targetActs = targets.mapIndexed { idx, target ->
                     val shortId = PlayerData[target].shortId
                     action("tietie_target_$idx") {
+                        if (selfMenu.isClosed) return@action
                         selfMenu.close()
-                        RootCommands.handleInput("/skill tietie $shortId", caster, "/")
+                        launch(Dispatchers.game) {
+                            RootCommands.handleInput("/skill tietie $shortId", caster, "/")
+                        }
                     }
                 }
                 responsiveModal(desktopWidth = 540f, compactWidth = 420f) {
@@ -393,8 +434,11 @@ private suspend fun openTietieTargetMenu(caster: Player) {
                         val targetActs = slice.mapIndexed { idx, target ->
                             val shortId = PlayerData[target].shortId
                             action("tietie_target_$idx") {
+                                if (selfMenu.isClosed) return@action
                                 selfMenu.close()
-                                RootCommands.handleInput("/skill tietie $shortId", caster, "/")
+                                launch(Dispatchers.game) {
+                                    RootCommands.handleInput("/skill tietie $shortId", caster, "/")
+                                }
                             }
                         }
                         val prevAct = action("tietie_prev") {
@@ -642,8 +686,9 @@ command("blitz", "3级技能：骇人空袭".with(), commands = SkillCommands) {
     attr(SkillPrecheckLevel3); attr(SkillNoPvp); attr(SkillCooldown())
     skillBody {
         levelError(player, "3")?.let { returnReply("[red]$it".with()) }
-        val source = player.unit() ?: returnReply("[red]无法获取当前单位".with())
-        if (!spendSkillCost(player, 15, "blitz")) returnReply("[red]MDC不足：骇人空袭需要 15 MDC".with())
+        if (player.unit() == null) returnReply("[red]无法获取当前单位".with())
+        spendOrAbort(player, 15, "blitz", "骇人空袭")
+        val source = player.unit()!!
         val team = player.team()
         val target = clampedAimTarget(source, 360f)
         launch(Dispatchers.game) {
@@ -664,9 +709,9 @@ command("antiarmor", "3级技能：反装甲炮击".with(), commands = SkillComm
     attr(SkillPrecheckLevel3); attr(SkillNoPvp); attr(SkillCooldown(300_000))
     skillBody {
         levelError(player, "3")?.let { returnReply("[red]$it".with()) }
-        if (!spendSkillCost(player, 23, "antiarmor")) returnReply("[red]MDC不足：反装甲炮击需要 23 MDC".with())
         val x = player.mouseX
         val y = player.mouseY
+        spendOrAbort(player, 23, "antiarmor", "反装甲炮击")
         val team = player.team()
         val tileX = (x / Vars.tilesize).roundToInt()
         val tileY = (y / Vars.tilesize).roundToInt()
@@ -689,7 +734,7 @@ command("pddCut", "3级技能：拼夕夕砍一刀".with(), commands = SkillComm
     attr(SkillPrecheckLevel3); attr(SkillNoPvp); attr(SkillCooldown())
     skillBody {
         levelError(player, "3")?.let { returnReply("[red]$it".with()) }
-        if (!spendSkillCost(player, 15, "pddCut")) returnReply("[red]MDC不足：拼夕夕砍一刀需要 15 MDC".with())
+        spendOrAbort(player, 15, "pddCut", "拼夕夕砍一刀")
         damageAllUnits(0.9f)
         broadcastSkill("拼夕夕砍一刀")
     }
@@ -700,7 +745,7 @@ command("disaster", "3级技能：天灾".with(), commands = SkillCommands) {
     attr(SkillPrecheckLevel3); attr(SkillNoPvp); attr(SkillCooldown())
     skillBody {
         levelError(player, "3")?.let { returnReply("[red]$it".with()) }
-        if (!spendSkillCost(player, 15, "disaster")) returnReply("[red]MDC不足：天灾需要 15 MDC".with())
+        spendOrAbort(player, 15, "disaster", "天灾")
         val weather = randomWeather()
         Call.createWeather(weather, 1f, 120f * 60f, 0f, 0f)
         launch(Dispatchers.game) {
@@ -718,7 +763,7 @@ command("redLightGreenLight", "3级技能：123木头人".with(), commands = Ski
     attr(SkillPrecheckLevel3); attr(SkillNoPvp); attr(SkillCooldown())
     skillBody {
         levelError(player, "3")?.let { returnReply("[red]$it".with()) }
-        if (!spendSkillCost(player, 15, "redLightGreenLight")) returnReply("[red]MDC不足：123木头人需要 15 MDC".with())
+        spendOrAbort(player, 15, "redLightGreenLight", "123木头人")
         Groups.unit.toList().forEach {
             it.apply(StatusEffects.disarmed, 5f * 60f)
             it.apply(StatusEffects.unmoving, 5f * 60f)
@@ -736,16 +781,32 @@ command("gaokao", "3级技能：参加高考".with(), commands = SkillCommands) 
         val uid = PlayerData[player].id
         val today = LocalDate.now().toString()
         val key = "skill.gaokao.$uid.lastDate"
-        if (MdtStorage.getSetting(key) == today) {
+        val alreadyTaken = withContext(Dispatchers.IO) { MdtStorage.getSetting(key) == today }
+        if (alreadyTaken) {
             returnReply("[yellow]今天已经参加过高考了，明天再来吧。".with())
         }
-        if (!spendSkillCost(player, 30, "gaokao")) returnReply("[red]MDC不足：参加高考需要 30 MDC".with())
-        MdtStorage.setSetting(key, today)
+        spendOrAbort(
+            player, 30, "gaokao", "参加高考",
+            requirePlaying = false,
+            requireAliveUnit = false,
+            requireSameTeam = false,
+        )
 
         val score = Random.nextInt(0, 751)
         val reward = gaokaoReward(score)
+        val granted = withContext(Dispatchers.IO) {
+            MdtStorage.setSetting(key, today)
+            if (score < 400) {
+                with(trustPoint) { addTrustPoints(uid, -reward, "Skill:gaokao") }
+                false
+            } else {
+                with(trustPoint) { addTrustPoints(uid, reward, "Skill:gaokao") }
+                if (score >= 700) {
+                    with(playerTitle) { grantTitle(uid, "gaokao_top", "[gold]高考状元", "高考技能奖励") }
+                } else false
+            }
+        }
         if (score < 400) {
-            with(trustPoint) { addTrustPoints(uid, -reward, "Skill:gaokao") }
             broadcast(
                 "[yellow]{player.name}[white]参加了高考并取得了[accent]{score}分[white]的傲人成绩！ta获得了：[gold]扣除{reward}MDC[white]的奖励！"
                     .with("player" to player, "score" to score, "reward" to reward),
@@ -754,9 +815,7 @@ command("gaokao", "3级技能：参加高考".with(), commands = SkillCommands) 
             return@skillBody
         }
 
-        with(trustPoint) { addTrustPoints(uid, reward, "Skill:gaokao") }
         if (score >= 700) {
-            val granted = with(playerTitle) { grantTitle(uid, "gaokao_top", "[gold]高考状元", "高考技能奖励") }
             broadcast(
                 ("[yellow]{player.name}[white]参加了高考并取得了[accent]{score}分[white]的傲人成绩！" +
                         "ta获得了[gold]{reward}MDC[white]的奖励" +
@@ -796,7 +855,12 @@ command("omg", "3级技能：omg".with(), commands = SkillCommands) {
         if (!soundEffects.hasFixedSoundEffect("omg")) {
             returnReply("[red]未找到小音效 omg.ogg，请检查服务器 assets/sounds。".with())
         }
-        if (!spendSkillCost(player, 23, "omg")) returnReply("[red]MDC不足：omg需要 23 MDC".with())
+        spendOrAbort(
+            player, 23, "omg", "omg",
+            requirePlaying = false,
+            requireAliveUnit = false,
+            requireSameTeam = false,
+        )
         val result = soundEffects.playFixedSoundEffect("omg", player.name, ignoreInterval = true)
         if (!result.startsWith("[green]")) player.sendMessage(result)
         broadcastSkill("omg")
@@ -811,7 +875,9 @@ command("standarddefense", "3级技能：标准预制防线".with(), commands = 
         prefabAreaError(player, -2..3, "标准预制防线")?.let { returnReply(it.with()) }
         // 出生点保护：防线会占位，盖在敌方出生点上会让敌人刷不出来。
         spawnOverlapError(player, -2..3, "标准预制防线")?.let { returnReply(it.with()) }
-        if (!spendSkillCost(player, 23, "standarddefense")) returnReply("[red]MDC不足：标准预制防线需要 23 MDC".with())
+        spendOrAbort(player, 23, "standarddefense", "标准预制防线") {
+            prefabAreaError(player, -2..3, "标准预制防线") ?: spawnOverlapError(player, -2..3, "标准预制防线")
+        }
         launch(Dispatchers.game) { buildStandardPrefabDefense(player) }
         broadcastSkill("标准预制防线")
     }
@@ -827,7 +893,9 @@ command("missileVolley", "3级技能：导弹齐射".with(), commands = SkillCom
         }
         val missileType = unitTypeByName("scathe-missile-surge")
             ?: returnReply("[red]未找到单位 scathe-missile-surge，无法释放导弹齐射".with())
-        if (!spendSkillCost(player, 15, "missilevolley")) returnReply("[red]MDC不足：导弹齐射需要 15 MDC".with())
+        spendOrAbort(player, 15, "missilevolley", "导弹齐射") {
+            if (player.unit()?.type?.targetable != true) "当前单位不支持导弹齐射" else null
+        }
         spawnAround(missileType, player, 10, 24f) { it.rotation(Random.nextFloat() * 360f) }
         broadcastSkill("导弹齐射")
     }
@@ -840,14 +908,18 @@ command("supplyitem", "3级技能：物资补给".with(), commands = SkillComman
     skillBody {
         levelError(player, "3")?.let { returnReply("[red]$it".with()) }
         if (arg.isEmpty()) {
-            openSupplyItemMenu(player)
-            return@skillBody
+            // 仅打开选单时不占用 skillBody 结算锁，避免选单点击回呼 /skill supplyitem 触发“技能正在结算”
+            launch(Dispatchers.game) { openSupplyItemMenu(player) }
+            CommandInfo.Return()
         }
         val itemText = arg.joinToString(" ")
         val item = resolveSupplyItem(itemText)
             ?: returnReply("[red]未找到物资：$itemText。请直接打开菜单选择当前可用物资。".with())
-        val core = player.team().core() ?: returnReply("[red]当前队伍没有核心，无法添加物资。".with())
-        if (!spendSkillCost(player, 15, "supplyitem")) returnReply("[red]MDC不足：物资补给需要 15 MDC".with())
+        if (player.team().core() == null) returnReply("[red]当前队伍没有核心，无法添加物资。".with())
+        spendOrAbort(player, 15, "supplyitem", "物资补给") {
+            if (player.team().core() == null) "当前队伍已没有核心" else null
+        }
+        val core = player.team().core()!!
         core.items.add(item, 100)
         player.sendMessage("[green]已为本队核心添加 ${item.emoji()} [white]${item.localizedName} [gold]x100[white]。")
         broadcastSkill("物资补给(${item.localizedName}x100)")
@@ -861,7 +933,7 @@ command("randommaga", "3级技能：随机maga".with(), commands = SkillCommands
         levelError(player, "3")?.let { returnReply("[red]$it".with()) }
         val block = randomMegaPayloadBlock()
             ?: returnReply("[red]当前内容列表中没有有效建筑方块，无法召唤随机maga。".with())
-        if (!spendSkillCost(player, 30, "randommaga")) returnReply("[red]MDC不足：随机maga需要 30 MDC".with())
+        spendOrAbort(player, 30, "randommaga", "随机maga")
         summonPayloadMega(player, block)
         broadcast(
             "[cyan]{player.name}[white]召唤了随机maga，载荷为：[accent]{block}[white]！".with(
@@ -878,9 +950,9 @@ command("nuke", "3级技能：核弹打击".with(), commands = SkillCommands) {
     attr(SkillPrecheckLevel3); attr(SkillNoPvp); attr(SkillCooldown())
     skillBody {
         levelError(player, "3")?.let { returnReply("[red]$it".with()) }
-        if (!spendSkillCost(player, 60, "nuke")) returnReply("[red]MDC不足：核弹打击需要 60 MDC".with())
         val x = player.mouseX
         val y = player.mouseY
+        spendOrAbort(player, 60, "nuke", "核弹打击")
         val tileX = (x / Vars.tilesize).roundToInt()
         val tileY = (y / Vars.tilesize).roundToInt()
         broadcast(
@@ -904,7 +976,7 @@ command("refreshskills", "3级技能：刷新技能".with(), commands = SkillCom
     attr(SkillPrecheckLevel3); attr(SkillNoPvp); attr(SkillCooldown(300_000))
     skillBody {
         levelError(player, "3")?.let { returnReply("[red]$it".with()) }
-        if (!spendSkillCost(player, 150, "refreshskills")) returnReply("[red]MDC不足：刷新技能需要 150 MDC".with())
+        spendOrAbort(player, 150, "refreshskills", "刷新技能")
         SkillCommands.allCooldown.forEach { it.reset(player) }
         broadcastSkill("刷新技能")
     }
@@ -917,8 +989,9 @@ command("tietie", "3级技能：贴贴".with(), commands = SkillCommands) {
     skillBody {
         levelError(player, "3")?.let { returnReply("[red]$it".with()) }
         if (arg.isEmpty()) {
-            openTietieTargetMenu(player)
-            return@skillBody
+            // 仅打开选单时不占用 skillBody 结算锁，避免选单点击回呼 /skill tietie 触发“技能正在结算”
+            launch(Dispatchers.game) { openTietieTargetMenu(player) }
+            CommandInfo.Return()
         }
         val target = resolveOnlinePlayer(arg.joinToString(" "))
             ?: returnReply("[red]未找到在线目标，请使用目标3位ID/uuid/名字，或直接在菜单中选择。".with())
@@ -926,7 +999,11 @@ command("tietie", "3级技能：贴贴".with(), commands = SkillCommands) {
             returnReply("[yellow]贴贴至少需要两个人，不能只和自己贴贴。".with())
         }
         if (target.dead()) returnReply("[red]目标处于死亡状态，无法贴贴。".with())
-        if (!spendSkillCost(player, 150, "tietie")) returnReply("[red]MDC不足：贴贴需要 150 MDC".with())
+        spendOrAbort(player, 150, "tietie", "贴贴") {
+            if (!Groups.player.contains(target) || target.con == null || target.dead() || target.unit() == null) {
+                "目标玩家已离线或死亡"
+            } else null
+        }
         broadcast("[pink]{caster.name}[white]向[pink]{target.name}[white]发送了贴贴请求！".with("caster" to player, "target" to target), quite = true)
         val accepted = askTietieAccept(player, target)
         if (accepted == true) startTietieSuccess(player, target) else startTietieFailure(player, target)

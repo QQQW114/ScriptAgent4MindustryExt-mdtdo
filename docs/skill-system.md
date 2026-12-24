@@ -86,7 +86,8 @@
 1. **注册命令与菜单成对维护**：挂到 `SkillCommands`（`command(<code>, ..., commands = SkillCommands)`），并在对应模块 `onEnable` 同步注册 `SkillMenuEntry`（`onDisable` 对应 `unregister`），否则菜单不可见。
 2. **选对预检与计费组件**：
    - 普通/2 级用 `SkillPrecheck`（加 `SkillNoPvp`）；3 级用 `SkillPrecheckLevel3`；管理员技能必须校验 `skillAdmin(player)` 并跳过 `@noSkills` 与 PVP；
-   - MDC 使用消耗统一走 `spendSkillCost`（或 `skillShop.kts` `spendUseCost`），扣款在 IO 线程结算，同一玩家的同一技能未结算完不会重复执行，并兼容 `SkillCostManager`「全场技能买单」；
+   - MDC 使用消耗统一走 `spendSkillCost` / `spendSkillCostAmount`（或 `skillShop.kts` `prepareUseOrAbort`），扣款在 IO 线程结算并在回到主线程后复核对局/存活/队伍/目标状态（失效自动通过 `refundSkillCost` 退还实扣 MDC 且不进冷却），同一玩家的同一技能未结算完不会重复执行，并兼容 `SkillCostManager`「全场技能买单」；
+   - 无参打开 MenuV4 选单的技能命令（如 `supplyitem`、`tietie`、`hybrid`、`godmenu`、`facephd`）不得在 `skillBody` 内同步挂起再回调同一技能指令，应切出 `launch(Dispatchers.game)` 弹窗后 `CommandInfo.Return()` 退出结算锁；涉及建筑遍历且需覆盖 `update = false` 方块（电池/墙体等）时必须遍历 `team.data().buildings`，禁止用 `Groups.build`。
    - 商店/协议技能放 `skillShop.kts`（禁止塞入 `shopList.kts`），协议技能同时满足 `protocolTier` 与 `proto_` 前缀约束。
 3. **验证要点**：
    - 修改 `.kts` 必须跑 `pwsh -NoProfile -File tools\mdt-dev.ps1 verify -Mode cold`（若改了 `scripts/wayzer/user/ext/skills.lib.kt` 或 `scripts/wayzer/lib/*.kt` 核心库，**严禁热重载**，必须加 `-ClearCache` 全量重编冷启验收）。

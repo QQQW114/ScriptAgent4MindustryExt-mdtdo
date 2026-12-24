@@ -67,6 +67,7 @@ import mindustry.world.blocks.environment.StaticWall
 import wayzer.lib.PlayerData
 import java.lang.reflect.Modifier
 import java.time.LocalDate
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.*
 import kotlin.math.roundToInt
 import kotlin.random.Random
@@ -79,8 +80,11 @@ private val trustPoint get() = skillsCore.trustPoint
 private fun levelOrder(player: Player): Int = skillsCore.levelOrder(player)
 private fun requiredOrder(code: String): Int = skillsCore.requiredOrder(code)
 private fun levelError(player: Player, required: String): String? = skillsCore.levelError(player, required)
+private val ultimateHybridSettlingPlayers = ConcurrentHashMap.newKeySet<String>()
+
 private fun canAffordSkillCost(player: Player, cost: Int): Boolean = skillsCore.canAffordSkillCost(player, cost)
 private suspend fun spendSkillCost(player: Player, cost: Int, code: String): Boolean = skillsCore.spendSkillCost(player, cost, code)
+private suspend fun spendSkillCostAmount(player: Player, cost: Int, code: String): Int = skillsCore.spendSkillCostAmount(player, cost, code)
 private fun unitTypeByName(name: String): UnitType? = skillsCore.unitTypeByName(name)
 private fun resolveOnlinePlayer(text: String): Player? = skillsCore.resolveOnlinePlayer(text)
 private fun statusEntries(unit: mindustry.gen.Unit): Seq<StatusEntry> = skillsCore.statusEntries(unit)
@@ -1013,27 +1017,27 @@ private suspend fun openHybridModeMenu(player: Player) {
             val unitHybridAct = action("hybrid_mode_unit") {
                 if (selfMenu.isClosed) return@action
                 selfMenu.close()
-                openHybridTargetMenu(player, advanced = false)
+                launch(Dispatchers.game) { openHybridTargetMenu(player, advanced = false) }
             }
             val geneHybridAct = action("hybrid_mode_gene") {
                 if (selfMenu.isClosed) return@action
                 selfMenu.close()
-                openHybridTargetMenu(player, advanced = true)
+                launch(Dispatchers.game) { openHybridTargetMenu(player, advanced = true) }
             }
             val selectGeneAct = action("hybrid_mode_select") {
                 if (selfMenu.isClosed) return@action
                 selfMenu.close()
-                openUltimateHybridTargetMenu(player)
+                launch(Dispatchers.game) { openUltimateHybridTargetMenu(player) }
             }
             val cleanGeneAct = action("hybrid_mode_clean") {
                 if (selfMenu.isClosed) return@action
                 selfMenu.close()
-                RootCommands.handleInput("/skill hybrid clean", player, "/")
+                launch(Dispatchers.game) { RootCommands.handleInput("/skill hybrid clean", player, "/") }
             }
             val statusAct = action("hybrid_mode_status") {
                 if (selfMenu.isClosed) return@action
                 selfMenu.close()
-                showAdvancedHybridStatus(player)
+                launch(Dispatchers.game) { showAdvancedHybridStatus(player) }
             }
 
             responsiveModal(
@@ -1187,7 +1191,9 @@ private suspend fun openHybridTargetPickerMenu(
                         action("hybrid_target_$idx") {
                             if (selfMenu.isClosed) return@action
                             selfMenu.close()
-                            RootCommands.handleInput("/skill hybrid $mode $shortId", caster, "/")
+                            launch(Dispatchers.game) {
+                                RootCommands.handleInput("/skill hybrid $mode $shortId", caster, "/")
+                            }
                         }
                     }
                     val prevAct = action("hybrid_target_prev") {
@@ -1497,6 +1503,7 @@ private suspend fun openUltimateHybridTemplateMenu(caster: Player, target: Playe
     MenuV4.open(caster, title = "自选基因杂交：选择基因", fillScreen = true, timeout = 60.seconds) {
         val selfMenu = this@open
         var curPage by state(1)
+        var actionSubmitted = false
         ui {
             table(align = "top", cell = { grow(); maxWidth(680f); pad(6f) }) {
                 table(cell = { growX(); padBottom(6f) }) {
@@ -1540,32 +1547,57 @@ private suspend fun openUltimateHybridTemplateMenu(caster: Player, target: Playe
                     val pageItems = templates.drop((safePage - 1) * pageSize).take(pageSize)
                     val itemActions = pageItems.mapIndexed { idx, template ->
                         action("hybrid_tpl_$idx") {
-                            if (selfMenu.isClosed) return@action
+                            if (selfMenu.isClosed || actionSubmitted) return@action
+                            val casterUuid = caster.uuid()
+                            if (!ultimateHybridSettlingPlayers.add(casterUuid)) {
+                                caster.sendMessage("[yellow]自选基因杂交正在结算，请稍候。")
+                                return@action
+                            }
+                            actionSubmitted = true
                             selfMenu.close()
-                            if (Vars.state.rules.tags.getBool("@noSkills")) {
-                                caster.sendMessage("[red]当前地图禁用技能")
-                                return@action
-                            }
-                            advancedHybridTemplatePrecheck(caster, template, "自选基因杂交", sourceTypeName)?.let {
-                                caster.sendMessage("[red]$it")
-                                return@action
-                            }
-                            if (!canAffordSkillCost(caster, selectGeneHybridCost)) {
-                                caster.sendMessage("[red]MDC不足：自选基因杂交需要 ${selectGeneHybridCost} MDC")
-                                return@action
-                            }
                             try {
-                                executeAdvancedHybridTemplate(caster, template, "自选基因杂交", sourceTypeName)?.let { error ->
-                                    caster.sendMessage("[red]$error，本次未消耗 MDC。")
+                                if (Vars.state.rules.tags.getBool("@noSkills")) {
+                                    caster.sendMessage("[red]当前地图禁用技能")
                                     return@action
                                 }
-                            } catch (t: Throwable) {
-                                logger.warning("自选基因杂交CP应用失败: ${t.message}")
-                                caster.sendMessage("[red]自选基因杂交CP应用失败，本次未消耗 MDC。请查看服务端日志。")
-                                return@action
-                            }
-                            if (!spendSkillCost(caster, selectGeneHybridCost, "ultimateHybrid")) {
-                                caster.sendMessage("[yellow]自选基因杂交已成功，但扣除 ${selectGeneHybridCost} MDC 失败，请联系管理员检查。")
+                                advancedHybridTemplatePrecheck(caster, template, "自选基因杂交", sourceTypeName)?.let {
+                                    caster.sendMessage("[red]$it")
+                                    return@action
+                                }
+                                val castCtx = skillsCore.captureSkillCastContext(caster)
+                                val paid = spendSkillCostAmount(caster, selectGeneHybridCost, "ultimateHybrid")
+                                if (paid < 0) {
+                                    caster.sendMessage("[red]MDC不足：自选基因杂交需要 ${selectGeneHybridCost} MDC")
+                                    return@action
+                                }
+                                val invalid = skillsCore.abortSkillSpendIfInvalid(
+                                    player = caster,
+                                    ctx = castCtx,
+                                    paidAmount = paid,
+                                    code = "ultimateHybrid",
+                                    extraError = {
+                                        if (Vars.state.rules.tags.getBool("@noSkills")) "当前地图禁用技能"
+                                        else advancedHybridTemplatePrecheck(caster, template, "自选基因杂交", sourceTypeName)
+                                    },
+                                )
+                                if (invalid != null) return@action
+                                val applyError = try {
+                                    executeAdvancedHybridTemplate(caster, template, "自选基因杂交", sourceTypeName)
+                                } catch (t: Throwable) {
+                                    logger.warning("自选基因杂交CP应用失败: ${t.message}")
+                                    if (paid > 0) refundSkillCost(castCtx.uid, paid, "ultimateHybrid")
+                                    val suffix = if (paid > 0) "已退还 $paid MDC。" else "本次未消耗 MDC。"
+                                    caster.sendMessage("[red]自选基因杂交CP应用失败，$suffix 请查看服务端日志。")
+                                    return@action
+                                }
+                                if (applyError != null) {
+                                    if (paid > 0) refundSkillCost(castCtx.uid, paid, "ultimateHybrid")
+                                    val suffix = if (paid > 0) "已退还 $paid MDC。" else "本次未消耗 MDC。"
+                                    caster.sendMessage("[red]$applyError，$suffix")
+                                    return@action
+                                }
+                            } finally {
+                                ultimateHybridSettlingPlayers.remove(casterUuid)
                             }
                         }
                     }
@@ -1796,8 +1828,8 @@ private fun applyAdvancedHybridPatch(
     }
 }
 
-private fun refundSkillCost(player: Player, amount: Int, reason: String) {
-    with(trustPoint) { addTrustPoints(PlayerData[player].id, amount, reason) }
+private suspend fun refundSkillCost(playerUid: String, amount: Int, code: String) {
+    skillsCore.refundSkillCost(playerUid, amount, code)
 }
 
 private fun advancedHybridTemplateVerifyIssue(
@@ -1982,6 +2014,7 @@ onEnable {
 }
 
 onDisable {
+    ultimateHybridSettlingPlayers.clear()
     clearHybridRuntimeState()
     SkillMainMenuRegistry.unregister("hybrid")
 }
@@ -1993,29 +2026,48 @@ command("hybrid", "3级技能：杂交系统".with(), commands = SkillCommands) 
     skillBody {
         levelError(player, hybridRequiredSeniorityCode)?.let { returnReply("[red]$it".with()) }
         if (arg.isEmpty()) {
-            openHybridModeMenu(player)
-            return@skillBody
+            // 仅打开菜单时不占用 skillBody 结算锁，避免菜单内触发 /skill hybrid 误判“技能正在结算”
+            launch(Dispatchers.game) { openHybridModeMenu(player) }
+            CommandInfo.Return()
         }
         val modeArg = arg.first().lowercase()
         val clean = modeArg in setOf("clean", "clear", "wash", "purge", "清洗", "基因清洗", "清理基因")
         if (clean) {
             if (Vars.state.rules.tags.getBool("@noSkills")) returnReply("[red]当前地图禁用技能".with())
-            if (!canAffordSkillCost(player, 10)) returnReply("[red]MDC不足：基因清洗需要 10 MDC".with())
+            val preUnit = player.unit() ?: returnReply("[yellow]你没有有效单位。".with())
+            val preRecord = advancedHybridRecords[preUnit.type.name]
+            if (preRecord == null || (preRecord.unitPatch == null && preRecord.turretPatch == null && preRecord.unitGene == null && preRecord.turretGene == null)) {
+                returnReply("[yellow]${preUnit.type.localizedName} 当前没有可清洗的基因。".with())
+            }
+            val castCtx = skillsCore.captureSkillCastContext(player)
+            val paid = spendSkillCostAmount(player, 10, "hybridClean")
+            if (paid < 0) returnReply("[red]MDC不足：基因清洗需要 10 MDC".with())
+            if (skillsCore.abortSkillSpendIfInvalid(
+                    player = player,
+                    ctx = castCtx,
+                    paidAmount = paid,
+                    code = "hybridClean",
+                    extraError = { if (Vars.state.rules.tags.getBool("@noSkills")) "当前地图禁用技能" else null },
+                ) != null
+            ) {
+                CommandInfo.Return()
+            }
             val result = try {
                 cleanGenesForCurrentUnit(player)
             } catch (t: Throwable) {
                 logger.warning("基因清洗失败: ${t.message}")
-                returnReply("[red]基因清洗失败，本次未消耗 MDC，请查看服务端日志。".with())
+                if (paid > 0) refundSkillCost(castCtx.uid, paid, "hybridClean")
+                val suffix = if (paid > 0) "已退还 $paid MDC" else "本次未消耗 MDC"
+                returnReply("[red]基因清洗失败，$suffix，请查看服务端日志。".with())
             }
             val (success, message) = result
             if (success) {
-                if (!spendSkillCost(player, 10, "hybridClean")) {
-                    player.sendMessage("[yellow]基因清洗已成功，但扣除 10 MDC 失败，请联系管理员检查。")
-                }
                 player.sendMessage("[green]$message")
                 broadcast("[cyan]{player.name}[white]进行了基因清洗。".with("player" to player), quite = true)
             } else {
-                returnReply("[yellow]$message".with())
+                if (paid > 0) refundSkillCost(castCtx.uid, paid, "hybridClean")
+                val suffix = if (paid > 0) "（已退还 $paid MDC）" else ""
+                returnReply("[yellow]$message$suffix".with())
             }
             return@skillBody
         }
@@ -2024,8 +2076,10 @@ command("hybrid", "3级技能：杂交系统".with(), commands = SkillCommands) 
         val explicitNormal = modeArg in setOf("unit", "normal", "普通", "普通杂交", "单位", "单位杂交")
         val targetText = if (advanced || ultimate || explicitNormal) arg.drop(1).joinToString(" ") else arg.joinToString(" ")
         if (targetText.isBlank()) {
-            if (ultimate) openUltimateHybridTargetMenu(player) else openHybridTargetMenu(player, advanced = advanced)
-            return@skillBody
+            launch(Dispatchers.game) {
+                if (ultimate) openUltimateHybridTargetMenu(player) else openHybridTargetMenu(player, advanced = advanced)
+            }
+            CommandInfo.Return()
         }
         if (Vars.state.rules.tags.getBool("@noSkills")) returnReply("[red]当前地图禁用技能".with())
         val target = resolveOnlinePlayer(targetText)
@@ -2052,7 +2106,8 @@ command("hybrid", "3级技能：杂交系统".with(), commands = SkillCommands) 
 
         if (ultimate) {
             advancedHybridSourceError(player, target, "自选基因杂交")?.let { returnReply("[red]$it".with()) }
-            openUltimateHybridTemplateMenu(player, target)
+            launch(Dispatchers.game) { openUltimateHybridTemplateMenu(player, target) }
+            CommandInfo.Return()
         } else if (advanced) {
             advancedHybridSourceError(player, target)?.let { returnReply("[red]$it".with()) }
             if (!canAffordSkillCost(player, geneHybridCost)) returnReply("[red]MDC不足：基因杂交需要 ${geneHybridCost} MDC".with())
@@ -2060,25 +2115,56 @@ command("hybrid", "3级技能：杂交系统".with(), commands = SkillCommands) 
                 broadcast("[accent]{caster.name}[white]发起的基因杂交失败了，本次未消耗 MDC。".with("caster" to player), quite = true)
                 return@skillBody
             }
+            val castCtx = skillsCore.captureSkillCastContext(player)
+            val paid = spendSkillCostAmount(player, geneHybridCost, "advancedHybrid")
+            if (paid < 0) returnReply("[red]MDC不足：基因杂交需要 ${geneHybridCost} MDC".with())
+            if (skillsCore.abortSkillSpendIfInvalid(
+                    player = player,
+                    ctx = castCtx,
+                    paidAmount = paid,
+                    code = "advancedHybrid",
+                    extraError = {
+                        if (Vars.state.rules.tags.getBool("@noSkills")) "当前地图禁用技能"
+                        else advancedHybridSourceError(player, target)
+                    },
+                ) != null
+            ) {
+                CommandInfo.Return()
+            }
             val error = try {
                 executeAdvancedHybrid(player, target)
             } catch (t: Throwable) {
                 logger.warning("基因杂交CP应用失败: ${t.message}")
-                returnReply("[red]基因杂交CP应用失败，本次未消耗 MDC。请查看服务端日志。".with())
+                if (paid > 0) refundSkillCost(castCtx.uid, paid, "advancedHybrid")
+                val suffix = if (paid > 0) "已退还 $paid MDC" else "本次未消耗 MDC"
+                returnReply("[red]基因杂交CP应用失败，$suffix。请查看服务端日志。".with())
             }
             error?.let {
-                returnReply("[red]$it，本次未消耗 MDC。".with())
-            }
-            if (!spendSkillCost(player, geneHybridCost, "advancedHybrid")) {
-                player.sendMessage("[yellow]基因杂交已成功，但扣除 ${geneHybridCost} MDC 失败，请联系管理员检查。")
+                if (paid > 0) refundSkillCost(castCtx.uid, paid, "advancedHybrid")
+                val suffix = if (paid > 0) "已退还 $paid MDC" else "本次未消耗 MDC"
+                returnReply("[red]$it，$suffix。".with())
             }
         } else {
             normalHybridSourceError(player, target)?.let { returnReply("[red]$it".with()) }
-            val freeCost = SkillCostManager.freeCostSponsor() != null
-            if (!spendSkillCost(player, unitHybridCost, "hybrid")) returnReply("[red]MDC不足：单位杂交需要 ${unitHybridCost} MDC".with())
+            val castCtx = skillsCore.captureSkillCastContext(player)
+            val paid = spendSkillCostAmount(player, unitHybridCost, "hybrid")
+            if (paid < 0) returnReply("[red]MDC不足：单位杂交需要 ${unitHybridCost} MDC".with())
+            if (skillsCore.abortSkillSpendIfInvalid(
+                    player = player,
+                    ctx = castCtx,
+                    paidAmount = paid,
+                    code = "hybrid",
+                    extraError = {
+                        if (Vars.state.rules.tags.getBool("@noSkills")) "当前地图禁用技能"
+                        else normalHybridSourceError(player, target)
+                    },
+                ) != null
+            ) {
+                CommandInfo.Return()
+            }
             executeHybrid(player, target)?.let { error ->
-                if (!freeCost) refundSkillCost(player, unitHybridCost, "Skill:hybridRefund")
-                val suffix = if (freeCost) "本次未扣 MDC。" else "已回补 ${unitHybridCost} MDC。"
+                if (paid > 0) refundSkillCost(castCtx.uid, paid, "hybrid")
+                val suffix = if (paid > 0) "已回补 $paid MDC。" else "本次未扣 MDC。"
                 returnReply("[red]$error，$suffix".with())
             }
         }
