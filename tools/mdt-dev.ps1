@@ -32,6 +32,7 @@ param(
     [switch]$Scan,
     [switch]$SkipDocLint,
     [switch]$SkipCheck,
+    [switch]$AllowH2Fallback,
     [int]$Timeout = 120,
     [int]$StartupTimeoutSec = 0,
     [int]$WaitLockSec = 0,
@@ -296,13 +297,21 @@ function Test-TargetPostgreSqlUrl {
     return $false
 }
 
-function Test-PostgreSqlProviderReady {
-    param([string]$Content)
+function Test-DatabaseProviderReady {
+    param(
+        [string]$Content,
+        [string]$ExpectedBackend = "PostgreSQL"
+    )
     $pools = [regex]::Matches($Content, '\[数据库\] 连接池已建立\(([^)\r\n]+)\):')
     if (-not $pools.Count) { return $false }
-    foreach ($m in $pools) { if ($m.Groups[1].Value -cne "PostgreSQL") { return $false } }
+    foreach ($m in $pools) { if ($m.Groups[1].Value -cne $ExpectedBackend) { return $false } }
     $last = $pools[$pools.Count - 1]
     return $Content.Substring($last.Index + $last.Length).Contains("[数据库] SA 3.4 Database Provider 已注册")
+}
+
+function Test-PostgreSqlProviderReady {
+    param([string]$Content)
+    return Test-DatabaseProviderReady -Content $Content -ExpectedBackend "PostgreSQL"
 }
 
 function Get-ServerDatabaseType {
@@ -2244,7 +2253,8 @@ function Start-DevServerInternal {
         [int]$EffectiveTimeoutSec = 0,
         [hashtable]$LockHandle = $null,
         [hashtable]$RunReport = $null,
-        [switch]$RequireScriptsMatch
+        [switch]$RequireScriptsMatch,
+        [switch]$AllowH2Fallback
     )
 
     $srvDir = Get-EffectiveServerDir
@@ -2368,6 +2378,7 @@ function Start-DevServerInternal {
         if (-not (Test-Path -LiteralPath $logsDir)) { New-Item -ItemType Directory -Force -Path $logsDir | Out-Null }
         $previousConsoles = @(Get-ChildItem -LiteralPath $logsDir -Filter "console-*.log" -File | ForEach-Object { $_.FullName })
         $pgReady = $false
+        $h2Ready = $false
         $startWallTime = Get-Date
 
         $launcherArgs = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$startPs1`"", "-Once", "-Headless", "-PidFile", "`"$dirPidPath`"")
@@ -2444,6 +2455,7 @@ function Start-DevServerInternal {
 
                     if ($null -ne $meta -and $cf -eq [string]$meta.consoleLog -and $cf -notin $previousConsoles) {
                         $pgReady = Test-PostgreSqlProviderReady $content
+                        $h2Ready = Test-DatabaseProviderReady -Content $content -ExpectedBackend "H2"
                     }
                     if ([string]::IsNullOrEmpty($bannerLine)) {
                         $bm = [regex]::Match($content, '共找到(\d+)脚本,加载成功(\d+),启用成功(\d+),出错(\d+)')
@@ -2561,6 +2573,10 @@ function Start-DevServerInternal {
         if ($null -ne $RunReport) {
             if (-not $RunReport.Contains("metrics")) { $RunReport["metrics"] = [ordered]@{} }
             $RunReport["metrics"]["postgresqlProviderReady"] = $pgReady
+            if ($AllowH2Fallback) {
+                $RunReport["metrics"]["h2FallbackUsed"] = $true
+                $RunReport["metrics"]["databaseProviderReady"] = $h2Ready
+            }
             $RunReport["metrics"]["banner"] = $bannerLine
             $RunReport["metrics"]["scriptsTotal"] = $bannerTotal
             $RunReport["metrics"]["scriptsLoaded"] = $bannerLoaded
@@ -2582,8 +2598,14 @@ function Start-DevServerInternal {
 
         # 严格三项硬证据联合判定（任一缺失、不可解析、超时或非零故障一律 FAIL）
         $failReasons = New-Object System.Collections.Generic.List[string]
-        if ($RequireScriptsMatch -and -not $pgReady) {
-            $failReasons.Add("本次冷启动未确认 PostgreSQL 连接池及数据库 Provider 就绪，不能通过正式验收。")
+        if ($RequireScriptsMatch) {
+            if ($AllowH2Fallback) {
+                if (-not $h2Ready) {
+                    $failReasons.Add("本次 H2 降级冷启动未确认 H2 连接池及数据库 Provider 就绪，不能通过验收。")
+                }
+            } elseif (-not $pgReady) {
+                $failReasons.Add("本次冷启动未确认 PostgreSQL 连接池及数据库 Provider 就绪，不能通过正式验收。")
+            }
         }
         if ($bannerTotal -le 0 -or $bannerErrs -ne 0) {
             $failReasons.Add("启动汇总异常：$bannerLine（要求 scriptsTotal>0 且 出错0）")
@@ -3628,8 +3650,13 @@ switch ($Action) {
                 $srvDir = Get-EffectiveServerDir
                 Assert-SafeServerDir -TargetServerDir $srvDir -Operation "verify"
 
-                if (-not (Test-TargetPostgreSqlUrl $srvDir)) {
-                    throw "正式冷启动验收仅使用隔离 PostgreSQL 测试库；目标 config.conf 缺少明确的 PostgreSQL JDBC URL。"
+                $hasPgUrl = Test-TargetPostgreSqlUrl $srvDir
+                if ((-not $hasPgUrl) -and (-not $AllowH2Fallback)) {
+                    throw "正式冷启动验收优先使用隔离 PostgreSQL 测试库；目标 config.conf 缺少明确的 PostgreSQL JDBC URL。如当前环境确实无法运行 PostgreSQL，可显式传入 -AllowH2Fallback 降级执行 H2 冷启动验收。"
+                }
+                $useH2Fallback = (-not $hasPgUrl) -and [bool]$AllowH2Fallback
+                if ($useH2Fallback) {
+                    Write-Host "[Verify] 目标未配置 PostgreSQL 且已启用 -AllowH2Fallback，降级执行 H2 冷启动验收（摘要将标注未测 PostgreSQL）。" -ForegroundColor Yellow
                 }
                 # 必须在镜像/清缓存/停服前先取得目录级占用锁，阻断跨工作树并发覆盖或误杀进程
                 $lockHandle = Enter-ServerDirLock -TargetServerDir $srvDir -Operation "verify" -WaitSec $WaitLockSec
@@ -3660,7 +3687,7 @@ switch ($Action) {
                     } else {
                         $ForceRestart = $true
                         $startedServer = $true
-                        $okFinal = Start-DevServerInternal -EffectiveClearCache:$effectiveClearCache -LockHandle $lockHandle -RunReport $runReport -RequireScriptsMatch
+                        $okFinal = Start-DevServerInternal -EffectiveClearCache:$effectiveClearCache -LockHandle $lockHandle -RunReport $runReport -RequireScriptsMatch -AllowH2Fallback:$useH2Fallback
                     }
                 } finally {
                     if ($startedServer -and (-not $KeepRunning)) {

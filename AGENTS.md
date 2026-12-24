@@ -30,7 +30,7 @@
 
 ## 5. 强制验收矩阵
 
-> 正式冷启动及存储验收使用独立 PostgreSQL 测试库；不连生产，不以 H2 或仅声明驱动的配置代替 PostgreSQL 实测。
+> 正式冷启动及存储验收优先使用独立 PostgreSQL 测试库（不连生产，不以仅声明驱动的配置代替 PostgreSQL 实测）；如当前环境无法运行 PostgreSQL，可显式使用 `--allow-h2-fallback`（PowerShell：`-AllowH2Fallback`）降级执行 H2 冷启动验收，并在摘要与交付说明中诚实标注未测 PostgreSQL。
 
 > **`check` 仅做秒级文本/路径预检，不编译 Kotlin 也不启动 JVM，绝不可替代服务端冷启动验收。**
 
