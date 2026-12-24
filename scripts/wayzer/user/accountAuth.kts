@@ -11,6 +11,8 @@
 
 package wayzer.user
 
+import coreLibrary.lib.MdtDeploymentRole
+
 import coreLibrary.lib.event.RequestPermissionEvent
 import coreMindustry.lib.MenuNav
 import coreMindustry.lib.MenuV4
@@ -106,10 +108,10 @@ private fun denySeniorAdminOnLevel4(operator: Player?, actionLabel: String): Boo
 
 private suspend fun confirmRegistrationCommunityNotice(player: Player): Boolean {
     val notice = buildString {
-        appendLine("[gold]欢迎加入 MDT DO 开源社区服！注册前请先了解：[]")
+        appendLine(if (MdtDeploymentRole.isMain) "[gold]欢迎加入 MDT DO 开源社区服！注册前请先了解：[]" else "[gold]欢迎加入 MDC DO 开源社区服！注册前请先了解：[]")
         appendLine("[white]1. 非盈利开源社区：[]本服由个人兴趣免费维护，不收费、无任何充值入口。")
         appendLine("[white]2. 虚拟积分约定：[]服内 MDC 等均为纯虚拟娱乐积分，无现实价值，严禁私下拿现金/红包/实物买卖。")
-        appendLine("[white]3. 社区氛围与隐私：[]仅用 QQ 邮箱验证防多号防熊；请友善交流，禁止发布违法或违规像素画/帖子。")
+        appendLine(if (MdtDeploymentRole.isMain) "[white]3. 社区氛围与隐私：[]仅用 QQ 邮箱验证防多号防熊；请友善交流，禁止发布违法或违规像素画/帖子。" else "[white]3. 社区氛围与隐私：[]仅记录 QQ 号防多号防熊；请友善交流，禁止发布违法或违规像素画/帖子。")
         append("[lightgray]完整规则可随时在游戏内输入 [gold]/wiki[] 或 [gold]/agreement[] 查看。")
     }
     return MenuV4.confirm(
@@ -123,10 +125,13 @@ private suspend fun confirmRegistrationCommunityNotice(player: Player): Boolean 
     ) == true
 }
 
-private val registerWarning = """
+private val registerWarning = if (MdtDeploymentRole.isMain) """
     请务必加入QQ群并牢记账号密码。
     注册必须验证 QQ 邮箱（只允许 数字@qq.com），邮箱前缀就是你的 QQ 号。
     请不要使用他人的 QQ 或 QQ 邮箱注册。
+""".trimIndent() else """
+    请务必加入QQ群并牢记账号密码。
+    请使用本人的真实 QQ 号注册，不要使用他人 QQ 号。
 """.trimIndent()
 
 private fun normalizeQq(input: String): String? {
@@ -511,7 +516,9 @@ private suspend fun finishLogin(
                     " 当前账号余额：[gold]${migratedMdc.targetCurrent} MDC"
         )
     }
-    withContext(Dispatchers.IO) { with(emailBind) { onAccountLogin(account.id, subjectUid) } }
+    if (MdtDeploymentRole.isMain) {
+        withContext(Dispatchers.IO) { with(emailBind) { onAccountLogin(account.id, subjectUid) } }
+    }
     migrateVerifiedStaffAssetsIfEligible(player, uuid, subjectUid, plainName)
     clearLoginFailure(player, account.qq)
     launch { AccountSessionAuthedEvent(player, subjectUid, action).emitAsync() }
@@ -780,7 +787,7 @@ suspend fun openAccountMenu(player: Player) {
     val account = reconcileAuthedAccount(player, notifyIfReset = true)
     val authed = account != null && PlayerData[player].authed
     val guestLocked = !authed && MdtStorage.guestLockdownEnabled
-    val emailBound = if (account != null) {
+    val emailBound = if (MdtDeploymentRole.isMain && account != null) {
         withContext(Dispatchers.IO) { with(emailBind) { isEmailBound(account.id) } }
     } else false
     val registerRequirementText = if (guestLocked)
@@ -822,7 +829,7 @@ suspend fun openAccountMenu(player: Player) {
                 selfMenu.close()
                 launch(Dispatchers.game) { logoutAccountFlow(player) }
             }
-            val bindEmailAct = if (authed && !emailBound) {
+            val bindEmailAct = if (MdtDeploymentRole.isMain && authed && !emailBound) {
                 action("acct_bind_email") {
                     selfMenu.close()
                     launch(Dispatchers.game) { with(emailBind) { bindEmailFlow(player) } }
@@ -876,7 +883,7 @@ suspend fun openAccountMenu(player: Player) {
                                 cell = { growX() },
                             )
                         }
-                        if (authed) {
+                        if (MdtDeploymentRole.isMain && authed) {
                             row()
                             table(align = "left", cell = { growX(); padTop(3f) }) {
                                 label(
@@ -1083,43 +1090,238 @@ suspend fun registerFlow(player: Player) {
             player.sendMessage("[yellow]已取消账号注册。")
             return
         }
-        val password = askNewPasswordTwice(player, "注册账号") ?: return
-        val (qq, email) = with(emailBind) { verifyEmailForRegistration(player) } ?: return
-        if (!Groups.player.contains(player) || player.con == null) return
-        if (reconcileAuthedAccount(player) != null) {
-            player.sendMessage("[yellow]你已经登录账号，无需注册")
-            return
-        }
-        withContext(Dispatchers.IO) { MdtStorage.getAccountForGameUuid(player.uuid()) }?.let {
-            player.sendMessage("[yellow]此客户端已注册/绑定过 QQ 账号：[white]${it.qq}[]，请使用 /login 登录")
-            return
-        }
-        if (!with(ipGuard) { allowAccountRegister(player) }) return
-        if (withContext(Dispatchers.IO) { MdtStorage.findAccountByQq(qq) } != null) {
-            player.sendMessage("[red]此 QQ 已注册，请使用 /login 登录；如忘记密码请联系管理员")
-            return
-        }
-        val passwordHash = withContext(Dispatchers.Default) {
-            with(passwordTool) { hashPassword(password) }
-        }
-        val account = withContext(Dispatchers.IO) { MdtStorage.createAccount(qq, passwordHash) }
-        if (account == null) {
-            player.sendMessage("[red]注册失败：此 QQ 可能已被注册")
-            return
-        }
-        val bindError = withContext(Dispatchers.IO) {
-            with(emailBind) { bindEmail(account.id, email, qq, isNewAccount = true) }
-        }
-        if (bindError != null) {
-            withContext(Dispatchers.IO) {
-                runCatching { MdtStorage.deleteAccount(account.id) }
-                    .onFailure { logger.warning("注册绑定邮箱失败后回滚账号失败 account=${account.id}: ${it.message}") }
+        if (MdtDeploymentRole.isMain) {
+            val password = askNewPasswordTwice(player, "注册账号") ?: return
+            val (qq, email) = with(emailBind) { verifyEmailForRegistration(player) } ?: return
+            if (!Groups.player.contains(player) || player.con == null) return
+            if (reconcileAuthedAccount(player) != null) {
+                player.sendMessage("[yellow]你已经登录账号，无需注册")
+                return
             }
-            player.sendMessage("[red]注册失败：$bindError，请重试或联系管理员")
-            return
-        }
-        if (finishLogin(player, account, "注册")) {
-            showRegisterWelcome(player)
+            withContext(Dispatchers.IO) { MdtStorage.getAccountForGameUuid(player.uuid()) }?.let {
+                player.sendMessage("[yellow]此客户端已注册/绑定过 QQ 账号：[white]${it.qq}[]，请使用 /login 登录")
+                return
+            }
+            if (!with(ipGuard) { allowAccountRegister(player) }) return
+            if (withContext(Dispatchers.IO) { MdtStorage.findAccountByQq(qq) } != null) {
+                player.sendMessage("[red]此 QQ 已注册，请使用 /login 登录；如忘记密码请联系管理员")
+                return
+            }
+            val passwordHash = withContext(Dispatchers.Default) {
+                with(passwordTool) { hashPassword(password) }
+            }
+            val account = withContext(Dispatchers.IO) { MdtStorage.createAccount(qq, passwordHash) }
+            if (account == null) {
+                player.sendMessage("[red]注册失败：此 QQ 可能已被注册")
+                return
+            }
+            val bindError = withContext(Dispatchers.IO) {
+                with(emailBind) { bindEmail(account.id, email, qq, isNewAccount = true) }
+            }
+            if (bindError != null) {
+                withContext(Dispatchers.IO) {
+                    runCatching { MdtStorage.deleteAccount(account.id) }
+                        .onFailure { logger.warning("注册绑定邮箱失败后回滚账号失败 account=${account.id}: ${it.message}") }
+                }
+                player.sendMessage("[red]注册失败：$bindError，请重试或联系管理员")
+                return
+            }
+            if (finishLogin(player, account, "注册")) {
+                showRegisterWelcome(player)
+            }
+        } else {
+            var registeredAccount: MdtStorage.AccountRecord? = null
+            MenuV4.open(
+                player = player,
+                title = "注册账号",
+                fillScreen = false,
+                timeout = 180.seconds,
+                layer = MenuV4Layer.MAIN,
+            ) {
+                rootAlign = "center"
+                var qqDraft by state("")
+                var formError by state<String?>(null)
+                val selfMenu = this
+                ui {
+                    val cancelAct = action("reg_cancel") { selfMenu.close() }
+                    val submitAct = action("reg_submit") { res ->
+                        val rawQq = res.string("reg_qq")?.trim().orEmpty()
+                        val password = res.string("reg_pwd_new")?.trim().orEmpty()
+                        val confirm = res.string("reg_pwd_confirm")?.trim().orEmpty()
+                        qqDraft = rawQq
+                        val qq = normalizeQq(rawQq)
+                        if (qq == null) {
+                            formError = "QQ号格式不正确，需要 ${QQ_MIN_LENGTH}-${QQ_MAX_LENGTH} 位数字"
+                            selfMenu.refresh()
+                            return@action
+                        }
+                        if (password.isEmpty()) {
+                            formError = "请输入账号密码"
+                            selfMenu.refresh()
+                            return@action
+                        }
+                        val pwdErr = passwordError(password)
+                        if (pwdErr != null) {
+                            formError = pwdErr
+                            selfMenu.refresh()
+                            return@action
+                        }
+                        if (password != confirm) {
+                            formError = "两次输入的密码不一致，请重新输入"
+                            selfMenu.refresh()
+                            return@action
+                        }
+                        if (!Groups.player.contains(player) || player.con == null) {
+                            selfMenu.close()
+                            return@action
+                        }
+                        if (reconcileAuthedAccount(player) != null) {
+                            player.sendMessage("[yellow]你已经登录账号，无需注册")
+                            selfMenu.close()
+                            return@action
+                        }
+                        val existingDevice = withContext(Dispatchers.IO) { MdtStorage.getAccountForGameUuid(player.uuid()) }
+                        if (existingDevice != null) {
+                            player.sendMessage("[yellow]此客户端已注册/绑定过 QQ 账号：[white]${existingDevice.qq}[]，请使用 /login 登录")
+                            selfMenu.close()
+                            return@action
+                        }
+                        if (!with(ipGuard) { allowAccountRegister(player) }) {
+                            selfMenu.close()
+                            return@action
+                        }
+                        if (withContext(Dispatchers.IO) { MdtStorage.findAccountByQq(qq) } != null) {
+                            formError = "此 QQ 已注册，请使用 /login 登录；如忘记密码请联系管理员"
+                            selfMenu.refresh()
+                            return@action
+                        }
+                        val passwordHash = withContext(Dispatchers.Default) {
+                            with(passwordTool) { hashPassword(password) }
+                        }
+                        val account = withContext(Dispatchers.IO) { MdtStorage.createAccount(qq, passwordHash) }
+                        if (account == null) {
+                            formError = "注册失败：此 QQ 可能已被注册"
+                            selfMenu.refresh()
+                            return@action
+                        }
+                        registeredAccount = account
+                        selfMenu.close()
+                    }
+
+                    responsiveModal(540f, 470f, background = null, margin = 0f) {
+                        table(background = MenuV4Theme.SURFACE_TOOLBAR, margin = 12f, cell = { growX() }) {
+                            accentGroupHeading(
+                                text = "注册账号",
+                                accentColor = MenuV4Theme.INFO,
+                                textColor = MenuV4Theme.TEXT_PRIMARY,
+                                padTop = 0f,
+                                padBottom = 4f,
+                            )
+                            row()
+                            divider(color = MenuV4Theme.INFO, height = 2f, padV = 4f)
+                            row()
+                            label(
+                                text = MenuV4Theme.tint(
+                                    MenuV4Theme.TEXT_SECONDARY,
+                                    "请使用本人的真实 QQ 号注册；密码至少 ${minPasswordLength} 位，不含空格，请勿发送至聊天栏。",
+                                ),
+                                align = "left",
+                                wrap = true,
+                                cell = { growX(); padBottom(8f) },
+                            )
+                            row()
+                            accentGroupHeading(
+                                text = "QQ 号",
+                                accentColor = MenuV4Theme.INFO,
+                                textColor = MenuV4Theme.TEXT_SECONDARY,
+                                padTop = 2f,
+                                padBottom = 3f,
+                            )
+                            row()
+                            field(
+                                id = "reg_qq",
+                                text = qqDraft,
+                                hint = "请输入 ${QQ_MIN_LENGTH}-${QQ_MAX_LENGTH} 位 QQ 号",
+                                maxLength = QQ_MAX_LENGTH,
+                                style = "defaultField",
+                                cell = { growX(); height(MenuV4Theme.FIELD_HEIGHT); padBottom(6f) },
+                            )
+                            row()
+                            accentGroupHeading(
+                                text = "账号密码",
+                                accentColor = MenuV4Theme.INFO,
+                                textColor = MenuV4Theme.TEXT_SECONDARY,
+                                padTop = 2f,
+                                padBottom = 3f,
+                            )
+                            row()
+                            field(
+                                id = "reg_pwd_new",
+                                text = "",
+                                hint = "请输入密码（${minPasswordLength}-${PASSWORD_MAX_LENGTH}位，不含空格）",
+                                maxLength = PASSWORD_MAX_LENGTH,
+                                style = "defaultField",
+                                cell = { growX(); height(MenuV4Theme.FIELD_HEIGHT); padBottom(6f) },
+                            )
+                            row()
+                            accentGroupHeading(
+                                text = "确认密码",
+                                accentColor = MenuV4Theme.INFO,
+                                textColor = MenuV4Theme.TEXT_SECONDARY,
+                                padTop = 2f,
+                                padBottom = 3f,
+                            )
+                            row()
+                            field(
+                                id = "reg_pwd_confirm",
+                                text = "",
+                                hint = "请再次输入密码（回车提交）",
+                                maxLength = PASSWORD_MAX_LENGTH,
+                                style = "defaultField",
+                                onEnter = submitAct,
+                                cell = { growX(); height(MenuV4Theme.FIELD_HEIGHT); padBottom(4f) },
+                            )
+                            if (formError != null) {
+                                row()
+                                table(background = MenuV4Theme.SURFACE_INSET, margin = 8f, cell = { growX(); padTop(4f) }) {
+                                    label(
+                                        text = MenuV4Theme.tint(MenuV4Theme.DANGER, formError!!),
+                                        align = "left",
+                                        wrap = true,
+                                        cell = { growX() },
+                                    )
+                                }
+                            }
+                            row()
+                            table(cell = { growX(); padTop(8f) }) {
+                                defaults { height(MenuV4Theme.ROW_HEIGHT_ACTION); pad(3f); uniformX(); growX() }
+                                iconTextButton(
+                                    text = MenuV4Theme.tint(MenuV4Theme.SUCCESS, "确认注册"),
+                                    icon = "ok",
+                                    iconSize = 18f,
+                                    iconGap = 8f,
+                                    iconColor = MenuV4Theme.SUCCESS,
+                                    style = "flatBordert",
+                                    action = submitAct,
+                                )
+                                iconTextButton(
+                                    text = MenuV4Theme.tint(MenuV4Theme.TEXT_SECONDARY, "取消"),
+                                    icon = "cancel",
+                                    iconSize = 18f,
+                                    iconGap = 8f,
+                                    iconColor = MenuV4Theme.TEXT_SECONDARY,
+                                    style = "flatBordert",
+                                    action = cancelAct,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            val account = registeredAccount ?: return
+            if (finishLogin(player, account, "注册")) {
+                showRegisterWelcome(player)
+            }
         }
     } finally {
         activeAuthFlows.remove(flowKey)
@@ -1930,6 +2132,7 @@ listen<EventType.ResetEvent> {
 }
 
 onEnable {
+    logger.info("MDT deployment role: " + if (MdtDeploymentRole.isMain) "main" else "sub")
     val now = System.currentTimeMillis()
     Groups.player.forEach { player ->
         val key = sessionKey(player)
@@ -1939,13 +2142,13 @@ onEnable {
     pruneSessionOnlineCache(now)
 }
 
-command("account", "打开账号注册/登录菜单（注册需 QQ 邮箱验证码）") {
+command("account", if (MdtDeploymentRole.isMain) "打开账号注册/登录菜单（注册需 QQ 邮箱验证码）" else "打开账号注册/登录菜单") {
     aliases = listOf("账号")
     attr(ClientOnly)
     body { openAccountMenu(player!!) }
 }
 
-command("register", "注册 MDT 账号（需 QQ 邮箱验证码，注册后绑定并解锁完整功能）") {
+command("register", if (MdtDeploymentRole.isMain) "注册 MDT 账号（需 QQ 邮箱验证码，注册后绑定并解锁完整功能）" else "注册 MDT 账号（注册后绑定并解锁完整功能）") {
     aliases = listOf("注册")
     attr(ClientOnly)
     body { registerFlow(player!!) }

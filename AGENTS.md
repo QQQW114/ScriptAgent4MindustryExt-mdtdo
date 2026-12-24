@@ -1,17 +1,17 @@
 # AGENTS.md —— MDT DO / MDC DO 开发总入口
 
-本项目统一维护 **MDT DO**（主服 `main`，含 QQ 邮箱验证与 `email-service`）与 **MDC DO**（分服 `mdc-do`，无邮箱验证，共享游戏内邮件与通用玩法）的服务端插件脚本、门户 Web、生产更新器与调试工具链。
+本项目统一维护 **MDT DO**（主服，含 QQ 邮箱验证与 `email-service`）与 **MDC DO**（分服，无邮箱强验证，共用游戏内邮件与通用玩法）的服务端插件脚本、门户 Web、生产更新器与调试工具链。两服统一维护 `main` 源码，运行角色和本地配置独立。
 
 ## 1. 上手与查询顺序
 
-1. **查看上下文**：接到任务第一步运行 `python tools/mdt-dev.py context`（已汇总当前分支、运行环境、并行任务与分服状态，无需为摸底重复运行 `diff-subserver` 或 `discover`）；首次在本机克隆先运行 `python tools/mdt-dev.py doctor` / `setup`。
+1. **查看上下文**：接到任务第一步运行 `python tools/mdt-dev.py context`（已汇总当前分支、运行环境与并行任务，无需为摸底重复运行 `discover`）；首次在本机克隆先运行 `python tools/mdt-dev.py doctor` / `setup`。
 2. **查规则与能力**：设计原则与例外看 [设计原则与例外](docs/architecture.md#5-设计原则系统例外与实现参考)；按想法查现有能力看 [面向需求的能力索引](docs/architecture.md#面向需求的能力索引按想法速查) 与 [模块路由表](docs/architecture.md#4-模块与领域文档路由表)；本地启停与编译排障看 [调试手册](docs/dev-and-debug.md)。
-3. **并行开发与收尾**：新任务用 `python tools/mdt-integrate.py start-task --name <任务名>` 创建隔离工作树，完成后按 §5 验收、本地提交并运行 `python tools/mdt-integrate.py mark-ready`；整合用 `python tools/mdt-integrate.py integrate --verify`；分服同步一律走 `python tools/subserver-diff.py`（见 [分服同步规范](docs/mdc-do-sync.md)，禁用旧式整目录覆盖分服）。
+3. **并行开发与收尾**：新任务用 `python tools/mdt-integrate.py start-task --name <任务名>` 创建隔离工作树，完成后按 §5 验收、本地提交并运行 `python tools/mdt-integrate.py mark-ready`；整合用 `python tools/mdt-integrate.py integrate --verify`；双服共用源码，分别核验运行角色和配置（见 [双服角色与配置规范](docs/mdc-do-sync.md)，禁用旧式整目录覆盖分服）。
 
 ## 2. 决定权与授权边界
 
 - **项目负责人决定**：全服方向、跨系统经济或权限规则变更；**当前需求方决定**：局部玩法存在实质取舍时；**Agent 自决**：同类入口、接口与技术实现，先查源码确认后直接落地。
-- **远端与生产授权**：本地提交、任务整合、远端写入（推送/PR/Issue/标签）与生产服操作（更新/回滚）彼此独立；写入远端与操作生产服分别须操作者明确授权，禁止擅自直推 `main` / `mdc-do`，详见 [合并与授权](docs/workflow.md#合并与授权)。
+- **远端与生产授权**：本地提交、任务整合、远端写入（推送/PR/Issue/标签）与生产服操作（更新/回滚）彼此独立；写入远端与操作生产服分别须操作者明确授权，禁止擅自直推 `main`，详见 [合并与授权](docs/workflow.md#合并与授权)。
 
 ## 3. 硬性工程红线
 
@@ -21,6 +21,7 @@
 4. **主线程零阻塞 IO 与独立表**：`HeadlessApplication` 禁止同步查写库，数据库事务切 `Dispatchers.IO` + 主线程有界缓存；`MdtSettings` 仅存系统标量，玩家状态与结构化集合建独立业务表与索引（见 [数据库文档](docs/database-system.md)）。
 5. **菜单改动必须可视化自检**：凡新增或修改 `MenuV4` / `MenuBuilder` / `PagedMenuBuilder` / `MenuV2` 文案、色标、布局、分页或跳转，交付前必须运行 `tools/mdt-dev.ps1 menu-preview` 渲染多视口 PNG 拼图并直接读图核对，同时复查 `lint.json`（见 [tools/menu-preview/README.md](tools/menu-preview/README.md)）。
 6. **编码与已否决需求**：`.ps1` 须 UTF-8 with BOM（禁全角弯引号）；`.bat`/`.cmd` 须纯 ASCII + CRLF。以下 6 项已明确否决，勿再提议或实现：禁言扩至 `/r` 或私聊；`/vote text`/`/vote sc` 加冷却或敏感词过滤；玩家名规范化/同名冒充检测/投票追加 UUID 或等级；IP 风控加行为语义规则；自定义小音效切 Sound 通道或改客户端；将 6859 控制台端口暴露到公网。
+7. **双服隔离与角色契约**：角色由可信的本地启动配置确定，不得由玩家、命令或数据库的运营开关改变。主服必须保留邮箱强验证，分服不启用该功能；账号与业务数据库、运营参数、门户及运行数据始终分别管理。影响角色或双服公共行为时，必须使用同一源码在 `main` / `sub` 两套隔离环境独立验收；角色迁移须冷启动，并记录受测角色期望值和实际启动值一致。
 
 ## 4. 文档防退化纪律（机器拦截）
 

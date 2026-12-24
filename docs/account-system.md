@@ -1,7 +1,7 @@
 # MDT 账号系统说明
 
 > 相关脚本：`scripts/wayzer/user/accountAuth.kts`、`accountPassword.kts`、`serverFeatureSettings.kts`、`accountGuestControl.kts`、`accountIpGuard.kts`、`wayzer/lib/MdtStorage.kt`。  
-> 主服（`main`）QQ 邮箱绑定细节另见 [main: docs/account-email-binding.md](https://github.com/QQQW114/ScriptAgent4MindustryExt-mdtdo/blob/main/docs/account-email-binding.md)。
+> 主服 QQ 邮箱绑定细节另见 [account-email-binding.md](account-email-binding.md)。
 
 ---
 
@@ -9,8 +9,10 @@
 
 - **账号唯一标识**：QQ 号作为唯一账号名；登录成功后业务主体由设备 UUID 切换为 `account:<id>`。
 - **主服 vs 分服注册校验差异**：
-  - **主服 MDT DO（`main` 分支）**：已移除旧 4 位 `/captcha` 注册验证码；注册与老号补绑均通过 QQ 邮箱验证码完成（详见 [main: docs/account-email-binding.md](https://github.com/QQQW114/ScriptAgent4MindustryExt-mdtdo/blob/main/docs/account-email-binding.md)），入服 10 秒后若无其他弹窗会显示注册/绑定引导；管理员可用 `/registerrequirement <0~72|on|off>` 配置注册前累计在线小时数（默认 1 小时，0=关闭）。
-  - **分服 MDC DO（`mdc-do` 分支）**：不启用邮箱绑定与 `email-service`，直接输入 QQ 号与密码完成 `/register` 注册（无 `/captcha`），入服不弹绑定引导。
+  - **主服 MDT DO（角色 `main`）**：已移除旧 4 位 `/captcha` 注册验证码；注册与老号补绑均通过 QQ 邮箱验证码完成（详见 [account-email-binding.md](account-email-binding.md)），入服 10 秒后若无其他弹窗会显示注册/绑定引导。
+  - **分服 MDC DO（角色 `sub`）**：不启用邮箱绑定与 `email-service`，直接输入 QQ 号与密码完成 `/register` 注册（无 `/captcha`），入服不弹绑定引导，主服历史账号迁移命令与文件队列、邮箱绑定奖励均不启用。
+  - **两服的注册前在线时长**：通过 `/registerrequirement <0~72|on|off>` 保留原有可调要求（默认 1 小时，0=关闭），实际值在各自数据库保存，不能因统一源码而覆盖。
+- **双服隔离**：两服共用源码但分别注册并管理账号、凭据、业务数据库及运行设置；主服的邮箱强验证不得通过运营开关解除，分服不启用邮箱绑定命令、引导或发信服务。角色由启动配置确定，详见 [双服角色与配置规范](mdc-do-sync.md)。
 - **自动登录与防 UUID 冒充隔离**：
   - 自动登录继续信任游戏 **UUID + USID**，不校验 IP（避免正常切换宽带/流量后反复登录），并在自动登录成功时同步刷新该设备的 `lastIp`；
   - 若连接宣称的 UUID 已绑定账号、但 **USID 不匹配且 IP 跨 `/24` 网段跳跃**，连接入口（`wayzer/module.kts`）会忽略其宣称的原 UUID，将其隔离为由 `(usid, ip)` 派生的确定性游客会话 UUID，使后续 Mindustry 原生踢出冷却、封禁、占坑与插件风控均无法波及原主人（若真是原主人换网换端，仍可正常 `/login` 登录）；
@@ -55,7 +57,7 @@
 | `/serverfeatures [status\|menu]` | `wayzer.admin.serverFeatures`（4 级） | 服务器功能设置总览菜单 |
 | `/mdcmultiplier [0~20]` | 4 级 | 贡献结算 MDC 倍率（默认 `1`，最多两位小数） |
 | `/forumtoggle [on\|off]` | 4 级 | 帖子系统总开关 |
-| `/registerrequirement [0~72\|on\|off]` | 4 级 | 注册前在线时长要求（主服支持 0~72 小时） |
+| `/registerrequirement [0~72\|on\|off]` | 4 级 | 注册前在线时长要求（各服独立配置，支持 0~72 小时） |
 | `/socialactions [on\|off]` | 4 级 | 点赞、点踩与认可开关 |
 | `/defaultboundlevel [1\|2\|3]` | 4 级 | 已绑定玩家默认信任与资历等级下限 |
 

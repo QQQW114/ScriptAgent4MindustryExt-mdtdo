@@ -313,8 +313,9 @@ def requirements(report):
     scripts = [p for p in files if p.endswith((".kt", ".kts"))]
     clear = any(p.endswith(".kt") for p in scripts)
     checks = ["check"]
-    if scripts:
-        checks.append(CLEAR if clear else COLD)
+    role_contract_change = any(p.startswith("tools/server-launchers/") or p in ("updater/deployment-role-contract.json", "updater/UpdateCommon.ps1") for p in files)
+    if scripts or role_contract_change:
+        checks.extend((f"{CLEAR if clear else COLD}@main", f"{CLEAR if clear else COLD}@sub"))
     menus = {p for p in files if p.startswith("tools/menu-preview/") or
              p.endswith("/menuPreviewCapture.kts") or re.search(r"/coreMindustry/menu[^/]*\.kts?$", p)}
     database = {p for p in files if p.startswith(("tools/db-migration/", "scripts/coreLibrary/db/"))
@@ -350,7 +351,9 @@ def fingerprint(env, caps):
     java = re.search(r'(?:version\s+"?|^)(?:1\.)?(\d+)', env["java"])
     return dict(osFamily=env["osFamily"].lower(), java=java[1] if java else env["java"],
                 serverJar=env["serverJar"], scriptAgentJar=env["scriptAgentJar"],
-                database=env["database"], runtime=env["runtime"], platformCapabilities=caps)
+                 database=env["database"], runtime=env["runtime"], platformCapabilities=caps,
+                 serverRole=env.get("serverRole") or "not-applicable",
+                 serverDir=env.get("serverDir") or "not-applicable")
 
 
 def verified_scripts(data):
@@ -383,6 +386,9 @@ def record_verify(cache, path, expected=None):
         raise ValueError("env_incomplete")
     covers = []
     if scope in ("cold", "cold+clearCache"):
+        if (fp["serverRole"] not in ("main", "sub") or metrics.get("serverRoleVerified") is not True
+                or metrics.get("expectedServerRole") != fp["serverRole"] or metrics.get("observedServerRole") != fp["serverRole"]):
+            raise ValueError("缺失本次运行的角色证据")
         db_ok = (
             (fp["database"] == "PostgreSQL" and metrics.get("postgresqlProviderReady") is True)
             or (fp["database"] == "H2" and metrics.get("h2FallbackUsed") is True
@@ -450,7 +456,15 @@ def lookup(records, check, tree, env):
             else:
                 reasons.add("unverified_postgresql")
                 continue
-        fields = env if check in WINDOWS else ("osFamily", "java", "serverJar", "scriptAgentJar", "database")
+        fields = tuple(k for k in env if k not in ("serverRole", "serverDir")) if check in WINDOWS else ("osFamily", "java", "serverJar", "scriptAgentJar", "database")
+        if check in (COLD, CLEAR):
+            fields += ("serverRole", "serverDir")
+            metrics = record.get("metrics", {})
+            if (env.get("serverRole") not in ("main", "sub") or not env.get("serverDir")
+                    or metrics.get("serverRoleVerified") is not True or metrics.get("observedServerRole") != env["serverRole"]
+                    or metrics.get("expectedServerRole") != env["serverRole"]):
+                reasons.add("unverified_server_role")
+                continue
         mismatch = [f"env_{k}_mismatch" for k in fields if record["fingerprint"].get(k) != env[k]]
         if not mismatch:
             return dict(reused=True, source=record)
@@ -459,25 +473,30 @@ def lookup(records, check, tree, env):
     return dict(reused=False, reasons=sorted(reasons) or [reason])
 
 
-def execute_missing(report, cache, root, server, allow_h2_fallback=False):
+def execute_missing(report, cache, root, servers, allow_h2_fallback=False):
     pending = report["pendingChecks"]
     tip = report["candidateCommit"]
-    cold = next((c for c in pending if c in (COLD, CLEAR)), None)
-    if cold and not server:
-        raise ValueError("冷启动须用 --server-dir 指定隔离测试服，将向该目录同步候选脚本")
+    cold_roles = [c for c in pending if c.partition("@")[0] in (COLD, CLEAR)]
     commands = []
     dev = [sys.executable, "-X", "utf8", "tools/mdt-dev.py"]
     base = ["--base-ref", report["baseCommit"]]
-    if cold:
-        cmd = dev + ["verify", "--mode", "cold", "--server-dir", str(server), "--sync-to-server"] + base
+    for name in cold_roles:
+        cold, _, role = name.partition("@")
+        server = servers.get(role)
+        if not server:
+            continue  # Never reuse or invent a second role's result.
+        endpoints = report["roleEndpoints"][role]
+        cmd = dev + ["verify", "--mode", "cold", "--server-dir", str(server),
+                     "--server-role", role, "--sync-to-server", "--socket-host", "127.0.0.1",
+                     "--socket-port", str(endpoints["socketPort"]), "--game-port", str(endpoints["gamePort"])] + base
         if allow_h2_fallback:
             cmd.append("--allow-h2-fallback")
         if cold == CLEAR:
             cmd.append("--clear-cache")
         if "check" not in pending:
             cmd.append("--skip-check")
-        commands.append((cold, cmd))
-    elif "check" in pending:
+        commands.append((name, cmd))
+    if not commands and "check" in pending:
         commands.append(("check", dev + ["check"] + base))
     if sys.platform == "win32":
         for name in WINDOWS:
@@ -493,21 +512,19 @@ def execute_missing(report, cache, root, server, allow_h2_fallback=False):
                 break
             record = record_verify(cache, path, tip)
             report["executed"][name] = record
-            pending[:] = [c for c in pending if c not in record["covers"]]
+            role = record["fingerprint"].get("serverRole")
+            covers = set(record["covers"])
+            pending[:] = [c for c in pending if not (
+                c in covers or (c.partition("@")[2] == role and c.partition("@")[0] in covers)
+            )]
+    report["incompleteRoleValidation"] = any(c.partition("@")[0] in (COLD, CLEAR) for c in pending)
 
 
 def verify_candidate(args, cache, report):
     tip = report["candidateCommit"]
     root = Path(report.get("candidateDir") or git("rev-parse", "--show-toplevel"))
     requirements(report)
-    sub = commit(args.sub_ref)
-    if sub:
-        diff = runpy.run_path(str(TOOLS / "subserver-diff.py"))["classify_diff"]
-        status = diff(Path(git("rev-parse", "--show-toplevel")), tip, sub)
-        status.update(subRef=args.sub_ref, review="两服定制文件逐处人工核对，未知差异单独复查")
-    else:
-        status = dict(subRef=args.sub_ref, error="找不到分服引用，未比较")
-    report.update(subserver=status, notice=NOTICE)
+    report.update(subserver=dict(summary="统一源码；双角色独立验收，旧分支仅作迁移依据"), notice=NOTICE)
 
     overrides = {k: getattr(args, "env_" + opt) for opt, k in
                  (("os", "osFamily"), ("db", "database"), ("jar", "serverJar"), ("java", "java"),
@@ -517,6 +534,9 @@ def verify_candidate(args, cache, report):
     if args.execute and (git("rev-parse", "HEAD", cwd=root) != tip or dirty(root)):
         raise ValueError("执行须在候选提交的干净工作树中进行 (commit_mismatch / dirty_worktree)")
     server = args.server_dir.resolve() if args.server_dir else None
+    sub_server = args.sub_server_dir.resolve() if args.sub_server_dir else None
+    if server and sub_server and server == sub_server:
+        raise ValueError("主服、分服须使用两个不同的隔离测试目录")
     # Planning arbitrary revisions never loads code from the target revision.
     dev = runpy.run_path(str((root / "tools" if args.execute else TOOLS) / "mdt-dev.py"))
     app = dev["MdtDevApp"](argparse.Namespace())
@@ -526,6 +546,28 @@ def verify_candidate(args, cache, report):
     env.update(overrides)
     caps["hostOs"] = env["osFamily"].lower()
     fp = fingerprint(env, caps)
+    role_fps = {}
+    role_endpoints = {}
+    def local_endpoints(path):
+        props = dev["read_server_properties"](str(path))
+        address = props.get("socketInputAddress", "127.0.0.1")
+        if address not in ("127.0.0.1", "localhost"):
+            raise ValueError("验收仅允许独立测试服的本地控制台")
+        return dict(socketPort=int(props.get("socketInputPort", "6859")), gamePort=int(props.get("port","6567")))
+    servers = {"main": server, "sub": sub_server}
+    if server:
+        if fp["serverRole"] != "main":
+            raise ValueError("--server-dir 须指向 main 角色隔离测试服")
+        role_fps["main"] = fp
+        role_endpoints["main"] = local_endpoints(server)
+    if sub_server:
+        sub_env = app.get_environment_summary(str(sub_server))
+        sub_env.update(overrides)
+        sub_fp = fingerprint(sub_env, caps)
+        if sub_fp["serverRole"] != "sub":
+            raise ValueError("--sub-server-dir 须指向 sub 角色隔离测试服")
+        role_fps["sub"] = sub_fp
+        role_endpoints["sub"] = local_endpoints(sub_server)
     smoke_fp = fp
     if report["windowsOnly"] and sys.platform == "win32" and "runtime" not in overrides:
         version = subprocess.check_output([POWERSHELL, "-NoProfile", "-Command",
@@ -544,18 +586,21 @@ def verify_candidate(args, cache, report):
     records.sort(key=lambda r: r["finishedAt"], reverse=True)
     results = {}
     for check in report["requiredChecks"]:
+        base_check, _, role = check.partition("@")
         expected = smoke_fp if check in WINDOWS else fp
         if check == "menu-preview":
             results[check] = dict(reused=False, reasons=["manual_review"])
+        elif role:
+            results[check] = lookup(records, base_check, report["candidateTreeSha"], role_fps[role]) if role in role_fps else dict(reused=False, reasons=["missing_role_server_dir"])
         else:
             results[check] = lookup(records, check, report["candidateTreeSha"], expected)
-    report.update(fingerprint=fp, checks=results, executed={},
+    report.update(fingerprint=fp, roleFingerprints=role_fps, roleEndpoints=role_endpoints, checks=results, executed={},
                   reusedChecks=[c for c in results if results[c]["reused"]],
                   pendingChecks=[c for c in results if not results[c]["reused"]])
     if report["windowsOnly"]:
         report["smokeFingerprint"] = smoke_fp
     if args.execute:
-        execute_missing(report, cache, root, server, allow_h2_fallback=bool(getattr(args, "allow_h2_fallback", False)))
+        execute_missing(report, cache, root, servers, allow_h2_fallback=bool(getattr(args, "allow_h2_fallback", False)))
     return report
 
 
@@ -628,7 +673,8 @@ def main():
             sub.add_argument("--base")
         if name in ("plan-verify", "verify-candidate", "integrate"):
             sub.add_argument("--sub-ref", default="origin/mdc-do")
-            sub.add_argument("--server-dir", type=Path, help="隔离测试服目录，执行冷启动会同步候选脚本")
+            sub.add_argument("--server-dir", type=Path, help="main 角色隔离测试服目录")
+            sub.add_argument("--sub-server-dir", type=Path, help="sub 角色独立隔离测试服目录")
             for option in ("os", "db", "java", "jar", "agent", "runtime"):
                 sub.add_argument("--env-" + option, help="仅用于规划")
         if name in ("plan-verify", "verify-candidate"):
@@ -707,13 +753,9 @@ def main():
             for label, paths in result["manualChecks"].items():
                 print(label, ", ".join(paths))
             sub = result["subserver"]
-            print(sub["subRef"], sub.get("error") or sub["counts"])
-            if "counts" in sub:
-                print(sub["review"])
-                for group in ("pendingSync", "dualCustom", "unknown"):
-                    print(group, ", ".join(x["path"] for x in sub[group]))
+            print(sub["summary"])
             print(NOTICE)
-    return 1 if result.get("conflicts") or result.get("failedCheck") or result.get("unreadyAncestorLeak") else 0
+    return 1 if result.get("conflicts") or result.get("failedCheck") or result.get("unreadyAncestorLeak") or result.get("incompleteRoleValidation") else 0
 
 
 if __name__ == "__main__":

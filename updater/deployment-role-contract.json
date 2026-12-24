@@ -1,0 +1,9 @@
+{
+  "schema": 1,
+  "id": "mdt-unified-role-v1",
+  "startupProperty": "mdt.server.role",
+  "roles": [
+    "main",
+    "sub"
+  ]
+}

@@ -164,7 +164,7 @@ read_server_properties() {
         exit 1
     fi
 
-    local raw line key value line_no=0
+    local raw line key value line_no=0 role_seen=false
     while IFS= read -r raw || [[ -n "$raw" ]]; do
         line_no=$((line_no + 1))
         line="$(trim "$raw")"
@@ -181,6 +181,13 @@ read_server_properties() {
         if [[ -z "$key" ]]; then
             echo "Invalid config line $line_no, empty key: $raw" >&2
             exit 1
+        fi
+        if [[ "$(lower "$key")" == "mdt.server.role" ]]; then
+            if [[ "$key" != "mdt.server.role" || "$role_seen" == true ]]; then
+                echo "Duplicate or noncanonical mdt.server.role in server.properties" >&2
+                exit 1
+            fi
+            role_seen=true
         fi
         set_config_pair "$key" "$value"
     done < "$path"
@@ -454,6 +461,16 @@ find_newest_server_jar() {
 }
 
 read_server_properties "$CONFIG_PATH"
+deployment_role="$(get_config_value "main" "mdt.server.role")"
+case "$deployment_role" in
+    main|sub) ;;
+    *) echo "Invalid mdt.server.role in server.properties: expected main or sub" >&2; exit 1 ;;
+esac
+role_option_sources="$(get_config_value "" "javaOptions") $(get_config_value "" "javaOpts") ${JAVA_TOOL_OPTIONS-} ${JDK_JAVA_OPTIONS-} ${_JAVA_OPTIONS-}"
+if [[ "$(lower "$role_option_sources")" =~ -dmdt\.server\.role(=|[[:space:]]|$) ]]; then
+    echo "mdt.server.role must be set only in server.properties" >&2
+    exit 1
+fi
 
 if ! is_blank "$JAR_OVERRIDE"; then
     jar_name="$(trim "$JAR_OVERRIDE")"
@@ -616,7 +633,7 @@ fi
 if [[ "$has_java_logging_config" == "false" ]]; then
     java_args+=("-Djava.util.logging.config.file=$java_logging_config")
 fi
-java_args+=("-jar" "$jar_path")
+java_args+=("-Dmdt.server.role=$deployment_role" "-jar" "$jar_path")
 if ! is_blank "$server_startup_arg"; then
     java_args+=("$server_startup_arg")
 fi

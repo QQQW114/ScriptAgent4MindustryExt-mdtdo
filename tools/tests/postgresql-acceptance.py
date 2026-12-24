@@ -61,7 +61,8 @@ class PostgreSQLAcceptance(unittest.TestCase):
                 self.assertIs(dev.database_provider_ready(log, "H2"), ok)
 
     def test_cold_cache(self):
-        fp = dict(osFamily="linux", java="21", serverJar="test", scriptAgentJar="test", database="PostgreSQL")
+        fp = dict(osFamily="linux", java="21", serverJar="test", scriptAgentJar="test", database="PostgreSQL",
+                  serverRole="main", serverDir="fixture-main")
         proof = dict(scriptsContentMatch=True, worktreeScriptsDigest="tree", serverScriptsDigest="tree")
         h2_ok = {"postgresqlProviderReady": False, "h2FallbackUsed": True, "databaseProviderReady": True}
         cases = [
@@ -80,7 +81,8 @@ class PostgreSQLAcceptance(unittest.TestCase):
             target_env = dict(fp, database=target_db)
             for check in (integrate.COLD, integrate.CLEAR):
                 rec = dict(dirty=False, result="PASS", treeSha="tree", scope="cold+clearCache",
-                           covers=[integrate.COLD, integrate.CLEAR], metrics=metrics,
+                           covers=[integrate.COLD, integrate.CLEAR],
+                           metrics=dict(metrics, expectedServerRole="main", observedServerRole="main", serverRoleVerified=True),
                            scriptsVerification=proof, fingerprint=rec_env)
                 self.assertIs(integrate.lookup([rec], check, "tree", target_env)["reused"], want)
 
@@ -90,9 +92,10 @@ class PostgreSQLAcceptance(unittest.TestCase):
         caps = dict(hostOs="linux", productionTargetOs="windows", windowsOnlyCapabilities=["windows"],
                     crossPlatformCapabilities=["cold"])
         env = dict(osFamily="linux", runtime="python", java="21", serverJar="fixture-B513",
-                   scriptAgentJar="fixture-sa")
+                   scriptAgentJar="fixture-sa", serverRole="main", serverDir="fixture-main")
         metrics = dict(scriptsErrors=0, scriptDiagParsed=True, scriptDiagFailed=0, rootCommands=1,
-                       listFailedVerified=True, listFailedCount=0, staticCheckRuns=0)
+                       listFailedVerified=True, listFailedCount=0, staticCheckRuns=0,
+                       expectedServerRole="main", observedServerRole="main", serverRoleVerified=True)
         proof = dict(scriptsContentMatch=True, worktreeScriptsDigest="equal", serverScriptsDigest="equal")
         data = dict(schemaVersion=1, result="PASS", action="verify", scope="cold",
                     git=dict(headCommit=commit, treeSha=tree, dirty=False),

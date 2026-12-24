@@ -6,6 +6,8 @@
 
 package wayzer.user
 
+import coreLibrary.lib.MdtDeploymentRole
+
 import arc.util.Log
 import coreMindustry.UtilTextInput
 import coreMindustry.lib.MenuV4
@@ -201,38 +203,40 @@ private suspend fun showRegisterPrompt(player: Player) {
     }
 }
 
-listen<EventType.PlayerJoin> { event ->
-    val player = event.player
-    launch(Dispatchers.game) {
-        delay(promptDelaySeconds * 1000L)
-        if (!Groups.player.contains(player)) return@launch
-        try {
-            if (hasOpenPopup(player)) return@launch
-            val data = PlayerData[player]
-            if (!data.authed) {
-                val key = "email.prompt.register.dismissed.${player.uuid()}"
-                val dismissed = withContext(Dispatchers.IO) { isDismissed(key) }
-                if (!dismissed && Groups.player.contains(player) && !hasOpenPopup(player)) {
-                    showRegisterPrompt(player)
+if (MdtDeploymentRole.isMain) {
+    listen<EventType.PlayerJoin> { event ->
+        val player = event.player
+        launch(Dispatchers.game) {
+            delay(promptDelaySeconds * 1000L)
+            if (!Groups.player.contains(player)) return@launch
+            try {
+                if (hasOpenPopup(player)) return@launch
+                val data = PlayerData[player]
+                if (!data.authed) {
+                    val key = "email.prompt.register.dismissed.${player.uuid()}"
+                    val dismissed = withContext(Dispatchers.IO) { isDismissed(key) }
+                    if (!dismissed && Groups.player.contains(player) && !hasOpenPopup(player)) {
+                        showRegisterPrompt(player)
+                    }
+                } else {
+                    val accountId = accountIdOf(player) ?: return@launch
+                    if (with(emailBind) { isStaffUid(data.id) }) return@launch
+                    val key = "email.prompt.bind.dismissed.$accountId"
+                    val shouldShow = withContext(Dispatchers.IO) {
+                        !with(emailBind) { isEmailBound(accountId) } && !isDismissed(key)
+                    }
+                    if (shouldShow && Groups.player.contains(player) && !hasOpenPopup(player)) {
+                        showBindPrompt(player, accountId)
+                    }
                 }
-            } else {
-                val accountId = accountIdOf(player) ?: return@launch
-                if (with(emailBind) { isStaffUid(data.id) }) return@launch
-                val key = "email.prompt.bind.dismissed.$accountId"
-                val shouldShow = withContext(Dispatchers.IO) {
-                    !with(emailBind) { isEmailBound(accountId) } && !isDismissed(key)
-                }
-                if (shouldShow && Groups.player.contains(player) && !hasOpenPopup(player)) {
-                    showBindPrompt(player, accountId)
-                }
+            } catch (t: Throwable) {
+                Log.err("[emailOnboarding] 入服提醒异常: ${t.message}")
             }
-        } catch (t: Throwable) {
-            Log.err("[emailOnboarding] 入服提醒异常: ${t.message}")
         }
     }
-}
 
-listen<EventType.PlayerLeave> { event ->
-    // 玩家离开时清理 MenuV4 会话，避免 activeSessions/弹窗状态残留。
-    MenuV4.closeAll(event.player)
+    listen<EventType.PlayerLeave> { event ->
+        // 玩家离开时清理 MenuV4 会话，避免 activeSessions/弹窗状态残留。
+        MenuV4.closeAll(event.player)
+    }
 }

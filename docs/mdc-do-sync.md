@@ -1,93 +1,42 @@
-# 分服（MDC DO / `mdc-do`）定位与同步规范
+# 双服角色与配置规范（MDT DO / MDC DO）
 
-## 1. 分服定位：客制化的主服
+## 1. 统一主线与角色
 
-本项目同时服务两个远端社区服，代码同源但分支配置不同：
+主服 MDT DO 和分服 MDC DO 统一维护、验收与发布 `main` 源码。运行时由各自本地 `server.properties` 的 `mdt.server.role` 决定服务器角色；该角色是可信运维启动配置，不是玩家选项、数据库业务开关或可热改的运营参数。
 
-| 维度 | 主服 MDT DO（`main`） | 分服 MDC DO（`mdc-do`） |
+| 维度 | 主服 MDT DO（`main`） | 分服 MDC DO（`sub`） |
 |---|---|---|
-| **定位** | 功能完整的主线正式服 | 客制化经济宽松分服（玩法与通用功能跟随主服） |
-| **账号体系** | 强制 QQ 邮箱注册/补绑（无 `/captcha`），配备本地 `email-service` | 账号系统宽松，**不启用邮箱绑定与 `email-service`**，直接 QQ 号 + 密码注册（无 `/captcha`） |
-| **经济与社区** | 标准结算倍率与完整帖子/社区功能 | 货币（MDC）收入倍率调高（经济自由），运营侧关闭部分帖子系统 |
-| **生产更新脚本** | `updater/update-mainserver.bat`（或仅插件版） | `updater/update-subserver.bat`（默认拉取 `mdc-do` 分支） |
+| 源码 | 同一 `main` 分支 | 同一 `main` 分支 |
+| 账号 | 保留 QQ 邮箱强验证、绑定与补绑 | 不启用邮箱强验证；保留原有 QQ 号 + 密码注册 |
+| 发信服务 | 本地部署独立 `email-service/` | 不部署或运行独立发信服务 |
+| 经济与社区 | 保留现有结算倍率、社区与业务开关 | 保留现有结算倍率、社区与业务开关 |
+| 游戏内邮件 | 通用功能，依照本服业务开关运行 | 同左 |
+| 数据库及运行数据 | 独立账号、数据库、业务记录、运行目录与门户配置 | 同左，不与主服合库或覆盖 |
+| 生产更新 | `updater/update-mainserver.bat`（或仅插件版） | `updater/update-subserver.bat` |
 
-> 帖子开关（`/forumtoggle`）、MDC 结算倍率（`/mdcmultiplier`）等由各服数据库各自保存。两服分别维护数据库连接、业务数据和门户配置。
+角色值为 `main` 或 `sub`，启动器将其作为唯一 JVM 角色属性传递。没有显式角色配置时保持主服既有邮箱强验证；启动器拒绝无效角色值，账号模块也不得在无效角色下启用。主服与分服只共享代码，不共享认证状态、账号数据库、运营设置或游戏运行数据。角色改变须停服冷启动；不得通过热重载、普通命令或业务配置改变。
 
----
+## 2. 功能与配置边界
 
-## 2. 同步范围
+主服 QQ 邮箱专属功能见 [邮箱绑定规范](account-email-binding.md) 与 [发信服务](email-service.md)。分服源码可包含邮箱专属脚本以保证依赖解析，但不启用邮箱绑定、主服历史账号迁移命令及文件队列、入服邮箱引导及发信业务，且不部署独立发信服务。游戏内邮件与账号邮箱验证码是两套不同功能，不得因分服关闭邮箱强验证而停用游戏内邮件。
 
-> **工具入口硬性约定**：分服差异比较、候选生成与路径核验**一律走 `python tools/subserver-diff.py`**（或通过统一跨平台开发入口 `python tools/mdt-dev.py diff-subserver` / `sync-subserver` 调用；并行任务整合走 `python tools/mdt-integrate.py`，Windows 后端及 `smoke-web`/`smoke-email`/`menu-preview` 保留 `tools/mdt-dev.ps1`）。**严禁使用旧主工作区的 `tools/sync-repo.ps1` 同步分服**（它只做本机双仓目录镜像，不可替代分服三方合并与邮箱路径隔离）。
+| 配置领域 | 保留方式 |
+|---|---|
+| 服务器角色 | 每服本地 `server.properties` 中的 `mdt.server.role`；源码不携带生产配置 |
+| 运营功能 | `MdtSettings` 各服独立持久化 MDC 结算倍率、帖子及社会功能开关；通过 `/mdcmultiplier`、`/forumtoggle`、`/socialactions` 等现有管理入口查看和调整 |
+| 数据库业务功能 | 保留本地 `config.key` 总开关与各服数据库中的 12 项子开关，详见 [数据库文档](database-system.md) |
+| 社区模拟盘 | 保留各服实际市场开关、价格与资产门槛、每日补给、行情频率及其他脚本配置。实际每日补给键为 `dailyPoolTopUpLimitMdc`；`dailyPoolFloorMdc` 仅为历史兼容，所有当前参数以 [模拟盘规范](stock-market.md) 为准 |
+| 性能保护 | 保留各服上行预算、人数上限、TPS 阈值及现有脚本配置，详见 [性能保护](performance-guard.md) |
+| 门户 Web | 各服维护独立 `web-config.json`、数据库读取连接和运行数据路径；不改变现有门户与品牌设定 |
 
-在具备两条分支完整历史的独立克隆中比较两个目标提交。推荐使用 Python 统一入口（Windows 用 `python`，Linux/macOS 用 `python3`），Windows 亦可用 `tools/mdt-dev.ps1` 包装：
+脚本、公共资产、门户代码、开发工具、生产更新器与文档在同一主线维护。生产账号与数据、脚本配置、运行时凭据、各服独立的门户配置与备份不入库，不得在统一源码时覆盖、迁移或同步它们。
 
-```powershell
-python tools/subserver-diff.py --main origin/main --sub origin/mdc-do --json
-python tools/mdt-dev.py diff-subserver --main-ref origin/main --sub-ref origin/mdc-do --json
-pwsh -NoProfile -File tools\mdt-dev.ps1 diff-subserver -MainRef origin/main -SubRef origin/mdc-do -Json
-```
+## 3. 开发、部署与双服验收
 
-`mainOnly` 为主服独有文件，`dualCustom` 要逐处核对，`pendingSync` 列出待同步候选，`unknown` 需要人工确认。只读比较按两端文件及其历史分类，生成候选时再逐处合并定制文件。
-
-### 应该从 `main` 同步到 `mdc-do` 的内容
-
-- `scripts/**` 中的通用玩法、命令、地图标签、贴图资源、安全风控、性能保护、惩罚检举、游戏内邮件系统与后端计数型资产交换接口（`scripts/wayzer/user/mailSystem.kts`）、社区模拟盘（`scripts/wayzer/user/stockMarket.kts` 及其 `MdtStorage.kt` / `DatabaseFeatureSettings.kt` 变更，不依赖邮箱或发信服务）与 Bug 修复；
-- `assets/**` 中的通用服务器贴图与小音效资源（`sounds/` 等）；
-- `stats-web/**` 门户代码与静态资源，包含 `server/leaderboards.sql` 和随门户分发的 `libs/` 驱动；
-- `tools/**` 通用开发调试工具（含 `db-migration/`）和通用文档（`AGENTS.md`、`CLAUDE.md`、`.github/copilot-instructions.md`、`CONTRIBUTING.md`、`CHANGELOG.md`、`docs/**` 中的通用文档，含 `docs/mail-system.md`、`docs/stock-market.md`）；
-  - 社区模拟盘分服调参：分服可直接按 MDC 产率通过 `config.key` 调整 `goMonthlyMdc`、`plusMonthlyMdc`、`proMinAssetMdc`、`proMinMonthlyMdc`、`ultraMinAssetMdc`、`ultraMinMonthlyMdc`、`dailyPoolFloorMdc`、`poolLowThresholdMdc`、`poolRefillRatioPct`、`requiredSeniorityLevel`、`pulseIntervalSeconds`、`effectiveRoundMinutes`、`pvpMarketHalted` 与 `enableGlobalBroadcast`（详见 [stock-market.md](stock-market.md)），无需改动脚本源码。
-- `updater/**` 中除主服邮件更新脚本外的通用改进。
-
-门户通过独立的 Web 更新器分发。游戏服数据库连接、门户 `web-config.json`、数据库备份和运行数据由各服单独保管。
-
-### 严禁同步到 `mdc-do` 的专属路径
-
-以下路径仅属于主服邮箱体系，`mdc-do` 分支必须保持排除：
-
-- `email-service/**`
-- `docs/email-service.md`
-- `docs/account-email-binding.md`
-- `scripts/wayzer/user/emailBind.kts`
-- `scripts/wayzer/user/emailOnboarding.kts`
-- `scripts/wayzer/user/accountMigrate.kts`
-- `updater/update-email-service.ps1` / `updater/update-email-service.bat`
-- `updater/update-mainserver-scripts.bat`
-
-比较与候选生成共用 [Python 工具](../tools/subserver-diff.py) 中的 `MAIN_ONLY_PREFIXES` 和 `MAIN_ONLY_EXACT`。两个分支中的 `scripts/wayzer/user/accountAuth.kts` 和 `scripts/coreMindustry/menu.kts` 分别保留各服的注册流程及菜单入口。
-
-### 通用文档指向主服专属文档的链接约定
-
-- 同步到 `mdc-do` 的通用文档（如 `docs/architecture.md`、`docs/account-system.md`、`docs/deployment.md`）在引用主服专属文档（`docs/account-email-binding.md`、`docs/email-service.md`、`email-service/README.md`）时，**禁止使用仓库内相对链接**，必须使用指向 `main` 分支的明确链接，避免分服文档产生 404 断链；
-- 核查分服或任意 Git ref 文档链接完整性可执行：
-  ```powershell
-  python tools/subserver-diff.py --check-paths --ref origin/mdc-do
-  ```
-
----
-
-## 3. 生成并验收分服候选
-
-确认主服目标已通过评审和验收。指定上次与该分服版本逐处核对过的主服提交作为 `--main-base`。它必须在主服目标历史中，且当时的定制差异已经确认。找不到同步记录时先对照两端源码，不能用分支领先数或 Git 共同祖先猜测同步点。
-
-推荐使用 `python tools/subserver-diff.py` 或 `python tools/mdt-dev.py sync-subserver`（Windows 亦可用 `tools/mdt-dev.ps1 sync-subserver`）。将 `<基点>` 换成已确认的提交，指定仓库外尚不存在的目录：
-
-```powershell
-python tools/subserver-diff.py --main origin/main --sub origin/mdc-do --main-base <基点> --prepare-candidate ../mdc-candidate
-python tools/mdt-dev.py sync-subserver --main-ref origin/main --sub-ref origin/mdc-do --main-base <基点> --candidate-dir ../mdc-candidate
-pwsh -NoProfile -File tools\mdt-dev.ps1 sync-subserver -MainRef origin/main -SubRef origin/mdc-do -MainBase <基点> -CandidateDir ../mdc-candidate
-```
-
-工具只跟进分服仍与基点一致的通用变更。对两个定制脚本，以分服现状、主服基点和主服目标执行三方合并。基点有误、存在未知差异、合并冲突或触及邮箱依赖等情况会以非零状态退出。按错误或 `unknown` 中的文件和位置人工复核，必要时用 `git diff <基点> <目标> -- <文件>` 分别查看两侧变化。冲突行号对应带三方冲突标记的合并结果。未通过检查时不生成候选。
-
-成功后在分服提交上创建独立工作树（分离 HEAD），变更已暂存。进入候选目录核对 `git diff --cached`，尤其检查 `mergedCustom` 中的通用修改和 `retainedCustom` 中保留的定制。确认主服仍有邮箱验证，分服 `/register` 仍使用 QQ 号与密码且没有绑定邮箱入口，两服游戏内邮件与签到均正常。
-
-```powershell
-python tools/subserver-diff.py --check-paths
-python tools/mdt-dev.py check
-python tools/mdt-dev.py verify --mode cold --sync-to-server --server-dir <分服隔离测试目录>
-# Windows 后端等效命令（或执行 smoke-web / menu-preview 等 Windows 专属任务时使用）：
-pwsh -NoProfile -File tools\mdt-dev.ps1 check
-pwsh -NoProfile -File tools\mdt-dev.ps1 verify -Mode cold -SyncToServer -ServerDir <分服隔离测试目录>
-```
-
-`clearCacheColdStart` 列出变更的 `.kt` 文件。列表非空时必须给冷启动命令加 `--clear-cache`（`-ClearCache`）。其他验收按 [AGENTS.md](../AGENTS.md) §5 执行。候选不会自动提交、推送或部署，后续操作遵守[合并与授权](workflow.md#合并与授权)。获准更新生产分服后，先运行 `updater/update-subserver.bat -DryRun` 核对变更清单。
+- 通用改动从最新 `main` 建独立任务分支和工作树，按 [协作规则](workflow.md) 评审、整合。本地任一服务器的运行参数不是源码分叉理由。
+- 同一候选提交按两套角色分别部署到隔离测试服，使用各自独立的本地配置、测试账号、测试数据库、运行目录与门户配置。影响角色或公共行为时，两个角色都必须完成验收；使用 `mdt-dev.py` 的 `--server-role` 断言目标角色、`mdt-integrate.py` 的 `--server-dir` 与 `--sub-server-dir` 指定两个独立测试服，详见 [调试手册](dev-and-debug.md)。
+- 每套测试环境保留现有角色、业务与运营配置，冷启动后再次重启核验持久化；主服的注册与补绑流程仍要求邮箱验证，分服正常注册不要求邮箱验证，不显示邮箱专属命令或引导。两服正常登录均不要求邮箱验证码，各服原有注册在线时长要求原值保留。游戏内邮件、正常登录和权限边界保持各服原有规则。
+- 分别核对 MDC 结算倍率、论坛与社会功能、签到、业务功能开关、社区模拟盘配置和已有数据、性能参数及门户数据来源，不引入新的经济规则或跨服账户同步。
+- 验收保留 [AGENTS.md](../AGENTS.md) 的静态检查、冷启动、清缓存、菜单实图、Web / 邮件隔离冒烟等硬性要求；受测源码一致、`出错0`、`scriptdiag count` 失败 0、`sa listFailed` 空。各服未实测项必须分别说明。
+- 更新器部署前分别核对本服角色和目标目录。首次分服从旧版本或无统一角色发布记录迁移，必须先停服、由维护者安装并核验目标制品同版的标准角色启动器；分服每次下载新制品均检查角色发布契约，带游戏目录时核对本地启动器。`-DryRun` 不得触及其他服务器或覆盖本地运行配置，且不能代替冷启动。涉及核心库改动须清缓存；旧分服版本仅通过本服身份匹配的备份停服恢复。独立 Web / 邮件组件无游戏目录时，须在各自本地更新器配置明确绑定角色，发信服务仅主服。正式生产操作和回滚遵循 [部署规范](deployment.md)，需独立授权。
+- 旧 `mdc-do` 分支只保留过渡核对与历史回溯；新改动不再以分支同步方式长期维护。是否归档旧分支由维护者在验证迁移后决定，不自动删除。

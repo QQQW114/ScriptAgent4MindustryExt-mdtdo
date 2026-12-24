@@ -1,6 +1,6 @@
 # MDT DO 服务器插件与运维套件
 
-本仓库是 **MDT DO（主服 `main`）** 与 **MDC DO（分服 `mdc-do`）** Mindustry 专服的服务端插件、门户 Web、邮件发信服务、生产更新器与开发工具集合，基于 [ScriptAgent4MindustryExt](https://github.com/way-zer/ScriptAgent4MindustryExt)（ScriptAgent 3.4.0）。仓库**只收录源码、工具与文档**，不含数据库、外部内容包、缓存、日志、密钥或服务端 JAR。
+本仓库是 **MDT DO（主服）** 与 **MDC DO（分服）** Mindustry 专服的服务端插件、门户 Web、邮件发信服务、生产更新器与开发工具集合，基于 [ScriptAgent4MindustryExt](https://github.com/way-zer/ScriptAgent4MindustryExt)（ScriptAgent 3.4.0）。仓库**只收录源码、工具与文档**，不含数据库、外部内容包、缓存、日志、密钥或服务端 JAR。
 
 ```text
 warning：本仓库包含大量 AI 辅助生成与维护的代码与文档，稳定运行得益于 ScriptAgent 架构与自动化冷启动验收工具链。
@@ -8,10 +8,10 @@ warning：本仓库包含大量 AI 辅助生成与维护的代码与文档，稳
 
 ## 协作者 4 步上手
 
-1. **检查并初始化环境**：运行 `python tools/mdt-dev.py doctor`（首次克隆可跑 `setup`），再运行 `python tools/mdt-dev.py context` 查看版本、环境、并行任务与分服状态。
+1. **检查并初始化环境**：运行 `python tools/mdt-dev.py doctor`（首次克隆可跑 `setup`），再运行 `python tools/mdt-dev.py context` 查看版本、环境与并行任务状态。
 2. **定位规则与代码入口**：AI Agent 先读 [AGENTS.md](AGENTS.md)；按需求查 [设计原则与能力索引](docs/architecture.md#面向需求的能力索引按想法速查) 与 [模块路由表](docs/architecture.md#4-模块与领域文档路由表)。
 3. **隔离开发与范围验收**：用 `python tools/mdt-integrate.py start-task --name <任务名>` 创建隔离工作树，按 [AGENTS.md](AGENTS.md) §5 使用 `python tools/mdt-dev.py` 完成对应验收并本地提交。
-4. **标记完成与统一整合**：在任务分支运行 `python tools/mdt-integrate.py mark-ready`，统一整合验收运行 `python tools/mdt-integrate.py integrate --verify`；分服同步一律走 `python tools/subserver-diff.py`。
+4. **标记完成与统一整合**：在任务分支运行 `python tools/mdt-integrate.py mark-ready`，统一整合验收运行 `python tools/mdt-integrate.py integrate --verify`；统一代码主线 `main`，影响双服的改动须按[双服角色与配置规范](docs/mdc-do-sync.md)分别验收。
 
 > **工具入口约定**：跨平台日常开发、诊断、初始化与验收统一推荐 **`python tools/mdt-dev.py`**，并行任务与统一整合验收统一推荐 **`python tools/mdt-integrate.py`**；`tools/mdt-dev.ps1` 保留为 Windows 后端及 Windows 专属任务入口（`smoke-web`、`smoke-email`、`menu-preview`）。
 
@@ -21,11 +21,15 @@ warning：本仓库包含大量 AI 辅助生成与维护的代码与文档，稳
 | --- | --- |
 | `scripts/` | ScriptAgent 服务端插件树，部署到服务端 `config/scripts/` |
 | `stats-web/` | 独立服务器门户 Web（状态看板、实时事件流、DP/地图投稿审核、日志面板） |
-| `email-service/` | 主服本地 QQ 邮箱验证码发信服务（`127.0.0.1:40150`，仅 `main` 分支） |
-| `updater/` | 生产自动更新器（主服 `main` / 分服 `mdc-do`、支持运行中热更新与回滚） |
-| `tools/` | 统一跨平台开发与验收入口（`mdt-dev.py`）、并行整合工具（`mdt-integrate.py`）、Windows 后端与专属任务（`mdt-dev.ps1`）、分服同步工具（`subserver-diff.py`）及 AI Agent 菜单可视化预览工具（`tools/menu-preview/`） |
+| `email-service/` | 主服本地 QQ 邮箱验证码发信服务（仅主服运行） |
+| `updater/` | 生产自动更新器（双服同源 `main`、按各自部署角色更新，支持运行中热更新与回滚） |
+| `tools/` | 统一跨平台开发与验收入口（`mdt-dev.py`）、并行整合工具（`mdt-integrate.py`）、Windows 后端与专属任务（`mdt-dev.ps1`）及 AI Agent 菜单可视化预览工具（`tools/menu-preview/`） |
 | `docs/` | 架构路由、开发工作流、调试手册、部署规范与各系统现行文档 |
 | `.scratch/` | 本地临时草稿箱（`.gitignore` 忽略，存放测试计划与排查笔记，不入库） |
+
+## 双服角色与本地隔离
+
+两服统一从 `main` 获取源码，运行时分别使用各自的 `server.properties` 设置服务器角色。主服保留 QQ 邮箱强验证和独立发信服务，分服不启用两者；账号、业务数据库、脚本配置、门户配置与运行数据仍分别管理。角色配置及迁移边界见 [双服角色与配置规范](docs/mdc-do-sync.md)。
 
 ## 运行环境
 
@@ -41,7 +45,7 @@ warning：本仓库包含大量 AI 辅助生成与维护的代码与文档，稳
 - **系统架构与能力索引**：[docs/architecture.md](docs/architecture.md)
 - **任务分级、决定权、合并与发布授权**：[协作规则](docs/workflow.md)
 - **本地调试与排障手册**：[docs/dev-and-debug.md](docs/dev-and-debug.md)
-- **生产部署与双服同步**：[docs/deployment.md](docs/deployment.md) · [docs/mdc-do-sync.md](docs/mdc-do-sync.md)
+- **生产部署与双服角色配置**：[docs/deployment.md](docs/deployment.md) · [docs/mdc-do-sync.md](docs/mdc-do-sync.md)
 - **未决事项与变更日志**：[docs/backlog.md](docs/backlog.md) · [CHANGELOG.md](CHANGELOG.md)
 
 ## 快速验证（本地开发 / 提 PR 前）

@@ -15,8 +15,8 @@ MDT DO 是一套完整的 Mindustry 专服产品，统一维护游戏服务端�
 | `assets/` | `mdtserver/config/assets/` | 服务器级静态资源（`sounds/` 预置小音效、贴图等，经 `sync-repo.ps1` 与 `updater/` 同步到 `config/assets/`） |
 | `stats-web/` | `stats-web/` | 独立门户 Web（三页静态前端 + Windows PowerShell HttpListener 后端，默认 `127.0.0.1:8090`） |
 | `email-service/` | `email-service/` | 仅主服本地发信服务（`127.0.0.1:40150`，阿里云 DirectMail，只发 QQ 邮箱验证码） |
-| `updater/` | `updater/` | 生产自动更新器（主服 `main` / 分服 `mdc-do`、运行中热更新、自动备份与回滚） |
-| `tools/` | `tools/` | 跨平台开发与验收主入口（`mdt-dev.py`）、并行任务与整合验收（`mdt-integrate.py`）、Windows 后端与专属任务（`mdt-dev.ps1`）、跨平台启动器模板（`server-launchers/`）、分服差异与同步工具（`subserver-diff.py`）、菜单可视化预览（`menu-preview/`）、数据库离线迁移与核验（`db-migration/`） |
+| `updater/` | `updater/` | 生产自动更新器（双服同源 `main`，角色隔离，运行中热更新、自动备份与回滚） |
+| `tools/` | `tools/` | 跨平台开发与验收主入口（`mdt-dev.py`）、并行任务与整合验收（`mdt-integrate.py`）、Windows 后端与专属任务（`mdt-dev.ps1`）、跨平台启动器模板（`server-launchers/`）、菜单可视化预览（`menu-preview/`）、数据库离线迁移与核验（`db-migration/`） |
 | `docs/` | `docs/` | 现行架构、工作流、调试运维手册与各系统规范文档 |
 | `.scratch/` | `.scratch/` | 本地临时草稿箱（`.gitignore` 忽略，存放测试计划与排查笔记，永不入库） |
 
@@ -33,14 +33,16 @@ MDT DO 是一套完整的 Mindustry 专服产品，统一维护游戏服务端�
 
 ---
 
-## 3. 主服与分服分支架构
+## 3. 统一源码与双服部署角色
 
-| 维度 | 主服 MDT DO（`main` 分支） | 分服 MDC DO（`mdc-do` 分支） |
+统一维护 `main` 源码；主服和分服是独立部署角色，不是独立代码分支，启动配置与各服数据分别管理。
+
+| 维度 | 主服 MDT DO（角色 `main`） | 分服 MDC DO（角色 `sub`） |
 |---|---|---|
 | **产品定位** | 功能完整的主线正式服 | 客制化经济自由分服（高货币收入倍率、运营侧关闭部分帖子系统、账号宽松） |
-| **账号验证** | 注册与老号补绑要求 QQ 邮箱验证码（已移除 `/captcha`），配备 `email-service` | 不部署邮箱绑定脚本与 `email-service`，直接 QQ 号 + 密码注册（无 `/captcha`） |
-| **通用功能** | 所有玩法、安全、性能、Web、文档与修复均先合入 `main` | 随 `main` 同步通用功能与修复，排除邮箱专属路径（见 [docs/mdc-do-sync.md](mdc-do-sync.md)） |
-| **生产更新** | `updater/update-mainserver.bat`（或仅插件 `update-mainserver-scripts.bat`） | `updater/update-subserver.bat`（默认指向 `mdc-do`） |
+| **账号验证** | 注册与老号补绑要求 QQ 邮箱验证码（已移除 `/captcha`），配备 `email-service` | 不启用邮箱绑定命令、引导与发信业务，不部署 `email-service` 服务，直接 QQ 号 + 密码注册（无 `/captcha`） |
+| **通用功能** | 统一源码，按主服本地配置和业务开关运行 | 统一源码，按分服本地配置和业务开关运行（见 [双服角色与配置规范](mdc-do-sync.md)） |
+| **生产更新** | `updater/update-mainserver.bat`（或仅插件 `update-mainserver-scripts.bat`） | `updater/update-subserver.bat`（使用同一 `main` 源码） |
 
 ---
 
@@ -68,7 +70,7 @@ MDT DO 是一套完整的 Mindustry 专服产品，统一维护游戏服务端�
 | 开发与协作规则 | [workflow.md](workflow.md) | 任务分级、决定权、交付与授权、文档维护 |
 | 本地调试与排障 | [dev-and-debug.md](dev-and-debug.md) | 跨平台 `mdt-dev.ps1` / `mdt-dev.py`、启动器模板、依赖与平台能力清单、SA 3.4.0 编译陷阱、H2 查库与日志定位 |
 | 生产部署与同步 | [deployment.md](deployment.md) | 自动更新器、运行中热更新 vs 停服、运行数据保护清单、回滚路径 |
-| 分服同步规范 | [mdc-do-sync.md](mdc-do-sync.md) | `mdc-do` 客制化定位、同步清单与排除清单 |
+| 双服角色与配置规范 | [mdc-do-sync.md](mdc-do-sync.md) | 统一主线、独立角色、配置保持与双服验收 |
 | 当前未决事项 | [backlog.md](backlog.md) | 仅保留尚未完成或待真实客户端验证的事项 |
 
 ### 账号、权限、社区与经济
@@ -76,8 +78,8 @@ MDT DO 是一套完整的 Mindustry 专服产品，统一维护游戏服务端�
 | 模块 | 主要脚本路径 | 权威领域文档 |
 |---|---|---|
 | 账号与认证 | `scripts/wayzer/user/accountAuth.kts`、`scripts/wayzer/user/accountPassword.kts`、`scripts/wayzer/user/accountGuestControl.kts`、`scripts/wayzer/user/accountIpGuard.kts`、`scripts/wayzer/user/serverFeatureSettings.kts` | [account-system.md](account-system.md) |
-| QQ 邮箱绑定（仅主服 `main`） | `scripts/wayzer/user/emailBind.kts`、`scripts/wayzer/user/emailOnboarding.kts`、`scripts/wayzer/user/accountMigrate.kts`（分服不部署） | [main: account-email-binding.md](https://github.com/QQQW114/ScriptAgent4MindustryExt-mdtdo/blob/main/docs/account-email-binding.md) |
-| 邮箱发信服务（仅主服 `main`） | `email-service/`（分服不部署） | [main: email-service.md](https://github.com/QQQW114/ScriptAgent4MindustryExt-mdtdo/blob/main/docs/email-service.md) / [main: email-service/README.md](https://github.com/QQQW114/ScriptAgent4MindustryExt-mdtdo/blob/main/email-service/README.md) |
+| QQ 邮箱绑定（仅主服角色） | `scripts/wayzer/user/emailBind.kts`、`scripts/wayzer/user/emailOnboarding.kts`、`scripts/wayzer/user/accountMigrate.kts`（分服不启用） | [account-email-binding.md](account-email-binding.md) |
+| 邮箱发信服务（仅主服角色） | `email-service/`（分服不部署） | [email-service.md](email-service.md) / [email-service/README.md](../email-service/README.md) |
 | 信任、资历与 MDC 经济 | `scripts/wayzer/user/trust*.kts`、`scripts/wayzer/user/seniorityLevel.kts`、`scripts/wayzer/user/playerTitle.kts`、`scripts/wayzer/user/signIn.kts` | [trust-system.md](trust-system.md) |
 | 社区合规与权限收拢 | `scripts/wayzer/user/riskAgreement.kts`、`scripts/wayzer/user/trustPoint.kts`、`scripts/wayzer/user/trustLevel.kts`、`scripts/wayzer/user/signIn.kts`、`scripts/wayzer/user/skillShop.kts`、`scripts/wayzer/user/wiki.kts`、`scripts/wayzer/cmds/jsCmd.kts` | [compliance-rules.md](compliance-rules.md) |
 | 游戏内邮件与计数型资产交换 | `scripts/wayzer/user/mailSystem.kts`、`scripts/wayzer/lib/MdtStorage.kt` | [mail-system.md](mail-system.md) |
