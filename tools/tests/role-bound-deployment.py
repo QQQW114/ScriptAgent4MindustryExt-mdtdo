@@ -35,7 +35,41 @@ with tempfile.TemporaryDirectory(prefix="role-guard-", dir=SCRATCH) as temp:
     for d in (main, sub):
         (d / "config/scripts/data").mkdir(parents=True)
         (d / "config/scripts/data/local-sentinel").write_text("preserve")
+    # Only synthetic config text: no connection, no real credentials.
+    def write_pg(folder, value):
+        (folder / "config/scripts/data/config.conf").write_text(
+            '"coreLibrary/DBConnector" {\n url = "' + value + '"\n}', encoding="utf-8")
+    distinct = INTEGRATE["require_distinct_configured_pg"]
+    write_pg(main, "jdbc:postgresql://LOCALHOST:5432/fixture?user=synthetic")
+    check("unidentified PG target rejected", rejected(lambda: distinct(main, sub)))
+    write_pg(sub, "jdbc:postgresql://127.0.0.1/fixture?currentSchema=sub")
+    check("same business DB rejected despite driver options", rejected(lambda: distinct(main, sub)))
+    write_pg(sub, "jdbc:postgresql://[::1]/fixture")
+    check("same default port loopback target rejected", rejected(lambda: distinct(main, sub)))
+    write_pg(sub, "jdbc:postgresql://localhost/another_fixture")
+    check("distinct database on same server accepted", distinct(main, sub) is None)
+    write_pg(sub, "jdbc:postgresql://localhost:6000/fixture")
+    check("distinct configured endpoint accepted", distinct(main, sub) is None)
+    write_pg(sub, "jdbc:postgresql://pool1,pool2/fixture")
+    check("ambiguous multi-host target rejected", rejected(lambda: distinct(main, sub)))
+    cf = sub / "config/scripts/data/config.conf"
+    cf.write_text('"other" {\n url = "jdbc:postgresql://localhost/another"\n}', encoding="utf-8")
+    check("unrelated URL cannot identify connector target", rejected(lambda: distinct(main, sub)))
+    cf.write_text('"coreLibrary/DBConnector.url" = "jdbc:postgresql://localhost/another"', encoding="utf-8")
+    check("flat literal connector key supported", distinct(main, sub) is None)
+    cf.write_text(cf.read_text() + "\n" + cf.read_text(), encoding="utf-8")
+    check("duplicate connector targets rejected", rejected(lambda: distinct(main, sub)))
     prop = main / "server.properties"
+    prop.write_text("mdt.server.role=invalid\n", encoding="utf-8")
+    import argparse
+    app = DEV["MdtDevApp"](argparse.Namespace())
+    for op in ("stop", "status"):
+        check(op+" preflight tolerates invalid role", app.assert_safe_server_dir(str(main), op) is None)
+    check("start still refuses invalid role", rejected(lambda: app.assert_safe_server_dir(str(main), "start")))
+    lock = main / ".mdt-prod-lock"
+    lock.touch()
+    check("stop still refuses production marker", rejected(lambda: app.assert_safe_server_dir(str(main), "stop")))
+    lock.unlink()
     for name, content, result in (
         ("default main", "# no role\n", "main"),
         ("explicit main", "mdt.server.role=main\n", "main"),
@@ -132,16 +166,18 @@ Assert-True (Test-Path (Join-Path $backupDir '20260103-010101')) 'unknown backup
     check("PowerShell helper matrix finished",result.returncode==0)
     # Test actual entry point on two synthetic local artifacts. The comment is
     # only an isolated fixture commit identifier; no claimed release or remote write.
-    def archive(path, valid):
+    def archive(path, valid, prefix="", ambiguous=False):
         with zipfile.ZipFile(path,"w") as z:
             z.comment=b"1"*40
+            if ambiguous:
+                z.writestr("other/readme", "ambiguous fixture")
             for i in range(101):
-                z.writestr("scripts/test/script%d.kts"%i,"// fixture\n")
+                z.writestr(prefix+"scripts/test/script%d.kts"%i,"// fixture\n")
             for p in ["scripts/wayzer/vote.lib.kt","scripts/coreLibrary/lib/CommandApi.kt"]:
-                z.writestr(p,"// fixture\n")
+                z.writestr(prefix+p,"// fixture\n")
             if valid:
                 for n in ["updater/deployment-role-contract.json","scripts/coreLibrary/lib/MdtDeploymentRole.kt","tools/server-launchers/start-server.ps1"]:
-                    z.write(ROOT/n,n)
+                    z.write(ROOT/n,prefix+n)
     good=t/"good.zip"; oldzip=t/"old.zip"; archive(good,True);archive(oldzip,False)
     # New backup root ensures the helper regression cannot contaminate previews.
     sub_cfg["backupPath"]=str(t/"preview-backup")
@@ -157,6 +193,10 @@ Assert-True (Test-Path (Join-Path $backupDir '20260103-010101')) 'unknown backup
         print(result.stdout.decode("utf-8",errors="replace"))
         print(result.stderr.decode("utf-8",errors="replace"))
     check("real entrypoint role-aware local DryRun",result.returncode==0)
+    wrapped=t/"wrapped.zip"; archive(wrapped, True, "release/")
+    ambiguous=t/"ambiguous.zip"; archive(ambiguous, True, "release/", ambiguous=True)
+    check("real entrypoint accepts single archive prefix",preview(wrapped).returncode==0)
+    check("ambiguous archive prefix refused",preview(ambiguous).returncode==2)
     check("target sentinel unchanged",(sub/"config/scripts/data/local-sentinel").read_text()=="preserve")
     check("DryRun did not place fixture scripts",not (sub/"config/scripts/test").exists())
     (sub/"start-server.ps1").write_text("# old launcher fixture\n",encoding="utf-8")

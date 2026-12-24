@@ -952,18 +952,23 @@ function Expand-RepoZip {
     Write-Log ('解压完成（Expand-Archive）：{0}' -f $Destination) 'OK'
 }
 
+function Get-RepoArchiveRoot {
+    param([Parameter(Mandatory = $true)][string]$ExtractDir)
+    # 仓库根下和 stats-web 下都可能有 assets，只允许单一外层归档目录。
+    $top = @(Get-ChildItem -LiteralPath $ExtractDir -Force)
+    if ($top.Count -eq 1 -and $top[0].PSIsContainer -and $top[0].Name -notin @('scripts', 'assets', 'stats-web', 'email-service')) {
+        $ExtractDir = $top[0].FullName
+    }
+    return $ExtractDir
+}
+
 function Get-RepoSourceDir {
     param(
         [Parameter(Mandatory = $true)][string]$ExtractDir,
         [Parameter(Mandatory = $true)][string]$SourceSubdir,
         [switch]$AllowMissing
     )
-    # 仓库根下和 stats-web 下都可能有 assets，只允许单一外层归档目录。
-    $top = @(Get-ChildItem -LiteralPath $ExtractDir -Force)
-    if ($top.Count -eq 1 -and $top[0].PSIsContainer -and $top[0].Name -notin @('scripts', 'assets', 'stats-web', 'email-service')) {
-        $ExtractDir = $top[0].FullName
-    }
-    $direct = Join-Path $ExtractDir $SourceSubdir
+    $direct = Join-Path (Get-RepoArchiveRoot -ExtractDir $ExtractDir) $SourceSubdir
     if (Test-Path -LiteralPath $direct -PathType Container) { return $direct }
     if ($AllowMissing) { return '' }
     throw ('归档中缺少 {0} 目录，请检查仓库和提交。' -f $SourceSubdir)
@@ -972,6 +977,7 @@ function Get-RepoSourceDir {
 function Assert-RoleAwareRelease {
     param([Parameter(Mandatory=$true)][string]$ExtractDir, [Parameter(Mandatory=$true)]$Config)
     if ($Config.ServerRole -cne 'sub') { return }
+    $ExtractDir = Get-RepoArchiveRoot -ExtractDir $ExtractDir
     $contractPath = Join-Path $ExtractDir 'updater\deployment-role-contract.json'
     if (-not (Test-Path -LiteralPath $contractPath -PathType Leaf)) {
         throw 'REFUSED: 制品无受支持的双角色发布契约；旧分服版本只能从身份匹配的备份恢复。'

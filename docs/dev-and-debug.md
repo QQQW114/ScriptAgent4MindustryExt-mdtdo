@@ -56,7 +56,7 @@ python tools\mdt-dev.py context
      - 主服与分服分别使用独立隔离测试目录、账号、数据库和运行配置；为分服另建隔离测试服并使用 `--server-role sub`，在各自的 `server.properties` 明确保存对应角色。`setup` 仅在新建时写入角色，已有文件不被此参数覆盖。启动器校验角色并传递给脚本，不可通过热重载改变；缺省保持主服强验证，错误值拒绝启动。也可手动复制 `tools/dev-local.example.json` 为 `tools/dev-local.json` 并配置 `serverDir` / `socketPort` / `gamePort`。
    - 运行冷启动验收与轻量业务回归：
      - 冷启动验收：`python tools/mdt-dev.py verify --mode cold --sync-to-server --server-dir <独立主服测试目录> --server-role main`；分服在自己的目录用 `--server-role sub`。涉及核心库改动须清缓存。
-     - 轻量业务接线回归：`python tools/mdt-dev.py smoke-biz --mode main --server-role main --auto-start`（分服使用 `--mode sub --server-role sub`，并指定对应的 `--server-dir`；旧 `subserver` 为兼容模式名）。两者应分别指向角色匹配的独立测试服；切勿复用测试数据库或将主服验收结果计作分服通过。
+     - 轻量业务接线回归：`python tools/mdt-dev.py smoke-biz --mode main --server-role main --auto-start`（分服使用 `--mode sub --server-role sub`，并指定对应的 `--server-dir`；旧 `subserver` 为兼容模式名）。两者应分别指向角色匹配的独立测试服。双目录 PostgreSQL 冷启整合预检只比较两份 `coreLibrary/DBConnector` 显式单主机 JDBC 目标（主机、端口、库名），不报告连接信息；相同或无法辨认时拒绝。不同配置不等于不同实际库，代理或域名别名、真实数据隔离和重启持久化仍须另行实证，不能用目录、缓存或配置比较替代。
    - 注意：修改 `tools/dev-local.json` 的 `gamePort` / `socketPort` 仅改变探测端口，不会自动修改 `server.properties` 的实际监听端口（不一致时 `doctor` 与启停检查会明确预警）。
 3. **AI Agent 菜单可视化预览（`menu-preview`）**：零外部依赖、克隆即用（无官方 Mindustry 资产时自动启用内置倒角按钮 + SVG 图标降级模式；如需升级为官方资产，运行 `node tools/menu-preview/sync-assets.mjs --download` 或配置 `mindustryAssetsDir`），详见 [../tools/menu-preview/README.md](../tools/menu-preview/README.md)。
 

@@ -1131,7 +1131,7 @@ class MdtDevApp:
                     raise RuntimeError(f"拒绝执行 {operation}：目标目录存在生产保护标记 ({marker})，严禁开发工具触碰生产服: {full_srv}")
 
             props = read_server_properties(full_srv)
-            if (srv_path / "server.properties").is_file():
+            if operation not in ("stop", "status") and (srv_path / "server.properties").is_file():
                 role = read_local_server_role(full_srv)
                 expected = getattr(self.args, "server_role", "") or ""
                 if expected and expected != role:

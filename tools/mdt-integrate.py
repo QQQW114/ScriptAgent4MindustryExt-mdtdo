@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import ipaddress
 from collections import Counter
 from datetime import datetime, timezone
 import hashlib
@@ -15,6 +16,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from urllib.parse import urlsplit
 
 
 def git(*args, cwd=".", allow_one=False):
@@ -520,6 +522,68 @@ def execute_missing(report, cache, root, servers, allow_h2_fallback=False):
     report["incompleteRoleValidation"] = any(c.partition("@")[0] in (COLD, CLEAR) for c in pending)
 
 
+def _configured_pg_target(directory):
+    """Recognize one literal DBConnector URL. Keep the identity only in memory."""
+    try:
+        with (Path(directory) / "config/scripts/data/config.conf").open(encoding="utf-8-sig") as conf:
+            urls, connector = [], False
+            for line in conf:
+                line = line.strip()
+                if not line or line.startswith(("#", "//")):
+                    continue
+                if re.match(r"^include\b", line) or '"""' in line:
+                    return None  # Cannot resolve additional configuration offline.
+                block = re.match(r'^"?coreLibrary/DBConnector"?\s*(?:[=:]\s*)?\{\s*', line)
+                if block:
+                    connector, line = True, line[block.end():]
+                if line.startswith("}"):
+                    connector = False
+                    continue
+                key = r'(?:"?coreLibrary/DBConnector"?\."?url"?|"coreLibrary/DBConnector\.url")'
+                if connector:
+                    key = r'(?:"?url"?|' + key + ')'
+                match = re.match(key + r'\s*[=:]\s*(.*)$', line)
+                if match:
+                    value = re.fullmatch(r'"(jdbc:postgresql://[^"\\$\s]+)"\s*[,}]?\s*(?:(?:#|//).*)?', match[1])
+                    if not value:
+                        return None
+                    urls.append(value[1])
+                if connector and re.search(r"}\s*,?\s*$", line):
+                    connector = False
+        if len(urls) != 1:
+            return None
+        target = urlsplit(urls[0][len("jdbc:"):])
+        if (not target.hostname or target.username is not None or target.fragment
+                or not re.fullmatch(r"/[A-Za-z0-9_.-]+", target.path)
+                or not re.fullmatch(r"[A-Za-z0-9._:-]+", target.hostname) or "," in target.netloc):
+            return None
+        # Only ignore options known not to designate a different target.
+        if target.query and any(q.partition("=")[0].lower() not in
+                {"user", "password", "ssl", "sslmode", "currentschema", "applicationname",
+                 "connecttimeout", "sockettimeout", "tcpkeepalive"} for q in target.query.split("&")):
+            return None
+        port = 5432 if target.port is None else target.port
+        if port == 0:
+            return None
+        host = target.hostname.lower().rstrip(".")
+        try:
+            addr = ipaddress.ip_address(host)
+            host = "localhost" if addr.is_loopback else addr.compressed
+        except ValueError:
+            pass
+        return host, port, target.path[1:]
+    except (OSError, UnicodeError, ValueError):
+        return None
+
+
+def require_distinct_configured_pg(main_dir, sub_dir):
+    main, sub = _configured_pg_target(main_dir), _configured_pg_target(sub_dir)
+    if main is None or sub is None:
+        raise ValueError("无法核对双服 PostgreSQL 目标；两份隔离测试配置均须显式指定单一连接器目标。")
+    if main == sub:
+        raise ValueError("两套测试服的 PostgreSQL 配置指向相同业务库，不能用于双服隔离验收。")
+
+
 def verify_candidate(args, cache, report):
     tip = report["candidateCommit"]
     root = Path(report.get("candidateDir") or git("rev-parse", "--show-toplevel"))
@@ -541,6 +605,9 @@ def verify_candidate(args, cache, report):
     dev = runpy.run_path(str((root / "tools" if args.execute else TOOLS) / "mdt-dev.py"))
     app = dev["MdtDevApp"](argparse.Namespace())
     caps = dev["get_platform_capabilities"]()
+    for explicit_target in (server, sub_server):
+        if explicit_target is not None:
+            app.assert_safe_server_dir(str(explicit_target), "verify-candidate")
     detected = str(server) if server else app.get_effective_server_dir(required=False)
     env = app.get_environment_summary(detected)
     env.update(overrides)
@@ -568,6 +635,15 @@ def verify_candidate(args, cache, report):
             raise ValueError("--sub-server-dir 须指向 sub 角色隔离测试服")
         role_fps["sub"] = sub_fp
         role_endpoints["sub"] = local_endpoints(sub_server)
+    if server and sub_server and any(c.partition("@")[0] in (COLD, CLEAR) for c in report["requiredChecks"]):
+        both_pg = all(v["database"] == "PostgreSQL" for v in role_fps.values())
+        if both_pg:
+            require_distinct_configured_pg(server, sub_server)
+        elif args.execute and not getattr(args, "allow_h2_fallback", False):
+            raise ValueError("双服正式验收须明确配置两个独立 PostgreSQL 测试库。")
+        # Config comparison, including for a cached plan, is not proof of live storage isolation.
+        report["distinctPgTargetsConfigured"] = both_pg
+        report["manualChecks"]["独立业务库运行与持久化实证（配置比较或旧缓存不能替代）"] = []
     smoke_fp = fp
     if report["windowsOnly"] and sys.platform == "win32" and "runtime" not in overrides:
         version = subprocess.check_output([POWERSHELL, "-NoProfile", "-Command",
