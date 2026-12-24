@@ -96,6 +96,8 @@ private val MAX_BARS_RETAINED = 24
 private val MAX_DRAW_QUEUE = 24
 private val MIN_LEVERAGE_MARGIN_MDC = 10L
 private val MIN_PRICE_MILLI = 0L
+private val DELIST_BELOW_MILLI = 1_000L // 1 MDC; compare the unformatted integer close.
+private fun listingCloseMilli(rawClose: Long): Long = if (rawClose < DELIST_BELOW_MILLI) 0L else rawClose
 
 private val TIME_FMT_SHORT: DateTimeFormatter =
     DateTimeFormatter.ofPattern("MM-dd HH:mm").withZone(MdtStorage.SHANGHAI_ZONE)
@@ -732,7 +734,16 @@ private val marketMutex = Mutex()
 private var crowdForSeq = -1L
 private var stagedCrowd = emptyMap<String, Double>()
 private var crowdListingGeneration = emptyMap<String, Long>()
-@Volatile private var cachedMarketSnapshot: MdtStorage.StockV2MarketSnapshot = buildEmptyMarketSnapshot()
+private val initialMarketPlaceholder = buildEmptyMarketSnapshot()
+@Volatile private var cachedMarketSnapshot: MdtStorage.StockV2MarketSnapshot = initialMarketPlaceholder
+
+// New code only publishes zero or >= 1 MDC. Also fence pre-upgrade live quotes until their next pulse.
+private fun newOrderQuoteError(market: MdtStorage.StockV2MarketSnapshot, symbol: String, generation: Long): String? {
+    if (market === initialMarketPlaceholder) return "市场行情初始化中，请稍后重试。"
+    val quote = market.symbols.firstOrNull { it.symbol == symbol && it.listingGeneration == generation }
+        ?: return "标的上市期已变化，请刷新后重试。"
+    return if (listingCloseMilli(quote.lastPriceMilli) == 0L) "标的已退市或等待退市结算，不能新增仓位。" else null
+}
 @Volatile private var lastPulseCheckMillis: Long = System.currentTimeMillis()
 @Volatile private var openAccumulatedPulseMillis: Long = 0L
 @Volatile private var inRoundActiveMillis: Long = 0L
@@ -1138,7 +1149,7 @@ private fun parseSingleDrawToken(rawToken: String): StockV2DrawToken? {
             val milli = runCatching {
                 bd.movePointRight(3).setScale(0, RoundingMode.HALF_UP).longValueExact()
             }.getOrNull() ?: return null
-            if (milli == 0L && bd.signum() > 0) return null // Only explicit zero may delist.
+            if (milli == 0L && bd.signum() > 0) return null // Reject positive input smaller than the supported precision.
             StockV2DrawToken("abs:$milli", isAbs = true, value = milli, isSpike = false)
         }
         else -> {
@@ -1514,7 +1525,7 @@ private fun previewLeverageOrder(
     takeProfitPct: Int,
     stopLossPct: Int,
 ): StockV2LeveragePreview? {
-    val entry = rec.lastPriceMilli.takeIf { it > 0L } ?: return null
+    val entry = listingCloseMilli(rec.lastPriceMilli).takeIf { it > 0L } ?: return null
     val lev = leverage.coerceIn(2, 100)
     val normSide = if (side.equals("SHORT", ignoreCase = true)) "SHORT" else "LONG"
     val cushion = leverageCushion(lev)
@@ -1694,8 +1705,9 @@ private fun computeNextSymbolUpdate(
     val low: Long
     var newEventText = rec.lastEventText
 
-    if (open == 0L) {
-        close = 0L; high = 0L; low = 0L
+    if (listingCloseMilli(open) == 0L) {
+        // A previously persisted sub-threshold close must not rebound before being settled.
+        close = 0L; high = open; low = 0L
         drawQueue.clear()
         newEventText = "已归零退市"
     } else if (drawQueue.isNotEmpty()) {
@@ -1804,9 +1816,11 @@ private fun computeNextSymbolUpdate(
     }
 
     val bars = parseBarsCompact(rec.barsCompact).toMutableList()
-    val effectiveLow = if (close > 0L) low.coerceAtLeast(1L) else 0L
-    if (close == 0L) { drawQueue.clear(); newEventText = "收盘归零，标的已退市" }
-    bars += StockV2Bar(nextPulseSeq, open, high, effectiveLow, close)
+    // Normalize once for the chart, DB quote and settlement; an intrabar low alone cannot delist.
+    val settledClose = listingCloseMilli(close)
+    val effectiveLow = if (settledClose > 0L) low.coerceAtLeast(1L) else 0L
+    if (settledClose == 0L) { drawQueue.clear(); newEventText = "收盘归零，标的已退市" }
+    bars += StockV2Bar(nextPulseSeq, open, high, effectiveLow, settledClose)
     val dayOpen = if (rec.dayKey != todayKey) open else rec.dayOpenMilli.coerceIn(minP, maxP)
 
     return MdtStorage.StockV2PulseSymbolUpdate(
@@ -1814,8 +1828,8 @@ private fun computeNextSymbolUpdate(
         openMilli = open,
         highMilli = high,
         lowMilli = effectiveLow,
-        closeMilli = close,
-        lastPriceMilli = close,
+        closeMilli = settledClose,
+        lastPriceMilli = settledClose,
         prevPriceMilli = open,
         dayOpenMilli = dayOpen,
         dayKey = todayKey,
@@ -2354,6 +2368,7 @@ private suspend fun doSpotBuy(player: Player, symbol: String, shares: Long, expe
     val spec = resolveSymbolSpec(symbol)
         ?: return StockV2ActionResult(false, "未找到标的 $symbol。")
     if (shares <= 0L) return StockV2ActionResult(false, "买入股数必须大于 0。")
+    newOrderQuoteError(cachedMarketSnapshot, spec.symbol, expectedGeneration)?.let { return StockV2ActionResult(false, it) }
 
     val isNativeAdmin = player.admin
     val levelCode = playerEffectiveLevelCode(player)
@@ -2461,6 +2476,7 @@ private suspend fun doOpenLeverage(
 
     val spec = resolveSymbolSpec(symbol)
         ?: return StockV2ActionResult(false, "未找到标的 $symbol。")
+    newOrderQuoteError(cachedMarketSnapshot, spec.symbol, expectedGeneration)?.let { return StockV2ActionResult(false, it) }
     val normSide = when (side.trim().uppercase(Locale.ROOT)) {
         "LONG", "BUY", "UP" -> "LONG"
         "SHORT", "SELL", "DOWN" -> "SHORT"
@@ -2639,7 +2655,7 @@ private suspend fun doAdminDrawAppend(player: Player?, symbol: String, tokenRaw:
             val list = parseDrawQueueCompact(cur.drawQueueCompact).toMutableList()
             if (expectedGeneration != null && cur.listingGeneration != expectedGeneration) return@withLock -5
             if (cur.lastPriceMilli == 0L) return@withLock -3
-            if (list.any { it.isAbs && it.value == 0L }) return@withLock -4
+            if (list.any { it.isAbs && listingCloseMilli(it.value) == 0L }) return@withLock -4
             if (list.size >= MAX_DRAW_QUEUE) return@withLock -2
             list += parsed
             if (!MdtStorage.updateStockV2DrawQueue(sym, encodeDrawQueueCompact(list), expectedGeneration ?: cur.listingGeneration)) return@withLock -3
@@ -2667,7 +2683,7 @@ private suspend fun doAdminDrawSet(player: Player?, symbol: String, sequenceRaw:
     val tokens = sequenceRaw.split(',', ';', ' ').filter { it.isNotBlank() }.map { raw ->
         parseSingleDrawToken(raw.trim()) ?: return StockV2ActionResult(false, "无效手绘项：$raw（未更改队列）。")
     }
-    if (tokens.dropLast(1).any { it.isAbs && it.value == 0L }) return StockV2ActionResult(false, "归零退市必须是最后一根行情。")
+    if (tokens.dropLast(1).any { it.isAbs && listingCloseMilli(it.value) == 0L }) return StockV2ActionResult(false, "归零退市必须是最后一根行情。")
     if (tokens.isEmpty()) return StockV2ActionResult(false, "未解析到有效序列，示例：+5,+12,-15 或 @700,@820")
     if (tokens.size > MAX_DRAW_QUEUE) return StockV2ActionResult(false, "最多 $MAX_DRAW_QUEUE 根，未更改队列。")
     val kept = tokens
@@ -3898,8 +3914,8 @@ private fun UiContainerScope.renderSymbolTradePanel(
     val isCalmLocked = cooldownRemSec > 0L
     val dayNetProfit = ctx.snapshot?.account?.dayNetProfitMdc ?: 0L
     val isLowPool = memberState != null && memberState.payoutPoolMdc < poolLowThresholdMdc.coerceAtLeast(100L)
-    val canAddLong = !delisted
-    val canAddShort = !delisted
+    val canAddLong = listingCloseMilli(rec.lastPriceMilli) > 0L
+    val canAddShort = canAddLong
     val levSide = dock.levSide
     val levPreviewForChart = if (dock.mode == "LEV") {
         previewLeverageOrder(
@@ -4320,12 +4336,7 @@ private fun UiContainerScope.renderSymbolTradePanel(
         row()
 
         if (!delisted && (!canAddLong || !canAddShort)) {
-            val restricted = when {
-                !canAddLong && !canAddShort -> "现货买入和两个方向的新杠杆仓"
-                !canAddLong -> "现货买入和新多仓"
-                else -> "新空仓"
-            }
-            label(MenuV4Theme.tint(MenuV4Theme.WARNING, "报价风控：暂停$restricted；连续两根收盘回到该方向可交易区后恢复。卖出、平仓不受影响。"),
+            label(MenuV4Theme.tint(MenuV4Theme.WARNING, "收盘价低于 1 MDC，等待下一轮退市结算，不能新增仓位。"),
                 align = "left", wrap = true, cell = { growX(); minWidth(0f); padBottom(5f) })
             row()
         }
@@ -4547,7 +4558,9 @@ private fun UiContainerScope.renderSymbolTradePanel(
                         val chosen = if (maxQty >= 2) (res.int(sliderId) ?: dock.spotShares).coerceIn(1, maxQty) else 1
                         dock.spotShares = chosen
                         val costNow = roundCeilMilliToMdc(chosen.toLong(), rec.lastPriceMilli).coerceAtLeast(1L)
-                        executeQuickTopup((costNow - cashMdc).coerceAtLeast(100L))
+                        executeQuickTopup((costNow - cashMdc).coerceAtLeast(100L)) { snapshot ->
+                            newOrderQuoteError(snapshot, rec.symbol, rec.listingGeneration)
+                        }
                     }
                     iconTextButton(
                         text = MenuV4Theme.tint(MenuV4Theme.INFO, "现金不足，一键补划 ${formatMdc(estCost - cashMdc)} MDC"),
