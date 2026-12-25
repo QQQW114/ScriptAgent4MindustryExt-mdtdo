@@ -12,10 +12,11 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 MARKET = (ROOT / "scripts/wayzer/user/stockMarket.kts").read_text(encoding="utf-8")
+STORAGE = (ROOT / "scripts/wayzer/lib/MdtStorage.kt").read_text(encoding="utf-8")
 
 
-def function(signature, following):
-    return MARKET.split(signature, 1)[1].split(following, 1)[0]
+def function(signature, following, source=MARKET):
+    return source.split(signature, 1)[1].split(following, 1)[0]
 
 
 def require_in_order(body, *parts):
@@ -49,29 +50,36 @@ def wiring():
     require_in_order(preview, "if (listingCloseMilli(open) == 0L) break", "val close = listingCloseMilli(rawClose)",
                      "StockV2Bar(basePulseSeq + i + 1L, open, high, low, close)", "open = close")
     assert "if (MdtStorage.relistDueStockV2Symbols() > 0)" in MARKET
+    assert "const val STOCK_V2_DELIST_BELOW_MILLI = 1_000L" in STORAGE
+    boundary = function("private fun stockV2BoundaryReason(", "private fun riskSettingsInTx(", STORAGE)
+    require_in_order(boundary, "if (price == 0L)", "if (price < STOCK_V2_DELIST_BELOW_MILLI)")
+    draw_db = function("fun updateStockV2DrawQueue(", "fun clearAllStockV2DrawQueues(", STORAGE)
+    require_in_order(draw_db, "row[s.lastPriceMilli] < STOCK_V2_DELIST_BELOW_MILLI")
 
 
 def kotlin_source():
     rule = re.search(r"^private val DELIST_BELOW_MILLI = [^\n]+\nprivate fun listingCloseMilli\([^\n]+", MARKET, re.M)
+    storage_const = re.search(r"^\s*(const val STOCK_V2_DELIST_BELOW_MILLI = [^\n]+)", STORAGE, re.M)
     guard = re.search(r"^private fun newOrderQuoteError\([^\n]+\n.*?^}", MARKET, re.M | re.S)
     bar = re.search(r"^private data class StockV2Bar\(\n.*?^\)", MARKET, re.M | re.S)
     preview = re.search(r"^private fun simulatePendingBars\(\n.*?^}", MARKET, re.M | re.S)
     risk = (ROOT / "scripts/wayzer/lib/StockV2DebtRisk.kt").read_text(encoding="utf-8")
     bounds = [line for line in risk.splitlines() if line.strip().startswith((
         "const val MAX_PRICE_MILLI =", "data class Bounds(", "fun priceBounds("))]
-    assert rule and guard and bar and preview and len(bounds) == 3
-    return "\n".join(("import java.math.*\nimport kotlin.math.*", rule[0], bar[0],
+    assert rule and storage_const and guard and bar and preview and len(bounds) == 3
+    return "\n".join(("import java.math.*\nimport kotlin.math.*", bar[0],
                       "object StockV2DebtRisk {", *bounds, "}",
                       "private data class StockV2DrawToken(val isAbs: Boolean, val value: Long, val isSpike: Boolean=false)",
-                      preview[0], """
+                      """
 object MdtStorage {
+    """ + storage_const[1] + """
     data class Symbol(val symbol: String, val listingGeneration: Long, val lastPriceMilli: Long)
     data class StockV2MarketSnapshot(val symbols: List<Symbol>)
 }
 private fun quote(milli: Long, gen: Long = 1) =
     MdtStorage.StockV2MarketSnapshot(listOf(MdtStorage.Symbol("TEST", gen, milli)))
 private val initialMarketPlaceholder = quote(2000)
-""", guard[0], """
+""", rule[0], preview[0], guard[0], """
 fun main() {
     for ((raw, expected) in listOf(0L to 0L, 1L to 0L, 999L to 0L, 1000L to 1000L,
                                     1001L to 1001L, 12500L to 12500L)) {

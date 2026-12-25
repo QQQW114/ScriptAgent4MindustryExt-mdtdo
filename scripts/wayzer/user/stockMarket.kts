@@ -96,7 +96,7 @@ private val MAX_BARS_RETAINED = 24
 private val MAX_DRAW_QUEUE = 24
 private val MIN_LEVERAGE_MARGIN_MDC = 10L
 private val MIN_PRICE_MILLI = 0L
-private val DELIST_BELOW_MILLI = 1_000L // 1 MDC; compare the unformatted integer close.
+private val DELIST_BELOW_MILLI = MdtStorage.STOCK_V2_DELIST_BELOW_MILLI // 1 MDC; compare the unformatted integer close.
 private fun listingCloseMilli(rawClose: Long): Long = if (rawClose < DELIST_BELOW_MILLI) 0L else rawClose
 
 private val TIME_FMT_SHORT: DateTimeFormatter =
@@ -6126,7 +6126,7 @@ private suspend fun openAdminDebugModal(player: Player) {
                             defaults { height(36f); pad(2f); growX(); uniformX(); minWidth(0f) }
                             iconTextButton(MenuV4Theme.tint(MenuV4Theme.SUCCESS, "立即步进"), icon = "play", iconColor = MenuV4Theme.SUCCESS, style = "defaultt", id = "stock_dbg_step", action = stepAct)
                             iconTextButton(MenuV4Theme.tint(MenuV4Theme.INFO, "触发本股事件"), icon = "star", iconColor = MenuV4Theme.INFO, style = "flatBordert", id = "stock_dbg_event", disabled = noFutureQuote, action = eventAct)
-                            iconTextButton("撤销末根", icon = "undo", style = "flatBordert", disabled = rec.lastPriceMilli == 0L || queue.isEmpty(), id = "stock_dbg_pop", action = popAct)
+                            iconTextButton("撤销末根", icon = "undo", style = "flatBordert", disabled = noFutureQuote || queue.isEmpty(), id = "stock_dbg_pop", action = popAct)
                         }
                         row()
                         table(cell = { growX(); padBottom(3f) }) {
