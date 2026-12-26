@@ -8372,6 +8372,7 @@ object MdtStorage {
 
     const val STOCK_V2_RELIST_SECONDS = 1_800L
     const val STOCK_V2_MIN_BASE_PRICE_MILLI = 1_000L
+    const val STOCK_V2_DELIST_BELOW_MILLI = 1_000L
     const val STOCK_V2_MAX_BASE_PRICE_MILLI = 10_000_000L
     const val STOCK_V2_MAX_SYMBOLS = 24
     private val STOCK_V2_SYMBOL_CODE_REGEX = Regex("^[A-Z][A-Z0-9]{1,7}$")
@@ -8564,7 +8565,9 @@ object MdtStorage {
 
     private fun stockV2BoundaryReason(row: ResultRow, direction: String): String? {
         val s = StockV2Symbols
-        if (row[s.lastPriceMilli] == 0L) return "标的已归零退市，不能新增现货或杠杆；已有仓位可结算"
+        val price = row[s.lastPriceMilli]
+        if (price == 0L) return "标的已归零退市，不能新增现货或杠杆；已有仓位可结算"
+        if (price < STOCK_V2_DELIST_BELOW_MILLI) return "标的已退市或等待退市结算，不能新增现货或杠杆；已有仓位仍可退出"
         if (row[s.basePriceMilli] <= 0L) return "标的报价异常，暂停新增风险；已有仓位仍可退出"
         return null
     }
@@ -9786,7 +9789,7 @@ object MdtStorage {
         val row = s.select(s.listingGeneration, s.lastPriceMilli).where { s.id eq sym }.forUpdate().firstOrNull()
             ?: return@transactionWithDeadlockRetry false
         if (expectedGeneration != null && row[s.listingGeneration] != expectedGeneration) return@transactionWithDeadlockRetry false
-        if (queueCompact.isNotEmpty() && row[s.lastPriceMilli] <= 0L) return@transactionWithDeadlockRetry false
+        if (queueCompact.isNotEmpty() && row[s.lastPriceMilli] < STOCK_V2_DELIST_BELOW_MILLI) return@transactionWithDeadlockRetry false
         s.update({ s.id eq sym }) {
             it[drawQueueCompact] = queueCompact
             it[updatedAt] = ts
