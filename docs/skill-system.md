@@ -79,7 +79,7 @@
 ## 关键实现不变量与运维边界
 
 1. **灭火技能纯 tile 实现（禁止全实体遍历）**：`extinguish` 与 `firetruck` 统一调用 `skills.kts` `clearNearbyFires()`，仅在玩家周围 10 格半径逐格执行 `Fires.has` → `Fires.extinguish` / `Fires.remove` + `Fx.fireRemove` 并散射原版海啸水弹（`emitTsunamiWaterScatter`），**严禁遍历 `Groups.all` 查找 `Fire`**；火焰蔓延开关归属性能保护（见 [performance-guard.md](performance-guard.md#火焰处理移除全部实体遍历)），职责不重叠。
-2. **出生点保护口径（`spawnOverlapError`）**：核心区（`coreZone` / `corezone4`）与预制防线（`basicdefense` / `standarddefense`）统一复用 `skills.kts` `spawnOverlapError()`——只要放置矩形压到任意 `Blocks.spawn` 覆盖层即拒绝释放，防止抹除或占位刷怪点。跨脚本调用时须显式写 `skillsCore.spawnOverlapError(...)`（避免同名辅助函数自递归）。
+2. **出生点保护口径（`spawnOverlapError`）**：核心区（`coreZone` / `corezone4`）、预制防线（`basicdefense` / `standarddefense`）与「臭氧罐罐！」（`ozonetank`）统一复用 `skills.kts` 的 `spawnOverlapError()`，只要放置矩形压到任意 `Blocks.spawn` 覆盖层即拒绝释放，防止抹除或占位刷怪点。跨脚本调用时须显式写 `skillsCore.spawnOverlapError(...)`（避免同名辅助函数自递归）。
 3. **地图脚本与临时玩法生命周期复用**：`floodon/floodoff`、`lordon/lordoff` 及 `/loadmapscript`、`/unloadmapscript`、`/mapscripts` 共享 `scripts/wayzer/map/funRuleModes.kts` 的安全启停与事务检查逻辑（只允许 `mapScript/` 内相对路径，避免卸载时误停常驻公共脚本）；其中 `mapScript/14668.kts`（Lord）为整图专用脚本，不保证任意地图适配。
 4. **对局重置与状态回收**：`skills.kts` 在 `ResetEvent` 重置所有 `SkillCooldown`、关闭 `SkillCostManager` 并移除 `@doubleMdcReward`；`skillShop.kts` 在 `WorldLoadEvent` / `ResetEvent` / `onDisable` 统一回收协议 World Markers、护盾、传送门、规则倍率还原与面对面读博纯荣誉对决挂单（历史遗留下注记录在启动时经 `refundStoredFaceDoctorBets` 自动退款）；`lottery` 与 `ultirandom` 首次释放须先确认 `/agreement` 18+ 扩展玩法协议。
 5. **投票玩法指令**：`scripts/wayzer/cmds/voteFunRules.kts` 提供 `/vote killunits`、`/vote infinitefire`、`/vote infinitefirepromax`、`/vote reactor <on|off|status>`、`/vote pure [status]`、`/vote pureoff`；纯净模式添加 `@noSkills` 与 `@pureNoLevel3Skills`，关闭时精确恢复开启前原标签状态且不跨局延续。
