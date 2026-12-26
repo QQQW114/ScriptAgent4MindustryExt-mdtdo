@@ -1889,8 +1889,9 @@ listen(EventType.Trigger.update) {
 }
 
 listen<EventType.PlayerJoin> { event ->
+    val con = event.player.con ?: return@listen
     stoneBurners.values.forEach { device ->
-        device.markers.forEach { (id, marker) -> Call.createMarker(event.player.con, id, marker) }
+        device.markers.forEach { (id, marker) -> Call.createMarker(con, id, marker) }
     }
 }
 listen<EventType.PlayerLeave> {
@@ -2348,6 +2349,7 @@ private suspend fun CommandContext.controlStoneBurner() {
         "布防", "启动", "arm" -> {
             if (stage != StonePhase.GROUND) returnReply("[yellow]先把未武装的装置放到地上再拔保险。".with())
             if (!near) returnReply("[yellow]贴近 ${device.location} 3 格内才能操作引信。".with())
+            if (unit is BlockUnitc) returnReply("[yellow]附身建筑时无法操作引信。".with())
             device.unitId = unit.id
             device.phaseStartTick = Vars.state.tick
             device.nextVisualTick = Vars.state.tick
@@ -2412,7 +2414,7 @@ command("stoneburner", "3级技能：BOM-30 石焚器".with(), commands = SkillC
 onEnable {
     skillsCore.registerSkillMenu(
         "stoneburner", "BOM-30 石焚器", SkillMenuCategory.Level3,
-        "轨道空投石焚战略箱：可搬运武装、遥控瞬爆。"
+        "轨道空投石焚战略箱：可搬运武装、遥控瞬爆；消耗100 MDC，冷却180秒"
     ) { it.uuid() !in stoneBurners }
     skillsCore.registerSkillMenu(
         "stonecontrol", "石焚器 · 引信遥控", SkillMenuCategory.Level3,
