@@ -883,6 +883,26 @@ command("standarddefense", "3级技能：标准预制防线".with(), commands = 
     }
 }
 
+command("ozonetank", "3级技能：臭氧罐罐！".with(), commands = SkillCommands) {
+    aliases = listOf("臭氧罐罐！", "臭氧罐罐")
+    attr(SkillPrecheckLevel3); attr(SkillNoPvp); attr(SkillCooldown(300_000))
+    skillBody {
+        levelError(player, "3")?.let { returnReply("[red]$it".with()) }
+        val name = "臭氧罐罐！"
+        val block = Blocks.reinforcedLiquidContainer
+        val area = 0 until block.size
+        fun placementError() = prefabAreaError(player, area, name) ?: spawnOverlapError(player, area, name)
+
+        placementError()?.let { returnReply(it.with()) }
+        spendOrAbort(player, 20, "ozonetank", name, extraError = ::placementError)
+        val tile = player.unit().tileOn()!!
+        tile.setNet(block, player.team(), 0)
+        Call.setLiquid(tile.build, Liquids.ozone, block.liquidCapacity)
+        Call.effect(Fx.placeBlock, tile.build.x, tile.build.y, block.size.toFloat(), block.mapColor)
+        broadcastSkill(name)
+    }
+}
+
 command("missileVolley", "3级技能：导弹齐射".with(), commands = SkillCommands) {
     aliases = listOf("导弹齐射", "导弹雨", "missilevolley")
     attr(SkillPrecheckLevel3); attr(SkillNoPvp); attr(SkillCooldown())
