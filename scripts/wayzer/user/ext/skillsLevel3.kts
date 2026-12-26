@@ -2167,6 +2167,26 @@ command("omg", "3级技能：omg".with(), commands = SkillCommands) {
     }
 }
 
+command("a", "3级技能：A！".with(), commands = SkillCommands) {
+    aliases = listOf("A！", "a!")
+    attr(ClientOnly)
+    skillBody {
+        levelError(player, "3")?.let { returnReply("[red]$it".with()) }
+        if (!soundEffects.hasFixedSoundEffect("a")) {
+            returnReply("[red]未找到小音效 a.ogg，请检查服务器 assets/sounds。".with())
+        }
+        spendOrAbort(
+            player, 23, "a", "A！",
+            requirePlaying = false,
+            requireAliveUnit = false,
+            requireSameTeam = false,
+        )
+        val result = soundEffects.playFixedSoundEffect("a", player.name, ignoreInterval = true)
+        if (!result.startsWith("[green]")) player.sendMessage(result)
+        broadcastSkill("A！")
+    }
+}
+
 command("standarddefense", "3级技能：标准预制防线".with(), commands = SkillCommands) {
     aliases = listOf("标准预制防线", "标准防线", "standardDefense")
     attr(SkillPrecheckLevel3); attr(SkillNoPvp); attr(SkillCooldown())
