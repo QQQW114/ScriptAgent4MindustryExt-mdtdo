@@ -217,6 +217,9 @@ fun categoryVisible(player: Player, category: SkillMenuCategory): Boolean {
         SkillMenuCategory.Common -> true
         SkillMenuCategory.Level2 -> order >= requiredOrder("2")
         SkillMenuCategory.Level3 -> order >= requiredOrder("3")
+        SkillMenuCategory.Buzzard -> true
+        SkillMenuCategory.Eagle -> true
+        SkillMenuCategory.Orbital -> true
         SkillMenuCategory.Shop -> true
         SkillMenuCategory.Admin -> skillAdmin(player)
     }
@@ -228,6 +231,9 @@ private val SKILL_TAB_LEVEL3 = 2
 private val SKILL_TAB_SHOP = 3
 private val SKILL_TAB_PROTOCOL = 4
 private val SKILL_TAB_ADMIN = 5
+private val SKILL_TAB_BUZZARD = 6
+private val SKILL_TAB_EAGLE = 7
+private val SKILL_TAB_ORBITAL = 8
 private val SKILL_CENTER_PAGE_SIZE = 8
 private val SKILL_PILL_SUCCESS_BG = "#163322e0"
 private val SKILL_PILL_WARNING_BG = "#332814e0"
@@ -239,6 +245,9 @@ fun skillMenuNameColor(category: SkillMenuCategory): String = when (category) {
     SkillMenuCategory.Common -> "[cyan]"
     SkillMenuCategory.Level2 -> "[green]"
     SkillMenuCategory.Level3 -> "[purple]"
+    SkillMenuCategory.Buzzard -> "[orange]"
+    SkillMenuCategory.Eagle -> "[yellow]"
+    SkillMenuCategory.Orbital -> "[red]"
     SkillMenuCategory.Shop -> "[cyan]"
     SkillMenuCategory.Admin -> "[gold]"
 }
@@ -247,6 +256,9 @@ val readableSkillCategories = setOf(
     SkillMenuCategory.Common,
     SkillMenuCategory.Level2,
     SkillMenuCategory.Level3,
+    SkillMenuCategory.Buzzard,
+    SkillMenuCategory.Eagle,
+    SkillMenuCategory.Orbital,
     SkillMenuCategory.Shop,
 )
 
@@ -339,14 +351,19 @@ private fun inspectSkillCard(entry: SkillMenuEntry, player: Player, now: Long): 
     val isPvpActive = Vars.state.rules.pvp
     val isNoSkillsActive = Vars.state.rules.tags.getBool("@noSkills")
     val isPureActive = Vars.state.rules.tags.getBool("@pureNoLevel3Skills")
+    val needSeniority3 = (entry.category == SkillMenuCategory.Buzzard || entry.code == "buzzardhellbomb") &&
+        levelOrder(player) < requiredOrder("3")
     val disabledReason = when {
+        needSeniority3 -> "需资历3级"
         isPvpActive && attrs.any { it === SkillNoPvp } -> "PVP禁用"
         isNoSkillsActive && attrs.any { it === SkillPrecheck } -> "@noSkills禁用"
         isPureActive && attrs.any { it === SkillPrecheckLevel3 } -> "纯净模式禁用"
         isPvpActive && ("PVP禁用" in ruleText || "PVP与noskill禁用" in ruleText || "noskill禁用 / PVP禁用" in ruleText) &&
             entry.category != SkillMenuCategory.Admin -> "PVP禁用"
         isNoSkillsActive && ("noskill禁用" in ruleText || "PVP与noskill禁用" in ruleText) &&
-            entry.category != SkillMenuCategory.Admin && entry.category != SkillMenuCategory.Level3 -> "@noSkills禁用"
+            entry.category != SkillMenuCategory.Admin &&
+            entry.category != SkillMenuCategory.Level3 &&
+            entry.category != SkillMenuCategory.Buzzard -> "@noSkills禁用"
         else -> null
     }
     val unaffordable = costMdc > 0 && !canAffordSkillCost(player, costMdc)
@@ -374,6 +391,9 @@ private fun skillCardAccentColor(tab: Int, snap: SkillCardSnapshot): String = wh
     snap.isOnCooldown -> MenuV4Theme.WARNING
     tab == SKILL_TAB_LEVEL2 -> MenuV4Theme.SUCCESS
     tab == SKILL_TAB_LEVEL3 || tab == SKILL_TAB_PROTOCOL -> MenuV4Theme.EPIC
+    tab == SKILL_TAB_BUZZARD -> MenuV4Theme.WARNING
+    tab == SKILL_TAB_EAGLE -> MenuV4Theme.ACCENT
+    tab == SKILL_TAB_ORBITAL -> MenuV4Theme.DANGER
     tab == SKILL_TAB_ADMIN -> MenuV4Theme.ACCENT
     else -> MenuV4Theme.INFO
 }
@@ -383,6 +403,9 @@ private fun skillCardIcon(tab: Int, snap: SkillCardSnapshot): Triple<String, Str
     snap.isOnCooldown -> Triple(MenuV4Theme.statusSprite("slow"), "refreshSmall", null)
     tab == SKILL_TAB_LEVEL2 -> Triple(MenuV4Theme.statusSprite("shielded"), "okSmall", null)
     tab == SKILL_TAB_LEVEL3 -> Triple(MenuV4Theme.statusSprite("boss"), "starSmall", null)
+    tab == SKILL_TAB_BUZZARD -> Triple(MenuV4Theme.unitSprite("quad"), "effectSmall", null)
+    tab == SKILL_TAB_EAGLE -> Triple(MenuV4Theme.unitSprite("zenith"), "effectSmall", null)
+    tab == SKILL_TAB_ORBITAL -> Triple(MenuV4Theme.statusSprite("blasted"), "effectSmall", null)
     tab == SKILL_TAB_PROTOCOL -> Triple(MenuV4Theme.statusSprite("overclock"), "effectSmall", null)
     tab == SKILL_TAB_SHOP -> Triple(MenuV4Theme.itemSprite("surge-alloy"), "boxSmall", null)
     tab == SKILL_TAB_ADMIN -> Triple("adminSmall", "admin", MenuV4Theme.ACCENT)
@@ -392,6 +415,9 @@ private fun skillCardIcon(tab: Int, snap: SkillCardSnapshot): Triple<String, Str
 private fun skillTabHeadingInfo(tab: Int): Triple<String, String, String> = when (tab) {
     SKILL_TAB_LEVEL2 -> Triple("2级技能 · 资历2级开放，点击直接释放", MenuV4Theme.SUCCESS, MenuV4Theme.SUCCESS)
     SKILL_TAB_LEVEL3 -> Triple("3级技能 · 绕过普通 @noSkills（纯净模式禁用）", MenuV4Theme.EPIC, MenuV4Theme.EPIC)
+    SKILL_TAB_BUZZARD -> Triple("秃鹫 · 重型空投打击（需资历3级，绕过普通 @noSkills，纯净模式/PVP禁用）", MenuV4Theme.WARNING, MenuV4Theme.WARNING)
+    SKILL_TAB_EAGLE -> Triple("飞鹰 · 近距空中支援", MenuV4Theme.ACCENT, MenuV4Theme.ACCENT)
+    SKILL_TAB_ORBITAL -> Triple("轨道 · 轨道舰队火力", MenuV4Theme.DANGER, MenuV4Theme.DANGER)
     SKILL_TAB_SHOP -> Triple("常规商店技能 · 可在 /skillshop 解锁更多", MenuV4Theme.INFO, MenuV4Theme.INFO)
     SKILL_TAB_PROTOCOL -> Triple("协议技能 · 超越/传说协议经抽奖或商店解锁", MenuV4Theme.EPIC, MenuV4Theme.ACCENT)
     SKILL_TAB_ADMIN -> Triple("管理员技能 · 无视 @noSkills 与 PVP 限制", MenuV4Theme.ACCENT, MenuV4Theme.ACCENT)
@@ -555,6 +581,9 @@ suspend fun openSkillCenterMenu(
     val canAdmin = categoryVisible(player, SkillMenuCategory.Admin)
     val level2Entries = if (canLevel2) SkillMenuRegistry.visibleEntries(player, SkillMenuCategory.Level2) else emptyList()
     val level3Entries = if (canLevel3) SkillMenuRegistry.visibleEntries(player, SkillMenuCategory.Level3) else emptyList()
+    val buzzardEntries = SkillMenuRegistry.visibleEntries(player, SkillMenuCategory.Buzzard)
+    val eagleEntries = SkillMenuRegistry.visibleEntries(player, SkillMenuCategory.Eagle)
+    val orbitalEntries = SkillMenuRegistry.visibleEntries(player, SkillMenuCategory.Orbital)
     val shopAllEntries = SkillMenuRegistry.visibleEntries(player, SkillMenuCategory.Shop)
     val regularShopEntries = shopAllEntries.filter { !it.code.startsWith("proto_") }
     val protocolEntries = shopAllEntries.filter { it.code.startsWith("proto_") }
@@ -573,6 +602,9 @@ suspend fun openSkillCenterMenu(
     val normalizedInitialTab = when (initialTab) {
         SKILL_TAB_LEVEL2 -> if (canLevel2) SKILL_TAB_LEVEL2 else SKILL_TAB_COMMON
         SKILL_TAB_LEVEL3 -> if (canLevel3) SKILL_TAB_LEVEL3 else SKILL_TAB_COMMON
+        SKILL_TAB_BUZZARD -> SKILL_TAB_BUZZARD
+        SKILL_TAB_EAGLE -> SKILL_TAB_EAGLE
+        SKILL_TAB_ORBITAL -> SKILL_TAB_ORBITAL
         SKILL_TAB_ADMIN -> if (canAdmin) SKILL_TAB_ADMIN else SKILL_TAB_COMMON
         SKILL_TAB_SHOP -> if (regularShopEntries.isEmpty() && protocolEntries.isNotEmpty()) SKILL_TAB_PROTOCOL else SKILL_TAB_SHOP
         SKILL_TAB_PROTOCOL -> SKILL_TAB_PROTOCOL
@@ -594,6 +626,9 @@ suspend fun openSkillCenterMenu(
         fun entriesForTab(targetTab: Int): List<SkillMenuEntry> = when (targetTab) {
             SKILL_TAB_LEVEL2 -> level2Entries
             SKILL_TAB_LEVEL3 -> level3Entries
+            SKILL_TAB_BUZZARD -> buzzardEntries
+            SKILL_TAB_EAGLE -> eagleEntries
+            SKILL_TAB_ORBITAL -> orbitalEntries
             SKILL_TAB_SHOP -> regularShopEntries
             SKILL_TAB_PROTOCOL -> protocolEntries
             SKILL_TAB_ADMIN -> adminEntries
@@ -603,6 +638,9 @@ suspend fun openSkillCenterMenu(
         fun tabKeyFor(targetTab: Int): String = when (targetTab) {
             SKILL_TAB_LEVEL2 -> "level2"
             SKILL_TAB_LEVEL3 -> "level3"
+            SKILL_TAB_BUZZARD -> "buzzard"
+            SKILL_TAB_EAGLE -> "eagle"
+            SKILL_TAB_ORBITAL -> "orbital"
             SKILL_TAB_SHOP -> "shop"
             SKILL_TAB_PROTOCOL -> "protocol"
             SKILL_TAB_ADMIN -> "admin"
@@ -756,6 +794,9 @@ suspend fun openSkillCenterMenu(
                         add(MenuV4Chip("common", "通用 (${commonEntries.size})"))
                         add(MenuV4Chip("level2", if (canLevel2) "2级 (${level2Entries.size})" else "2级(需资历2)"))
                         add(MenuV4Chip("level3", if (canLevel3) "3级 (${level3Entries.size})" else "3级(需资历3)"))
+                        add(MenuV4Chip("buzzard", "秃鹫 (${buzzardEntries.size})"))
+                        add(MenuV4Chip("eagle", "飞鹰 (${eagleEntries.size})"))
+                        add(MenuV4Chip("orbital", "轨道 (${orbitalEntries.size})"))
                         add(MenuV4Chip("shop", "商店 (${regularShopEntries.size})"))
                         add(MenuV4Chip("protocol", "协议 (${protocolEntries.size})"))
                         if (canAdmin) {
@@ -785,6 +826,9 @@ suspend fun openSkillCenterMenu(
                             val nextTab = when (key) {
                                 "level2" -> SKILL_TAB_LEVEL2
                                 "level3" -> SKILL_TAB_LEVEL3
+                                "buzzard" -> SKILL_TAB_BUZZARD
+                                "eagle" -> SKILL_TAB_EAGLE
+                                "orbital" -> SKILL_TAB_ORBITAL
                                 "shop" -> SKILL_TAB_SHOP
                                 "protocol" -> SKILL_TAB_PROTOCOL
                                 "admin" -> SKILL_TAB_ADMIN
@@ -953,6 +997,18 @@ suspend fun openSkillCenterMenu(
                                         )
                                     }
                                 }
+                                tab == SKILL_TAB_EAGLE -> emptyState(
+                                    message = "[yellow]飞鹰栏目暂未实装技能，敬请期待。",
+                                    icon = "infoCircle",
+                                )
+                                tab == SKILL_TAB_ORBITAL -> emptyState(
+                                    message = "[yellow]轨道栏目暂未实装技能，敬请期待。",
+                                    icon = "infoCircle",
+                                )
+                                tab == SKILL_TAB_BUZZARD -> emptyState(
+                                    message = "[yellow]当前暂无可用秃鹫技能。",
+                                    icon = "infoCircle",
+                                )
                                 else -> emptyState(
                                     message = "[yellow]当前分类暂无可用技能。",
                                     icon = "infoCircle",
@@ -1014,6 +1070,9 @@ suspend fun openSkillCategoryMenu(player: Player, category: SkillMenuCategory, s
         SkillMenuCategory.Common -> SKILL_TAB_COMMON
         SkillMenuCategory.Level2 -> SKILL_TAB_LEVEL2
         SkillMenuCategory.Level3 -> SKILL_TAB_LEVEL3
+        SkillMenuCategory.Buzzard -> SKILL_TAB_BUZZARD
+        SkillMenuCategory.Eagle -> SKILL_TAB_EAGLE
+        SkillMenuCategory.Orbital -> SKILL_TAB_ORBITAL
         SkillMenuCategory.Shop -> SKILL_TAB_SHOP
         SkillMenuCategory.Admin -> SKILL_TAB_ADMIN
     }
@@ -1440,6 +1499,13 @@ onEnable {
         SkillMenuEntry("nuke", "核弹打击", SkillMenuCategory.Level3, "5秒后在光标坐标触发钍反应堆爆炸；消耗60 MDC，一局一次"),
         SkillMenuEntry("refreshskills", "刷新技能", SkillMenuCategory.Level3, "清除自己当前所有技能冷却；消耗150 MDC，冷却300秒", "/skill refreshskills"),
         SkillMenuEntry("tietie", "贴贴", SkillMenuCategory.Level3, "向目标发送贴贴请求，接受后双方贴贴并生成随机单位；消耗150 MDC，无冷却"),
+        SkillMenuEntry(
+            "buzzardhellbomb",
+            "秃鹫空投地狱火",
+            SkillMenuCategory.Buzzard,
+            "需资历3级，进入20秒20格瞄准态，左键圈内选点、左键圈外或发送 /n 取消，呼叫秃鹫1号高空雷霆投放迷你核弹（10秒抵达+0.8秒引信，17格全额10,000满穿甲伤害、25格衰减、45格冲击波，敌方建筑与核心吃全伤，友方建筑与核心严格零伤，友方单位会误伤）；每局最多3次，消耗150 MDC，冷却180秒",
+            "/skill buzzardhellbomb",
+        ),
         SkillMenuEntry("examtime", "考试时间！", SkillMenuCategory.Admin, "管理员技能：全员依次生成高考成绩，仅前三获得MDC奖励", "/skill examtime"),
         SkillMenuEntry("source", "物品源", SkillMenuCategory.Admin, "管理员技能：放置3x3物品源"),
         SkillMenuEntry("ecore", "E星核心", SkillMenuCategory.Admin, "管理员技能：放置3x3核心"),
@@ -1467,7 +1533,7 @@ onDisable {
         "clearself", "kill", "cola", "heal", "copper", "shield", "health", "fullheal", "monomother", "lowwallkiller",
         "summonpoly", "summonunloader", "illuminator", "basicdefense", "extinguish", "disarm", "fortune", "sourcelottery", "coreshard", "corezone", "flying", "landing", "runfaster", "boundmega", "laststand", "rocket",
         "decisivesquad", "anvilsquad", "hammersquad", "blitz", "antiarmor", "pddcut", "disaster", "redlightgreenlight",
-        "gaokao", "firetruck", "omg", "standarddefense", "ozonetank", "missilevolley", "supplyitem", "randommaga", "nuke", "refreshskills", "tietie", "examtime", "godmenu", "source", "ecore", "invincible", "freeskillcost", "doublemdcreward", "killallunits", "infinitefire",
+        "gaokao", "firetruck", "omg", "standarddefense", "ozonetank", "missilevolley", "supplyitem", "randommaga", "nuke", "buzzardhellbomb", "refreshskills", "tietie", "examtime", "godmenu", "source", "ecore", "invincible", "freeskillcost", "doublemdcreward", "killallunits", "infinitefire",
         "wallkillerpro", "daoshengyi", "powersource", "floodon", "floodoff", "lordon", "lordoff", "addnoskill", "removenoskill", "puremodeon", "puremodeoff"
     ).forEach { SkillMenuRegistry.unregister(it) }
 }
@@ -1503,6 +1569,24 @@ command("level3", "打开3级技能分类".with(), commands = SkillCommands) {
         if (!categoryVisible(player!!, SkillMenuCategory.Level3)) returnReply("[red]需要至少资历 3 级才能查看该分类".with())
         openSkillCategoryMenu(player!!, SkillMenuCategory.Level3)
     }
+}
+
+command("buzzard", "打开秃鹫技能分类".with(), commands = SkillCommands) {
+    aliases = listOf("秃鹫", "秃鹫技能")
+    attr(ClientOnly)
+    body { openSkillCategoryMenu(player!!, SkillMenuCategory.Buzzard) }
+}
+
+command("eagle", "打开飞鹰技能分类".with(), commands = SkillCommands) {
+    aliases = listOf("飞鹰", "飞鹰技能")
+    attr(ClientOnly)
+    body { openSkillCategoryMenu(player!!, SkillMenuCategory.Eagle) }
+}
+
+command("orbital", "打开轨道技能分类".with(), commands = SkillCommands) {
+    aliases = listOf("轨道", "轨道技能")
+    attr(ClientOnly)
+    body { openSkillCategoryMenu(player!!, SkillMenuCategory.Orbital) }
 }
 
 command("shop", "打开特殊/商店技能分类".with(), commands = SkillCommands) {
