@@ -57,7 +57,7 @@
 |---|---|---|---|
 | `Common`（通用） | 全员可见可用 | `SkillPrecheck` + `SkillNoPvp`（受 `@noSkills` 与 PVP 限制，无 MDC 消耗） | `skillsCommon.kts` |
 | `Level2`（2 级） | 资历 ≥ 2 级 | 默认 `SkillPrecheck` + `SkillNoPvp` | 娱乐技能 `fortune` 全图/PVP/死亡可用（`skillsLevel2.kts`） |
-| `Level3`（3 级） | 资历 ≥ 3 级 | `SkillPrecheckLevel3` + `SkillNoPvp`（默认绕过普通 `@noSkills`，但受投票纯净模式 `@pureNoLevel3Skills` 与 PVP 限制） | `gaokao`、`omg` 全图/PVP/死亡可用（`skillsLevel3.kts`） |
+| `Level3`（3 级） | 资历 ≥ 3 级 | `SkillPrecheckLevel3` + `SkillNoPvp`（默认绕过普通 `@noSkills`，但受投票纯净模式 `@pureNoLevel3Skills` 与 PVP 限制） | `gaokao`、`omg`、`a` 全图/PVP/死亡/纯净模式可用（`skillsLevel3.kts`） |
 | `Shop` — 常规商店 / 协议分区 | 分类页签全员可见；单技能需在 `MdtPlayerSkills` 已解锁且满足对应资历/认可条件（`skillShop.kts` `storeSkillVisible`） | `ShopSkillPrecheck`：常规商店受 `@noSkills` + PVP 限制；`protocolTier != NONE` 的协议技能**额外受 `@pure` 禁用** | 明确声明 `ignoreNoSkills = true, pvpDisabled = false` 的项目豁免（如 `banme`、`imcute`、`lottery`、`facephd`、`rain` 及协议 `proto_fireworks`，以 `skillDefinitions` 为准） |
 | `Admin`（管理员技能） | `skills.kts` `skillAdmin(player)`：**仅资历 4 级（含信任 `4-`/`4` 级 / 已登录原生 admin）** | 跳过 `@noSkills`、`@pureNoLevel3Skills` 与 PVP，不消耗 MDC/冷却 | **硬性边界**：信任 `3++` 属于有限插件协管（`isPluginAdmin`），**即使资历被手动设为 4 也不开放管理员技能** |
 | 顶层入口：`hybrid` / `lottery_hall` / `godmenu` | 经 `SkillMainMenuRegistry` 注册并显示在 `/skill` 顶栏：`hybrid` 需资历 ≥ 3 级；`lottery_hall` 需资历 ≥ 2 级或双因子 `staff:<uuid>`；`godmenu` 仅 `godMenuAllowed`（`trustLevel.isSeniorAdminOrHigher`，即信任 `4-`/`4` 级或已登录原生 admin） | 各自在对应脚本内校验 | `skillsHybrid.kts`、`skillsLottery.kts`、`skillsGodAdmin.kts` |

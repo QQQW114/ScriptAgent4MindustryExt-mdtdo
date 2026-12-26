@@ -1432,6 +1432,7 @@ onEnable {
         SkillMenuEntry("gaokao", "参加高考", SkillMenuCategory.Level3, "随机生成0-750高考分数并按分数结算MDC；消耗30 MDC，每天一次，全图/PVP/死亡均可用"),
         SkillMenuEntry("firetruck", "消防车", SkillMenuCategory.Level3, "6秒内每秒从自身向外散射海啸水弹灭火；消耗0 MDC，冷却300秒"),
         SkillMenuEntry("omg", "omg", SkillMenuCategory.Level3, "播放服务器 omg 小音效；消耗23 MDC，无冷却，全图/PVP/死亡均可用"),
+        SkillMenuEntry("a", "A！", SkillMenuCategory.Level3, "播放服务器 A！ 小音效；消耗23 MDC，无冷却，全图/PVP/死亡/纯净模式均可用"),
         SkillMenuEntry("standarddefense", "标准预制防线", SkillMenuCategory.Level3, "需6x6空地；按炮台→供电/电池→墙体顺序建造塑钢墙蓝瑟防线；消耗23 MDC，一局一次", "/skill standarddefense"),
         SkillMenuEntry("ozonetank", "臭氧罐罐！", SkillMenuCategory.Level3, "脚下2×2空地放置满载臭氧的强化流体容器；消耗20 MDC，冷却300秒"),
         SkillMenuEntry("missilevolley", "导弹齐射", SkillMenuCategory.Level3, "在自身位置召唤10个 scathe-missile-surge；消耗15 MDC，一局一次，E星三种核心机不可使用", "/skill missileVolley"),
@@ -1467,7 +1468,7 @@ onDisable {
         "clearself", "kill", "cola", "heal", "copper", "shield", "health", "fullheal", "monomother", "lowwallkiller",
         "summonpoly", "summonunloader", "illuminator", "basicdefense", "extinguish", "disarm", "fortune", "sourcelottery", "coreshard", "corezone", "flying", "landing", "runfaster", "boundmega", "laststand", "rocket",
         "decisivesquad", "anvilsquad", "hammersquad", "blitz", "antiarmor", "pddcut", "disaster", "redlightgreenlight",
-        "gaokao", "firetruck", "omg", "standarddefense", "ozonetank", "missilevolley", "supplyitem", "randommaga", "nuke", "refreshskills", "tietie", "examtime", "godmenu", "source", "ecore", "invincible", "freeskillcost", "doublemdcreward", "killallunits", "infinitefire",
+        "gaokao", "firetruck", "omg", "a", "standarddefense", "ozonetank", "missilevolley", "supplyitem", "randommaga", "nuke", "refreshskills", "tietie", "examtime", "godmenu", "source", "ecore", "invincible", "freeskillcost", "doublemdcreward", "killallunits", "infinitefire",
         "wallkillerpro", "daoshengyi", "powersource", "floodon", "floodoff", "lordon", "lordoff", "addnoskill", "removenoskill", "puremodeon", "puremodeoff"
     ).forEach { SkillMenuRegistry.unregister(it) }
 }
