@@ -7,6 +7,8 @@
 
 - **3 级技能「BOM-30 石焚器」**　用 `/skill 石焚器` 呼叫，消耗 100 MDC，冷却 180 秒。装置可搬运、布防及遥控引爆，40 格内所有单位都会受伤，己方建筑免受技能伤害。见[操作说明](docs/skill-system.md#bom-30-石焚器)。
 
+- **模拟盘自动退市**：收盘严格低于 1 MDC 时按原归零规则退市，盘中低点不单独触发；30 分钟后按原流程自动重新上市。
+
 - **主分服源码统一（#77）**：两服共用 `main` 源码，以本地启动配置区分角色；保留主服邮箱强验证、分服原有注册流程及各服独立账号、数据库与运营配置，统一更新和双服验收规范。迁移须冷启动。
 
 - **技能异步结算、能源满充协议与主线程 DB 治理（#58 / #65）**：修复 `proto_full_battery` 能源满充协议、`proto_repair_all` 修复协议与 `health` 范围治愈改用 `team.data().buildings` 以覆盖原版 `update = false` 电池/墙体并同步客户端电量；修复 `supplyitem`、`tietie`、`hybrid`（含自选基因杂交）菜单触发 `skillBody` 重入导致误报“技能正在结算，请稍候”及拒签协议误耗冷却；为异步扣款技能补齐挂起后状态复核与自动退款；异步化 `fortune`/`gaokao`/`examtime`/`refundSkillCost`、`seniorityLevel`/`trustPointReward` `onDisable` 落盘及 `serverDescription` 预热回退路径；更新器 `UpdateCommon.ps1` 增加主/分服跨分支切换拦截，`update-subserver.ps1` 支持 `-ClearCache`。
