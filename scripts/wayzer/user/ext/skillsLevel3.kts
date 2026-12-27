@@ -3,6 +3,13 @@
 
 package wayzer.user.ext
 
+import mindustry.game.EventType
+import mindustry.gen.SendChatMessageCallPacket
+import mindustry.net.NetConnection
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.ceil
+import coreMindustry.lib.listenPacket2Server
 import arc.audio.Sound
 import arc.graphics.Color
 import arc.math.Interp
@@ -2167,6 +2174,26 @@ command("omg", "3级技能：omg".with(), commands = SkillCommands) {
     }
 }
 
+command("a", "3级技能：A！".with(), commands = SkillCommands) {
+    aliases = listOf("A！", "a!")
+    attr(ClientOnly)
+    skillBody {
+        levelError(player, "3")?.let { returnReply("[red]$it".with()) }
+        if (!soundEffects.hasFixedSoundEffect("a")) {
+            returnReply("[red]未找到小音效 a.ogg，请检查服务器 assets/sounds。".with())
+        }
+        spendOrAbort(
+            player, 23, "a", "A！",
+            requirePlaying = false,
+            requireAliveUnit = false,
+            requireSameTeam = false,
+        )
+        val result = soundEffects.playFixedSoundEffect("a", player.name, ignoreInterval = true)
+        if (!result.startsWith("[green]")) player.sendMessage(result)
+        broadcastSkill("A！")
+    }
+}
+
 command("standarddefense", "3级技能：标准预制防线".with(), commands = SkillCommands) {
     aliases = listOf("标准预制防线", "标准防线", "standardDefense")
     attr(SkillPrecheckLevel3); attr(SkillNoPvp); attr(SkillCooldown())
@@ -2511,4 +2538,1110 @@ command("tietie", "3级技能：贴贴".with(), commands = SkillCommands) {
         val accepted = askTietieAccept(player, target)
         if (accepted == true) startTietieSuccess(player, target) else startTietieFailure(player, target)
     }
+}
+
+// 3级技能：秃鹫支援
+private val BUZZARD_COST_MDC = 150
+private data class BuzzardStrike(
+    val code: String, val title: String, val cooldownMs: Int, val callInMs: Long,
+    val approachDist: Float, val exitMs: Long, val exitDist: Float, val aliases: List<String>,
+)
+private val napalmStrike = BuzzardStrike("buzzardnapalm", "秃鹫凝固汽油弹", 60_000, 11_000L, 1400f, 3_000L, 1800f,
+    listOf("秃鹫凝固汽油弹", "秃鹫燃烧弹", "napalm"))
+private val hellbombStrike = BuzzardStrike("buzzardhellbomb", "秃鹫空投地狱火", 180_000, 10_000L, 520f, 2_500L, 380f,
+    listOf("秃鹫空投地狱火", "秃鹫迷你核", "秃鹫地狱火", "地狱火", "迷你核", "hellbomb", "mininuke", "buzzardHellbomb"))
+private val buzzardSettling = ConcurrentHashMap.newKeySet<String>()
+
+private val BUZZARD_AIM_TIMEOUT_MS = 20_000L
+private val BUZZARD_AIM_RELEASE_MAX_MS = 1_200L
+private val BUZZARD_AIM_SYNC_INTERVAL_MS = 120L
+private val BUZZARD_THROW_RANGE = 20f * Vars.tilesize // 20 格 = 160f
+
+private val BUZZARD_APPROACH_MS = 3_500L
+private val BUZZARD_FUSE_MS = 800L
+private val buzzardWhiteHot = Color.valueOf("fff4cc")
+// 精确伤害与半径参数（1 格 = 1 米 = 8f）
+private val BUZZARD_DIRECT_HIT_DAMAGE = 2_000f
+private val BUZZARD_DIRECT_HIT_RADIUS = 1.5f * Vars.tilesize // 12f
+
+private val BUZZARD_IMPACT_BLAST_DAMAGE = 100f
+private val BUZZARD_IMPACT_INNER_RADIUS = 1f * Vars.tilesize // 8f
+private val BUZZARD_IMPACT_OUTER_RADIUS = 3f * Vars.tilesize // 24f
+private val BUZZARD_IMPACT_SHOCK_RADIUS = 6f * Vars.tilesize // 48f
+
+private val BUZZARD_NUKE_DAMAGE = 10_000f
+private val BUZZARD_NUKE_INNER_RADIUS = 17f * Vars.tilesize // 136f
+private val BUZZARD_NUKE_OUTER_RADIUS = 25f * Vars.tilesize // 200f
+private val BUZZARD_NUKE_SHOCK_RADIUS = 45f * Vars.tilesize // 360f
+
+private val BUZZARD_BOMBER_TICK_MS = 40L
+private val BUZZARD_BOMBER_SIZE = 90f
+private val BUZZARD_BOMBER_SHADOW_OFFSET_X = 28f
+private val BUZZARD_BOMBER_SHADOW_OFFSET_Y = -28f
+private val BUZZARD_BEACON_BEAM_HEIGHT = 480f
+
+private val BUZZARD_MARKER_ID_MIN = 950_000
+private val BUZZARD_MARKER_ID_MAX = 969_000
+private val BUZZARD_LABEL_ID_MIN = 970_000
+private val BUZZARD_LABEL_ID_MAX = 979_000
+
+private val buzzardMarkerIdCounter = AtomicInteger(BUZZARD_MARKER_ID_MIN)
+private val buzzardLabelIdCounter = AtomicInteger(BUZZARD_LABEL_ID_MIN)
+private val buzzardSessionEpoch = AtomicInteger(0)
+
+private val activeBuzzardGlobalMarkers = ConcurrentHashMap.newKeySet<Int>()
+private val activeBuzzardGlobalLabels = ConcurrentHashMap.newKeySet<Int>()
+private val activeBuzzardPersonalMarkers = ConcurrentHashMap<Int, NetConnection>()
+private val activeBuzzardPersonalLabels = ConcurrentHashMap<Int, NetConnection>()
+private val activeBuzzardJobs = ConcurrentHashMap.newKeySet<Job>()
+
+private class BuzzardAimState {
+    @Volatile var cancelReason: String? = null
+    @Volatile var tapPending: Boolean = false
+    @Volatile var tappedWorldX: Float = Float.NaN
+    @Volatile var tappedWorldY: Float = Float.NaN
+    @Volatile var ignoreInitialRelease: Boolean = true
+}
+
+private val buzzardAimStates = ConcurrentHashMap<String, BuzzardAimState>()
+private val buzzardRed = Color.valueOf("ff2e2e")
+private val buzzardOrange = Color.valueOf("ff882b")
+private val buzzardGold = Color.valueOf("ffd45c")
+private val buzzardSmoke = Color.valueOf("665c57")
+
+// 秃鹫1号入场台词池（原版台词，相关词已按规则替换为正义/火力/MDT）
+private val buzzardEnterLines = listOf(
+    "\"秃鹫\"1号已升空，随时准备播撒正义。",
+    "让那些MDT之敌搞清楚谁才是老大。",
+    "那群敌人马上就会明白，它们今天犯了个大错…",
+    "都有\"秃鹫\"罩着你了，哪里还需要考虑什么退路。",
+    "\"秃鹫\"1号就位，谁想先来送死?",
+    "这里是\"秃鹫\"1号，哪里需要正义，我就送去火力的温暖。",
+)
+
+// 秃鹫1号离场/轰炸后台词池（原版台词，相关词已按规则替换为火力）
+private val buzzardExitLines = listOf(
+    "真想瞅瞅它们见到我后的那副怂样。",
+    "呵。底下的当心了。",
+    "开大飞机最爽的就是，敌人大老远就能看到我来了。",
+    "只能说还是宝刀未老。",
+    "跟笸箩滚元宵似的。",
+    "这下看它们拿什么得瑟…",
+    "总归是收拾完了看着最顺眼。",
+    "让它们瞧瞧你们把哪位大爷请来了…",
+    "以前的敌人，可比现在这些硬多了。",
+    "这场面回回都新鲜，不像我这老骨头。",
+    "哇袄！",
+    "这可够它们喝上一壶了。",
+    "要说我这老骨头打不动啊…我自己都不信。",
+    "炸弹来了，前面的都往后稍。",
+    "机翼越大，火力越足。",
+    "我这手里的火力，管够。",
+)
+
+private fun allocBuzzardMarkerId(): Int {
+    val id = buzzardMarkerIdCounter.getAndIncrement()
+    if (id > BUZZARD_MARKER_ID_MAX) buzzardMarkerIdCounter.compareAndSet(id + 1, BUZZARD_MARKER_ID_MIN)
+    return id
+}
+
+private fun allocBuzzardLabelId(): Int {
+    val id = buzzardLabelIdCounter.getAndIncrement()
+    if (id > BUZZARD_LABEL_ID_MAX) buzzardLabelIdCounter.compareAndSet(id + 1, BUZZARD_LABEL_ID_MIN)
+    return id
+}
+
+private fun buzzardCreateGlobalLine(
+    x1: Float,
+    y1: Float,
+    x2: Float,
+    y2: Float,
+    stroke: Float,
+    color1: Color,
+    color2: Color,
+    drawLayer: Float = Layer.effect,
+    withLight: Boolean = true,
+): Int {
+    val id = allocBuzzardMarkerId()
+    val marker = MapObjectives.LineMarker(x1, y1, x2, y2, stroke).apply {
+        this.color1 = color1.cpy()
+        this.color2 = color2.cpy()
+        this.outline = false
+        this.world = 1
+        this.minimap = -1
+        this.light = if (withLight) 1 else -1
+        this.autoscale = false
+        control(LMarkerControl.drawLayer, drawLayer.toDouble(), Double.NaN, Double.NaN)
+    }
+    activeBuzzardGlobalMarkers.add(id)
+    Call.createMarker(id, marker)
+    return id
+}
+
+private fun buzzardCreateGlobalLight(x: Float, y: Float, tileRadius: Float, color: Color): Int {
+    val id = allocBuzzardMarkerId()
+    val marker = MapObjectives.LightMarker(x.toInt(), y.toInt(), tileRadius, color.cpy()).apply {
+        this.pos.set(x, y)
+        this.world = -1
+        this.minimap = -1
+        this.light = 1
+        this.autoscale = false
+    }
+    activeBuzzardGlobalMarkers.add(id)
+    Call.createMarker(id, marker)
+    return id
+}
+
+private fun buzzardCreateGlobalMinimapPulse(x: Float, y: Float, tileRadius: Float, stroke: Float, color: Color): Int {
+    val id = allocBuzzardMarkerId()
+    val marker = MapObjectives.PointMarker(x.toInt(), y.toInt(), tileRadius, stroke, color.cpy()).apply {
+        this.pos.set(x, y)
+        this.world = -1
+        this.minimap = 1
+        this.light = -1
+        this.autoscale = false
+    }
+    activeBuzzardGlobalMarkers.add(id)
+    Call.createMarker(id, marker)
+    return id
+}
+
+private fun buzzardCreateGlobalTexture(
+    content: Any,
+    x: Float,
+    y: Float,
+    size: Float,
+    rotation: Float,
+    color: Color,
+    drawLayer: Float,
+): Int {
+    val id = allocBuzzardMarkerId()
+    val marker = MapObjectives.TextureMarker(content, x, y, size, size).apply {
+        this.rotation = rotation
+        this.color = color.cpy()
+        this.world = 1
+        this.minimap = -1
+        this.light = -1
+        this.autoscale = false
+        control(LMarkerControl.drawLayer, drawLayer.toDouble(), Double.NaN, Double.NaN)
+    }
+    activeBuzzardGlobalMarkers.add(id)
+    Call.createMarker(id, marker)
+    return id
+}
+
+private fun buzzardMoveGlobalMarker(id: Int, x: Float, y: Float) {
+    if (id < 0) return
+    runCatching { Call.updateMarker(id, LMarkerControl.pos, x / 8.0, y / 8.0, Double.NaN) }
+}
+
+private fun buzzardRemoveGlobalMarker(id: Int) {
+    if (id < 0) return
+    activeBuzzardGlobalMarkers.remove(id)
+    runCatching { Call.removeMarker(id) }
+}
+
+private fun buzzardRemoveGlobalLabel(id: Int) {
+    if (id < 0) return
+    activeBuzzardGlobalLabels.remove(id)
+    runCatching {
+        Call.labelReliable(null as String?, id, 0f, 0f, 0f)
+        Call.removeWorldLabel(id)
+    }
+}
+
+private fun buzzardCreatePersonalShape(
+    con: NetConnection,
+    x: Float,
+    y: Float,
+    radius: Float,
+    sides: Int,
+    stroke: Float,
+    color: Color,
+    drawLayer: Float = Layer.effect,
+): Int {
+    val id = allocBuzzardMarkerId()
+    val marker = MapObjectives.ShapeMarker(x, y, radius, 0f).apply {
+        this.sides = sides
+        this.stroke = stroke
+        this.color = color.cpy()
+        this.fill = false
+        this.outline = false
+        this.world = 1
+        this.minimap = -1
+        this.light = -1
+        this.autoscale = false
+        control(LMarkerControl.drawLayer, drawLayer.toDouble(), Double.NaN, Double.NaN)
+    }
+    activeBuzzardPersonalMarkers[id] = con
+    runCatching { Call.createMarker(con, id, marker) }
+    return id
+}
+
+private fun buzzardMovePersonalMarker(con: NetConnection, id: Int, x: Float, y: Float) {
+    if (id < 0 || !con.isConnected) return
+    runCatching { Call.updateMarker(con, id, LMarkerControl.pos, x / 8.0, y / 8.0, Double.NaN) }
+}
+
+private fun buzzardRemovePersonalMarker(con: NetConnection, id: Int) {
+    if (id < 0) return
+    activeBuzzardPersonalMarkers.remove(id)
+    if (con.isConnected) runCatching { Call.removeMarker(con, id) }
+}
+
+private fun buzzardRemovePersonalLabel(con: NetConnection, id: Int) {
+    if (id < 0) return
+    activeBuzzardPersonalLabels.remove(id)
+    if (con.isConnected) {
+        runCatching {
+            Call.labelReliable(con, null as String?, id, 0f, 0f, 0f)
+            Call.removeWorldLabel(con, id)
+        }
+    }
+}
+
+// 1 格 = 1 m。伤害与投弹间距参照 https://helldiversotl.com/research/buzzard#napalm-barrage
+// 相邻弹最远横差 32.5 格、纵差 10.25 格，中心距约 34.1 格。
+private val napalmRadius = 18f * Vars.tilesize
+private val napalmLifetime = 12.8f
+private val napalmFadeSeconds = 2.8f
+
+private fun lightNapalmTile(team: Team, x: Float, y: Float) {
+    val tile = Vars.world.tileWorld(x, y) ?: return
+    val build = tile.build
+    if (build != null && (build.team == team || build.team == Team.derelict || !build.block.destructible)) return
+    if (build == null && tile.solid()) return
+    // 由引擎判断地图是否允许起火。已有火焰不重置寿命。
+    if (Fires.get(tile) == null) Fires.create(tile)
+}
+
+private class NapalmPatch(val x: Float, val y: Float, val markerId: Int, val team: Team, var life: Float) {
+    val angle = Random.nextFloat() * 360f
+}
+
+// 固定在爆点周围的落火位置，半径缩小时停止补充外围火焰。
+private fun igniteNapalmGround(patch: NapalmPatch, radius: Float) {
+    if (!Vars.state.rules.fire || patch.life < 1f) return
+    for (i in 0 until 32) {
+        val distance = napalmRadius * kotlin.math.sqrt(i / 32f)
+        if (distance > radius) break
+        val angle = patch.angle + i * 137.508f
+        lightNapalmTile(patch.team, patch.x + Mathf.cosDeg(angle) * distance,
+            patch.y + Mathf.sinDeg(angle) * distance)
+    }
+}
+
+private class NapalmBurn(val unit: mindustry.gen.Unit, var ordinary: Float = 3f, var heavy: Float = 0f)
+private val napalmPatches = mutableListOf<NapalmPatch>()
+private val napalmBurns = mutableMapOf<Int, NapalmBurn>()
+private var napalmElapsed = 0f
+private var napalmFxTick = 0
+
+private fun igniteNapalm(u: mindustry.gen.Unit, heavy: Boolean) {
+    // 当前高度决定能否刷新，攀爬、步行和已降落的单位一视同仁。
+    if (!u.isValid || u.dead || !u.isGrounded) return
+    val burn = napalmBurns[u.id]?.takeIf { it.unit === u } ?: NapalmBurn(u).also { napalmBurns[u.id] = it }
+    burn.ordinary = 3f
+    if (heavy) burn.heavy = 1f
+}
+
+listen(EventType.Trigger.update) {
+    if (napalmPatches.isEmpty() && napalmBurns.isEmpty()) return@listen
+    if (!Vars.state.isPlaying || Vars.state.isPaused) return@listen
+    napalmElapsed += arc.util.Time.delta / 60f
+    if (napalmElapsed < 0.2f) return@listen
+    val dt = napalmElapsed
+    napalmElapsed = 0f
+    napalmFxTick++
+    // 同一个单位只结算一次。起飞、离开火场后照常消耗剩余时间。
+    val burns = napalmBurns.entries.iterator()
+    while (burns.hasNext()) {
+        val (id, burn) = burns.next()
+        val u = burn.unit
+        if (!u.isValid || u.dead || u.id != id) {
+            burns.remove()
+            continue
+        }
+        val damage = 100f * minOf(dt, burn.ordinary) + 200f * minOf(dt, burn.heavy)
+        u.damagePierce(damage)
+        if (napalmFxTick % 3 == 0 && u.isValid) Call.effect(Fx.burning, u.x, u.y, 0f, buzzardOrange)
+        burn.ordinary -= dt
+        burn.heavy = (burn.heavy - dt).coerceAtLeast(0f)
+        if (!u.isValid || u.dead || burn.ordinary <= 0f) burns.remove()
+    }
+    napalmPatches.removeAll { patch ->
+        patch.life -= dt
+        if (patch.life > 0f) {
+            val r = napalmRadius * kotlin.math.sqrt((patch.life / napalmFadeSeconds).coerceAtMost(1f))
+            Groups.unit.intersect(patch.x - r, patch.y - r, 2f * r, 2f * r, arc.func.Cons<mindustry.gen.Unit> { u ->
+                if (u.within(patch.x, patch.y, r)) igniteNapalm(u, false)
+            })
+            if (napalmFxTick % 3 == 0) {
+                igniteNapalmGround(patch, r)
+                if (patch.life < napalmFadeSeconds) {
+                    Call.updateMarker(patch.markerId, LMarkerControl.radius, r.toDouble(), Double.NaN, Double.NaN)
+                }
+                Call.effect(Fx.fire, patch.x, patch.y, 0f, buzzardOrange)
+                val a = Random.nextFloat() * 360f
+                Call.effect(if (napalmFxTick % 9 == 0) Fx.fireSmoke else Fx.fire, patch.x + Mathf.cosDeg(a) * r * 0.7f,
+                    patch.y + Mathf.sinDeg(a) * r * 0.7f, 0f, buzzardSmoke)
+            }
+        }
+        if (patch.life <= 0f) buzzardRemoveGlobalMarker(patch.markerId)
+        patch.life <= 0f
+    }
+}
+
+private fun napalmExplosionDamage(distance: Float): Float {
+    val fraction = ((distance / Vars.tilesize - 1.6f) / (8f - 1.6f)).coerceIn(0f, 1f)
+    return 250f * (1f - kotlin.math.sqrt(fraction))
+}
+
+private fun dropNapalm(team: Team, x: Float, y: Float) {
+    if (Vars.world.tileWorld(x, y) == null) return
+    val id = allocBuzzardMarkerId()
+    activeBuzzardGlobalMarkers.add(id)
+    Call.createMarker(id, stoneDisc(x, y, napalmRadius, buzzardOrange.cpy().a(0.12f), Layer.groundUnit - 1f, 24))
+    val patch = NapalmPatch(x, y, id, team, napalmLifetime)
+    napalmPatches.add(patch)
+    // 白热闪光、橙色火球和向外喷射的燃料，边缘落火后留下黑烟。
+    Call.effect(Fx.scatheLight, x, y, 0f, buzzardWhiteHot)
+    Call.effect(Fx.titanExplosionLarge, x, y, 0f, buzzardOrange)
+    repeat(6) { i ->
+        val angle = patch.angle + i * 60f + Mathf.range(10f)
+        val distance = napalmRadius * (0.45f + Random.nextFloat() * 0.4f)
+        val fx = x + Mathf.cosDeg(angle) * distance
+        val fy = y + Mathf.sinDeg(angle) * distance
+        Call.effect(Fx.shootPyraFlame, x, y, angle, buzzardOrange)
+        Call.effect(Fx.fireHit, fx, fy, angle, buzzardGold)
+        lightNapalmTile(team, fx, fy)
+        if (i % 2 == 0) Call.effect(Fx.fireSmoke, fx, fy, 0f, buzzardSmoke)
+    }
+    Call.effect(Fx.titanSmokeLarge, x, y, 0f, buzzardSmoke)
+    igniteNapalmGround(patch, napalmRadius)
+    val radius = 10f * Vars.tilesize
+    val targets = mutableListOf<mindustry.gen.Unit>()
+    Groups.unit.intersect(x - radius, y - radius, 2f * radius, 2f * radius,
+        arc.func.Cons<mindustry.gen.Unit> { targets.add(it) })
+    // 单枚弹至多直击一个目标，重叠时优先命中单位，再考虑落点建筑。
+    val direct = targets.filter { it.isValid && it.within(x, y, it.hitSize / 2f) }.minByOrNull { it.dst2(x, y) }
+    for (u in targets) {
+        if (!u.isValid || u.dead) continue
+        val d = u.dst(x, y)
+        val damage = napalmExplosionDamage(d) + if (u === direct) 1500f else 0f
+        if (damage > 0f) u.damagePierce(damage)
+        if (!u.isValid || u.dead) continue
+        if (d < 8f * Vars.tilesize) igniteNapalm(u, true)
+        if (d > 0f && d < radius) {
+            val impulseMag = 14f * (1f - d / radius).coerceIn(0.08f, 1f) * u.mass().coerceIn(20f, 600f)
+            u.impulse((u.x - x) / d * impulseMag, (u.y - y) / d * impulseMag)
+        }
+    }
+    val hit = if (direct == null) Vars.world.buildWorld(x, y) else null
+    val buildings = LinkedHashSet<Building>()
+    Vars.indexer.allBuildings(x, y, 8f * Vars.tilesize + 64f) { b ->
+        if (b.team != team && b.team != Team.derelict && b.block.destructible) buildings.add(b)
+    }
+    for (b in buildings) {
+        if (!b.isValid || b.dead) continue
+        val half = b.block.size * Vars.tilesize * 0.5f
+        val dx = (kotlin.math.abs(b.x - x) - half).coerceAtLeast(0f)
+        val dy = (kotlin.math.abs(b.y - y) - half).coerceAtLeast(0f)
+        val damage = napalmExplosionDamage(Mathf.len(dx, dy)) + if (b === hit) 1500f else 0f
+        if (damage > 0f) b.damage(team, damage)
+    }
+}
+private fun launchBuzzardBomberFlyover(
+    tx: Float,
+    ty: Float,
+    epoch: Int,
+    flightAngle: Float,
+    strike: BuzzardStrike,
+): Job {
+    // Mindustry 单位贴图默认朝向正上方（+90°），因此贴图旋转角为 flightAngle - 90f
+    val markerRot = flightAngle - 90f
+    val dirX = Mathf.cosDeg(flightAngle)
+    val dirY = Mathf.sinDeg(flightAngle)
+    val perpX = -dirY
+    val perpY = dirX
+    val startX = tx - dirX * strike.approachDist
+    val startY = ty - dirY * strike.approachDist
+    val exitX = tx + dirX * strike.exitDist
+    val exitY = ty + dirY * strike.exitDist
+
+    // 采用原生 TextureMarker(UnitTypes.quad, ...) 渲染高空雷霆轰炸机与地面阴影：
+    // 只发送标记，不生成可被索敌的实体。
+    val shadowMarkerId = buzzardCreateGlobalTexture(
+        content = UnitTypes.quad,
+        x = startX + BUZZARD_BOMBER_SHADOW_OFFSET_X,
+        y = startY + BUZZARD_BOMBER_SHADOW_OFFSET_Y,
+        size = BUZZARD_BOMBER_SIZE * 0.92f,
+        rotation = markerRot,
+        color = Color(0f, 0f, 0f, 0.30f),
+        drawLayer = Layer.flyingUnitLow - 1f,
+    )
+    val bodyMarkerId = buzzardCreateGlobalTexture(
+        content = UnitTypes.quad,
+        x = startX,
+        y = startY,
+        size = BUZZARD_BOMBER_SIZE,
+        rotation = markerRot,
+        color = Color.white,
+        drawLayer = Layer.flyingUnit + 8f,
+    )
+
+    val approachMs = BUZZARD_APPROACH_MS.toFloat()
+    val totalMs = approachMs + strike.exitMs.toFloat()
+
+    val job = launch(Dispatchers.game) {
+        var lastSmokeAt = 0L
+        var passSoundPlayed = false
+        val startedAt = System.currentTimeMillis()
+        try {
+            Call.soundAt(Sounds.windHowl, tx, ty, 0.45f, 0.85f)
+
+            while (buzzardSessionEpoch.get() == epoch && Vars.state.isPlaying) {
+                val now = System.currentTimeMillis()
+                val elapsed = (now - startedAt).toFloat()
+                if (elapsed >= totalMs) break
+
+                val curX: Float
+                val curY: Float
+                if (elapsed <= approachMs) {
+                    val p = (elapsed / approachMs).coerceIn(0f, 1f)
+                    curX = Mathf.lerp(startX, tx, p)
+                    curY = Mathf.lerp(startY, ty, p)
+                } else {
+                    val p = ((elapsed - approachMs) / strike.exitMs.toFloat()).coerceIn(0f, 1f)
+                    curX = Mathf.lerp(tx, exitX, p)
+                    curY = Mathf.lerp(ty, exitY, p)
+                }
+
+                buzzardMoveGlobalMarker(bodyMarkerId, curX, curY)
+                buzzardMoveGlobalMarker(
+                    shadowMarkerId,
+                    curX + BUZZARD_BOMBER_SHADOW_OFFSET_X,
+                    curY + BUZZARD_BOMBER_SHADOW_OFFSET_Y,
+                )
+
+                if (now - lastSmokeAt >= 110L) {
+                    lastSmokeAt = now
+                    val tailBaseX = curX - dirX * 26f
+                    val tailBaseY = curY - dirY * 26f
+                    Call.effect(Fx.rocketSmokeLarge, tailBaseX + perpX * 14f, tailBaseY + perpY * 14f, flightAngle + 180f, buzzardSmoke)
+                    Call.effect(Fx.rocketSmokeLarge, tailBaseX - perpX * 14f, tailBaseY - perpY * 14f, flightAngle + 180f, buzzardSmoke)
+                    Call.effect(Fx.missileTrailSmoke, tailBaseX, tailBaseY, flightAngle + 180f, buzzardOrange)
+                }
+                if (!passSoundPlayed && elapsed >= 2_700f) {
+                    passSoundPlayed = true
+                    Call.soundAt(Sounds.windHowl, tx, ty, 0.50f, 0.78f)
+                }
+                delay(BUZZARD_BOMBER_TICK_MS)
+            }
+        } finally {
+            buzzardRemoveGlobalMarker(bodyMarkerId)
+            buzzardRemoveGlobalMarker(shadowMarkerId)
+        }
+    }
+    activeBuzzardJobs.add(job)
+    job.invokeOnCompletion { activeBuzzardJobs.remove(job) }
+    return job
+}
+
+private fun buzzardComputeFalloffDamage(dist: Float, maxDamage: Float, innerRadius: Float, outerRadius: Float): Float {
+    if (dist <= innerRadius) return maxDamage
+    if (dist >= outerRadius || outerRadius <= innerRadius) return 0f
+    return maxDamage * (1f - (dist - innerRadius) / (outerRadius - innerRadius))
+}
+
+private fun buzzardApplyBlast(
+    casterTeam: Team,
+    x: Float,
+    y: Float,
+    maxDamage: Float,
+    innerRadius: Float,
+    outerRadius: Float,
+    shockRadius: Float,
+    knockbackStrength: Float,
+    applyNukeStatuses: Boolean,
+) {
+    // 先拍快照，防止伤害击杀导致的并发修改异常
+    val unitsSnapshot = Groups.unit.toList()
+    for (u in unitsSnapshot) {
+        if (!u.isValid || u.dead) continue
+        val dist = Mathf.dst(x, y, u.x, u.y)
+        if (dist <= outerRadius && maxDamage > 0f) {
+            val dmg = buzzardComputeFalloffDamage(dist, maxDamage, innerRadius, outerRadius)
+            if (dmg > 0f) {
+                // 满穿甲 AP 10：敌方与友方单位均吃无视护甲伤害
+                u.damagePierce(dmg)
+            }
+            if (applyNukeStatuses && u.isValid && !u.dead) {
+                u.apply(StatusEffects.burning, 6f * 60f)
+                u.apply(StatusEffects.blasted, 4f * 60f)
+            }
+        }
+        if (shockRadius > 0f && knockbackStrength > 0f && dist <= shockRadius && u.isValid && !u.dead) {
+            val falloff = (1f - dist / shockRadius).coerceIn(0.08f, 1f)
+            val dx = u.x - x
+            val dy = u.y - y
+            val len = Mathf.dst(0f, 0f, dx, dy)
+            val nx = if (len > 0.001f) dx / len else Mathf.cosDeg(Random.nextFloat() * 360f)
+            val ny = if (len > 0.001f) dy / len else Mathf.sinDeg(Random.nextFloat() * 360f)
+            val impulseMag = knockbackStrength * falloff * u.mass().coerceIn(20f, 600f)
+            u.impulse(nx * impulseMag, ny * impulseMag)
+        }
+    }
+
+    if (maxDamage <= 0f || outerRadius <= 0f) return
+    val seenBuilds = LinkedHashSet<Building>()
+    Vars.indexer.allBuildings(x, y, outerRadius + 64f) { b ->
+        seenBuilds.add(b)
+    }
+    for (b in seenBuilds) {
+        if (!b.isValid || b.dead) continue
+        // 严格保护：友方建筑（含友方核心）与中立/不可破坏建筑严格 0 伤害
+        if (b.team == casterTeam || b.team == Team.derelict) continue
+        if (!b.block.destructible) continue
+        val halfSpan = ((b.block.size - 1).coerceAtLeast(0) * Vars.tilesize) * 0.5f
+        val dist = (Mathf.dst(x, y, b.x, b.y) - halfSpan).coerceAtLeast(0f)
+        if (dist >= outerRadius) continue
+        val dmg = buzzardComputeFalloffDamage(dist, maxDamage, innerRadius, outerRadius)
+        if (dmg > 0f) {
+            b.damage(casterTeam, dmg)
+        }
+    }
+}
+
+private fun buzzardSpawnSafeEmbers(casterTeam: Team, x: Float, y: Float) {
+    val maxTileX = Vars.world.width() - 1
+    val maxTileY = Vars.world.height() - 1
+    if (maxTileX < 0 || maxTileY < 0) return
+    val centerTx = (x / Vars.tilesize).roundToInt()
+    val centerTy = (y / Vars.tilesize).roundToInt()
+    repeat(26) {
+        val angle = Random.nextFloat() * 360f
+        val distTiles = 1f + Random.nextFloat() * 15f
+        val tx = (centerTx + Mathf.cosDeg(angle) * distTiles).roundToInt().coerceIn(0, maxTileX)
+        val ty = (centerTy + Mathf.sinDeg(angle) * distTiles).roundToInt().coerceIn(0, maxTileY)
+        val tile = Vars.world.tile(tx, ty) ?: return@repeat
+        if (tile.solid()) return@repeat
+        val build = tile.build
+        if (build != null && (build.team == casterTeam || build.team == Team.derelict || !build.block.destructible)) {
+            return@repeat
+        }
+        Fires.create(tile)
+    }
+}
+
+private suspend fun dropBuzzardHellbomb(casterTeam: Team, tx: Float, ty: Float, epoch: Int, countdownLabelId: Int) {
+    Call.effect(Fx.unitDrop, tx, ty, 0f, buzzardRed)
+    Call.effect(Fx.landShock, tx, ty, 0f, buzzardOrange)
+    Call.effect(Fx.scatheSlash, tx, ty, 0f, buzzardGold)
+    Call.effect(Fx.explosion, tx, ty, 0f, buzzardOrange)
+    Call.soundAt(Sounds.explosionDull, tx, ty, 0.85f, 0.90f)
+
+    // 直击伤害：1.5 格（12f）全额 2,000
+    buzzardApplyBlast(
+        casterTeam = casterTeam,
+        x = tx,
+        y = ty,
+        maxDamage = BUZZARD_DIRECT_HIT_DAMAGE,
+        innerRadius = BUZZARD_DIRECT_HIT_RADIUS,
+        outerRadius = BUZZARD_DIRECT_HIT_RADIUS,
+        shockRadius = 0f,
+        knockbackStrength = 0f,
+        applyNukeStatuses = false,
+    )
+    // 触地小爆：伤害 100，内圈 1 格（8f），外圈 3 格（24f），冲击波 6 格（48f）轻微击退
+    buzzardApplyBlast(
+        casterTeam = casterTeam,
+        x = tx,
+        y = ty,
+        maxDamage = BUZZARD_IMPACT_BLAST_DAMAGE,
+        innerRadius = BUZZARD_IMPACT_INNER_RADIUS,
+        outerRadius = BUZZARD_IMPACT_OUTER_RADIUS,
+        shockRadius = BUZZARD_IMPACT_SHOCK_RADIUS,
+        knockbackStrength = 8f,
+        applyNukeStatuses = false,
+    )
+
+    // T = 10.0s ~ 10.8s：0.8 秒嵌地引信（4 拍 × 200ms 闪光）
+    for (step in 0 until 4) {
+        if (buzzardSessionEpoch.get() != epoch || !Vars.state.isPlaying) return
+        val remainTenth = 8 - step * 2
+        val labelText = if (step % 2 == 0) {
+            "[red]弹头嵌地引爆中\n[white]☢ 0.${remainTenth}s ☢"
+        } else {
+            "[white]☢ 地狱火引信临界 ☢\n[gold]0.${remainTenth}s"
+        }
+        if (step == 0) {
+            Call.soundAt(Sounds.uiNotify, tx, ty, 0.55f, 1.25f)
+        }
+        Call.label(labelText, countdownLabelId, 0.35f, tx, ty + 24f)
+        Call.effect(Fx.scatheLight, tx, ty, 0f, buzzardWhiteHot)
+        delay(BUZZARD_FUSE_MS / 4L)
+    }
+
+    if (buzzardSessionEpoch.get() != epoch || !Vars.state.isPlaying) return
+
+    // 主核爆精准伤害 + 45 格强力冲击波
+    buzzardApplyBlast(
+        casterTeam = casterTeam,
+        x = tx,
+        y = ty,
+        maxDamage = BUZZARD_NUKE_DAMAGE,
+        innerRadius = BUZZARD_NUKE_INNER_RADIUS,
+        outerRadius = BUZZARD_NUKE_OUTER_RADIUS,
+        shockRadius = BUZZARD_NUKE_SHOCK_RADIUS,
+        knockbackStrength = 34f,
+        applyNukeStatuses = true,
+    )
+
+    // 干净厚重的核爆音效（去除机械感与刺耳高频叠音）
+    Call.soundAt(Sounds.explosionReactor2, tx, ty, 1.15f, 0.78f)
+    Call.soundAt(Sounds.explosionCore, tx, ty, 0.95f, 0.82f)
+    Call.sound(Sounds.explosionReactor2, 0.32f, 0.78f, 0f)
+
+    // 中心多重核爆特效
+    Call.effect(Fx.impactReactorExplosion, tx, ty, 0f, buzzardWhiteHot)
+    Call.effect(Fx.reactorExplosion, tx, ty, 0f, buzzardOrange)
+    Call.effect(Fx.coreExplosion, tx, ty, 0f, buzzardGold)
+    Call.effect(Fx.scatheExplosion, tx, ty, 0f, buzzardRed)
+    Call.effect(Fx.titanExplosionLarge, tx, ty, 0f, buzzardOrange)
+
+    // 安全余烬火焰（严格跳过友方建筑与中立不可破坏建筑格）
+    buzzardSpawnSafeEmbers(casterTeam, tx, ty)
+
+    // 升腾蘑菇云演出
+    delay(120L)
+    if (buzzardSessionEpoch.get() != epoch || !Vars.state.isPlaying) return
+    Call.effect(Fx.titanSmokeLarge, tx, ty, 0f, buzzardOrange)
+
+    delay(120L)
+    if (buzzardSessionEpoch.get() != epoch || !Vars.state.isPlaying) return
+    Call.effect(Fx.smokeAoeCloud, tx, ty, 0f, buzzardSmoke)
+
+    // 延迟 ~450ms（T = 11.25s）在公屏广播秃鹫1号离场台词
+    delay(210L)
+    if (buzzardSessionEpoch.get() != epoch || !Vars.state.isPlaying) return
+    broadcast(
+        "[orange][秃鹫1号] [white]${buzzardExitLines.random()}".with(),
+        quite = true,
+    )
+
+    // 蘑菇云分波升腾与辐射余尘（6 波）
+    for (wave in 1..6) {
+        delay(420L)
+        if (buzzardSessionEpoch.get() != epoch || !Vars.state.isPlaying) break
+        val stemY = ty + wave * 18f
+        Call.effect(Fx.titanSmokeLarge, tx, stemY, 0f, if (wave <= 2) buzzardOrange else buzzardSmoke)
+        Call.effect(Fx.heatReactorSmoke, tx + Random.nextFloat() * 32f - 16f, ty + Random.nextFloat() * 32f - 16f, 0f, buzzardGold)
+        if (wave >= 3) {
+            val capSpread = (wave - 2) * 20f
+            Call.effect(Fx.smokeAoeCloud, tx - capSpread, stemY + 12f, 0f, buzzardSmoke)
+            Call.effect(Fx.smokeAoeCloud, tx + capSpread, stemY + 12f, 0f, buzzardSmoke)
+            Call.effect(Fx.scatheLight, tx, stemY + 8f, 0f, buzzardGold)
+        }
+    }
+}
+
+private fun launchBuzzardStrike(
+    casterTeam: Team,
+    tx: Float,
+    ty: Float,
+    epoch: Int,
+    flightAngle: Float,
+    strike: BuzzardStrike,
+) {
+    val job = launch(Dispatchers.game) {
+        var beamCoreId = -1
+        var beamHaloId = -1
+        var minimapId = -1
+        var beaconLightId = -1
+        var countdownLabelId = -1
+        var bomberJob: Job? = null
+        var pathId = -1
+
+        try {
+            if (buzzardSessionEpoch.get() != epoch || !Vars.state.isPlaying) return@launch
+
+            Call.soundAt(Sounds.uiNotify, tx, ty, 0.8f, 1.1f)
+
+            beamCoreId = buzzardCreateGlobalLine(
+                tx, ty, tx, ty + BUZZARD_BEACON_BEAM_HEIGHT,
+                stroke = 3.2f,
+                color1 = buzzardRed,
+                color2 = buzzardRed.cpy().a(0.15f),
+                drawLayer = Layer.effect + 1f,
+                withLight = true,
+            )
+            beamHaloId = buzzardCreateGlobalLine(
+                tx, ty, tx, ty + BUZZARD_BEACON_BEAM_HEIGHT,
+                stroke = 9.5f,
+                color1 = buzzardRed.cpy().a(0.36f),
+                color2 = buzzardRed.cpy().a(0.03f),
+                drawLayer = Layer.effect,
+                withLight = true,
+            )
+            minimapId = buzzardCreateGlobalMinimapPulse(tx, ty, 18f, 3.0f, buzzardRed)
+            beaconLightId = buzzardCreateGlobalLight(tx, ty, 16f, buzzardRed.cpy().a(0.85f))
+            countdownLabelId = allocBuzzardLabelId()
+            activeBuzzardGlobalLabels.add(countdownLabelId)
+
+            val dx = Mathf.cosDeg(flightAngle)
+            val dy = Mathf.sinDeg(flightAngle)
+            if (strike == napalmStrike) pathId = buzzardCreateGlobalLine(tx, ty, tx + dx * 150f * Vars.tilesize, ty + dy * 150f * Vars.tilesize,
+                1.5f, buzzardOrange, buzzardRed.cpy().a(0.4f), Layer.effect, false)
+            val strikeStartAt = System.currentTimeMillis()
+            var bomberSpawned = false
+            var lastShownSec = -1
+
+            while (buzzardSessionEpoch.get() == epoch && Vars.state.isPlaying) {
+                val elapsed = System.currentTimeMillis() - strikeStartAt
+                if (elapsed >= strike.callInMs) break
+
+                val remainSec = ceil((strike.callInMs - elapsed) / 1000.0).toInt().coerceAtLeast(1)
+                if (remainSec != lastShownSec) {
+                    lastShownSec = remainSec
+                    val titleLabel = if (strike == hellbombStrike) "☢ ${strike.title} ☢" else strike.title
+                    val warnPrefix = if (remainSec <= 3) "[red]即将投弹" else "[red]$titleLabel"
+                    Call.label(
+                        "$warnPrefix\n[gold]倒计时: [white]${remainSec}s",
+                        countdownLabelId,
+                        1.4f,
+                        tx,
+                        ty + 28f,
+                    )
+                    if (remainSec <= 3) {
+                        Call.soundAt(Sounds.uiNotify, tx, ty, 0.65f, 1.2f + (3 - remainSec) * 0.08f)
+                    }
+                }
+
+                if (!bomberSpawned && elapsed >= strike.callInMs - BUZZARD_APPROACH_MS) {
+                    bomberSpawned = true
+                    broadcast(
+                        "[orange][秃鹫1号] [white]${buzzardEnterLines.random()}".with(),
+                        quite = true,
+                    )
+                    bomberJob = launchBuzzardBomberFlyover(tx, ty, epoch, flightAngle, strike)
+                }
+
+                delay(100L)
+            }
+
+            if (buzzardSessionEpoch.get() != epoch || !Vars.state.isPlaying) return@launch
+
+            buzzardRemoveGlobalMarker(beamCoreId); beamCoreId = -1
+            buzzardRemoveGlobalMarker(beamHaloId); beamHaloId = -1
+            buzzardRemoveGlobalMarker(beaconLightId); beaconLightId = -1
+
+            if (strike == hellbombStrike) {
+                dropBuzzardHellbomb(casterTeam, tx, ty, epoch, countdownLabelId)
+                return@launch
+            }
+            buzzardRemoveGlobalMarker(pathId); pathId = -1
+            buzzardRemoveGlobalMarker(minimapId); minimapId = -1
+            buzzardRemoveGlobalLabel(countdownLabelId); countdownLabelId = -1
+            // 首弹锚定信标，其余弹沿航向交错覆盖 30 格宽的投弹带，越界弹不堆积在地图边缘。
+            val lanes = floatArrayOf(0f, -15f, 7.5f, -7.5f, 15f)
+            for (i in 0 until 25) {
+                if (buzzardSessionEpoch.get() != epoch || !Vars.state.isPlaying) return@launch
+                val along = if (i == 0) 0f else (i * 6.25f + Mathf.range(2f)) * Vars.tilesize
+                val across = if (i == 0) 0f else (lanes[i % lanes.size] + Mathf.range(5f)) * Vars.tilesize
+                val x = tx + dx * along - dy * across
+                val y = ty + dy * along + dx * across
+                if (i % 4 == 0 && Vars.world.tileWorld(x, y) != null) Call.soundAt(Sounds.explosionDull, x, y, 0.60f, 1.05f)
+                dropNapalm(casterTeam, x, y)
+                delay(80L)
+            }
+            delay(450L)
+            if (buzzardSessionEpoch.get() != epoch || !Vars.state.isPlaying) return@launch
+            broadcast("[orange][秃鹫1号] [white]${buzzardExitLines.random()}".with(), quite = true)
+        } finally {
+            buzzardRemoveGlobalMarker(pathId)
+            buzzardRemoveGlobalMarker(beamCoreId)
+            buzzardRemoveGlobalMarker(beamHaloId)
+            buzzardRemoveGlobalMarker(minimapId)
+            buzzardRemoveGlobalMarker(beaconLightId)
+            buzzardRemoveGlobalLabel(countdownLabelId)
+            if (buzzardSessionEpoch.get() != epoch) {
+                bomberJob?.cancel()
+            }
+        }
+    }
+    activeBuzzardJobs.add(job)
+    job.invokeOnCompletion { activeBuzzardJobs.remove(job) }
+}
+
+private fun cleanupAllBuzzardState() {
+    buzzardSessionEpoch.incrementAndGet()
+
+    buzzardAimStates.values.forEach { it.cancelReason = "对局重置或脚本卸载" }
+    buzzardAimStates.clear()
+    napalmPatches.clear()
+    napalmBurns.clear()
+    napalmElapsed = 0f
+
+    activeBuzzardJobs.toList().forEach { it.cancel() }
+    activeBuzzardJobs.clear()
+
+    val globalMarkers = activeBuzzardGlobalMarkers.toList()
+    activeBuzzardGlobalMarkers.clear()
+    globalMarkers.forEach { id -> runCatching { Call.removeMarker(id) } }
+
+    val globalLabels = activeBuzzardGlobalLabels.toList()
+    activeBuzzardGlobalLabels.clear()
+    globalLabels.forEach { id ->
+        runCatching {
+            Call.labelReliable(null as String?, id, 0f, 0f, 0f)
+            Call.removeWorldLabel(id)
+        }
+    }
+
+    val personalMarkers = activeBuzzardPersonalMarkers.entries.toList()
+    activeBuzzardPersonalMarkers.clear()
+    personalMarkers.forEach { (id, con) ->
+        if (con.isConnected) runCatching { Call.removeMarker(con, id) }
+    }
+
+    val personalLabels = activeBuzzardPersonalLabels.entries.toList()
+    activeBuzzardPersonalLabels.clear()
+    personalLabels.forEach { (id, con) ->
+        if (con.isConnected) {
+            runCatching {
+                Call.labelReliable(con, null as String?, id, 0f, 0f, 0f)
+                Call.removeWorldLabel(con, id)
+            }
+        }
+    }
+}
+
+private fun registerBuzzard(strike: BuzzardStrike) {
+    command(strike.code, "3级技能：${strike.title}".with(), commands = SkillCommands) {
+        aliases = strike.aliases
+        attr(SkillPrecheckLevel3); attr(SkillNoPvp); attr(SkillCooldown(strike.cooldownMs))
+        skillBody {
+            levelError(player, "3")?.let { returnReply("[red]$it".with()) }
+            val uid = PlayerData[player].id
+            skillsCore.buzzardBlockReason(uid, strike.code)?.let { returnReply("[red]$it".with()) }
+            if (uid in buzzardSettling) returnReply("[yellow]秃鹫支援正在结算，请稍候。".with())
+            if (!skillsCore.canAffordSkillCost(player, BUZZARD_COST_MDC)) {
+                returnReply("[red]MDC不足：${strike.title}需要 $BUZZARD_COST_MDC MDC".with())
+            }
+            val con = player.con?.takeIf { it.isConnected }
+                ?: returnReply("[red]无法获取玩家网络连接".with())
+            val startUnit = player.unit()?.takeIf { it.isValid && !it.dead }
+                ?: returnReply("[red]无法获取当前单位".with())
+
+
+            val epoch = buzzardSessionEpoch.get()
+            val aimState = BuzzardAimState()
+            if (buzzardAimStates.putIfAbsent(player.uuid(), aimState) != null) {
+                returnReply("[yellow]你已处于秃鹫瞄准态，请左键点击 20 格内目标或发送 /n 取消。".with())
+            }
+
+            val previewRingId = buzzardCreatePersonalShape(
+                con = con,
+                x = startUnit.x,
+                y = startUnit.y,
+                radius = BUZZARD_THROW_RANGE,
+                sides = 48,
+                stroke = 2.4f,
+                color = buzzardRed,
+                drawLayer = Layer.effect,
+            )
+            val previewLabelId = allocBuzzardLabelId()
+            activeBuzzardPersonalLabels[previewLabelId] = con
+
+            val targeting = if (strike == napalmStrike) "确认首弹落点，沿自身至落点方向向前轰炸 150 格" else "确认空投落点"
+            player.sendMessage(
+                "[red][${strike.title}] [yellow]请在 [white]20 秒[yellow] 内左键点击红圈（自身 20 格）内$targeting（友军单位也会受伤）。本局首次成功呼叫后不可更换秃鹫类型；左键点击圈外或聊天输入 [gold]/n[yellow] 可取消（不扣 MDC、不进冷却）。"
+            )
+            Call.soundAt(con, Sounds.uiNotify, startUnit.x, startUnit.y, 0.7f, 1.15f)
+
+            var flightAngle = 0f
+            var chosenTarget: Vec2? = null
+            var abortMessage: String? = null
+
+            try {
+                // 若玩家刚点完技能菜单仍按住左键，先等待松手（最多 1.2s）防止误触
+                var releaseWait = 0L
+                while (releaseWait < BUZZARD_AIM_RELEASE_MAX_MS) {
+                    if (aimState.cancelReason != null) {
+                        abortMessage = "[yellow][${strike.title}] 已取消呼叫：${aimState.cancelReason}（未扣除 MDC，不进入冷却）。"
+                        break
+                    }
+                    if (buzzardSessionEpoch.get() != epoch || !Vars.state.isPlaying || player.con !== con || !con.isConnected || player.dead()) {
+                        abortMessage = "[yellow][${strike.title}] 瞄准态已中断，呼叫取消（未扣除 MDC，不进入冷却）。"
+                        break
+                    }
+                    if (!player.shooting && player.unit()?.isShooting != true) break
+                    delay(60L)
+                    releaseWait += 60L
+                }
+
+                if (abortMessage == null && (player.shooting || player.unit()?.isShooting == true)) {
+                    abortMessage = "[yellow]请松开左键后重新呼叫，未扣费。"
+                }
+                if (abortMessage == null) {
+                    aimState.tapPending = false
+                    aimState.ignoreInitialRelease = false
+
+                    val deadline = System.currentTimeMillis() + BUZZARD_AIM_TIMEOUT_MS
+                    var lastSyncAt = 0L
+                    var lastLabelSec = -1
+
+                    while (System.currentTimeMillis() < deadline) {
+                        val cancel = aimState.cancelReason
+                        if (cancel != null) {
+                            abortMessage = "[yellow][${strike.title}] 已取消呼叫：$cancel（未扣除 MDC，不进入冷却）。"
+                            break
+                        }
+                        if (buzzardSessionEpoch.get() != epoch || !Vars.state.isPlaying) {
+                            abortMessage = "[yellow][${strike.title}] 地图状态变化，已取消呼叫（未扣除 MDC，不进入冷却）。"
+                            break
+                        }
+                        if (player.con !== con || !con.isConnected || player.dead()) {
+                            abortMessage = "[yellow][${strike.title}] 单位失效或已断开连接，已取消呼叫（未扣除 MDC，不进入冷却）。"
+                            break
+                        }
+                        val curUnit = player.unit()?.takeIf { it.isValid && !it.dead }
+                        if (curUnit == null) {
+                            abortMessage = "[yellow][${strike.title}] 无法获取当前单位，已取消呼叫（未扣除 MDC，不进入冷却）。"
+                            break
+                        }
+
+                        val now = System.currentTimeMillis()
+                        val remainSec = ceil((deadline - now) / 1000.0).toInt().coerceAtLeast(1)
+                        if (now - lastSyncAt >= BUZZARD_AIM_SYNC_INTERVAL_MS) {
+                            lastSyncAt = now
+                            buzzardMovePersonalMarker(con, previewRingId, curUnit.x, curUnit.y)
+                            if (remainSec != lastLabelSec) {
+                                lastLabelSec = remainSec
+                                runCatching {
+                                    Call.label(
+                                        con,
+                                        "[red]${strike.title} 瞄准中 (${remainSec}s)\n[gold]左键圈内选点 ｜ 左键圈外或发送 /n 取消",
+                                        previewLabelId,
+                                        1.4f,
+                                        curUnit.x,
+                                        curUnit.y + BUZZARD_THROW_RANGE + 14f,
+                                    )
+                                }
+                            }
+                        }
+
+                        var clickX = Float.NaN
+                        var clickY = Float.NaN
+                        if (aimState.tapPending) {
+                            clickX = aimState.tappedWorldX
+                            clickY = aimState.tappedWorldY
+                            aimState.tapPending = false
+                        } else if (player.shooting || curUnit.isShooting) {
+                            clickX = if (player.mouseX != 0f || player.mouseY != 0f) player.mouseX else curUnit.aimX
+                            clickY = if (player.mouseX != 0f || player.mouseY != 0f) player.mouseY else curUnit.aimY
+                        }
+
+                        if (!clickX.isNaN() && !clickY.isNaN()) {
+                            val dist = Mathf.dst(curUnit.x, curUnit.y, clickX, clickY)
+                            if (dist > BUZZARD_THROW_RANGE) {
+                                abortMessage = "[yellow][${strike.title}] 点击位置超出自身 20 格范围，已取消呼叫（未扣除 MDC，不进入冷却）。"
+                                break
+                            }
+                            if (Vars.world.tileWorld(clickX, clickY) == null) {
+                                abortMessage = "[yellow]落点在地图外，已取消呼叫。"
+                                break
+                            }
+                            flightAngle = if (Vars.world.tileWorld(clickX, clickY) === curUnit.tileOn()) curUnit.rotation else curUnit.angleTo(clickX, clickY)
+                            chosenTarget = Vec2(clickX, clickY)
+                            break
+                        }
+
+                        delay(50L)
+                    }
+
+                    if (chosenTarget == null && abortMessage == null) {
+                        abortMessage = "[yellow][${strike.title}] 选点已超时（20 秒），已自动取消呼叫（未扣除 MDC，不进入冷却）。"
+                    }
+                }
+            } finally {
+                buzzardAimStates.remove(player.uuid(), aimState)
+                buzzardRemovePersonalMarker(con, previewRingId)
+                buzzardRemovePersonalLabel(con, previewLabelId)
+            }
+
+            val target = chosenTarget
+                ?: returnReply((abortMessage ?: "[yellow][${strike.title}] 已取消呼叫（未扣除 MDC，不进入冷却）。").with())
+
+            if (buzzardSessionEpoch.get() != epoch || !Vars.state.isPlaying) {
+                returnReply("[yellow][${strike.title}] 对局已切换，已取消呼叫（未扣除 MDC，不进入冷却）。".with())
+            }
+            // 两条指令共享结算锁。异步扣费期间禁止另一个呼叫抢先锁定类型。
+            if (PlayerData[player].id != uid) returnReply("[yellow]玩家身份已变更，请重新呼叫。".with())
+            if (!buzzardSettling.add(uid)) returnReply("[yellow]秃鹫支援正在结算，请稍候。".with())
+            try {
+                skillsCore.buzzardBlockReason(uid, strike.code)?.let { returnReply("[red]$it".with()) }
+                spendOrAbort(player, BUZZARD_COST_MDC, strike.code, strike.title) {
+                    when {
+                        epoch != buzzardSessionEpoch.get() || Vars.state.gameOver || Vars.state.rules.pvp || Vars.state.rules.tags.getBool("@pureNoLevel3Skills") ->
+                            "对局已切换或已禁用该技能"
+                        else -> skillsCore.buzzardBlockReason(uid, strike.code) ?: levelError(player, "3")
+                    }
+                }
+                val used = skillsCore.recordBuzzardUse(uid, strike.code)
+                val angle = if (strike == napalmStrike) flightAngle else Random.nextFloat() * 360f
+                launchBuzzardStrike(player.team(), target.x, target.y, epoch, angle, strike)
+                player.sendMessage("[yellow][秃鹫支援] 本局已选 ${strike.title}，已使用 $used 次，上限 ${skillsCore.buzzardLimit(strike.code)} 次。")
+            } finally {
+                buzzardSettling.remove(uid)
+            }
+            broadcast(
+                "[yellow][秃鹫支援][green]{player.name}[white]使用了[green]${strike.title}[white]技能."
+                    .with("player" to player),
+                quite = true,
+            )
+        }
+    }
+}
+
+registerBuzzard(napalmStrike)
+registerBuzzard(hellbombStrike)
+
+listenPacket2Server<SendChatMessageCallPacket> { con, packet ->
+    val player = con.player ?: return@listenPacket2Server true
+    val aimState = buzzardAimStates[player.uuid()] ?: return@listenPacket2Server true
+    val text = packet.message?.trim()?.lowercase() ?: return@listenPacket2Server true
+    if (text == "/n" || text == "/cancel" || text == "取消") {
+        aimState.cancelReason = "你主动取消了释放"
+        return@listenPacket2Server false
+    }
+    true
+}
+
+listen<EventType.TapEvent> { event ->
+    val player = event.player ?: return@listen
+    val aimState = buzzardAimStates[player.uuid()] ?: return@listen
+    if (aimState.ignoreInitialRelease || aimState.tapPending) return@listen
+    val tile = event.tile ?: return@listen
+    aimState.tappedWorldX = tile.worldx()
+    aimState.tappedWorldY = tile.worldy()
+    aimState.tapPending = true
+}
+
+listen<EventType.PlayerLeave> { event ->
+    val uuid = event.player.uuid()
+    buzzardAimStates.remove(uuid)?.let { it.cancelReason = "玩家已离开" }
+}
+
+listen<EventType.WorldLoadEvent> {
+    cleanupAllBuzzardState()
+}
+
+listen<EventType.ResetEvent> {
+    cleanupAllBuzzardState()
+}
+
+onDisable {
+    cleanupAllBuzzardState()
 }

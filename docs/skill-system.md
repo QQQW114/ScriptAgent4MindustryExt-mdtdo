@@ -13,7 +13,7 @@
 | `scripts/wayzer/user/ext/skills.kts` | `/skill` 主指令、MenuV4 技能中心（`openSkillCenterMenu`、`inspectSkillCard`、`renderSkillCard`）、资历/管理员判定（`levelOrder`、`skillAdmin`、`godMenuAllowed`）、共享工具（`spendSkillCost`、`spawnOverlapError`、`clearNearbyFires`、`emitTsunamiWaterScatter`）及内置分类菜单项注册 |
 | `scripts/wayzer/user/ext/skillsCommon.kts` | 通用技能（`SkillMenuCategory.Common`）子命令实现 |
 | `scripts/wayzer/user/ext/skillsLevel2.kts` | 2 级技能（`SkillMenuCategory.Level2`）子命令实现 |
-| `scripts/wayzer/user/ext/skillsLevel3.kts` | 3 级技能（`SkillMenuCategory.Level3`）子命令实现 |
+| `scripts/wayzer/user/ext/skillsLevel3.kts` | 3 级技能与秃鹫支援子命令实现 |
 | `scripts/wayzer/user/ext/skillsHybrid.kts` | 杂交技能 `/skill hybrid` 及 `SkillMainMenuRegistry` 顶层入口 `hybrid` |
 | `scripts/wayzer/user/ext/skillsGodAdmin.kts` | 管理员技能（`SkillMenuCategory.Admin`）及 `SkillMainMenuRegistry` 顶层入口 `godmenu`（神权菜单） |
 | `scripts/wayzer/user/skillShop.kts` | 商店技能与协议技能定义/实现（`skillDefinitions`、`ProtocolTier`、`ShopSkillPrecheck`），向 `SkillMenuRegistry` 注册为 `SkillMenuCategory.Shop` |
@@ -32,6 +32,29 @@
   - `/skill shop [protocol|proto|协议]`（特殊/商店技能，传入 `protocol`/`proto`/`协议` 切到协议页签）、`/skill protocol`（直达协议页签）；
   - `/skill hybrid`（杂交菜单）、`/skill godmenu`（神权菜单）；
   - `/skillshop [protocol]`（直达统一商店中心的技能商店页签，见 [shop-system.md](shop-system.md)）。
+
+### 秃鹫支援
+
+在技能中心选择独立的「秃鹫」栏（`/skill 秃鹫`、`/skill buzzard`），并预留「飞鹰」（`/skill 飞鹰`、`/skill eagle`）与「轨道」（`/skill 轨道`、`/skill orbital`）独立栏。全员可查看，秃鹫技能使用需要资历 3 级。
+
+每名玩家每张地图只能选择一种秃鹫。首次成功呼叫后锁定类型，换图或对局重置后可重新选择。取消、超时、扣费失败不占次数，也不会锁定选择。重连同一账号或刷新冷却不会重置选择和次数，用完后不能切换。
+
+| 秃鹫技能 | 指令 | 每次消耗 | 冷却 | 每局上限 |
+|---|---|---|---|---|
+| 秃鹫凝固汽油弹 | `/skill buzzardnapalm` | 150 MDC | 60 秒 | 3 次 |
+| 秃鹫空投地狱火 | `/skill buzzardhellbomb` | 150 MDC | 180 秒 | 3 次 |
+
+两者均在 20 秒内左键点击自身 20 格内的地点确认。点击圈外、输入 `/n` 或超时取消，不扣费、不进冷却。地狱火在 10 秒后落地，经过 0.8 秒引信后引爆，友军单位也会受伤。
+
+### 秃鹫凝固汽油弹
+
+可从「秃鹫」栏选择，也可输入 `/skill 秃鹫凝固汽油弹` 或 `/skill napalm`。落点为首弹位置。
+
+秃鹫从玩家身后入场，沿确认时玩家到落点的方向飞行。点击脚下的格子时沿单位朝向飞行。11 秒后投下 25 枚弹，沿预警线向前覆盖约 150 格，存在横向散布。友军单位也会受伤，己方和中立建筑受保护。
+
+每格按 1 米计算。单弹直击 1500，爆炸在 1.6 格内为 250，按快速衰减曲线降至 8 格处的 0，冲击波半径 10 格。地面单位遭爆炸点燃时额外受到 1 秒重燃（200/秒）。每枚弹以实际爆点为圆心形成半径 18 格的火场，前 10 秒保持全幅，最后 2.8 秒收缩。相邻火场交叠覆盖航线，未落弹处不会额外生成条带。允许起火的地图还会在火场内生成原版火焰。地面和攀爬单位接触火场会刷新 3 秒普通灼烧（100/秒）。同类效果不叠加。离地后不再点燃，已有灼烧持续到期。空中仍可受到直击与爆炸伤害。
+
+数值参考[秃鹫研究数据](https://helldiversotl.com/research/buzzard#napalm-barrage)与[爆炸伤害衰减](https://helldivers.wiki.gg/wiki/Damage_Falloff)。火场收缩、投弹节奏、散布顺序和击退采用服务器近似实现。
 
 ### BOM-30 石焚器
 
@@ -57,7 +80,8 @@
 |---|---|---|---|
 | `Common`（通用） | 全员可见可用 | `SkillPrecheck` + `SkillNoPvp`（受 `@noSkills` 与 PVP 限制，无 MDC 消耗） | `skillsCommon.kts` |
 | `Level2`（2 级） | 资历 ≥ 2 级 | 默认 `SkillPrecheck` + `SkillNoPvp` | 娱乐技能 `fortune` 全图/PVP/死亡可用（`skillsLevel2.kts`） |
-| `Level3`（3 级） | 资历 ≥ 3 级 | `SkillPrecheckLevel3` + `SkillNoPvp`（默认绕过普通 `@noSkills`，但受投票纯净模式 `@pureNoLevel3Skills` 与 PVP 限制） | `gaokao`、`omg` 全图/PVP/死亡可用（`skillsLevel3.kts`） |
+| `Level3`（3 级） | 资历 ≥ 3 级 | `SkillPrecheckLevel3` + `SkillNoPvp`（默认绕过普通 `@noSkills`，但受投票纯净模式 `@pureNoLevel3Skills` 与 PVP 限制） | `gaokao`、`omg`、`a` 全图/PVP/死亡/纯净模式可用（`skillsLevel3.kts`） |
+| `Buzzard`（秃鹫） | 全员可查看，资历 ≥ 3 级可使用 | `SkillPrecheckLevel3` + `SkillNoPvp`，同 3 级技能 | 每局每人限选一种，见[秃鹫支援](#秃鹫支援) |
 | `Shop` — 常规商店 / 协议分区 | 分类页签全员可见；单技能需在 `MdtPlayerSkills` 已解锁且满足对应资历/认可条件（`skillShop.kts` `storeSkillVisible`） | `ShopSkillPrecheck`：常规商店受 `@noSkills` + PVP 限制；`protocolTier != NONE` 的协议技能**额外受 `@pure` 禁用** | 明确声明 `ignoreNoSkills = true, pvpDisabled = false` 的项目豁免（如 `banme`、`imcute`、`lottery`、`facephd`、`rain` 及协议 `proto_fireworks`，以 `skillDefinitions` 为准） |
 | `Admin`（管理员技能） | `skills.kts` `skillAdmin(player)`：**仅资历 4 级（含信任 `4-`/`4` 级 / 已登录原生 admin）** | 跳过 `@noSkills`、`@pureNoLevel3Skills` 与 PVP，不消耗 MDC/冷却 | **硬性边界**：信任 `3++` 属于有限插件协管（`isPluginAdmin`），**即使资历被手动设为 4 也不开放管理员技能** |
 | 顶层入口：`hybrid` / `lottery_hall` / `godmenu` | 经 `SkillMainMenuRegistry` 注册并显示在 `/skill` 顶栏：`hybrid` 需资历 ≥ 3 级；`lottery_hall` 需资历 ≥ 2 级或双因子 `staff:<uuid>`；`godmenu` 仅 `godMenuAllowed`（`trustLevel.isSeniorAdminOrHigher`，即信任 `4-`/`4` 级或已登录原生 admin） | 各自在对应脚本内校验 | `skillsHybrid.kts`、`skillsLottery.kts`、`skillsGodAdmin.kts` |
