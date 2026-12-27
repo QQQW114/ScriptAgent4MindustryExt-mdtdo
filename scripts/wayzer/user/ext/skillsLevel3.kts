@@ -613,7 +613,7 @@ private fun triggerThoriumExplosion(x: Float, y: Float) {
 }
 
 // BOM-30 的时间按游戏 tick 计算，暂停时停表。呼叫冷却仍由全服技能框架管理。
-private val STONE_COST = 100
+private val STONE_COST = 500
 private val STONE_COOLDOWN_MS = 180_000
 private val STONE_RADIUS = 40f * Vars.tilesize
 private val STONE_SHOCK_RADIUS = 75f * Vars.tilesize
@@ -841,7 +841,8 @@ private fun StoneBurner.updateMarker(
     if (id < 0) return
     val marker = markers[id] ?: return
     marker.control(ctrl, p1, p2, p3)
-    Groups.player.each { viewer -> viewer.con?.let { Call.updateMarker(it, id, ctrl, p1, p2, p3) } }
+    // 保留本地快照供中途加入者使用，在线玩家共用一次引擎广播。
+    Call.updateMarker(id, ctrl, p1, p2, p3)
 }
 
 private fun StoneBurner.removeSingleMarker(id: Int) {
@@ -2434,7 +2435,7 @@ command("stoneburner", "3级技能：BOM-30 石焚器".with(), commands = SkillC
 onEnable {
     skillsCore.registerSkillMenu(
         "stoneburner", "BOM-30 石焚器", SkillMenuCategory.Level3,
-        "轨道空投石焚战略箱：可搬运武装、遥控瞬爆；消耗100 MDC，冷却180秒"
+        "轨道空投石焚战略箱：可搬运武装、遥控瞬爆；消耗${STONE_COST} MDC，冷却180秒"
     ) { it.uuid() !in stoneBurners }
     skillsCore.registerSkillMenu(
         "stonecontrol", "石焚器 · 引信遥控", SkillMenuCategory.Level3,
