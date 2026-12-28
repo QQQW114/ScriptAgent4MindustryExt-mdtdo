@@ -316,19 +316,32 @@ private data class SkillCardSnapshot(
 }
 
 private data class BuzzardUsage(val code: String, val count: Int)
-private val buzzardUsage = mutableMapOf<String, BuzzardUsage>()
+private val buzzardUsage = java.util.concurrent.ConcurrentHashMap<String, BuzzardUsage>()
 
 fun buzzardLimit(code: String): Int = when (code) {
     "buzzardnapalm" -> 3
     "buzzardhellbomb" -> 3
+    "buzzard500kg" -> 3
+    "buzzard200kg", "buzzardpursuit" -> 4
+    "buzzardstrafe", "buzzardgas" -> 5
     else -> error("未知秃鹫技能 $code")
 }
 
 fun buzzardDisplayName(code: String): String = when (code) {
     "buzzardnapalm" -> "秃鹫凝固汽油弹"
     "buzzardhellbomb" -> "秃鹫空投地狱火"
+    "buzzard500kg" -> "秃鹫500KG轰炸"
+    "buzzard200kg" -> "秃鹫200KG轰炸"
+    "buzzardstrafe" -> "秃鹫重火力扫射"
+    "buzzardpursuit" -> "秃鹫追踪导弹打击"
+    "buzzardgas" -> "秃鹫毒气轰炸"
     else -> code
 }
+
+private fun buzzardCard(code: String, target: String, effect: String, cost: Int, cooldown: Int = 60) =
+    SkillMenuEntry(code, buzzardDisplayName(code), SkillMenuCategory.Buzzard,
+        "需资历3级，每局限选一种秃鹫，限${buzzardLimit(code)}次。左键20格内指定$target，圈外或 /n 取消。" +
+            "$effect，会误伤友军单位；消耗$cost MDC，冷却${cooldown}秒", "/skill $code")
 
 fun buzzardBlockReason(uid: String, code: String): String? {
     val used = buzzardUsage[uid] ?: return null
@@ -340,13 +353,44 @@ fun buzzardBlockReason(uid: String, code: String): String? {
     }
 }
 
-fun recordBuzzardUse(uid: String, code: String): Int {
-    val count = (buzzardUsage[uid]?.count ?: 0) + 1
-    buzzardUsage[uid] = BuzzardUsage(code, count)
-    return count
+fun recordBuzzardUse(uid: String, code: String): Int =
+    buzzardUsage.compute(uid) { _, prev ->
+        BuzzardUsage(code, (prev?.count ?: 0) + 1)
+    }?.count ?: 1
+
+// 飞鹰与轨道按账号共享本局选择。技能代码为唯一键，别名和重复呼叫不占新名额。
+// 两类指令都应在选点后持有同一结算锁，付款校验通过后才记录选择，finally 释放。
+val supportLimit = 4
+val orbitalLaserCode = "orbitallaser"
+val orbitalLaserLimit = 3
+private val orbitalLaserUses = java.util.concurrent.ConcurrentHashMap<String, Int>()
+fun laserRemaining(uid: String): Int = (orbitalLaserLimit - (orbitalLaserUses[uid] ?: 0)).coerceAtLeast(0)
+private val supportChoices = java.util.concurrent.ConcurrentHashMap<String, Set<String>>()
+private val supportSettling = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+fun supportBlockReason(uid: String, code: String): String? {
+    if (code == orbitalLaserCode && laserRemaining(uid) == 0) return "本局轨道激光炮次数已用尽"
+    val chosen = supportChoices[uid] ?: return null
+    return if (chosen.size >= supportLimit && code !in chosen) "飞鹰与轨道已选满 ${supportLimit} 种，换图后可改选" else null
 }
 
-listen<EventType.WorldLoadEvent> { buzzardUsage.clear() }
+fun beginSupportUse(uid: String): Boolean = supportSettling.add(uid)
+fun endSupportUse(uid: String) { supportSettling.remove(uid) }
+
+fun recordSupportUse(uid: String, code: String): Int? {
+    if (code == orbitalLaserCode) orbitalLaserUses.merge(uid, 1, Int::plus)
+    val chosen = supportChoices[uid].orEmpty()
+    if (code in chosen) return null
+    val next = chosen + code
+    supportChoices[uid] = next
+    return next.size
+}
+
+listen<EventType.WorldLoadEvent> {
+    buzzardUsage.clear()
+    supportChoices.clear()
+    orbitalLaserUses.clear()
+}
 
 private fun inspectSkillCard(entry: SkillMenuEntry, player: Player, now: Long): SkillCardSnapshot {
     val cleanDesc = if (entry.category == SkillMenuCategory.Admin) {
@@ -385,7 +429,7 @@ private fun inspectSkillCard(entry: SkillMenuEntry, player: Player, now: Long): 
     val isNoSkillsActive = Vars.state.rules.tags.getBool("@noSkills")
     val isPureActive = Vars.state.rules.tags.getBool("@pureNoLevel3Skills")
     val disabledReason = when {
-        entry.category == SkillMenuCategory.Buzzard && levelOrder(player) < requiredOrder("3") -> "需资历3级"
+        (entry.category == SkillMenuCategory.Buzzard || entry.category == SkillMenuCategory.Eagle || entry.category == SkillMenuCategory.Orbital) && levelOrder(player) < requiredOrder("3") -> "需资历3级"
         isPvpActive && attrs.any { it === SkillNoPvp } -> "PVP禁用"
         isNoSkillsActive && attrs.any { it === SkillPrecheck } -> "@noSkills禁用"
         isPureActive && attrs.any { it === SkillPrecheckLevel3 } -> "纯净模式禁用"
@@ -393,9 +437,11 @@ private fun inspectSkillCard(entry: SkillMenuEntry, player: Player, now: Long): 
             entry.category != SkillMenuCategory.Admin -> "PVP禁用"
         isNoSkillsActive && ("noskill禁用" in ruleText || "PVP与noskill禁用" in ruleText) &&
             entry.category != SkillMenuCategory.Admin && entry.category != SkillMenuCategory.Level3 &&
-            entry.category != SkillMenuCategory.Buzzard -> "@noSkills禁用"
+            entry.category != SkillMenuCategory.Buzzard && entry.category != SkillMenuCategory.Eagle && entry.category != SkillMenuCategory.Orbital -> "@noSkills禁用"
         entry.category == SkillMenuCategory.Buzzard ->
             buzzardBlockReason(PlayerData[player].id, entry.code)
+        entry.category == SkillMenuCategory.Eagle || entry.category == SkillMenuCategory.Orbital ->
+            supportBlockReason(PlayerData[player].id, entry.code)
         else -> null
     }
     val unaffordable = costMdc > 0 && !canAffordSkillCost(player, costMdc)
@@ -436,7 +482,7 @@ private fun skillCardIcon(tab: Int, snap: SkillCardSnapshot): Triple<String, Str
     tab == SKILL_TAB_LEVEL2 -> Triple(MenuV4Theme.statusSprite("shielded"), "okSmall", null)
     tab == SKILL_TAB_LEVEL3 -> Triple(MenuV4Theme.statusSprite("boss"), "starSmall", null)
     tab == SKILL_TAB_BUZZARD -> Triple(MenuV4Theme.unitSprite("quad"), "effectSmall", null)
-    tab == SKILL_TAB_EAGLE -> Triple(MenuV4Theme.unitSprite("zenith"), "effectSmall", null)
+    tab == SKILL_TAB_EAGLE -> Triple(MenuV4Theme.unitSprite("flare"), "effectSmall", null)
     tab == SKILL_TAB_ORBITAL -> Triple(MenuV4Theme.statusSprite("blasted"), "effectSmall", null)
     tab == SKILL_TAB_PROTOCOL -> Triple(MenuV4Theme.statusSprite("overclock"), "effectSmall", null)
     tab == SKILL_TAB_SHOP -> Triple(MenuV4Theme.itemSprite("surge-alloy"), "boxSmall", null)
@@ -448,7 +494,7 @@ private fun skillTabHeadingInfo(tab: Int): Triple<String, String, String> = when
     SKILL_TAB_LEVEL2 -> Triple("2级技能 · 资历2级开放，点击直接释放", MenuV4Theme.SUCCESS, MenuV4Theme.SUCCESS)
     SKILL_TAB_LEVEL3 -> Triple("3级技能 · 绕过普通 @noSkills（纯净模式禁用）", MenuV4Theme.EPIC, MenuV4Theme.EPIC)
     SKILL_TAB_BUZZARD -> Triple("秃鹫 · 重型空投打击（需资历3级，绕过普通 @noSkills，纯净模式/PVP禁用）", MenuV4Theme.WARNING, MenuV4Theme.WARNING)
-    SKILL_TAB_EAGLE -> Triple("飞鹰 · 近距空中支援", MenuV4Theme.ACCENT, MenuV4Theme.ACCENT)
+    SKILL_TAB_EAGLE -> Triple("飞鹰 · 近距空中支援（需资历3级，绕过普通 @noSkills，纯净模式/PVP禁用）", MenuV4Theme.ACCENT, MenuV4Theme.ACCENT)
     SKILL_TAB_ORBITAL -> Triple("轨道 · 轨道舰队火力", MenuV4Theme.DANGER, MenuV4Theme.DANGER)
     SKILL_TAB_SHOP -> Triple("常规商店技能 · 可在 /skillshop 解锁更多", MenuV4Theme.INFO, MenuV4Theme.INFO)
     SKILL_TAB_PROTOCOL -> Triple("协议技能 · 超越/传说协议经抽奖或商店解锁", MenuV4Theme.EPIC, MenuV4Theme.ACCENT)
@@ -1030,15 +1076,15 @@ suspend fun openSkillCenterMenu(
                                     }
                                 }
                                 tab == SKILL_TAB_EAGLE -> emptyState(
-                                    message = "[yellow]飞鹰栏目暂未实装技能，敬请期待。",
-                                    icon = "infoCircle",
-                                )
-                                tab == SKILL_TAB_ORBITAL -> emptyState(
-                                    message = "[yellow]轨道栏目暂未实装技能，敬请期待。",
+                                    message = "[yellow]当前暂无可用飞鹰技能。",
                                     icon = "infoCircle",
                                 )
                                 tab == SKILL_TAB_BUZZARD -> emptyState(
                                     message = "[yellow]当前暂无可用秃鹫技能。",
+                                    icon = "infoCircle",
+                                )
+                                tab == SKILL_TAB_ORBITAL -> emptyState(
+                                    message = "[yellow]当前暂无可用轨道技能。",
                                     icon = "infoCircle",
                                 )
                                 else -> emptyState(
@@ -1479,6 +1525,8 @@ fun clearNearbyFires(player: Player, radiusTiles: Int = 10): Int {
 
 listen<EventType.ResetEvent> {
     buzzardUsage.clear()
+    supportChoices.clear()
+    orbitalLaserUses.clear()
     SkillCommands.allCooldown.forEach { it.reset() }
     SkillCostManager.disableFreeCost()
     Vars.state.rules.tags.remove("@doubleMdcReward")
@@ -1531,8 +1579,13 @@ onEnable {
         SkillMenuEntry("supplyitem", "物资补给", SkillMenuCategory.Level3, "选择当前所有物资中的一种，为本队核心添加100个；消耗15 MDC", "/skill supplyitem"),
         SkillMenuEntry("randommaga", "随机maga", SkillMenuCategory.Level3, "召唤一只携带随机有效建筑方块载荷的 mega；仍可突破载荷上限；消耗30 MDC，一局一次", "/skill randommaga"),
         SkillMenuEntry("nuke", "核弹打击", SkillMenuCategory.Level3, "5秒后在光标坐标触发钍反应堆爆炸；消耗60 MDC，一局一次"),
-        SkillMenuEntry("buzzardnapalm", "秃鹫凝固汽油弹", SkillMenuCategory.Buzzard, "需资历3级，本局仅限选一种秃鹫支援，限${buzzardLimit("buzzardnapalm")}次。20格内左键指定首弹（左键圈外或 /n 取消），11秒后沿瞄准方向投下25枚燃烧弹，友军单位也会受伤；消耗150 MDC，冷却60秒", "/skill buzzardnapalm"),
-        SkillMenuEntry("buzzardhellbomb", "秃鹫空投地狱火", SkillMenuCategory.Buzzard, "需资历3级，本局仅限选一种秃鹫支援，限${buzzardLimit("buzzardhellbomb")}次。20格内左键指定落点（左键圈外或 /n 取消），10秒后空投地狱火（0.8秒引信，17格10,000满穿甲伤害、25格衰减、45格冲击波），友军单位会误伤；消耗150 MDC，冷却180秒", "/skill buzzardhellbomb"),
+        buzzardCard("buzzardnapalm", "首弹", "11秒后沿航线投下25枚燃烧弹，每枚形成半径18格、持续12.8秒的火场", 150),
+        buzzardCard("buzzardhellbomb", "落点", "10秒后空投地狱火，触地0.8秒后引爆，17格内穿甲伤害10000，25格衰减至零，冲击波45格", 150, 180),
+        buzzardCard("buzzard500kg", "首弹", "11秒后沿航线投下6枚500KG炸弹，单枚爆炸半径25格", 300),
+        buzzardCard("buzzard200kg", "首弹", "11秒后向前150格交错投下25枚200KG炸弹", 300),
+        buzzardCard("buzzardstrafe", "起点", "7秒后双联40毫米机炮向前扫射180格，共150发，每发直击600、爆伤300", 300),
+        buzzardCard("buzzardpursuit", "起点", "10秒后12枚母弹分出48枚导弹，追踪附近敌军，未锁定时散射", 300),
+        buzzardCard("buzzardgas", "首弹", "11秒后投下12枚毒气弹，毒云持续15秒，离开后毒伤6秒、弱化30秒", 300),
         SkillMenuEntry("refreshskills", "刷新技能", SkillMenuCategory.Level3, "清除自己当前所有技能冷却；消耗150 MDC，冷却300秒", "/skill refreshskills"),
         SkillMenuEntry("tietie", "贴贴", SkillMenuCategory.Level3, "向目标发送贴贴请求，接受后双方贴贴并生成随机单位；消耗150 MDC，无冷却"),
         SkillMenuEntry("examtime", "考试时间！", SkillMenuCategory.Admin, "管理员技能：全员依次生成高考成绩，仅前三获得MDC奖励", "/skill examtime"),
@@ -1559,11 +1612,13 @@ onEnable {
 
 onDisable {
     buzzardUsage.clear()
+    supportChoices.clear()
+    orbitalLaserUses.clear()
     listOf(
         "clearself", "kill", "cola", "heal", "copper", "shield", "health", "fullheal", "monomother", "lowwallkiller",
         "summonpoly", "summonunloader", "illuminator", "basicdefense", "extinguish", "disarm", "fortune", "sourcelottery", "coreshard", "corezone", "flying", "landing", "runfaster", "boundmega", "laststand", "rocket",
         "decisivesquad", "anvilsquad", "hammersquad", "blitz", "antiarmor", "pddcut", "disaster", "redlightgreenlight",
-        "gaokao", "firetruck", "omg", "a", "standarddefense", "ozonetank", "missilevolley", "supplyitem", "randommaga", "nuke", "buzzardnapalm", "buzzardhellbomb", "refreshskills", "tietie", "examtime", "godmenu", "source", "ecore", "invincible", "freeskillcost", "doublemdcreward", "killallunits", "infinitefire",
+        "gaokao", "firetruck", "omg", "a", "standarddefense", "ozonetank", "missilevolley", "supplyitem", "randommaga", "nuke", "buzzardnapalm", "buzzardhellbomb", "buzzard500kg", "buzzard200kg", "buzzardstrafe", "buzzardpursuit", "buzzardgas", "refreshskills", "tietie", "examtime", "godmenu", "source", "ecore", "invincible", "freeskillcost", "doublemdcreward", "killallunits", "infinitefire",
         "wallkillerpro", "daoshengyi", "powersource", "floodon", "floodoff", "lordon", "lordoff", "addnoskill", "removenoskill", "puremodeon", "puremodeoff"
     ).forEach { SkillMenuRegistry.unregister(it) }
 }
