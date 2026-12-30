@@ -2523,6 +2523,7 @@ command("refreshskills", "3级技能：刷新技能".with(), commands = SkillCom
         levelError(player, "3")?.let { returnReply("[red]$it".with()) }
         spendOrAbort(player, 150, "refreshskills", "刷新技能")
         SkillCommands.allCooldown.forEach { it.reset(player) }
+        skillsCore.refreshFlyBy(PlayerData[player].id)
         broadcastSkill("刷新技能")
     }
 }
@@ -3477,7 +3478,8 @@ private val gasRound = BuzzardRound(1500f, 0f, 1f * Vars.tilesize, 12f * Vars.ti
 // 先在单位索引里一次选出直击对象，同时收集冲击圈内单位。只在退出查询后结算。
 private fun supportHit(team: Team, x: Float, y: Float, round: BuzzardRound,
     units: MutableList<mindustry.gen.Unit>, builds: MutableSet<Building>, eagleAircraft: Int? = null,
-    protectDerelict: Boolean = eagleAircraft != null, preferred: mindustry.gen.Unit? = null) {
+    protectDerelict: Boolean = eagleAircraft != null, preferred: mindustry.gen.Unit? = null,
+    staggerTicks: Float = 0f) {
     val shock = round.shock
     val directOnly = round.blast == 0f && round.push == 0f
     units.clear()
@@ -3501,6 +3503,7 @@ private fun supportHit(team: Team, x: Float, y: Float, round: BuzzardRound,
     // 机枪普通弹没有爆炸和击退，不走范围伤害、建筑收集及距离计算。
     if (directOnly) {
         direct?.damagePierce(round.direct)
+        if (staggerTicks > 0f) direct?.takeIf { it.isValid && !it.dead }?.apply(StatusEffects.unmoving, staggerTicks)
         if (hit != null && hit.isValid && !hit.dead && buzzardCanDamageBuilding(team, hit) &&
             (!protectDerelict || hit.team != Team.derelict)) hit.damage(team, round.direct)
         return
@@ -4337,7 +4340,11 @@ private val eagleHeavy = EagleStrike("eagle500kg", "飞鹰500KG炸弹", 3450L, 1
 private val eagleGas = EagleStrike("eaglegas", "飞鹰毒气空袭", 4100L, 3, 8, 16f,
     "横向投下3枚毒气弹，毒云持续15秒，离开后毒伤6秒、弱化30秒",
     listOf("火力送到家。", "释放正义之力！"), listOf("搞定！", "传播解放！"))
-private val eagleStrikes = listOf(eagleStrafe, eagleAirstrike, eagleCluster, eagleNapalm, eagleRockets, eagleHeavy, eagleGas)
+// 庆典飞行只显示飞机，不创建能吸引炮火、被接管或坠毁的战斗单位。
+private val eagleFlyBy = SupportStrike(skillsCore.flyByCode, "飞鹰掠过", 2850L,
+    "飞鹰掠过蓝色信标，不投弹。每${skillsCore.flyByCapacity}次重新武装${skillsCore.flyByRearmSeconds}秒",
+    0, 15_000, listOf("飞鹰庆典飞越", "飞鹰飞越", "“飞鹰”掠过"))
+private val eagleStrikes = listOf(eagleStrafe, eagleAirstrike, eagleCluster, eagleNapalm, eagleRockets, eagleHeavy, eagleGas, eagleFlyBy)
 
 // 复用项目的单弹模型。下表依次为直击、爆炸、内圈、外缘、冲击圈和本服击退系数。
 // 500KG 两段与毒气弹复用相同数据的 heavyImpact、heavyExplosion 和 gasRound。
@@ -5110,7 +5117,8 @@ private class OrbitalStrike(
     code: String, title: String, callMs: Long, cooldownSec: Int, effect: String,
     val salvos: Int = 1, val shells: Int = 1, val intervalMs: Long = 0L, val pauseMs: Long = 0L,
     val spread: Float = 0f, aliases: List<String> = emptyList(),
-) : SupportStrike(code, title, callMs, effect, 200, cooldownSec * 1000, aliases)
+    cost: Int = 200,
+) : SupportStrike(code, title, callMs, effect, cost, cooldownSec * 1000, aliases)
 
 private val orbitalPrecision = OrbitalStrike("orbitalprecision", "轨道精准攻击", 4450, 80,
     "向信标发射一枚重型高爆弹，爆炸半径12格", aliases = listOf("轨道精准打击"))
@@ -5134,8 +5142,19 @@ private val orbitalGas = OrbitalStrike("orbitalgas", "轨道毒气攻击", 4450,
     "释放半径15格的腐蚀毒云，持续15秒")
 private val orbitalEms = OrbitalStrike("orbitalems", "轨道电磁冲击波攻击", 4450, 75,
     "释放半径13格的电磁场，持续15秒，限制移动与开火", aliases = listOf("轨道电磁冲击波"))
+private val orbital120Ems = OrbitalStrike("orbital120ems", "轨道120MM高爆/电磁弹火力网", orbital120.callMs, 180,
+    "在半径20格内轰炸6轮，每轮先电磁压制，再落下6发高爆弹",
+    6, 7, orbital120.intervalMs, orbital120.pauseMs, 20f, listOf("轨道120电磁", "轨道120MM高爆电磁弹火力网"),
+    cost = orbital120.cost + 200)
+private val orbitalFireGatling = OrbitalStrike("orbitalincendiarygatling", "燃烧加特林火力网", orbitalGatling.callMs, 70,
+    "倾泻240发燃烧弹，直击造成硬直，落点引燃地面",
+    orbitalGatling.salvos, orbitalGatling.shells, orbitalGatling.intervalMs, orbitalGatling.pauseMs, orbitalGatling.spread,
+    listOf("轨道燃烧加特林火力网", "燃烧加特林"), cost = orbitalGatling.cost + 50)
+private val orbitalConfetti = OrbitalStrike(skillsCore.confettiCode, "轨道彩纸秀", 6000, 80,
+    "在空中撒下金色彩纸和蓝黄闪光，鼓舞民主士气", cost = 0)
 private val orbitalStrikes = listOf(orbitalPrecision, orbitalGatling, orbitalAirburst, orbital120, orbital380,
-    orbitalWalking, orbitalNapalm, orbitalLaser, orbitalRail, orbitalGas, orbitalEms)
+    orbitalWalking, orbitalNapalm, orbitalLaser, orbitalRail, orbitalGas, orbitalEms,
+    orbital120Ems, orbitalFireGatling, orbitalConfetti)
 
 private fun orbitalRound(direct: Float, blast: Float, inner: Float, outer: Float, shock: Float, push: Float) =
     BuzzardRound(direct, blast, inner * Vars.tilesize, outer * Vars.tilesize, shock * Vars.tilesize, push)
@@ -5174,7 +5193,7 @@ private val orbitalFragmentStepMs = 45L
 private val orbitalFragmentGroups = 3
 
 // 光柱始终留在投掷点。按实际射击节拍推算末弹时间，轮间停火也显示剩余时间。
-private class OrbitalClock(val start: Double, val strike: OrbitalStrike, val label: Int) {
+private class OrbitalClock(val start: Double, val strike: SupportStrike, val label: Int) {
     var phase = "距抵达"
     var deadline = strike.callMs
     var lastSecond = -1
@@ -5197,7 +5216,8 @@ private fun OrbitalClock.refresh(pass: OrbitalPass, elapsed: Double) {
     if (seconds == lastSecond && now - lastSent < 1_000_000_000L) return
     val x = pass.at.x
     val y = pass.at.y
-    Call.label("[red]${strike.title}\n[gold]$phase [white]${seconds} 秒", label, 1.6f, x, y + 26f)
+    val color = if (strike === eagleFlyBy) "[sky]" else "[red]"
+    Call.label("$color${strike.title}\n[gold]$phase [white]${seconds} 秒", label, 1.6f, x, y + 26f)
     if (seconds != lastSecond && seconds <= 2 && phase == "距抵达") {
         Call.soundAt(Sounds.uiNotify, x, y, 0.55f, 1.4f)
     }
@@ -5216,7 +5236,7 @@ private suspend fun OrbitalClock.untilMs(target: Long, pass: OrbitalPass): Boole
     return false
 }
 
-private suspend fun runOrbitalWithBeacon(pass: OrbitalPass, strike: OrbitalStrike) {
+private suspend fun runOrbitalWithBeacon(pass: OrbitalPass, strike: SupportStrike) {
     val x = pass.at.x
     val y = pass.at.y
     val top = y + EAGLE_BEACON_BEAM_HEIGHT
@@ -5224,13 +5244,23 @@ private suspend fun runOrbitalWithBeacon(pass: OrbitalPass, strike: OrbitalStrik
     val label = allocEagleLabelId()
     activeEagleGlobalLabels.add(label)
     try {
-        markers.add(eagleCreateGlobalLine(x, y, x, top, 3f, eagleRed, eagleRed.cpy().a(0.12f)))
-        markers.add(eagleCreateGlobalLine(x, y, x, top, 10f, eagleRed.cpy().a(0.28f), Color.clear))
-        markers.add(eagleCreateGlobalMinimapPulse(x, y, 16f, 2.8f, eagleRed))
+        val color = if (strike === eagleFlyBy) orbitalBlue else eagleRed
+        markers.add(eagleCreateGlobalLine(x, y, x, top, 3f, color, color.cpy().a(0.12f)))
+        markers.add(eagleCreateGlobalLine(x, y, x, top, 10f, color.cpy().a(0.28f), Color.clear))
+        markers.add(eagleCreateGlobalMinimapPulse(x, y, 16f, 2.8f, color))
         val clock = OrbitalClock(orbitalTimeMs, strike, label)
         if (strike.callMs > 0L) {
             Call.soundAt(Sounds.uiNotify, x, y, 0.8f, 1.15f)
+            if (strike === eagleFlyBy) {
+                festivalFlyBy(pass, clock, markers)
+                return
+            }
             if (!clock.untilMs(strike.callMs, pass)) return
+        }
+        if (strike !is OrbitalStrike) return
+        if (strike === orbitalConfetti) {
+            festivalConfetti(pass, clock)
+            return
         }
         if (strike === orbitalLaser || strike === orbitalRail) {
             orbitalTracking(pass, strike, clock)
@@ -5239,7 +5269,15 @@ private suspend fun runOrbitalWithBeacon(pass: OrbitalPass, strike: OrbitalStrik
                 (strike.salvos - 1) * strike.pauseMs
             val tail = if (strike === orbitalAirburst) orbitalFragmentGroups * orbitalFragmentStepMs else 0L
             clock.begin("轰炸剩余", lastShell + tail)
-            orbitalBarrage(pass, strike, clock)
+            if (strike === orbital120Ems) {
+                // 各轮的电磁场同心且重叠，维持一个场至最后一次冲击后15秒。
+                val lastPulse = lastShell - (strike.shells - 1) * strike.intervalMs
+                kotlinx.coroutines.coroutineScope {
+                    launch { orbitalEmsField(pass, clock, lastPulse + orbitalEmsDurationMs) }
+                    orbitalBarrage(pass, strike, clock)
+                    clock.begin("电磁场剩余", lastPulse + orbitalEmsDurationMs)
+                }
+            } else orbitalBarrage(pass, strike, clock)
             if (clock.lastFireEnd > 0L) {
                 clock.begin("火场剩余", clock.lastFireEnd)
                 clock.untilMs(clock.deadline, pass)
@@ -5248,6 +5286,75 @@ private suspend fun runOrbitalWithBeacon(pass: OrbitalPass, strike: OrbitalStrik
     } finally {
         markers.forEach { eagleRemoveGlobalMarker(it) }
         eagleRemoveGlobalLabel(label)
+    }
+}
+
+private suspend fun festivalFlyBy(pass: OrbitalPass, clock: OrbitalClock, markers: MutableList<Int>) {
+    val dx = Mathf.cosDeg(pass.angle)
+    val dy = Mathf.sinDeg(pass.angle)
+    val arrival = clock.strike.callMs
+    val enter = arrival - EAGLE_APPROACH_MS
+    if (!clock.untilMs(enter, pass)) return
+    val x = pass.at.x
+    val y = pass.at.y
+    val startX = x - dx * EAGLE_APPROACH_DIST
+    val startY = y - dy * EAGLE_APPROACH_DIST
+    var body = -1
+    var shadow = -1
+    try {
+        shadow = buzzardCreateGlobalTexture(UnitTypes.flare, startX + 16f, startY - 16f, 36f,
+            pass.angle - 90f, Color(0f, 0f, 0f, 0.3f), Layer.flyingUnitLow - 1f)
+        body = buzzardCreateGlobalTexture(UnitTypes.flare, startX, startY, 40f,
+            pass.angle - 90f, Color.white, Layer.flyingUnit + 8f)
+        Call.soundAt(Sounds.windHowl, x, y, 0.5f, 1.05f)
+        var next = enter
+        while (clock.untilMs(next, pass)) {
+            val elapsed = (orbitalTimeMs - clock.start).toLong()
+            if (elapsed >= arrival && markers.isNotEmpty()) {
+                markers.forEach { eagleRemoveGlobalMarker(it) }
+                markers.clear()
+                eagleRemoveGlobalLabel(clock.label)
+                Call.soundAt(Sounds.windHowl, x, y, 0.65f, 0.92f)
+            }
+            if (elapsed >= arrival + EAGLE_EXIT_MS) break
+            val distance = if (elapsed < arrival) EAGLE_APPROACH_DIST * (elapsed - arrival) / EAGLE_APPROACH_MS
+                else EAGLE_EXIT_DIST * (elapsed - arrival) / EAGLE_EXIT_MS
+            val px = x + dx * distance
+            val py = y + dy * distance
+            buzzardMoveGlobalMarker(body, px, py)
+            buzzardMoveGlobalMarker(shadow, px + 16f, py - 16f)
+            Call.effect(Fx.colorTrail, px - dx * 12f, py - dy * 12f, 2.5f, orbitalBlue)
+            next = elapsed + EAGLE_FLIGHT_TICK_MS
+        }
+    } finally {
+        buzzardRemoveGlobalMarker(body)
+        buzzardRemoveGlobalMarker(shadow)
+    }
+}
+
+private suspend fun festivalConfetti(pass: OrbitalPass, clock: OrbitalClock) {
+    val x = pass.at.x
+    val y = pass.at.y + 96f
+    orbitalTracer(x, y, eagleGold)
+    Call.soundAt(Sounds.shootDisperse, x, y, 0.65f, 1.3f)
+    Call.effect(Fx.circleColorSpark, x, y, 0f, eagleGold)
+    // 分批发射客户端方形粒子，先向外抛散，再随高度下降飘落，不创建弹体或伤害判定。
+    repeat(16) { tick ->
+        if (!clock.untilMs(clock.strike.callMs + tick * 125L, pass)) return
+        val t = tick / 15f
+        val width = 100f * (1f - (1f - t) * (1f - t))
+        val height = y + t * (100f - 196f * t)
+        repeat(4) { i ->
+            val color = when ((tick * 4 + i) % 10) {
+                0 -> orbitalBlue
+                5 -> Color.yellow
+                else -> eagleGold
+            }
+            val px = x + width * (i - 1.5f + Mathf.range(0.5f)) * 0.5f
+            val py = height + Mathf.range(16f)
+            Call.effect(Fx.mineImpact, px, py, 0f, color)
+            if (color !== eagleGold) Call.effect(Fx.colorSparkBig, px, py, 0f, color)
+        }
     }
 }
 
@@ -5265,7 +5372,7 @@ private fun orbitalBlastFx(x: Float, y: Float, round: BuzzardRound) {
     Call.effect(Fx.titanSmokeLarge, x, y, 0f, eagleSmoke)
 }
 
-private suspend fun orbitalEmsField(pass: OrbitalPass, clock: OrbitalClock) {
+private suspend fun orbitalEmsField(pass: OrbitalPass, clock: OrbitalClock, end: Long) {
     val x = pass.at.x
     val y = pass.at.y
     val r = orbitalEmsShell.outer
@@ -5273,11 +5380,8 @@ private suspend fun orbitalEmsField(pass: OrbitalPass, clock: OrbitalClock) {
     createStratagemGlobalMarker(activeEagleGlobalMarkers, marker,
         stoneDisc(x, y, r, orbitalBlue.cpy().a(0.18f), Layer.groundUnit - 1f, 32))
     try {
-        Call.effect(Fx.dynamicWave, x, y, orbitalEmsShell.shock, orbitalBlue)
-        Call.effect(Fx.lightningCharge, x, y, 0f, orbitalBlue)
-        clock.begin("电磁场剩余", orbitalEms.callMs + orbitalEmsDurationMs)
-        for (i in 0 until (orbitalEmsDurationMs / 250L).toInt()) {
-            if (!clock.untilMs(orbitalEms.callMs + i * 250L, pass)) return
+        for (i in 0 until ((end - clock.strike.callMs) / 250L).toInt()) {
+            if (!clock.untilMs(clock.strike.callMs + i * 250L, pass)) return
             Groups.unit.intersect(x - r, y - r, 2f * r, 2f * r, arc.func.Cons<mindustry.gen.Unit> { u ->
                 if (u.isValid && !u.dead && u.within(x, y, r)) {
                     u.apply(StatusEffects.unmoving, 180f)
@@ -5292,7 +5396,7 @@ private suspend fun orbitalEmsField(pass: OrbitalPass, clock: OrbitalClock) {
                 Call.effect(Fx.smokeAoeCloud, x, y, 0f, orbitalBlue)
             }
         }
-        clock.untilMs(clock.deadline, pass)
+        clock.untilMs(end, pass)
     } finally {
         eagleRemoveGlobalMarker(marker)
     }
@@ -5331,17 +5435,39 @@ private suspend fun orbitalBarrage(pass: OrbitalPass, strike: OrbitalStrike, clo
         for (shell in 0 until strike.shells) {
             if (shell != 0) due += strike.intervalMs else if (salvo != 0) due += strike.pauseMs
             if (!clock.untilMs(due, pass)) return
-            if (strike === orbitalGatling && shell > 0) {
+            if ((strike === orbitalGatling || strike === orbitalFireGatling) && shell > 0) {
                 val a = Mathf.random(360f)
                 val step = Mathf.random(1f, 2f) * Vars.tilesize
                 cx += Mathf.cosDeg(a) * step
                 cy += Mathf.sinDeg(a) * step
             }
-            val x = cx + Mathf.range(spread)
-            val y = cy + Mathf.range(spread)
+            val emsPulse = strike === orbital120Ems && shell == 0
+            val x: Float
+            val y: Float
+            if (strike === orbital120Ems) {
+                val a = Mathf.random(360f)
+                val r = if (emsPulse) 0f else spread * kotlin.math.sqrt(Mathf.random())
+                x = cx + Mathf.cosDeg(a) * r
+                y = cy + Mathf.sinDeg(a) * r
+            } else {
+                x = cx + Mathf.range(spread)
+                y = cy + Mathf.range(spread)
+            }
             // 越界弹自然落空，不能堆到地图边缘。
             if (Vars.world.tileWorld(x, y) == null) continue
             when (strike) {
+                orbitalFireGatling -> {
+                    supportHit(pass.team, x, y, eagleBullet, pass.units, pass.builds,
+                        protectDerelict = true, staggerTicks = 6f)
+                    val r = 1.5f * Vars.tilesize
+                    Groups.unit.intersect(x - r, y - r, r * 2f, r * 2f, arc.func.Cons<mindustry.gen.Unit> { u ->
+                        if (u.within(x, y, r + u.hitSize * 0.5f)) igniteNapalm(u, false)
+                    })
+                    if (Vars.state.rules.fire) lightNapalmTile(pass.team, x, y, true)
+                    Call.effect(Fx.fireHit, x, y, 0f, eagleOrange)
+                    if (shell % 4 == 0) orbitalTracer(x, y, eagleOrange)
+                    if (shell % 8 == 0) Call.soundAt(Sounds.shootDisperse, x, y, 0.5f, 1.25f)
+                }
                 orbitalGatling -> {
                     val he = shell % 4 == 3
                     pass.hit(x, y, if (he) orbitalFlak else eagleBullet)
@@ -5367,16 +5493,22 @@ private suspend fun orbitalBarrage(pass: OrbitalPass, strike: OrbitalStrike, clo
                     clock.begin("毒云剩余", (orbitalTimeMs - clock.start).toLong() + (gasCloudSeconds * 1000f).toLong())
                     clock.untilMs(clock.deadline, pass)
                 }
-                orbitalEms -> {
-                    orbitalTracer(x, y, orbitalBlue)
-                    pass.hit(x, y, orbitalEmsShell)
-                    orbitalEmsField(pass, clock)
-                }
                 else -> {
-                    val round = if (strike === orbital120) orbitalMediumShell else orbitalHeavyShell
-                    orbitalTracer(x, y, buzzardWhiteHot)
-                    pass.hit(x, y, round)
-                    orbitalBlastFx(x, y, round)
+                    if (strike === orbitalEms || emsPulse) {
+                        orbitalTracer(x, y, orbitalBlue)
+                        pass.hit(x, y, orbitalEmsShell)
+                        Call.effect(Fx.dynamicWave, x, y, orbitalEmsShell.shock, orbitalBlue)
+                        Call.effect(Fx.lightningCharge, x, y, 0f, orbitalBlue)
+                        if (strike === orbitalEms) {
+                            clock.begin("电磁场剩余", due + orbitalEmsDurationMs)
+                            orbitalEmsField(pass, clock, clock.deadline)
+                        }
+                    } else {
+                        val round = if (strike === orbital120 || strike === orbital120Ems) orbitalMediumShell else orbitalHeavyShell
+                        orbitalTracer(x, y, buzzardWhiteHot)
+                        pass.hit(x, y, round)
+                        orbitalBlastFx(x, y, round)
+                    }
                 }
             }
             // 即使服务器短时卡顿，也不在同一帧内追补多个落点。
@@ -5457,7 +5589,7 @@ private suspend fun orbitalTracking(pass: OrbitalPass, strike: OrbitalStrike, cl
     }
 }
 
-private fun launchOrbital(strike: OrbitalStrike, team: Team, target: Vec2, angle: Float, epoch: Int) {
+private fun launchOrbital(strike: SupportStrike, team: Team, target: Vec2, angle: Float, epoch: Int) {
     val pass = OrbitalPass(team, target, angle, epoch)
     trackEagleJob(launch(Dispatchers.game) {
         if (!pass.active()) return@launch
@@ -5577,6 +5709,9 @@ private fun registerSupport(strike: SupportStrike) {
             val uid = PlayerData[player].id
             val aimKey = player.uuid()
             val isStrafe = strike == eagleStrafe
+            val harmless = strike === eagleFlyBy || strike === orbitalConfetti
+            val aimColor = if (strike === eagleFlyBy) orbitalBlue else eagleRed
+            val titleColor = if (strike === eagleFlyBy) "[sky]" else "[red]"
             skillsCore.supportBlockReason(uid, strike.code)?.let { returnReply("[red]$it".with()) }
             if (isStrafe && aimKey in eagleStrafeSettling) returnReply("[yellow]战略配备正在结算，请稍候。".with())
             if (isStrafe && strafeExhausted(aimKey)) {
@@ -5600,12 +5735,13 @@ private fun registerSupport(strike: SupportStrike) {
             var chosenTarget: Vec2? = null
             var chosenAngle = startUnit.rotation
             try {
-                previewRingId = eagleCreatePersonalShape(con, startUnit.x, startUnit.y, EAGLE_THROW_RANGE, 48, 2.4f, eagleRed)
+                previewRingId = eagleCreatePersonalShape(con, startUnit.x, startUnit.y, EAGLE_THROW_RANGE, 48, 2.4f, aimColor)
                 previewLabelId = allocEagleLabelId()
                 activeEaglePersonalLabels[previewLabelId] = con
                 val radio = if (strike is EagleStrike) "[orange][飞鹰1号] [white]${eagleReady.random()}\n" else ""
+                val warning = if (harmless) "仅供庆典，无伤害" else "会误伤友军单位"
                 player.sendMessage(radio +
-                    "[red][${strike.title}] [yellow]${strike.effect}。会误伤友军单位。20 秒内左键点击自身 20 格内选点，圈外或 /n 取消，不扣费、不进冷却。")
+                    "$titleColor[${strike.title}] [yellow]${strike.effect}。$warning。20 秒内左键点击自身 20 格内选点，圈外或 /n 取消，不扣费、不进冷却。")
                 Call.soundAt(con, Sounds.uiNotify, startUnit.x, startUnit.y, 0.7f, 1.18f)
                 val deadline = System.currentTimeMillis() + EAGLE_AIM_TIMEOUT_MS
                 var lastSyncAt = 0L
@@ -5626,7 +5762,7 @@ private fun registerSupport(strike: SupportStrike) {
                         eagleMovePersonalMarker(con, previewRingId, u.x, u.y)
                         if (remainSec != lastLabelSec) {
                             lastLabelSec = remainSec
-                            Call.label(con, "[red]${strike.title} 瞄准中 (${remainSec}s)\n[gold]左键圈内选点 ｜ 圈外或 /n 取消",
+                            Call.label(con, "$titleColor${strike.title} 瞄准中 (${remainSec}s)\n[gold]左键圈内选点 ｜ 圈外或 /n 取消",
                                 previewLabelId, 1.4f, u.x, u.y + EAGLE_THROW_RANGE + 14f)
                         }
                     }
@@ -5686,7 +5822,7 @@ private fun registerSupport(strike: SupportStrike) {
                         val angle = if (isStrafe || strike == eagleHeavy) chosenAngle else chosenAngle + 90f
                         launchEagleStrike(strike, player.team(), target.x, target.y, angle, epoch)
                     }
-                    is OrbitalStrike -> launchOrbital(strike, player.team(), target, chosenAngle, epoch)
+                    else -> launchOrbital(strike, player.team(), target, chosenAngle, epoch)
                 }
                 runCatching {
                     if (strike == orbitalLaser) player.sendMessage("[yellow]轨道激光炮本局剩余 ${skillsCore.laserRemaining(uid)} 次。")
@@ -5710,13 +5846,24 @@ private fun registerSupport(strike: SupportStrike) {
 eagleStrikes.forEach { registerSupport(it) }
 orbitalStrikes.forEach { registerSupport(it) }
 onEnable {
+    val celebration = "仅供庆典，无伤害。左键20格内选点，圈外或 /n 取消，不占名额"
     orbitalStrikes.forEach { strike ->
         val arrival = if (strike.callMs == 0L) "立即锁定" else "${strike.callMs / 1000.0}秒后"
+        if (strike === orbitalConfetti) {
+            skillsCore.registerSkillMenu(strike.code, strike.title, SkillMenuCategory.Orbital,
+                "$arrival${strike.effect}。$celebration；消耗0 MDC，冷却${strike.cooldownMs / 1000}秒，需资历3级")
+            return@forEach
+        }
         skillsCore.registerSkillMenu(strike.code, strike.title, SkillMenuCategory.Orbital,
             "$arrival${strike.effect}，会误伤友军单位。左键20格内选点，圈外或 /n 取消；消耗${strike.cost} MDC，冷却${strike.cooldownMs / 1000}秒，需资历3级，飞鹰与轨道合计限选${skillsCore.supportLimit}种")
     }
     eagleStrikes.forEach { strike ->
         val time = strike.callMs / 1000.0
+        if (strike === eagleFlyBy) {
+            skillsCore.registerSkillMenu(strike.code, strike.title, SkillMenuCategory.Eagle,
+                "${time}秒后${strike.effect}。$celebration；消耗0 MDC，冷却${strike.cooldownMs / 1000}秒，需资历3级")
+            return@forEach
+        }
         val limit = if (strike == eagleStrafe) "每局最多${EAGLE_STRAFE_MAX_USES}次，" else ""
         skillsCore.registerSkillMenu(strike.code, strike.title, SkillMenuCategory.Eagle,
             "需资历3级，每局飞鹰与轨道合计限选${skillsCore.supportLimit}种，${limit}左键20格内选点，圈外或 /n 取消。${time}秒后${strike.effect}，会误伤友军单位；消耗$EAGLE_COST_MDC MDC，冷却${EAGLE_COOLDOWN_MS / 1000}秒")
