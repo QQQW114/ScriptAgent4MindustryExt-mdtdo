@@ -3725,11 +3725,11 @@ private fun exposeToBuzzardGas(u: mindustry.gen.Unit, weakness: Float) {
 }
 
 // 各平台共用毒云、接触记录和余毒。直击先按各自的建筑保护规则结算。
-private fun createGasCloud(x: Float, y: Float, units: List<mindustry.gen.Unit>, round: BuzzardRound = gasRound) {
+private fun createGasCloud(x: Float, y: Float, units: List<mindustry.gen.Unit>, round: BuzzardRound = gasRound,
+    weakness: Float = if (round === gasRound) gasWeaknessTicks else 5f * 60f) {
     val marker = allocBuzzardMarkerId()
     createStratagemGlobalMarker(activeBuzzardGlobalMarkers, marker,
         stoneDisc(x, y, round.outer, gasColor.cpy().a(0.19f), Layer.groundUnit - 1f, 32))
-    val weakness = if (round === gasRound) gasWeaknessTicks else 5f * 60f
     gasClouds.add(BuzzardGasCloud(x, y, marker, round.outer, weakness))
     // 复用落地时的快照，首拍就挂上状态，避免单位被冲击波推出云区后漏算。
     for (u in units) if (u.within(x, y, round.outer)) exposeToBuzzardGas(u, weakness)
@@ -4492,7 +4492,7 @@ private fun eagleMaxRayDistance(
 }
 
 // 每次出动复用本地查询容器。只读空间索引，退出回调后再伤害，避免实体死亡使迭代失效。
-private class EaglePass(val team: Team, val aircraft: Int, val epoch: Int) {
+private class EaglePass(val team: Team, val aircraft: Int, val epoch: Int, val storm: Boolean) {
     val units = ArrayList<mindustry.gen.Unit>()
     val builds = LinkedHashSet<Building>()
 }
@@ -4653,7 +4653,7 @@ private fun eagleDrop(pass: EaglePass, strike: EagleStrike, x: Float, y: Float,
         eagleNapalm -> dropNapalm(pass.team, x, y, pass.units, pass.builds, pass.aircraft)
         eagleGas -> {
             eagleHit(pass, x, y, gasRound)
-            createGasCloud(x, y, pass.units)
+            createGasCloud(x, y, pass.units, weakness = if (pass.storm) 5f * 60f else gasWeaknessTicks)
         }
         eagleHeavy -> {
             eagleHit(pass, x, y, heavyImpact)
@@ -4710,6 +4710,7 @@ private fun launchEagleStrike(
     ty: Float,
     flightAngle: Float,
     epoch: Int,
+    storm: Boolean = false,
 ) {
     val job = launch(Dispatchers.game) {
         var beamCoreId = -1
@@ -4719,7 +4720,9 @@ private fun launchEagleStrike(
         var countdownLabelId = -1
         var eagleUnit: mindustry.gen.Unit? = null
 
-        val enterAt = strike.callMs - EAGLE_APPROACH_MS
+        // 风暴机群已经在空中，直接切入，不重复呼叫、投放信标或播报无线电。
+        val callMs = if (storm) EAGLE_APPROACH_MS else strike.callMs
+        val enterAt = callMs - EAGLE_APPROACH_MS
         val dirX = Mathf.cosDeg(flightAngle)
         val dirY = Mathf.sinDeg(flightAngle)
         val perpX = -dirY
@@ -4758,34 +4761,43 @@ private fun launchEagleStrike(
         try {
             if (eagleSessionEpoch.get() != epoch || !Vars.state.isPlaying) return@launch
 
-            Call.soundAt(Sounds.uiNotify, tx, ty, 0.8f, 1.15f)
+            if (storm) {
+                // 只提示即将扫过的航线，无需玩家逐架选点。
+                val start = if (strike == eagleStrafe) 0f else -halfRun
+                val end = if (strike == eagleStrafe) passLength else halfRun
+                beamCoreId = eagleCreateGlobalLine(tx + dirX * start, ty + dirY * start,
+                    tx + dirX * end, ty + dirY * end, 1.6f, eagleRed.cpy().a(0.4f), eagleRed)
+            } else {
+                Call.soundAt(Sounds.uiNotify, tx, ty, 0.8f, 1.15f)
 
-            beamCoreId = eagleCreateGlobalLine(
-                tx, ty, tx, ty + EAGLE_BEACON_BEAM_HEIGHT,
-                stroke = 3.0f,
-                color1 = eagleRed,
-                color2 = eagleRed.cpy().a(0.15f),
-                drawLayer = Layer.effect + 1f,
-                withLight = true,
-            )
-            beamHaloId = eagleCreateGlobalLine(
-                tx, ty, tx, ty + EAGLE_BEACON_BEAM_HEIGHT,
-                stroke = 8.5f,
-                color1 = eagleRed.cpy().a(0.35f),
-                color2 = eagleRed.cpy().a(0.03f),
-                drawLayer = Layer.effect,
-                withLight = true,
-            )
-            minimapId = eagleCreateGlobalMinimapPulse(tx, ty, 16f, 2.8f, eagleRed)
-            beaconLightId = eagleCreateGlobalLight(tx, ty, 14f, eagleRed.cpy().a(0.85f))
-            countdownLabelId = allocEagleLabelId()
-            activeEagleGlobalLabels.add(countdownLabelId)
+                beamCoreId = eagleCreateGlobalLine(
+                    tx, ty, tx, ty + EAGLE_BEACON_BEAM_HEIGHT,
+                    stroke = 3.0f,
+                    color1 = eagleRed,
+                    color2 = eagleRed.cpy().a(0.15f),
+                    drawLayer = Layer.effect + 1f,
+                    withLight = true,
+                )
+                beamHaloId = eagleCreateGlobalLine(
+                    tx, ty, tx, ty + EAGLE_BEACON_BEAM_HEIGHT,
+                    stroke = 8.5f,
+                    color1 = eagleRed.cpy().a(0.35f),
+                    color2 = eagleRed.cpy().a(0.03f),
+                    drawLayer = Layer.effect,
+                    withLight = true,
+                )
+                minimapId = eagleCreateGlobalMinimapPulse(tx, ty, 16f, 2.8f, eagleRed)
+                beaconLightId = eagleCreateGlobalLight(tx, ty, 14f, eagleRed.cpy().a(0.85f))
+                countdownLabelId = allocEagleLabelId()
+                activeEagleGlobalLabels.add(countdownLabelId)
+            }
 
             val strikeStartAt = System.currentTimeMillis()
             var lastShownTenth = -1
             var lastBeepSec = -1
 
             fun refreshBeaconCountdown(elapsedMs: Long) {
+                if (storm) return
                 val remainMs = (strike.callMs - elapsedMs).coerceAtLeast(100L)
                 val remainTenth = ceil(remainMs / 100.0).toInt().coerceAtLeast(1)
                 if (remainTenth != lastShownTenth && (lastShownTenth < 0 || lastShownTenth - remainTenth >= 3 || remainTenth <= 5)) {
@@ -4818,7 +4830,7 @@ private fun launchEagleStrike(
             if (eagleSessionEpoch.get() != epoch || !Vars.state.isPlaying) return@launch
 
             // 真实星辉可被击落，尚未投放的载荷随之中止。
-            broadcast(
+            if (!storm) broadcast(
                 "[orange][飞鹰1号] [white]${strike.approach.random()}".with(),
                 quite = true,
             )
@@ -4837,7 +4849,7 @@ private fun launchEagleStrike(
                 snapInterpolation()
             }
             eagleUnit = spawned
-            val pass = EaglePass(casterTeam, spawned.id(), epoch)
+            val pass = EaglePass(casterTeam, spawned.id(), epoch, storm)
             activeEagleUnits[pass.aircraft] = spawned
 
             val approachDurationMs = EAGLE_APPROACH_MS.toFloat()
@@ -4848,7 +4860,7 @@ private fun launchEagleStrike(
             while (eagleSessionEpoch.get() == epoch && Vars.state.isPlaying) {
                 val now = System.currentTimeMillis()
                 val elapsed = now - strikeStartAt
-                if (elapsed >= strike.callMs) break
+                if (elapsed >= callMs) break
 
                 if (!spawned.isValid || spawned.dead || spawned.health <= 0f) {
                     val cx = if (spawned.x.isFinite() && spawned.y.isFinite()) spawned.x else lastEagleX
@@ -4879,7 +4891,7 @@ private fun launchEagleStrike(
                     Call.effect(Fx.missileTrailSmoke, curX - dirX * 10f, curY - dirY * 10f, flightAngle + 180f, eagleOrange)
                 }
                 refreshBeaconCountdown(elapsed)
-                delay(minOf(EAGLE_FLIGHT_TICK_MS, strike.callMs - elapsed))
+                delay(minOf(EAGLE_FLIGHT_TICK_MS, callMs - elapsed))
             }
             if (eagleSessionEpoch.get() != epoch || !Vars.state.isPlaying) return@launch
 
@@ -4993,7 +5005,7 @@ private fun launchEagleStrike(
             val exitStartAt = System.currentTimeMillis()
             val exitSpan = (exitDist - runEnd).coerceAtLeast(0f)
             val exitSpeedPerTick = (exitSpan / (EAGLE_EXIT_MS / 1000f)) / 60f
-            var exitLineSpoken = false
+            var exitLineSpoken = storm
             var lastExitTrailAt = 0L
 
             while (eagleSessionEpoch.get() == epoch && Vars.state.isPlaying) {
@@ -5453,6 +5465,107 @@ private fun launchOrbital(strike: OrbitalStrike, team: Team, target: Vec2, angle
     })
 }
 
+// 民主空间站近距支援。一次呼叫结算一次，出动不经过手动战备的选点、名额和扫射计数。
+private val stormRadius = 200f * Vars.tilesize
+private val stormIntervalMs = 3_000L
+private val stormCost = 500
+private val stormCooldownMs = 360_000
+private class EagleStorm(val payload: EagleStrike, val title: String, val durationMs: Long, val effect: String) {
+    val code = payload.code + "storm"
+}
+private val eagleStorms = listOf(
+    EagleStorm(eagleStrafe, "飞鹰机枪风暴", 45_000L, "每架扫射50格，100发中含25发高爆弹"),
+    EagleStorm(eagleGas, "飞鹰毒气风暴", 45_000L, "每架投下3枚毒气弹，毒云持续15秒"),
+    EagleStorm(eagleAirstrike, "飞鹰空袭风暴", 30_000L, "每架沿直线投下6枚高爆炸弹"),
+)
+
+private fun stormTarget(team: Team, x: Float, y: Float): Vec2 {
+    // 从圆内敌军等概率抽取一名，不为每架飞机构造全场目标列表。
+    val r = stormRadius
+    val point = Vec2()
+    var count = 0
+    Groups.unit.intersect(x - r, y - r, 2f * r, 2f * r, arc.func.Cons<mindustry.gen.Unit> { u ->
+        if (u.isValid && !u.dead && u.team != team && u.team != Team.derelict && u.within(x, y, r)) {
+            count++
+            if (Random.nextInt(count) == 0) point.set(u.x, u.y)
+        }
+    })
+    if (count > 0) return point
+
+    // 空域内无敌军时在圈缘投放。小地图取可达的远端，避免越界或回落到呼叫者脚下。
+    val maxX = (Vars.world.width() - 1) * Vars.tilesize.toFloat()
+    val maxY = (Vars.world.height() - 1) * Vars.tilesize.toFloat()
+    val ox = x.coerceIn(0f, maxX)
+    val oy = y.coerceIn(0f, maxY)
+    val bearing = Mathf.random(360f)
+    var best = -1f
+    for (i in 0 until 16) {
+        val angle = bearing + i * 137.5f
+        val dx = Mathf.cosDeg(angle)
+        val dy = Mathf.sinDeg(angle)
+        val distance = minOf(r, eagleMaxRayDistance(ox, oy, dx, dy, 0f, maxX, 0f, maxY))
+        if (distance > best) {
+            best = distance
+            point.set(ox + dx * distance, oy + dy * distance)
+            if (best >= r) break
+        }
+    }
+    return point
+}
+
+private fun launchEagleStorm(storm: EagleStorm, player: Player, con: NetConnection, epoch: Int) {
+    val team = player.team()
+    val start = orbitalTimeMs
+    trackEagleJob(launch(Dispatchers.game) {
+        var next = 0L
+        while (next < storm.durationMs && epoch == eagleSessionEpoch.get() && Vars.state.isGame &&
+            !Vars.state.gameOver && player.con === con && con.isConnected && player.team() == team) {
+            val elapsed = (orbitalTimeMs - start).toLong()
+            if (elapsed >= storm.durationMs) break
+            if (!Vars.state.isPlaying || elapsed < next) {
+                delay((next - elapsed).coerceIn(50L, 250L))
+                continue
+            }
+            // 暂停不走时，卡顿不瞬间补发。阵亡待重生时跳过本架。
+            next = (elapsed / stormIntervalMs + 1) * stormIntervalMs
+            val unit = player.unit()?.takeIf { it.isValid && !it.dead } ?: continue
+            val target = stormTarget(team, unit.x, unit.y)
+            val angle = Mathf.random(360f)
+            // 手动扫射从信标向前，自动扫射让航线中点穿过锁定位置。
+            if (storm.payload == eagleStrafe) {
+                target.sub(Vec2().trns(angle, eagleStrafe.steps * eagleStrafe.spacingTiles * Vars.tilesize / 2f))
+            }
+            launchEagleStrike(storm.payload, team, target.x, target.y, angle, epoch, storm = true)
+        }
+    })
+}
+
+eagleStorms.forEach { storm ->
+    command(storm.code, "3级技能：${storm.title}".with(), commands = SkillCommands) {
+        aliases = listOf(storm.title)
+        attr(SkillPrecheckLevel3)
+        attr(SkillNoPvp)
+        attr(SkillCooldown(stormCooldownMs))
+        skillBody {
+            levelError(player, "3")?.let { returnReply("[red]$it".with()) }
+            val epoch = eagleSessionEpoch.get()
+            val con = player.con?.takeIf { it.isConnected } ?: returnReply("[red]无法获取玩家网络连接".with())
+            spendOrAbort(player, stormCost, storm.code, storm.title) {
+                when {
+                    epoch != eagleSessionEpoch.get() || Vars.state.gameOver || Vars.state.rules.pvp ||
+                        Vars.state.rules.tags.getBool("@pureNoLevel3Skills") -> "对局已切换或已禁用该技能"
+                    player.con !== con || !con.isConnected -> "连接已变更"
+                    else -> levelError(player, "3")
+                }
+            }
+            launchEagleStorm(storm, player, con, epoch)
+            runCatching { broadcastSkill(storm.title) }.onFailure { failure ->
+                logger.warning("飞鹰风暴已受理，提示发送失败：${failure.message}")
+            }
+        }
+    }
+}
+
 private fun registerSupport(strike: SupportStrike) {
     command(strike.code, "3级技能：${strike.title}".with(), commands = SkillCommands) {
         aliases = listOf(strike.title) + strike.aliases
@@ -5608,8 +5721,13 @@ onEnable {
         skillsCore.registerSkillMenu(strike.code, strike.title, SkillMenuCategory.Eagle,
             "需资历3级，每局飞鹰与轨道合计限选${skillsCore.supportLimit}种，${limit}左键20格内选点，圈外或 /n 取消。${time}秒后${strike.effect}，会误伤友军单位；消耗$EAGLE_COST_MDC MDC，冷却${EAGLE_COOLDOWN_MS / 1000}秒")
     }
+    eagleStorms.forEach { storm ->
+        skillsCore.registerSkillMenu(storm.code, storm.title, SkillMenuCategory.Eagle,
+            "不占飞鹰与轨道名额。跟随你${storm.durationMs / 1000}秒，每${stormIntervalMs / 1000}秒在周围200格内自动索敌。${storm.effect}，会误伤友军单位；消耗$stormCost MDC，冷却${stormCooldownMs / 1000}秒，需资历3级")
+    }
 }
 onDisable {
+    eagleStorms.forEach { SkillMenuRegistry.unregister(it.code) }
     orbitalStrikes.forEach { SkillMenuRegistry.unregister(it.code) }
     eagleStrikes.forEach { SkillMenuRegistry.unregister(it.code) }
 }

@@ -367,8 +367,10 @@ private val orbitalLaserUses = java.util.concurrent.ConcurrentHashMap<String, In
 fun laserRemaining(uid: String): Int = (orbitalLaserLimit - (orbitalLaserUses[uid] ?: 0)).coerceAtLeast(0)
 private val supportChoices = java.util.concurrent.ConcurrentHashMap<String, Set<String>>()
 private val supportSettling = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+private val eagleStormCodes = setOf("eaglestrafingstorm", "eaglegasstorm", "eagleairstrikestorm")
 
 fun supportBlockReason(uid: String, code: String): String? {
+    if (code in eagleStormCodes) return null
     if (code == orbitalLaserCode && laserRemaining(uid) == 0) return "本局轨道激光炮次数已用尽"
     val chosen = supportChoices[uid] ?: return null
     return if (chosen.size >= supportLimit && code !in chosen) "飞鹰与轨道已选满 ${supportLimit} 种，换图后可改选" else null
@@ -378,6 +380,7 @@ fun beginSupportUse(uid: String): Boolean = supportSettling.add(uid)
 fun endSupportUse(uid: String) { supportSettling.remove(uid) }
 
 fun recordSupportUse(uid: String, code: String): Int? {
+    if (code in eagleStormCodes) return null
     if (code == orbitalLaserCode) orbitalLaserUses.merge(uid, 1, Int::plus)
     val chosen = supportChoices[uid].orEmpty()
     if (code in chosen) return null
