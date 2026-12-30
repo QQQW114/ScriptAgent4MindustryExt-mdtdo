@@ -367,10 +367,25 @@ private val orbitalLaserUses = java.util.concurrent.ConcurrentHashMap<String, In
 fun laserRemaining(uid: String): Int = (orbitalLaserLimit - (orbitalLaserUses[uid] ?: 0)).coerceAtLeast(0)
 private val supportChoices = java.util.concurrent.ConcurrentHashMap<String, Set<String>>()
 private val supportSettling = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
-private val eagleStormCodes = setOf("eaglestrafingstorm", "eaglegasstorm", "eagleairstrikestorm")
+val flyByCode = "eagleflyby"
+val confettiCode = "orbitalconfetti"
+val flyByCapacity = 4
+val flyByRearmSeconds = 150
+private val freeSlotCodes = setOf("eaglestrafingstorm", "eaglegasstorm", "eagleairstrikestorm", flyByCode, confettiCode)
+private val flyByUses = java.util.concurrent.ConcurrentHashMap<String, Int>()
+private val flyByRearmUntil = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+fun refreshFlyBy(uid: String) {
+    flyByRearmUntil.remove(uid)
+    flyByUses.remove(uid)
+}
 
 fun supportBlockReason(uid: String, code: String): String? {
-    if (code in eagleStormCodes) return null
+    if (code == flyByCode) {
+        val remaining = (flyByRearmUntil[uid] ?: 0L) - System.currentTimeMillis()
+        if (remaining > 0L) return "飞鹰掠过重新武装中，还剩${(remaining + 999L) / 1000L}秒"
+    }
+    if (code in freeSlotCodes) return null
     if (code == orbitalLaserCode && laserRemaining(uid) == 0) return "本局轨道激光炮次数已用尽"
     val chosen = supportChoices[uid] ?: return null
     return if (chosen.size >= supportLimit && code !in chosen) "飞鹰与轨道已选满 ${supportLimit} 种，换图后可改选" else null
@@ -380,7 +395,13 @@ fun beginSupportUse(uid: String): Boolean = supportSettling.add(uid)
 fun endSupportUse(uid: String) { supportSettling.remove(uid) }
 
 fun recordSupportUse(uid: String, code: String): Int? {
-    if (code in eagleStormCodes) return null
+    if (code == flyByCode) {
+        if (flyByUses.merge(uid, 1, Int::plus) == flyByCapacity) {
+            flyByUses.remove(uid)
+            flyByRearmUntil[uid] = System.currentTimeMillis() + flyByRearmSeconds * 1000L
+        }
+    }
+    if (code in freeSlotCodes) return null
     if (code == orbitalLaserCode) orbitalLaserUses.merge(uid, 1, Int::plus)
     val chosen = supportChoices[uid].orEmpty()
     if (code in chosen) return null
@@ -393,6 +414,8 @@ listen<EventType.WorldLoadEvent> {
     buzzardUsage.clear()
     supportChoices.clear()
     orbitalLaserUses.clear()
+    flyByUses.clear()
+    flyByRearmUntil.clear()
 }
 
 private fun inspectSkillCard(entry: SkillMenuEntry, player: Player, now: Long): SkillCardSnapshot {
@@ -1530,6 +1553,8 @@ listen<EventType.ResetEvent> {
     buzzardUsage.clear()
     supportChoices.clear()
     orbitalLaserUses.clear()
+    flyByUses.clear()
+    flyByRearmUntil.clear()
     SkillCommands.allCooldown.forEach { it.reset() }
     SkillCostManager.disableFreeCost()
     Vars.state.rules.tags.remove("@doubleMdcReward")

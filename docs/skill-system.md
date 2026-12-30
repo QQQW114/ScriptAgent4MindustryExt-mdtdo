@@ -131,7 +131,7 @@
 
 ### 轨道支援
 
-输入 `/skill 轨道` 或 `/skill orbital` 打开菜单，也可在 `/skill` 后输入下表子命令或完整中文名。需资历 3 级，成功呼叫一次消耗 200 MDC，每项独立冷却。沿用全场买单、纯净模式和 PVP 限制。没有无线电台词。
+输入 `/skill 轨道` 或 `/skill orbital` 打开菜单，也可在 `/skill` 后输入下表子命令或完整中文名。需资历 3 级，下表 11 项常规战备每次消耗 200 MDC，[节日战备](#节日战备)单独计价。每项独立冷却，沿用全场买单、纯净模式和 PVP 限制。没有无线电台词。
 
 20 秒内左键点自身 20 格内的地图位置，含脚下和边界。点圈外、输入 `/n` 或超时取消，不扣费、不进冷却、不占名额。手动飞鹰和轨道共用一个瞄准位，每个账号每局合计限选 4 种。首次成功呼叫才占名额，同一战备可重复使用。激光炮每局 3 次，重连和刷新冷却均不恢复次数。换图或重置对局清空选择与次数。
 
@@ -158,6 +158,21 @@
 呼叫、冷却和基础伤害参考[战备表及各项解析](https://helldivers.wiki.gg/wiki/Stratagems)，散布和射击间隔取 [OTL 未升级炮击表](https://helldiversotl.com/research/barrages)。380MM 和游走的间隔与 Wiki 文字记录有出入，采用 OTL 的 1.5 秒弹间与 3 秒轮间。游走步长参考[游走火力网](https://helldivers.wiki.gg/wiki/Orbital_Walking_Barrage)。[激光炮](https://helldivers.wiki.gg/wiki/Orbital_Laser)与[轨道炮](https://helldivers.wiki.gg/wiki/Orbital_Railcannon_Strike)按基础射程、速度和持续时间换算。
 
 本服用单位等级、体型和距离排序，沿用支援弹体的穿甲伤害和建筑占地判定。空爆投影、散布随机性、束心宽度、击退与视效为二维近似，不模拟原作部位耐久、拆除等级或地形遮挡。毒气用弱化模拟混乱。凝固汽油弹共用半径 18 格、持续 12.8 秒的收缩火场，同类灼烧和同类毒伤不重复叠加。加特林只给高爆弹绘制曳光，空爆分三批结算，轨道火场错开补火和特效更新。
+
+### 节日战备
+
+资历 3 级起，在轨道或飞鹰栏选择，或输入下表指令。20 秒内左键点自身 20 格内的位置，圈外或 `/n` 取消。四项均无无线电台词，无需输入方向组合。冷却相互独立，沿用纯净模式与 PVP 限制。
+
+| 技能与指令 | MDC | 共用名额 | 呼叫 / 冷却（秒） | 效果 |
+|---|---:|---|---|---|
+| 轨道120MM高爆/电磁弹火力网 `/skill orbital120ems` | 400 | 占 1 种 | 7.45 / 180 | 6 轮，每轮先在信标释放电磁冲击波，再向半径 20 格内发射 6 枚 120MM 高爆弹 |
+| 燃烧加特林火力网 `/skill orbitalincendiarygatling` | 250 | 占 1 种 | 3.05 / 70 | 4 轮各 60 发，每发直击 350，短暂定身并点燃落点附近地面单位 |
+| 轨道彩纸秀 `/skill orbitalconfetti` | 0 | 不占 | 6 / 80 | 单发空爆，金色纸屑夹杂蓝黄闪光，无伤害 |
+| 飞鹰掠过 `/skill eagleflyby`（别名 `飞鹰庆典飞越`） | 0 | 不占 | 2.85 / 15 | 飞鹰沿投掷方向飞越蓝色信标，无实体、无投弹。每 4 次重新武装 150 秒，独立于其他飞鹰 |
+
+两款火力网与普通版分别计入每局 4 种名额，会误伤友方单位。满额后仍可使用两款庆典技能。飞鹰掠过按账号记录次数，刷新技能、重置或换图后恢复。
+
+[清算节资料](https://helldivers.wiki.gg/zh/wiki/清算节)给出两款火力网的弹种和改型效果。120MM 轮数取[玩家实测](https://www.reddit.com/r/Helldivers/comments/1ppxb2v/)，沿用常规版 0.75 秒弹间和 2 秒轮间。同心电磁场持续至最后一次冲击后 15 秒。燃烧加特林沿用普通版散布和射速，以 0.1 秒定身模拟硬直，落点 1.5 格内触发本服普通灼烧，地面起火遵循地图规则。庆典效果与时间参考[轨道彩纸秀](https://helldivers.wiki.gg/wiki/Orbital_Confetti)和[飞鹰掠过](https://helldivers.wiki.gg/wiki/Eagle_Fly_By)。
 
 ### BOM-30 石焚器
 
@@ -186,7 +201,7 @@
 | `Level3`（3 级） | 资历 ≥ 3 级 | `SkillPrecheckLevel3` + `SkillNoPvp`（默认绕过普通 `@noSkills`，但受投票纯净模式 `@pureNoLevel3Skills` 与 PVP 限制） | `gaokao`、`omg`、`a` 全图/PVP/死亡/纯净模式可用（`skillsLevel3.kts`） |
 | `Buzzard`（秃鹫） | 全员可查看，资历 ≥ 3 级可使用 | `SkillPrecheckLevel3` + `SkillNoPvp`，同 3 级技能 | 每局每人限选一种，见[秃鹫支援](#秃鹫支援) |
 | `Eagle`（飞鹰） | 页签全员可见，使用需资历 ≥ 3 级 | `SkillPrecheckLevel3` + `SkillNoPvp`，绕过普通 `@noSkills`，受投票纯净模式与 PVP 限制。详见[飞鹰支援](#飞鹰支援) |
-| `Orbital`（轨道） | 页签全员可见；单技能需资历 ≥ 3 级 | `SkillPrecheckLevel3` + `SkillNoPvp`，同 3 级战略配备 | 轨道舰队打击独立分类（`/skill orbital` / `/skill 轨道`，11 项战备） |
+| `Orbital`（轨道） | 页签全员可见；单技能需资历 ≥ 3 级 | `SkillPrecheckLevel3` + `SkillNoPvp`，同 3 级战略配备 | 轨道舰队打击独立分类（`/skill orbital` / `/skill 轨道`，14 项战备） |
 | `Shop` — 常规商店 / 协议分区 | 分类页签全员可见；单技能需在 `MdtPlayerSkills` 已解锁且满足对应资历/认可条件（`skillShop.kts` `storeSkillVisible`） | `ShopSkillPrecheck`：常规商店受 `@noSkills` + PVP 限制；`protocolTier != NONE` 的协议技能**额外受 `@pure` 禁用** | 明确声明 `ignoreNoSkills = true, pvpDisabled = false` 的项目豁免（如 `banme`、`imcute`、`lottery`、`facephd`、`rain` 及协议 `proto_fireworks`，以 `skillDefinitions` 为准） |
 | `Admin`（管理员技能） | `skills.kts` `skillAdmin(player)`：**仅资历 4 级（含信任 `4-`/`4` 级 / 已登录原生 admin）** | 跳过 `@noSkills`、`@pureNoLevel3Skills` 与 PVP，不消耗 MDC/冷却 | **硬性边界**：信任 `3++` 属于有限插件协管（`isPluginAdmin`），**即使资历被手动设为 4 也不开放管理员技能** |
 | 顶层入口：`hybrid` / `lottery_hall` / `godmenu` | 经 `SkillMainMenuRegistry` 注册并显示在 `/skill` 顶栏：`hybrid` 需资历 ≥ 3 级；`lottery_hall` 需资历 ≥ 2 级或双因子 `staff:<uuid>`；`godmenu` 仅 `godMenuAllowed`（`trustLevel.isSeniorAdminOrHigher`，即信任 `4-`/`4` 级或已登录原生 admin） | 各自在对应脚本内校验 | `skillsHybrid.kts`、`skillsLottery.kts`、`skillsGodAdmin.kts` |
